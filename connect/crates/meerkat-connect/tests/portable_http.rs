@@ -52,6 +52,246 @@ const OPEN: &str = "Read the launch discussion and decision.";
 const CLOSED: &str = "Try the decision again after revocation.";
 const BOUND: Duration = Duration::from_secs(45);
 
+fn public_destination() -> Value {
+    json!({
+        "project":PROJECT,
+        "startup_http_reads":[{
+            "member":MEMBER,"operation":"messages.history","resource":"launch-channel",
+            "purpose":"weekly-summary","tool":HISTORY,"server":"history",
+            "url":"https://history.example.invalid/mcp","raw_operation":"channel_history",
+            "public_arguments":{"channel":"launch"},"public_definition_sha256":"a".repeat(64)
+        }],
+        "http_reads":[{
+            "member":MEMBER,"operation":"documents.read","resource":"project-documents",
+            "purpose":"decision-context","tool":DECISION,"server":SERVER,
+            "url":"https://documents.example.invalid/mcp","raw_operation":"read_decision",
+            "public_arguments":{"issue":12},"public_definition_sha256":"b".repeat(64)
+        }]
+    })
+}
+
+#[test]
+fn public_routes_require_explicit_opt_in_and_unambiguous_pins() {
+    use meerkat_connect::portable::destination::StartupCatalog;
+    use toolkit_package::ContentDigest;
+
+    let team = PortableTeam::parse(PROJECT, include_bytes!("fixtures/portable/team.json")).unwrap();
+    let file = public_destination();
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert!(DestinationReads::parse(&team, Some(&bytes), [], |_, _| true).is_err());
+    assert!(
+        DestinationReads::parse_with_reports(&team, Some(&bytes), [], |_, _| true, None).is_err()
+    );
+    assert!(StartupCatalog::parse(&bytes, &ContentDigest::of_bytes(&bytes)).is_err());
+    let parse = |doc: &Value| {
+        DestinationReads::parse_with_public_reads(
+            &team,
+            Some(&serde_json::to_vec(doc).unwrap()),
+            [],
+            |_, _| true,
+            None,
+        )
+    };
+    assert!(parse(&file).is_ok());
+    for (key, value) in [
+        ("account", json!("reader")),
+        ("account", Value::Null),
+        ("public_definition_sha256", Value::Null),
+        ("public_definition_sha256", json!("A".repeat(64))),
+        ("public_definition_sha256", json!("abc")),
+        ("url", Value::Null),
+        ("url", json!("http://127.0.0.1:8123/mcp")),
+        ("url", json!("https://reader@example.org/mcp")),
+        ("url", json!("https://example.org:0/mcp")),
+        ("url", json!("https://example.org/other/../mcp")),
+        ("url", json!("https://example.org/mcp?query")),
+        ("url", json!("https://example.org/mcp#fragment")),
+        (
+            "hosted",
+            json!(meerkat_connect::hosted_read::candidates().unwrap()[0]),
+        ),
+        ("raw_operation", json!("invalid operation")),
+        ("public_arguments", json!({"channel":null})),
+        ("member", json!("other:main")),
+        ("tool", json!(DECISION)),
+        ("server", json!(SERVER)),
+    ] {
+        let mut wrong = file.clone();
+        wrong["startup_http_reads"][0][key] = value;
+        assert!(parse(&wrong).is_err(), "{key}");
+    }
+    for key in ["public_definition_sha256", "url"] {
+        let mut wrong = file.clone();
+        wrong["startup_http_reads"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(parse(&wrong).is_err(), "missing {key}");
+    }
+
+    // Public and account-backed rows share server and tool reservations.
+    let mut mixed = file;
+    let row = &mut mixed["http_reads"][0];
+    row.as_object_mut()
+        .unwrap()
+        .remove("public_definition_sha256");
+    row["account"] = json!("reader");
+    assert!(parse(&mixed).is_ok());
+    mixed["http_reads"][0]["server"] = json!("history");
+    assert!(matches!(
+        parse(&mixed),
+        Err(DestinationError::ServerConflict)
+    ));
+}
+
+#[tokio::test]
+async fn public_reads_keep_scoped_permits_and_only_gate_the_optional_tool() {
+    use meerkat_connect::embedded::{ReadIntent, ReadResolver};
+    use meerkat_core::{SessionId, ToolCallView, ToolDispatchContext, ToolError};
+
+    let team = PortableTeam::parse(PROJECT, include_bytes!("fixtures/portable/team.json")).unwrap();
+    let mut base = public_destination();
+    let optional = base.as_object_mut().unwrap().remove("http_reads").unwrap();
+    let additional = json!({"project":PROJECT,"http_reads":optional});
+    let records = DestinationReads::parse_with_public_reads(
+        &team,
+        Some(&serde_json::to_vec(&base).unwrap()),
+        [serde_json::to_vec(&additional).unwrap().as_slice()],
+        |scope, _| scope.member.as_str() == MEMBER && !scope.operator_reviewed,
+        None,
+    )
+    .unwrap();
+    assert!(records.has_public_reads());
+    assert!(records.http_reads().is_empty() && records.startup_servers().is_empty());
+    assert_eq!(
+        records.public_read(HISTORY).unwrap(),
+        json!({
+            "server":"history","url":"https://history.example.invalid/mcp",
+            "raw_operation":"channel_history","public_arguments":{"channel":"launch"},
+            "public_definition_sha256":"a".repeat(64)
+        })
+    );
+    assert_eq!(
+        records.public_read(DECISION).unwrap()["public_arguments"],
+        json!({"issue":12})
+    );
+    assert!(records.public_read("unknown").is_none());
+    let session = SessionId::new();
+    let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+    let other = ToolDispatchContext::default().with_runtime_identity(SessionId::new(), None);
+    for row in team.plan.requirements().unwrap() {
+        assert!(records.contains(&row));
+        let intent = || ReadIntent {
+            session: &session,
+            project: row.project,
+            member: row.member,
+            access: row.access,
+            purpose: row.purpose,
+        };
+        let catalog = records.snapshots();
+        let (read, name, args) = if row.operator_reviewed {
+            assert!(catalog.required(intent()).is_none());
+            (
+                catalog.operator_reviewed(intent()).unwrap(),
+                DECISION,
+                json!({}),
+            )
+        } else {
+            assert!(catalog.operator_reviewed(intent()).is_none());
+            (
+                catalog.required(intent()).unwrap(),
+                HISTORY,
+                json!({"channel":"elsewhere"}),
+            )
+        };
+        assert!(!read.permits(&other));
+        assert_eq!(read.permits(&context), !row.operator_reviewed);
+        let definition = read.definition();
+        assert_eq!(definition.name.as_str(), name);
+        assert_eq!(
+            definition.input_schema,
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        );
+        let args = serde_json::value::to_raw_value(&args).unwrap();
+        let call = ToolCallView {
+            id: "check",
+            name,
+            args: &args,
+        };
+        let error = read
+            .read(read.current_revision().unwrap(), call, &context)
+            .await
+            .unwrap_err();
+        if row.operator_reviewed {
+            assert!(matches!(error, ToolError::AccessDenied { .. }));
+        } else {
+            assert!(matches!(error, ToolError::InvalidArguments { .. }));
+        }
+    }
+    let prepared = team
+        .prepare_meta(Some(records.host_reads(None).unwrap()))
+        .unwrap();
+    assert_eq!(prepared.optional_reads.len(), 1);
+    assert_eq!(
+        prepared.optional_reads[0].target(),
+        ToolGrantTarget::Tool {
+            name: DECISION.into()
+        }
+    );
+    let tools = &prepared
+        .definition
+        .profiles
+        .values()
+        .next()
+        .unwrap()
+        .as_inline()
+        .unwrap()
+        .tools;
+    assert!(tools.mcp_servers.is_empty() && tools.grant_gated.mcp_servers.is_empty());
+    assert_eq!(tools.grant_gated.tools.len(), 1);
+    assert!(tools.grant_gated.tools.contains(DECISION));
+}
+
+#[tokio::test]
+async fn public_startup_checks_skip_optional_reads_and_fail_closed_on_required_reads() {
+    let team = PortableTeam::parse(PROJECT, include_bytes!("fixtures/portable/team.json")).unwrap();
+    let mut file = public_destination();
+    // Close any connection before TLS negotiation. No operation is available.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/mcp", listener.local_addr().unwrap());
+    file["startup_http_reads"][0]["url"] = json!(url);
+    file["http_reads"][0]["url"] = json!(url);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let parse = |doc: &Value| {
+        DestinationReads::parse_with_public_reads(
+            &team,
+            Some(&serde_json::to_vec(doc).unwrap()),
+            [],
+            |_, _| true,
+            None,
+        )
+        .unwrap()
+    };
+    let result = parse(&file).verify_startup_public().await;
+    assert!(
+        matches!(result, Err(DestinationError::StartupUnavailable(id)) if id.as_str() == "history")
+    );
+    file.as_object_mut().unwrap().remove("startup_http_reads");
+    file["snapshots"] = serde_json::from_str::<Value>(include_str!(
+        "../examples/portable_team/launch-brief.history.json"
+    ))
+    .unwrap()["snapshots"]
+        .clone();
+    let optional = parse(&file);
+    assert!(optional.has_public_reads());
+    optional.verify_startup_public().await.unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 async fn embedded_snapshots_apply_the_hosts_policy_to_each_scope_and_session() {
     use meerkat_connect::embedded::{ReadIntent, ReadResolver};

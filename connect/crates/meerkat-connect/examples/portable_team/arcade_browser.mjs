@@ -1,4 +1,4 @@
-// Called by live_studio_acceptance.py with its two exact local test fixtures.
+// Called by studio_service_fixture.py with its two exact local test fixtures.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';

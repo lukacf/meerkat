@@ -116,7 +116,7 @@ impl FixedHttpRead {
 
     /// Only the standalone host's inspected public route uses this constructor.
     /// Do not infer a public read from a missing OAuth account.
-    #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(feature = "public-mcp")]
     pub(crate) fn public(
         server: McpServerConfig,
         access: ServiceAccess,

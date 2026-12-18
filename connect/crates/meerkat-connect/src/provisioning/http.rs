@@ -48,7 +48,7 @@ pub enum HttpOfferError {
     Read,
 }
 
-fn endpoint(value: &str) -> Result<(), HttpOfferError> {
+pub(crate) fn endpoint(value: &str) -> Result<(), HttpOfferError> {
     let url = url::Url::parse(value).map_err(|_| HttpOfferError::Endpoint)?;
     let fixture =
         url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
@@ -168,6 +168,7 @@ impl HttpOffer {
         &self.offer
     }
 
+    #[cfg(any(test, feature = "remote-mcpb"))]
     pub(super) fn read(&self) -> &FixedHttpRead {
         &self.read
     }
@@ -194,6 +195,7 @@ impl HttpOffer {
     }
 
     /// Public reads must still have this definition when attached.
+    #[cfg(any(test, feature = "remote-mcpb"))]
     pub(super) fn matches_definition(&self, tool: &meerkat_core::ToolDef) -> bool {
         self.definition.as_ref().is_none_or(|expected| {
             public::definition_digest(tool)

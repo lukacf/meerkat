@@ -2,6 +2,8 @@
 //! Search text and citations are untrusted data. This module never follows a
 //! citation, imports a package, selects a provider or creates a grant.
 
+pub mod exa;
+
 use meerkat_core::{
     LlmRequestAuthorization, ToolCallView, ToolDispatchContext, WebSearchRequest, WebSearchStatus,
     authorization::ToolDelegateRole,
@@ -137,6 +139,7 @@ fn excerpt<'a>(text: &'a str, bytes: usize, incomplete: &mut bool) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use meerkat_core::{WebSearchEvidence, WebSearchNativeEvent, WebSearchResult};
     use meerkat_llm_core::LlmError;
     use std::sync::Mutex;

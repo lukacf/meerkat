@@ -37,7 +37,7 @@ enum Request {
     Hold(release::Candidate, oneshot::Sender<Option<release::Prompt>>),
     Decide(bool, oneshot::Sender<String>),
     Find(
-        String,
+        super::finder::ConfirmedNeed,
         oneshot::Sender<super::Result<meerkat_connect::provisioning::lead::ReadLead>>,
     ),
     Cache(Vec<u8>, oneshot::Sender<super::Result<std::path::PathBuf>>),
@@ -502,11 +502,10 @@ async fn serve_commands(
                             if inputs.files_unchanged() && runtime.speaks_for_composition() =>
                         {
                             let finder = super::finder::Finder {
-                                model: &settings.model,
-                                web_search: settings.web_search,
+                                settings,
                                 config: inputs.config,
                             };
-                            Box::pin(finder.query(&need)).await
+                            Box::pin(finder.query(need)).await
                         }
                         _ => Err("Finder unavailable for this deployment".into()),
                     };

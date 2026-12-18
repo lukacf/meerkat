@@ -7,7 +7,9 @@
 //! Parsing does not open a store, start a provider or grant any access.
 
 mod catalog;
+mod public;
 pub use catalog::{StartupCatalog, StartupMatch};
+use public::PublicRead;
 
 use super::{Object, PortableTeam, host::HostReads};
 use crate::{
@@ -32,6 +34,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use toolkit_package::ContentDigest;
 
 /// Errors omit private record contents, destinations and account details.
 #[derive(Debug, thiserror::Error)]
@@ -161,7 +164,18 @@ struct Route {
     hosted: Option<Object<HostedReadPin>>,
     #[serde(default)]
     public_arguments: PublicReadArguments,
-    account: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    account: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    public_definition_sha256: Option<ContentDigest>,
     raw_operation: String,
     tool: String,
 }
@@ -174,13 +188,26 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl Destination {
-    fn decode(bytes: &[u8]) -> Result<Self, DestinationError> {
+    fn decode(bytes: &[u8], allow_public_reads: bool) -> Result<Self, DestinationError> {
         // Free-form snapshot data would otherwise silently keep the
         // last value for a repeated key, even inside a nested object.
         serde_json::from_slice::<crate::unique_json::UniqueJson>(bytes)
             .map_err(|_| DestinationError::Document)?;
         let Object(input): Object<Destination> =
             serde_json::from_slice(bytes).map_err(|_| DestinationError::Document)?;
+        // Check every row, even when an offline catalog ignores optional reads.
+        for Object(row) in input
+            .startup_http_reads
+            .iter()
+            .flatten()
+            .chain(&input.http_reads)
+        {
+            match (&row.account, &row.public_definition_sha256) {
+                (Some(_), None) => {}
+                (None, Some(_)) if allow_public_reads => {}
+                _ => return Err(DestinationError::Document),
+            }
+        }
         Ok(input)
     }
 }
@@ -226,7 +253,7 @@ impl Route {
         let McpTransportConfig::Http(http) = &mut server.transport else {
             return Err(DestinationError::Endpoint);
         };
-        http.oauth_account = Some(self.account);
+        http.oauth_account = self.account;
         server.access = Some(McpServerAccess::allowing([self.raw_operation.as_str()]));
         server.tool_names.insert(self.raw_operation, self.tool);
         let read = FixedHttpRead::reviewed(
@@ -257,6 +284,7 @@ pub struct DestinationReads {
     project: Id,
     local: Arc<SnapshotCatalog>,
     report_ages: BTreeMap<String, u64>,
+    public: BTreeMap<String, Arc<PublicRead>>,
     routes: BTreeMap<Id, HttpBinding>,
     startup_servers: BTreeSet<Id>,
     hosted: Vec<HostedSelection>,
@@ -288,7 +316,35 @@ impl DestinationReads {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self, DestinationError> {
+        Self::parse_destination(team, source, additions, permits, reports, false)
+    }
+
+    /// As [Self::parse_with_reports], also allowing host-reviewed public HTTPS
+    /// operations with a pinned definition instead of an account. These are
+    /// zero-argument tools subject to `permits` and, for optional reads, a
+    /// session tool grant. Call [Self::verify_startup_public] before starting
+    /// or resuming the team. Parsing itself makes no network requests.
+    pub fn parse_with_public_reads<'a>(
+        team: &PortableTeam,
+        source: Option<&[u8]>,
+        additions: impl IntoIterator<Item = &'a [u8]>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self, DestinationError> {
+        Self::parse_destination(team, source, additions, permits, reports, true)
+    }
+
+    fn parse_destination<'a>(
+        team: &PortableTeam,
+        source: Option<&[u8]>,
+        additions: impl IntoIterator<Item = &'a [u8]>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+        allow_public_reads: bool,
+    ) -> Result<Self, DestinationError> {
         let mut report_ages = BTreeMap::new();
+        let mut public = BTreeMap::new();
+        let mut servers = BTreeSet::new();
         let permits = Arc::new(permits);
         let project =
             Id::new(team.definition.id.as_str()).map_err(|_| DestinationError::Project)?;
@@ -300,7 +356,7 @@ impl DestinationReads {
         let mut names = BTreeSet::new();
         let base = source.into_iter().map(|bytes| (bytes, false));
         for (bytes, addition) in base.chain(additions.into_iter().map(|file| (file, true))) {
-            let input = Destination::decode(bytes)?;
+            let input = Destination::decode(bytes, allow_public_reads)?;
             if input.project != project {
                 return Err(DestinationError::Project);
             }
@@ -329,6 +385,16 @@ impl DestinationReads {
                 if !names.insert(row.tool.clone()) {
                     return Err(DestinationError::ToolConflict);
                 }
+                if !servers.insert(row.server.clone()) {
+                    return Err(DestinationError::ServerConflict);
+                }
+                if row.public_definition_sha256.is_some() {
+                    let tool = row.tool.clone();
+                    let read =
+                        PublicRead::bind(row, &project, required, &mut local, permits.clone())?;
+                    public.insert(tool, read);
+                    continue;
+                }
                 let member = row.member.clone();
                 let (read, selection) = row.reviewed()?;
                 hosted.extend(selection);
@@ -336,12 +402,7 @@ impl DestinationReads {
                 if required {
                     startup_servers.insert(server.clone());
                 }
-                if routes
-                    .insert(server, HttpBinding { member, read })
-                    .is_some()
-                {
-                    return Err(DestinationError::ServerConflict);
-                }
+                routes.insert(server, HttpBinding { member, read });
             }
             for Object(row) in input.startup_reports.unwrap_or_default() {
                 let source = reports.clone().ok_or(DestinationError::Report)?;
@@ -425,6 +486,7 @@ impl DestinationReads {
             project,
             local: Arc::new(local),
             report_ages,
+            public,
             routes,
             startup_servers,
             hosted,
@@ -505,12 +567,12 @@ impl DestinationReads {
         self.report_ages.get(name).copied()
     }
 
-    /// Host-only mapping of all HTTP reads by server name. Contains account identity.
+    /// Host-only mapping of account-backed HTTP reads by server name.
     pub fn http_reads(&self) -> &BTreeMap<Id, HttpBinding> {
         &self.routes
     }
 
-    /// Server names from the operator's explicit startup authorizations.
+    /// Account-backed server names from the operator's startup authorizations.
     pub fn startup_servers(&self) -> &BTreeSet<Id> {
         &self.startup_servers
     }

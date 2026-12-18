@@ -1,8 +1,8 @@
 //! Untrusted suggestions live only for the lifetime of this agent session.
 
-use super::exa::Exa;
 use async_trait::async_trait;
 use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};
+use meerkat_connect::provisioning::research::exa::Exa;
 use meerkat_core::{RunId, SessionId};
 use std::sync::{Arc, Mutex};
 
@@ -108,6 +108,44 @@ mod tests {
             operation: operation.into(),
             rationale: "Summarize the current sprint.".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_the_evidence_available_at_submission() {
+        let session = SessionId::new();
+        let run = RunId::new();
+        let search = Arc::new(Exa::default());
+        let inbox = Inbox::new(session.clone(), Some(search));
+        let proposal = Proposal {
+            need: "Calendar".into(),
+            provider: "Calendar".into(),
+            operation: "list_events".into(),
+            source: "https://example.org/".into(),
+            rationale: "Check appointments".into(),
+            bundle: None,
+        };
+        inbox
+            .submit(&session, &run, "first", proposal.clone())
+            .await
+            .unwrap();
+        // Only new proposals should consult the current evidence.
+        inbox.entries.lock().unwrap()[0].observation = Some("saved".into());
+        inbox
+            .submit(&session, &run, "first", proposal.clone())
+            .await
+            .unwrap();
+        inbox
+            .submit(&session, &run, "second", proposal)
+            .await
+            .unwrap();
+        assert!(inbox.observation(0).unwrap().unwrap().contains("saved"));
+        assert!(
+            inbox
+                .observation(1)
+                .unwrap()
+                .unwrap()
+                .contains("Citation absent")
+        );
     }
 
     #[tokio::test]

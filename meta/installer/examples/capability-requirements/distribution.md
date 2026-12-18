@@ -53,8 +53,13 @@ Use `--port 8788` to change the local address.
 To [find a missing startup read](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#find-a-missing-startup-read),
 add `--find-reads MODEL` to the launcher command. At the terminal type
 `/find` and review the public description before sending it to that model.
-You can enable Core web search for these questions with `--web-search`.
-Only the terminal operator selects the endpoint, account and access.
+Choose `--web-search` for Core web search or `--exa-search` to send the
+confirmed public description to Exa and give the model the resulting
+excerpts. Both are off by default. The terminal operator selects the
+endpoint and access. For a public read without sign-in, choose `public`,
+check the endpoint and operation independently and review the inspected
+definition and fixed arguments. The host checks the definition again
+on each call and before restarting a team that requires the read.
 On Unix, this also enables [finding a read for a running member](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#find-a-read-for-a-running-member).
 Use `/reads` and `/connect N` for a declared optional read. The team can
 resume with the saved route after Forge exits. Account sign-in and a

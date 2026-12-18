@@ -14,6 +14,14 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
+For acceptance, verify the provider and model used at each stage. The
+[Guide interview](#verify-the-guide-with-a-real-model) and the deployed
+team have independent model settings. Check the [public documentation
+read](#check-a-public-read-with-a-real-model) to exercise a live service.
+To test a handoff from Forge through execution, [start the team you
+reviewed](#start-a-reviewed-team) and inspect its results. Model calls
+can incur charges.
+
 ## Build the local host
 
 Build the optional [`meerkat-colony` binary](../../src/colony/main.rs) from
@@ -32,17 +40,26 @@ printed `CARGO_TARGET_DIR`. Use the full path wherever this guide shows
 
 ## Open directly from a local Forge terminal
 
-For a new interview, `./meta/installer/meta-forge serve --colony` builds
-the host and the Guide gateway from the same checkout. You can skip the
-manual build above.
+From the workspace root, [start Forge](../../../../../meta/installer/README.md#start-a-local-colony-from-source)
+with a private test home. This builds the host and the Guide gateway
+from the same checkout. You can skip the manual build above.
+
+```sh
+./meta/installer/meta-forge serve --colony --home "$HOME/.forge-colony-test"
+```
+
+Use a fresh directory for a new test. To select the team's local model
+configuration, add `--colony-config /absolute/path/to/config.toml`. The
+launcher withholds provider keys from the shell by default. See the
+[launcher options](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer)
+if your provider uses environment variables.
 
 ### Verify the Guide with a real model
 
-Use a separate Forge test home. Select an available model on your
-provider, start the Guide in the browser and wait for it to be ready.
-The following check sends a game studio request to your running Guide.
-It can incur charges and saves a new interview. Use the port Forge
-printed and the exact configured Guide model.
+Select a real provider and model in the browser, start the Guide and
+wait for it to be ready. In a second terminal, set `FORGE_PORT` to the
+port Forge printed and `GUIDE_MODEL` to the exact configured model.
+Run this from the workspace root to start a new game studio interview.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/portable_team
@@ -50,16 +67,15 @@ meta/installer/.venv/bin/python -B "$sample/live_interview.py" \
   --port "$FORGE_PORT" --model "$GUIDE_MODEL"
 ```
 
-The check looks for native tool executions and a saved proposal and
-asks Forge whether that proposal can open on this computer. An initial
-proposal can still need work. Continue the interview in Forge, then pass
-`--inspect INTERVIEW_ID` to check the saved team without another model
-turn. Verify the route with the provider when recording a live result.
-Review the proposed team’s own model settings separately. A Guide and
-its deployed team can use different providers.
-
-For offline protocol checks only, `source_colony_acceptance.py` uses
-a saved plan in a temporary home and a loopback model.
+The check sends one interview turn. It requires a saved answer and a team
+proposal. The native timeline must show that the architect inspected the
+blueprint and published a Guide edit or step. The check also reports
+whether Forge can export that proposal.
+An interview can pass while export is unavailable. Continue the saved
+interview in Forge as needed, then add `--inspect INTERVIEW_ID` to check
+it without another model turn. If the first turn times out, inspect that
+interview before starting another. The check leaves acceptance, team
+startup and scheduling to you.
 
 ### Start a reviewed team
 
@@ -74,6 +90,14 @@ you to type `open PROJECT` before starting setup. Enter alone cancels.
 The local command `meerkat-colony open FILE --review-local PROJECT SHA256`
 offers the same review without Forge. The ordinary file handoff below
 works on another machine.
+
+To check execution, use `/flows` to find the workflow and its steps.
+Run it once with `/run FLOW_ID` and any reviewed JSON inputs. Check each
+step with `/status RUN_ID STEP_ID`.
+For a studio with a producer and a tester, check the [build and its
+review](#review-a-game-build-locally) before any delivery. Record the
+interview ID, reviewed team digest, provider, model and run ID so you
+can distinguish Guide results from the team's work.
 
 ## Open a team from Forge
 
@@ -168,6 +192,38 @@ in session history. Ask members to flag missing evidence and
 avoid drawing conclusions from memory. The path and age limit are part of the
 reviewed destination digest. Restart uses that same selection.
 
+## Check a public read with a real model
+
+On Linux with the Forge Python environment, run the [Microsoft Learn check](live_public_read.py)
+from the workspace root. Review the operator decisions in the exercise
+first. Use the absolute path of the trusted colony host. Set `MODEL_CONFIG`
+to your standalone Meerkat configuration and `MODEL` to an available
+Claude model. Forge compiles a one-member blueprint for the selected
+provider (default `--provider anthropic`). Finder uses the host's routing
+for the same model ID. The model provider, Exa and Microsoft Learn
+receive public data. Model calls can incur charges.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/to/meerkat-colony \
+  --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+The exercise requires the reviewed operation to match the pinned
+definition. After shutdown it reads the private Core transcript, pairs
+the member's tool call with its successful result and requires the first
+Microsoft Learn article URL to appear in the reply. It then reopens the
+team without Finder. Add `--optional` to exercise a missing tool on a
+running team. This variant checks the proposal, the separate ten-minute
+grant, revocation, and a new turn after restart with no additional
+successful read. Both variants use a fresh private directory and remove
+it on exit. The check covers neither account sign-in nor a Guide interview.
+
+If public research fails or the citation or tool definition changes,
+inspect the discrepancy before changing any expectation. During interactive
+startup a failed Finder query leaves the setup open. Enter a local tool,
+use `/http` or explicitly confirm another search with `/find`.
+
 ## Find a missing startup read
 
 A new team might need to read a release calendar before anyone has
@@ -185,10 +241,15 @@ meerkat-colony open path/to/launch-desk.team.json \
 ```
 
 The [Forge terminal launcher](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer)
-accepts the same two options. Add `--web-search` only if the model and
-search provider may receive your public descriptions. The browser and
-team file cannot enable either option. The finder declines hosts with
-governance rules, confinement or preconfigured MCP servers.
+uses `--find-reads` and `--colony-config` with `serve --colony`. The finder
+declines hosts with governance rules, confinement or preconfigured MCP
+servers. External search is off by default. If the description is public
+and you want search, choose one option at launch.
+
+- `--exa-search` sends the confirmed description to Exa once. The host
+  gives unverified excerpts to the model with model web search disabled.
+- `--web-search` lets the model use Core's web search. A citation alone
+  cannot establish that a search occurred.
 
 1. Review the team. At the tool name prompt for a missing required read,
    type `/find`. Describe the public service and the data you need in
@@ -199,20 +260,22 @@ governance rules, confinement or preconfigured MCP servers.
    `find` to send it or press Enter to cancel setup. Each confirmed request
    starts a fresh model session and can incur charges. The host supplies
    the public question and research instructions. It omits the team,
-   destination files and earlier answers. Without web search the model
-   relies on prior knowledge. With search enabled it can use Core's web
-   search. A citation alone cannot establish that a search occurred.
+   destination files and earlier answers. With neither search option
+   selected, the model relies on prior knowledge.
 3. Check the suggested service, documentation, read-only operation and
    fixed arguments independently. Connect treats the reply as unverified.
-   It never opens the citation. Choose a bundled endpoint by number or
-   type `url` and supply your own verified canonical MCP endpoint.
-   Confirm the operation by typing its exact name. The service must limit
-   access to the intended data and support the host's sign-in flow.
+   It never opens the citation. For OAuth choose a bundled endpoint by
+   number or type `url` and supply the verified MCP endpoint. For a
+   public service that needs no account, type `public` and supply the
+   verified HTTPS endpoint. Confirm the exact operation by typing its
+   name. For a public endpoint, type `inspect` to list tools, then review
+   the description, audience, schema and digest. This contacts the
+   service without calling a tool.
 4. Type `use` to accept the suggested arguments or enter a replacement
    JSON object on one line. Use public identifier strings, booleans or
    unsigned safe integers. Your correction stays out of the finder
-   session. **The member and its model can see the final arguments.**
-   Supply the verified account subject ID at the separate prompt.
+   session. Keep the arguments public even when the host supplies them.
+   For OAuth, supply the verified account subject ID at the separate prompt.
 5. Review the assignments, including the generated tool and server names.
    Use the displayed `/change N` to replace a selection. Type the project
    slug to authorize the complete startup file. Sign in separately when
@@ -240,7 +303,9 @@ meerkat-colony open ./launch-desk.team.json \
 
 You can also pass the same pair to the local Forge launcher. The browser
 has no access to the catalog. On first setup the operator verifies the
-whole file (up to 1 MiB). Connect considers only `startup_http_reads`.
+whole file (up to 1 MiB). Catalogs support account-backed routes only.
+Files containing a public definition pin cannot serve as catalogs.
+Connect considers only `startup_http_reads`.
 A single exact match on operation, resource and purpose supplies the
 published tool, server, hosted pin or direct URL, account subject, raw
 operation and fixed public arguments. Check the originating project,
@@ -391,15 +456,6 @@ fields, `completed`, `result` and `reason`. See [the report
 validator](../../src/colony/playtest.rs) for accepted values. A fresh review digest
 distinguishes two tests of the same build.
 
-To exercise both builds with scripted model replies, prepare the local
-Forge browser tests as described below and run
-
-```sh
-node --test "$sample/playtest.test.mjs"
-CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
-  "$sample/playtest_acceptance.py" /path/to/meerkat-colony
-```
-
 ## Compare two private games with players
 
 The Daily arcade interview offers a simple way to learn which game
@@ -530,16 +586,17 @@ run_launch_desk --check --draft-startup "$source_file"
 For each required read, check the member and resource. Give it a unique
 tool name and one line of text or type `/http` for a live read. For example,
 use `release_calendar` for the editor and `launch_history` for the
-researcher. For a service, choose a hosted candidate or enter `url` and
-a canonical MCP endpoint. Check the [HTTP fields](#use-a-document-from-an-http-service)
+researcher. For OAuth, choose a hosted candidate or enter `url` and
+a canonical MCP endpoint. For HTTPS without an account, choose `public`
+and review the live inspection. Check the [HTTP fields](#use-a-document-from-an-http-service)
 before continuing. A blank line cancels. Review every assignment and type
 the project slug to save. Excerpts are static copies in clear text.
-Keep credentials out. Saving this offline draft starts no model or team.
+Keep credentials out. Saving this draft starts no model or team.
 Inspect the private file and repeat `run_launch_desk --check --destination "$source_file"`.
 
 Check both startup reads and the steps in `workflows.briefing`. Set `destination_pin` to the reviewed
-`destination_sha256`. For a required live service, first sign in using
-the server name from the check report. Omit this step for local excerpts.
+`destination_sha256`. For a required OAuth service, first sign in using
+the server name from the check report. Other sources skip sign-in.
 Use the same state directory and reviewed inputs for sign-in and launch.
 
 ```sh
@@ -553,7 +610,7 @@ launch_desk_account --startup-login release-documents
 
 When the host is stopped, `launch_desk_account --startup-logout release-documents`
 signs out locally. Existing grants and provider permissions are unchanged.
-After sign-in, start the host with the model provider configured.
+Start the host with the model provider configured.
 
 ```sh
 run_launch_desk --destination "$source_file" --destination-sha256 "$destination_pin" \
@@ -727,8 +784,8 @@ restart policy to the host operator.
 Suppose the researcher needs a document to confirm a launch date. The team
 already declares that it may request this read, but there is no tool for
 it yet. On Unix, use `meerkat-colony open TEAM --find-reads MODEL` or pass
-`--find-reads MODEL` to the local Forge launcher. Add `--web-search` only
-if the question can go to a search provider. The same
+`--find-reads MODEL` to the local Forge launcher. Add `--web-search` or
+`--exa-search` only for a public question. The same
 [host restrictions and disclosure rules](#find-a-missing-startup-read)
 apply as at startup. Forge can be closed throughout.
 
@@ -743,8 +800,8 @@ apply as at startup. Forge can be closed throughout.
    type that command or `/quit`.
 3. Check the cited source independently. Select a verified endpoint,
    confirm the exact read-only operation, review or correct the public
-   arguments and enter the account subject as in startup setup. Never
-   paste credentials. The member can see the final public arguments.
+   arguments and complete inspection or account setup as at startup.
+   Never paste credentials. Keep the arguments public.
 4. Finish outstanding turns. Review the fixed scope, generated names and
    proposed update. Press Enter to decline or type the fresh
    `connect DIGEST` from this prompt. Meta can rebuild only an idle team.
@@ -752,11 +809,13 @@ apply as at startup. Forge can be closed throughout.
    run on the changed deployment.** Use `/schedules`, `/unschedule` and
    a fresh `/daily` to review and restore each schedule.
 5. Check `/reads` again. Use the newly configured row number, which may
-   differ from the missing scope number. Sign in with `/login N`, check
-   `/account N`, then use `/grant N` and type the tool name for ten
-   minutes of access. Use `/respawn N` and confirm the idle member's name
-   to make the tool available in its existing session. Ask it to continue.
-   To end access, use `/revoke N`. Use `/logout N` to sign out locally.
+   differ from the missing scope number. For OAuth, sign in with
+   `/login N` and check `/account N`. Use `/grant N` and type the tool
+   name for ten minutes of access. For OAuth, if the host requires a
+   rebuild, use `/respawn N` and confirm the idle member's name.
+   Ask the member to continue.
+   To end access, use `/revoke N`. For OAuth, use `/logout N` to sign out
+   locally.
 
 On a guided restart, open the same team with the same state directory.
 No finder flags are needed. The host checks the selected generation's
@@ -924,12 +983,13 @@ Publish the trail map on Friday morning.
 launch_decision
 ```
 
-For a remote service, select the number of a reviewed hosted recipe
-or type `url` and enter a direct endpoint. Supply the published tool name,
-a distinct server name, the read-only operation, the exact public argument
-object and the verified account subject ID. Check the service and scope as
-described below. Use `{}` for an operation with no arguments. Keep all
-passwords and tokens out of this process. Input can be visible in your terminal.
+For OAuth, select a reviewed hosted recipe by number or type `url` and
+enter the direct endpoint. For HTTPS without an account, choose `public`
+when offered and supply the verified public endpoint. Supply the published
+tool name, a distinct server name and the read-only operation. Confirm
+inspection for a public route. Enter the exact public argument object,
+using `{}` for no arguments. Only OAuth needs an account subject ID.
+Keep passwords and tokens out of the terminal.
 
 A blank line cancels. The host checks the proposed file with the ordinary
 destination parser and Meta builder before asking for confirmation. It
@@ -941,11 +1001,11 @@ reproduce with the following command.
 run_launch_brief --check --add-reads "$decision"
 ```
 
-Inspect the saved file privately, including any excerpt or direct URL and
+Inspect the saved file privately, including any excerpt, OAuth URL or
 account ID omitted from the report. The last digest in `add_reads_sha256`
 belongs to the new file. Use the addition and declaration steps above
-only after review. Saving the file starts no team, contacts no service
-and issues no grant.
+only after review. Saving the file starts no team and issues no grant.
+Public inspection contacts the endpoint before you save.
 
 ## Find a hosted recipe
 
@@ -1014,9 +1074,10 @@ unreachable. Copy the file outside the repository and review these fields.
 | `server`, `tool` | Give each server and published tool its own name. |
 | `url` | For a direct route, supply the canonical HTTPS endpoint without user information, query or fragment. HTTP is accepted only on loopback IP addresses. |
 | `hosted` | For a bundled route, choose the exact identity, strategy and library digest from `hosted-reads`. Supply exactly one of `hosted` and `url`. |
-| `account` | Use the provider's stable subject ID. Keep passwords and tokens out of this file. |
+| `account` | For OAuth, use the provider's stable subject ID. Keep passwords and tokens out of this file. |
+| `public_definition_sha256` | For a public HTTPS read, use the definition digest from inspection and omit `account`. Only direct URLs support this mode. |
 | `raw_operation` | Review the actual server operation. It must be read-only and restrict the result to the declared resource for the reviewed arguments. |
-| `public_arguments` | Pin all arguments, or omit for `{}`. The member and its model can see them before a grant. Never include secrets, private data or account details. |
+| `public_arguments` | Pin all arguments, or omit for `{}`. Treat the arguments as visible to the member and its model. Never include secrets, private data or account details. |
 
 A destination can mix excerpts and HTTP services. For example, keep only
 the researcher snapshot in the launch desk file and place this entry
@@ -1035,9 +1096,11 @@ account and operation after independent review.
 ```
 
 A startup route authorizes this exact read throughout the deployment,
-without a later grant. It belongs in the base file only. The host checks
-the account and asks the server to list its tools before starting Meta.
-This makes no tool call. Members connect again when they first run.
+without a later grant. It belongs in the base file only. Before starting
+Meta, the host lists tools and checks the OAuth account or the pinned
+public definition and arguments. This makes no tool call. For public
+reads, the host exposes a tool with no arguments to the member and
+rechecks the pin and fixed arguments on each connection.
 The ready message confirms roster readiness. Account access and service
 availability can change after the check. Treat an unavailable read as
 missing input. Use `http_reads` for access that needs a separate grant.
@@ -1049,13 +1112,16 @@ can be Toolkit identifiers, booleans or integers from 0 through
 Reordering keys is fine. Changing issue 42 to 43, sending `"42"` as a
 string or adding a field fails.
 
-The server must support Core's browser login and account verification.
-Connect cannot verify what an arbitrary server does behind an operation
-name. Never use a general search or write operation here.
+OAuth services must support Core's browser login and account verification.
+Public inspection requires a standalone host without governance or
+confinement. Confirm independently that the operation is read-only and
+the fixed arguments limit its scope. Connect cannot verify what a server
+does behind an operation name.
 
 With `team` and `pin` from the first example, check the entire
-destination before running it. The report omits direct URLs and account IDs.
-It includes public endpoints for bundled recipes.
+destination before running it. The report omits direct OAuth URLs and
+account IDs. It includes public endpoints for bundled recipes and the
+inspected URL and digest for public reads.
 Compare the server and published name in the grant target with the file
 you reviewed. Keep the resulting `destination_sha256`.
 
@@ -1075,6 +1141,8 @@ covers every byte of the file including all HTTP routes.
 ### Authorize an HTTP read
 
 Use the row number from `/reads`. These steps assume the document is row 1.
+For a public read, skip the account commands and the OAuth server rebuild.
+Optional reads still need a grant.
 
 1. Ask the researcher to find the decision. Check its attributed reply.
 2. Use `/account 1` for local status. If needed use `/login 1` and finish
@@ -1227,7 +1295,19 @@ the earlier bytes reopens their original state, including any saved
 accounts and grants still live there. Revoke old access explicitly before changing destinations.
 To refresh data within the same session use a host-owned live adapter.
 
-## Exercise the local host
+## Protocol fixtures for maintainers
+
+<details>
+<summary>Developer checks with scripted model replies</summary>
+
+These fixtures reproduce CLI, browser, scheduling and restart behavior.
+They supply the model replies, even when exercising native Guide tools
+or real calendar time. They provide no evidence of model decisions or
+third-party service access. The source launcher fixture
+(`source_colony_acceptance.py`) also uses a saved plan and a temporary
+home.
+
+### Exercise the local host
 
 On Linux or macOS, pass the path of the [built host](#build-the-local-host)
 to the acceptance script from the workspace root.
@@ -1302,7 +1382,7 @@ start and the resulting schedule count before and after restart.
 The second uses a fresh pseudo-terminal to
 test the actual launcher, cancellation, concurrent requests, retry and Ctrl-C.
 
-### Run the interviews through the native Guide
+### Check native Guide protocol handling
 
 On Linux you can also test the complete interview, including the Guide's
 own agents and tools. Use a fresh preparation directory in the same
@@ -1386,7 +1466,7 @@ On Unix, use the Forge Python environment and the built `meerkat-colony` host.
 
 ```sh
 meta/installer/.venv/bin/python -B "$sample/report_acceptance.py" /path/to/meerkat-colony
-meta/installer/.venv/bin/python -B "$sample/live_studio_acceptance.py" /path/to/meerkat-colony
+meta/installer/.venv/bin/python -B "$sample/studio_service_fixture.py" /path/to/meerkat-colony
 ```
 
 The first exercise replaces an idea poll, rejects an expired one and
@@ -1401,6 +1481,16 @@ between leaders, replays twice per visit and restarts the arcade between
 batches. On Linux, add `CONNECT_LIVE_STUDIO_SERVICE=1` to schedule an
 improvement at a real UTC minute. It switches the ranking after startup,
 checks the new proposal on restart and verifies no unattended delivery.
+
+### Test the private playtest runner
+
+With the Forge browser prerequisites above, run
+
+```sh
+node --test "$sample/playtest.test.mjs"
+CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
+  "$sample/playtest_acceptance.py" /path/to/meerkat-colony
+```
 
 ### Test private replay comparisons
 
@@ -1479,3 +1569,5 @@ and the tool declarations with web search both off and on. No external
 search runs. The test rejects malformed replies and incorrect operations,
 corrects a proposed selector, signs in to the local MCP fixture and
 recovers the completed workflow after restart.
+
+</details>

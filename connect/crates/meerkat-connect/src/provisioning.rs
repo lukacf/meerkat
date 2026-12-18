@@ -8,7 +8,7 @@
 pub mod acquisition;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod download;
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(feature = "public-mcp")]
 pub mod http;
 #[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
 pub mod http_routes;

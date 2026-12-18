@@ -1,5 +1,14 @@
 # Meerkat Connect
 
+## Verify with a real model
+
+Use [standalone acquisition](examples/connect_agent/README.md) to exercise
+a provider turn, a real public connector and an operator grant. For the
+destination path, [run the colony check](examples/portable_team/README.md#check-a-public-read-with-a-real-model).
+It verifies a real Finder turn, a member tool result and a restart. Both
+require explicit provider settings and external calls. Scripted fixtures
+below test protocol details only.
+
 ## Embed Connect in a Rust host
 
 From the workspace root, use this dependency for `meerkat_connect::embedded`.

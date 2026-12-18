@@ -1,11 +1,14 @@
-//! Offline destination authoring for the trusted operator. The existing
+//! Destination authoring for the trusted operator. The existing
 //! preparation path checks the bytes before publication. There is no
 //! durable proposal, approval or automatic application of a draft.
 
 use super::{Result, stdio::read_line};
 use meerkat_connect::{
-    embedded::UnconfiguredRead, fixed_http_read::PublicReadArguments, hosted_read,
+    embedded::UnconfiguredRead,
+    fixed_http_read::PublicReadArguments,
+    hosted_read,
     hosted_read::HostedSuggestions,
+    provisioning::{Id, http::PublicInspection, lead::ReadLead},
 };
 use serde_json::{Value, json};
 use std::{
@@ -44,10 +47,11 @@ fn select<'a, T>(rows: &'a [T], number: &str) -> Result<&'a T> {
 enum Source {
     Text,
     Url,
+    Public,
     Hosted(hosted_read::HostedReadPin),
 }
 
-fn choose_source(input: &mut impl BufRead, allow_text: bool) -> Result<Source> {
+fn choose_source(input: &mut impl BufRead, allow_text: bool, allow_public: bool) -> Result<Source> {
     let pins = hosted_read::candidates()?;
     for (i, pin) in pins.iter().enumerate() {
         eprintln!(
@@ -61,55 +65,192 @@ fn choose_source(input: &mut impl BufRead, allow_text: bool) -> Result<Source> {
             pin.library_digest.as_str()
         );
     }
-    let label = if allow_text {
-        "Hosted candidate number, url for a direct route, or text for a local excerpt"
-    } else {
-        "Hosted candidate number or url for a direct route"
+    let label = match (allow_text, allow_public) {
+        (true, true) => {
+            "Hosted candidate number, url for OAuth, public for HTTPS without an account, or text for a local excerpt"
+        }
+        (false, true) => {
+            "Hosted candidate number, url for OAuth, or public for HTTPS without an account"
+        }
+        (true, false) => "Hosted candidate number, url for OAuth, or text for a local excerpt",
+        (false, false) => "Hosted candidate number or url for OAuth",
     };
     Ok(match ask(input, label)?.as_str() {
         "text" if allow_text => Source::Text,
         "url" => Source::Url,
+        "public" if allow_public => Source::Public,
+        "public" => {
+            return Err(
+                "Public inspection requires a standalone host without governance or confinement"
+                    .into(),
+            );
+        }
         number => Source::Hosted(select(&pins, number)?.clone()),
     })
 }
 
-fn choose_endpoint(input: &mut impl BufRead, source: Source, mut row: Value) -> Result<Value> {
-    match source {
-        Source::Url => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
-        Source::Hosted(pin) => row["hosted"] = json!(pin),
-        Source::Text => return Err("expected an HTTP route".into()),
+fn inspect_public(
+    input: &mut impl BufRead,
+    server: &str,
+    url: &str,
+    operation: &str,
+) -> Result<PublicInspection> {
+    let server = Id::new(server)?;
+    let operation = Id::new(operation)?;
+    eprintln!(
+        "Inspect {url:?} for {operation}. This sends an MCP handshake and lists tools without an account. It does not call the tool."
+    );
+    if ask(
+        input,
+        "Type inspect to contact this endpoint or press Enter to cancel",
+    )? != "inspect"
+    {
+        return Err("Inspection cancelled".into());
     }
-    Ok(row)
+    let request = Box::pin(PublicInspection::inspect(server, url.to_owned(), operation));
+    let inspection = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(request))?
+    } else {
+        // Optional additions run on the dedicated stdio thread, which has
+        // no handle to the team's runtime. Only drive this inspection here.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(request)?
+    };
+    eprintln!(
+        "Untrusted provider description   {:?}\nAudience   {:?}\nUntrusted input schema   {:?}\nDefinition SHA-256   {}",
+        inspection.provider_description(),
+        inspection.audience(),
+        inspection.input_schema().to_string(),
+        inspection.definition_digest(),
+    );
+    eprintln!(
+        "Verify that the operation is read-only and the fixed arguments limit the entire scope."
+    );
+    Ok(inspection)
 }
 
-fn http_route(input: &mut impl BufRead, source: Source, row: Value) -> Result<Value> {
-    let mut row = choose_endpoint(input, source, row)?;
-    row["tool"] = json!(ask(input, "Published tool name")?);
-    eprintln!("Verify the service and the operation's read-only scope independently.");
-    row["server"] = json!(ask(input, "Distinct MCP server name")?);
-    row["raw_operation"] = json!(ask(input, "Reviewed read-only operation on the server")?);
-    let args: PublicReadArguments = serde_json::from_str(&ask(
-        input,
-        "Exact public arguments visible before approval (JSON object, {} for none)",
-    )?)
-    .map_err(|_| "invalid public read arguments")?;
-    row["public_arguments"] = json!(args);
-    row["account"] = json!(ask(input, "Verified account subject ID only")?);
+fn http_route(
+    input: &mut impl BufRead,
+    source: Source,
+    mut row: Value,
+    lead: Option<ReadLead>,
+) -> Result<Value> {
+    let public_url = match source {
+        Source::Url => {
+            row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?);
+            None
+        }
+        Source::Public => {
+            let url = ask(
+                input,
+                "Independently verified public HTTPS MCP URL without secrets",
+            )?;
+            if !meerkat_connect::provisioning::lead::citation(&url) {
+                return Err(
+                    "Expected a public HTTPS endpoint without credentials, query or fragment"
+                        .into(),
+                );
+            }
+            Some(url)
+        }
+        Source::Hosted(pin) => {
+            row["hosted"] = json!(pin);
+            None
+        }
+        Source::Text => return Err("expected an HTTP route".into()),
+    };
+    let operation = if let Some(lead) = &lead {
+        let operation = ask(
+            input,
+            "Type the independently verified read-only operation to select this suggestion",
+        )?;
+        if operation != lead.operation {
+            return Err("Operation did not match. No authorization issued.".into());
+        }
+        operation
+    } else {
+        row["tool"] = json!(ask(input, "Published tool name")?);
+        eprintln!("Verify the service and the operation's read-only scope independently.");
+        row["server"] = json!(ask(input, "Distinct MCP server name")?);
+        ask(input, "Reviewed read-only operation on the server")?
+    };
+    let inspection = if let Some(url) = public_url {
+        // Finder allocates local names after reserving all manual bindings.
+        let server = row["server"].as_str().unwrap_or("public-read");
+        let inspection = inspect_public(input, server, &url, &operation)?;
+        row["url"] = json!(url);
+        Some(inspection)
+    } else {
+        None
+    };
+    let arguments: PublicReadArguments = if let Some(lead) = lead {
+        if inspection.is_some() {
+            eprintln!(
+                "Suggested public arguments   {}",
+                json!(lead.public_arguments)
+            );
+        }
+        let args = ask(
+            input,
+            "Check all public arguments. Type use to accept them or enter a corrected JSON object",
+        )?;
+        match args.as_str() {
+            "use" => lead.public_arguments,
+            _ => serde_json::from_str(&args).map_err(|_| "Invalid fixed public arguments")?,
+        }
+    } else {
+        serde_json::from_str(&ask(
+            input,
+            "Exact public arguments visible before approval (JSON object, {} for none)",
+        )?)
+        .map_err(|_| "invalid public read arguments")?
+    };
+    row["raw_operation"] = json!(operation);
+    row["public_arguments"] = json!(arguments);
+    if let Some(inspection) = inspection {
+        inspection.check_arguments(&arguments)?;
+        row["public_definition_sha256"] = json!(inspection.definition_digest());
+        eprintln!("Fixed public arguments   {}", row["public_arguments"]);
+    } else {
+        row["account"] = json!(ask(input, "Verified account subject ID only")?);
+    }
     Ok(row)
 }
 
 mod startup;
 pub(super) use startup::{Names, StartupDraft, found};
 
+pub(super) fn startup_with_policy(
+    team: &super::PortableTeam,
+    input: &mut impl BufRead,
+    allow_public: bool,
+) -> Result<Vec<u8>> {
+    StartupDraft::collect_with_policy(team, input, None, None, allow_public)?.document()
+}
+
+#[cfg(test)]
 pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
     StartupDraft::collect(team, input, None, None)?.document()
 }
 
+#[cfg(test)]
 pub(super) fn collect(
     project: &str,
     missing: &[UnconfiguredRead],
     suggestions: &HostedSuggestions,
     input: &mut impl BufRead,
+) -> Result<Vec<u8>> {
+    collect_with_policy(project, missing, suggestions, input, true)
+}
+
+pub(super) fn collect_with_policy(
+    project: &str,
+    missing: &[UnconfiguredRead],
+    suggestions: &HostedSuggestions,
+    input: &mut impl BufRead,
+    allow_public: bool,
 ) -> Result<Vec<u8>> {
     if missing.is_empty() {
         return Err("no unconfigured optional reads".into());
@@ -146,7 +287,7 @@ pub(super) fn collect(
         (scope, Source::Hosted(choice.pin.clone()))
     } else {
         let scope = select(missing, &answer)?;
-        (scope, choose_source(input, true)?)
+        (scope, choose_source(input, true, allow_public)?)
     };
     let mut row = json!({
         "member":scope.identity,"operation":scope.operation,
@@ -160,7 +301,7 @@ pub(super) fn collect(
             json!({"text":ask(input, "One line of text the member may read after approval")?});
         json!({"project":project,"snapshots":[row]})
     } else {
-        let row = http_route(input, source, row)?;
+        let row = http_route(input, source, row, None)?;
         json!({"project":project,"http_reads":[row]})
     };
     document_bytes(&document)
@@ -284,13 +425,20 @@ fn review_row(row: &Value) -> Result<()> {
         "server",
         "hosted",
         "raw_operation",
+        "public_definition_sha256",
         "public_arguments",
     ] {
         if let Some(value) = row.get(field) {
             eprintln!("  {field}   {value}");
         }
     }
-    if let Some(hosted) = row.get("hosted") {
+    if row.get("public_definition_sha256").is_some() {
+        if row.get("account").is_some() || row.get("hosted").is_some() {
+            return Err("Public reads cannot specify an account or hosted recipe".into());
+        }
+        let url = row["url"].as_str().ok_or("missing public endpoint")?;
+        eprintln!("  Public endpoint without an account   {url:?}");
+    } else if let Some(hosted) = row.get("hosted") {
         let pin: hosted_read::HostedReadPin = serde_json::from_value(hosted.clone())?;
         eprintln!("  endpoint   {}", pin.resolve()?);
     } else if row.get("url").is_some() {
@@ -430,6 +578,83 @@ mod tests {
         let file: Value = serde_json::from_slice(&optional).unwrap();
         assert_eq!(&file["http_reads"][0], row);
         assert!(file.get("startup_http_reads").is_none());
+    }
+
+    #[test]
+    fn disabled_public_inspection_stops_before_collecting_an_endpoint() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        let mut input = "/http\npublic\nnext\n".as_bytes();
+        let error = startup_with_policy(&team, &mut input, false).unwrap_err();
+        assert!(error.to_string().contains("standalone"));
+        assert_eq!(input, b"next\n");
+
+        let reads = [scope("research:main", "find-decision")];
+        let mut input = "1\npublic\nnext\n".as_bytes();
+        let error = collect_with_policy(
+            "launch-brief",
+            &reads,
+            &Default::default(),
+            &mut input,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("standalone"));
+        assert_eq!(input, b"next\n");
+
+        let mut input =
+            "/http\nurl\nhttps://example.invalid/mcp\nlookup\ndocs\nsearch\n{}\nsubject\n"
+                .as_bytes();
+        let bytes = startup_with_policy(&team, &mut input, false).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["startup_http_reads"][0]["account"], "subject");
+    }
+
+    #[test]
+    fn public_inspection_needs_an_explicit_confirmation_in_both_interviews() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        let reads = [scope("research:main", "find-decision")];
+        let route = "public\nhttps://example.invalid/mcp\nlookup\ndocs\nsearch\nuse\n{}\n";
+        let startup_input = format!("/http\n{route}");
+        let mut input = startup_input.as_bytes();
+        let error = startup(&team, &mut input).unwrap_err();
+        assert_eq!(error.to_string(), "Inspection cancelled");
+        assert_eq!(input, b"{}\n");
+
+        let optional_input = format!("1\n{route}");
+        let mut input = optional_input.as_bytes();
+        let error = collect("launch-brief", &reads, &Default::default(), &mut input).unwrap_err();
+        assert_eq!(error.to_string(), "Inspection cancelled");
+        assert_eq!(input, b"{}\n");
+    }
+
+    #[test]
+    fn finder_does_not_supply_the_public_endpoint_or_change_the_verified_operation() {
+        let lead = || ReadLead {
+            provider: "Docs".into(),
+            source: "https://example.invalid/docs".into(),
+            operation: "search".into(),
+            rationale: "Look up documentation".into(),
+            public_arguments: Default::default(),
+        };
+        for url in [
+            "http://example.invalid/mcp",
+            "https://example.invalid/mcp?q=1",
+        ] {
+            let answers = format!("public\n{url}\nsearch\n");
+            let mut input = answers.as_bytes();
+            assert!(found(&mut input, lead(), json!({})).is_err());
+            assert_eq!(input, b"search\n");
+        }
+        let mut input = "public\nhttps://example.invalid/mcp\nother\ninspect\n".as_bytes();
+        assert!(found(&mut input, lead(), json!({})).is_err());
+        assert_eq!(input, b"inspect\n");
+
+        let mut input = "url\nhttps://example.invalid/mcp\nsearch\nuse\nsubject\n".as_bytes();
+        let row = found(&mut input, lead(), json!({})).unwrap();
+        assert_eq!(row["account"], "subject");
+        assert_eq!(row["raw_operation"], "search");
+        assert_eq!(row["public_arguments"], json!({}));
+        assert!(row.get("public_definition_sha256").is_none());
     }
 
     #[test]

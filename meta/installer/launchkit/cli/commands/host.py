@@ -67,8 +67,11 @@ def register(commands, command_parser):
                        help="use this local model configuration for the deployed colony only")
     serve.add_argument("--find-reads", metavar="MODEL",
                        help="with --colony, offer Connect research using this model after terminal review")
-    serve.add_argument("--web-search", action="store_true",
-                       help="allow web search for a confirmed --find-reads request")
+    search = serve.add_mutually_exclusive_group()
+    search.add_argument("--web-search", action="store_true",
+                        help="allow Core web search for a confirmed --find-reads request")
+    search.add_argument("--exa-search", action="store_true",
+                        help="ask Exa once for public evidence for a confirmed --find-reads request")
     serve.add_argument("--prepare-only", action="store_true",
                        help="prepare Forge's environment without starting it (start.sh --prepare-only)")
     serve.add_argument("--inherit-provider-env", action="store_true",
@@ -100,10 +103,10 @@ async def serve_command(context):
                        next=[step("meta-forge serve", "Run it without --json in its own terminal.")])
     if args.colony_config is not None and (not args.colony or not args.colony_config):
         raise CliError("usage", "Use --colony-config FILE with --colony.")
-    if (args.find_reads is not None or args.web_search) and not args.colony:
+    if (args.find_reads is not None or args.web_search or args.exa_search) and not args.colony:
         raise CliError("usage", "Use --colony for local Connect research.")
-    if args.web_search and not args.find_reads:
-        raise CliError("usage", "Use --web-search with --find-reads MODEL.")
+    if (args.web_search or args.exa_search) and not args.find_reads:
+        raise CliError("usage", "Use --web-search or --exa-search with --find-reads MODEL.")
     if args.find_reads is not None:
         from ...local_team import valid_model_id
         if not valid_model_id(args.find_reads):
@@ -133,6 +136,8 @@ async def serve_command(context):
             argv.extend(["--find-reads", args.find_reads])
         if args.web_search:
             argv.append("--web-search")
+        if args.exa_search:
+            argv.append("--exa-search")
         context.output.finished = True
         context.executor(sys.executable, argv, environment)
         return 0

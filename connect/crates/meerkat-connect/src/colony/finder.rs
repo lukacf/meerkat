@@ -9,8 +9,7 @@ mod agent;
 
 #[derive(Clone, Copy)]
 pub(super) struct Finder<'a> {
-    pub model: &'a str,
-    pub web_search: bool,
+    pub settings: &'a Settings,
     pub config: &'a Config,
 }
 
@@ -30,41 +29,56 @@ pub(super) fn model_id(value: &str) -> std::result::Result<String, &'static str>
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Search {
+    Off,
+    Core,
+    Exa,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Settings {
     pub model: String,
-    pub web_search: bool,
+    pub search: Search,
+}
+
+// Only the terminal confirmation below constructs this request. Keep the
+// approved model and search route bound to it across the stdio channel.
+pub(super) struct ConfirmedNeed {
+    need: String,
+    settings: Settings,
 }
 
 impl Finder<'_> {
-    pub(super) async fn query(&self, need: &str) -> Result<ReadLead> {
-        let prompt = ReadLead::prompt(need, self.web_search)
-            .ok_or("Expected a public description of 1–256 bytes")?;
-        let raw = Box::pin(agent::suggest(
-            self.config,
-            self.model,
-            self.web_search,
-            &prompt,
-        ))
-        .await?;
-        ReadLead::parse(need,&raw).ok_or("No usable read suggestion. Try a more specific public description or use manual setup.".into())
+    pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<ReadLead> {
+        if &request.settings != self.settings {
+            return Err("Finder settings changed. Confirm the request again.".into());
+        }
+        Ok(Box::pin(agent::suggest(self.config, self.settings, &request.need)).await?)
     }
 
-    pub(super) fn find(&self, input: &mut impl BufRead) -> Result<ReadLead> {
-        let need = confirm(self.model, self.web_search, None, input)?;
+    pub(super) fn find(&self, input: &mut impl BufRead) -> Result<Option<ReadLead>> {
+        let request = confirm(self.settings, None, input)?;
         // The local operator holds the stdin lock while collecting a draft.
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(Box::pin(self.query(&need)))
-        })
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(Box::pin(self.query(request)))
+        });
+        match result {
+            Ok(lead) => Ok(Some(lead)),
+            Err(error) => {
+                eprintln!("Finder stopped. {error}");
+                Ok(None)
+            }
+        }
     }
 }
 
 pub(super) fn confirm(
-    model: &str,
-    web_search: bool,
+    settings: &Settings,
     suggestion: Option<&str>,
     input: &mut impl BufRead,
-) -> Result<String> {
+) -> Result<ConfirmedNeed> {
+    model_id(&settings.model)?;
     eprintln!(
         "Enter only public service terms and fixed public selectors. Keep team details, credentials and account IDs out of this request."
     );
@@ -79,20 +93,28 @@ pub(super) fn confirm(
             .ok_or("No current suggestion for this member and read")?
             .to_owned();
     }
-    ReadLead::prompt(&need, web_search).ok_or("Expected a public description of 1–256 bytes")?;
+    ReadLead::prompt(&need, settings.search == Search::Core)
+        .ok_or("Expected a public description of 1–256 bytes")?;
     eprintln!(
         "Send {need:?} to model {:?}. This can incur provider charges.",
-        model
+        settings.model
     );
-    if web_search {
-        eprintln!("Web search is enabled. The search provider may also receive this information.");
-    } else {
-        eprintln!("Web search is off. The model may have outdated information.");
+    match settings.search {
+        Search::Core => eprintln!(
+            "Web search is enabled. The search provider may also receive this information."
+        ),
+        Search::Exa => eprintln!(
+            "Connect will first send this public description to Exa for one search and include its unverified excerpts in the model request. Model web search is off."
+        ),
+        Search::Off => eprintln!("Web search is off. The model may have outdated information."),
     }
     if ask(input, "Type find to ask Connect or press Enter to cancel")? != "find" {
         return Err("Search cancelled".into());
     }
-    Ok(need)
+    Ok(ConfirmedNeed {
+        need,
+        settings: settings.clone(),
+    })
 }
 
 pub(super) fn describe(lead: &ReadLead) -> Result<()> {
@@ -122,5 +144,39 @@ mod tests {
         for bad in ["", "-a", "a b", "a\nb", "a\u{202e}", &"a".repeat(257)] {
             assert!(model_id(bad).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn exa_needs_explicit_consent_for_the_selected_description_and_route() {
+        let settings = Settings {
+            model: "provider/model".into(),
+            search: Search::Exa,
+        };
+        for input in [
+            "calendar\n",
+            "calendar\nyes\n",
+            "calendar\nfind",
+            "suggested\n\n",
+        ] {
+            assert!(confirm(&settings, Some("public dates"), &mut input.as_bytes()).is_err());
+        }
+        let request = confirm(
+            &settings,
+            Some("public dates"),
+            &mut b"suggested\nfind\n".as_slice(),
+        )
+        .unwrap();
+        assert_eq!(request.need, "public dates");
+        let changed = Settings {
+            search: Search::Core,
+            ..settings
+        };
+        let finder = Finder {
+            settings: &changed,
+            config: &Config::default(),
+        };
+        assert!(
+            matches!(finder.query(request).await, Err(e) if e.to_string().contains("settings changed"))
+        );
     }
 }

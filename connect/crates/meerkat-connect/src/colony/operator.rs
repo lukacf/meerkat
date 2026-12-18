@@ -26,6 +26,14 @@ pub(super) fn report(row: &Read) -> Value {
     row_report
 }
 
+pub(super) fn report_with_destination(row: &Read, destination: &super::DestinationReads) -> Value {
+    let mut value = report(row);
+    if let Some(public) = destination.public_read(row.name.as_str()) {
+        value["public_read"] = public;
+    }
+    value
+}
+
 fn show(row: &Read, number: usize) {
     println!(
         "{number}. {} may request {} on {} for {} (tool {})",
@@ -35,6 +43,15 @@ fn show(row: &Read, number: usize) {
         println!("  MCP server   {server}");
         if !row.public_arguments.is_empty() {
             println!("  Exact public arguments   {}", json!(row.public_arguments));
+        }
+    }
+}
+
+impl Review {
+    fn show_read(&self, row: &Read, number: usize) {
+        show(row, number);
+        if let Some(public) = self.public_reads.get(row.name.as_str()) {
+            println!("  Public read without an account   {public}");
         }
     }
 }
@@ -487,6 +504,8 @@ pub(super) struct Review {
     pub flows: Workflows,
     pub finder: Option<super::finder::Settings>,
     pub managed: bool,
+    pub allow_public: bool,
+    pub public_reads: BTreeMap<String, Value>,
     pub names: super::draft::Names,
     pub daily_draft: super::daily::Draft,
     pub playtest_runner: Option<super::runner::Runner>,
@@ -949,19 +968,19 @@ pub(super) fn run_local<B: BufRead>(
                     println!("This team has no optional reads.");
                 }
                 for (index, row) in reads.iter().enumerate() {
-                    show(row, index + 1);
+                    review.show_read(row, index + 1);
                     client.review(row, command, input)?;
                 }
             }
             "/grant" | "/revoke" | "/respawn" | "/login" | "/account" | "/logout" => {
                 let number = args.trim().parse::<usize>().unwrap_or_default();
                 if let Some(row) = number.checked_sub(1).and_then(|i| reads.get(i)) {
-                    show(row, number);
+                    review.show_read(row, number);
                     match command {
                         "/login" | "/logout" | "/account" | "/respawn"
                             if row.mcp_server.is_none() =>
                         {
-                            println!("Choose an HTTP read from /reads.")
+                            println!("Choose an account-bound HTTP read from /reads.")
                         }
                         "/login" => account(row, AccountAction::Login)?,
                         "/account" => account(row, AccountAction::Status)?,
@@ -1430,7 +1449,7 @@ revise B
         let review = Review {
             finder: Some(super::super::finder::Settings {
                 model: "test".into(),
-                web_search: false,
+                search: super::super::finder::Search::Off,
             }),
             missing: vec![row],
             ..Default::default()

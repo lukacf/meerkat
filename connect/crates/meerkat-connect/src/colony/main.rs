@@ -138,13 +138,17 @@ fn catalog_with_additions(
 ) -> Result<DestinationReads> {
     // A single trusted operator supplies the local records. Core checks
     // the member session and grants. Other hosts can narrow local access.
-    Ok(DestinationReads::parse_with_reports(
+    Ok(DestinationReads::parse_with_public_reads(
         team,
         source,
         additions.iter().map(Vec::as_slice),
         |_, _| true,
         report::source(),
     )?)
+}
+
+fn allow_public(config: &meerkat_core::Config) -> bool {
+    config.confinement.is_empty() && config.governance.as_ref().is_none_or(|g| g.is_empty())
 }
 
 fn load_config(options: &mut Options) -> Result<meerkat_core::Config> {
@@ -273,7 +277,13 @@ async fn run_team(
         let startup_draft = options
             .draft_startup
             .as_ref()
-            .map(|_| draft::startup(&team, &mut std::io::stdin().lock()))
+            .map(|_| {
+                draft::startup_with_policy(
+                    &team,
+                    &mut std::io::stdin().lock(),
+                    allow_public(config),
+                )
+            })
             .transpose()?;
         let destination = startup_draft.as_ref().or(destination.as_ref());
         let destination_digest = destination.map(|bytes| ContentDigest::of_bytes(bytes));
@@ -288,16 +298,23 @@ async fn run_team(
         // Only offer scopes that the host would report as unconfigured. Validate
         // the proposed bytes through exactly the same path as an --add-reads file.
         let check_reads = |sources: &DestinationReads| {
+            if sources.has_public_reads() && !allow_public(config) {
+                return Err(
+                    "Public reads require a standalone host without governance or confinement"
+                        .into(),
+                );
+            }
             http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
         };
         if options.draft_read.is_some() {
             let current =
                 PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
-            let draft = draft::collect(
+            let draft = draft::collect_with_policy(
                 project,
                 &current.unconfigured_reads,
                 &current.hosted_suggestions,
                 &mut std::io::stdin().lock(),
+                allow_public(config),
             )?;
             digests.push(ContentDigest::of_bytes(&draft));
             additions.push(draft);
@@ -336,6 +353,9 @@ async fn run_team(
                 "purpose": row.purpose,
                 "tool": name,
             });
+            if let Some(public) = records.public_read(name.as_str()) {
+                entry["public_read"] = public;
+            }
             if let Some(age) = records.report_max_age(name.as_str()) {
                 entry["report_max_age_seconds"] = serde_json::json!(age);
             }
@@ -369,7 +389,7 @@ async fn run_team(
             "startup_reads": startup,
             "workflows": workflows,
             "publication_requests": publications,
-            "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
+            "optional_reads": prepared.optional_reads.iter().map(|row|operator::report_with_destination(row, &records)).collect::<Vec<_>>(),
         });
         let report = serde_json::to_string_pretty(&report)?;
         if let Some(path) = options.draft_read.as_deref() {
@@ -392,14 +412,25 @@ async fn run_team(
         .state_dir
         .as_deref()
         .ok_or("missing destination state directory")?;
-    let inputs = LocalDeployment::with_reports(
-        project,
-        team_file,
-        base,
-        reviewed,
-        |_, _| true,
-        report::source(),
-    )?;
+    let inputs = if allow_public(config) {
+        LocalDeployment::with_public_reads(
+            project,
+            team_file,
+            base,
+            reviewed,
+            |_, _| true,
+            report::source(),
+        )?
+    } else {
+        LocalDeployment::with_reports(
+            project,
+            team_file,
+            base,
+            reviewed,
+            |_, _| true,
+            report::source(),
+        )?
+    };
     let account_action = options
         .startup
         .selected()
@@ -483,6 +514,7 @@ async fn run_team(
         guided,
         &inputs,
         &local.generation_dir,
+        &local.destination,
     ))
     .await?;
     Ok(change.map(|change| (change, selected)))
@@ -494,6 +526,7 @@ async fn serve(
     guided: bool,
     inputs: &reload::Inputs<'_>,
     generation: &std::path::Path,
+    destination: &DestinationReads,
 ) -> Result<Option<reload::Change>> {
     let PreparedMetaTeam {
         definition: _,
@@ -530,9 +563,19 @@ async fn serve(
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
             managed,
+            allow_public: allow_public(inputs.config),
             finder,
             names,
             publications: publication_requests,
+            public_reads: optional_reads
+                .iter()
+                .filter_map(|row| {
+                    let name = row.name.as_str();
+                    destination
+                        .public_read(name)
+                        .map(|read| (name.to_owned(), read))
+                })
+                .collect(),
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,
@@ -552,6 +595,7 @@ async fn serve(
     } else {
         None
     };
+    Box::pin(destination.verify_startup_public()).await?;
     if let Some(owner) = &accounts {
         Box::pin(owner.verify_startup(guided)).await?;
     }

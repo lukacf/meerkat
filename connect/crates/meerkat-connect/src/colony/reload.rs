@@ -111,6 +111,11 @@ impl Inputs<'_> {
         let mut additions = self.additions.to_vec();
         additions.push(bytes);
         let sources = catalog_with_additions(&team, self.destination, &additions)?;
+        if sources.has_public_reads() && !super::allow_public(self.config) {
+            return Err(
+                "Public reads require a standalone host without governance or confinement".into(),
+            );
+        }
         let (reads, _) = http::Accounts::attach(&sources, None, self.config)?;
         let prepared = team.prepare_meta(Some(reads))?;
         let targets = prepared
@@ -124,7 +129,7 @@ impl Inputs<'_> {
                         && missing.purpose == read.purpose
                 })
             })
-            .map(operator::report)
+            .map(|row| operator::report_with_destination(row, &sources))
             .collect::<Vec<_>>();
         if targets.is_empty()
             || targets.len() + prepared.unconfigured_reads.len() != review.missing.len()
@@ -160,7 +165,9 @@ pub(super) fn connect(
     args: &str,
     suggested: Option<&str>,
     input: &mut impl BufRead,
-    find: impl FnOnce(String) -> Result<meerkat_connect::provisioning::lead::ReadLead>,
+    find: impl FnOnce(
+        super::finder::ConfirmedNeed,
+    ) -> Result<meerkat_connect::provisioning::lead::ReadLead>,
     preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
     cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
 ) -> Result<Option<Change>> {
@@ -179,7 +186,7 @@ pub(super) fn connect(
         "{} may request {} on {} for {}. Setup alone gives no access.",
         scope.identity, scope.operation, scope.resource, scope.purpose
     );
-    let need = super::finder::confirm(&settings.model, settings.web_search, suggested, input)?;
+    let need = super::finder::confirm(settings, suggested, input)?;
     let lead = find(need)?;
     let mut route = draft::found(
         input,
@@ -190,6 +197,7 @@ pub(super) fn connect(
         .names
         .clone()
         .assign(&mut route, scope.resource.as_str(), number);
+    let public = route.get("public_definition_sha256").is_some();
     let bytes =
         draft::document_bytes(&json!({"project":review.flows.project,"http_reads":[route]}))?;
     let digest = ContentDigest::of_bytes(&bytes);
@@ -201,10 +209,10 @@ pub(super) fn connect(
         "epoch":epoch,"addition_sha256":digest,"proposal":proposed.report
     }))?;
     println!(
-        "Review this optional read and the fixed arguments. Verify the endpoint and account you entered.\n{rendered}"
+        "Review this optional read and the fixed arguments. Verify the endpoint and any account or definition pin.\n{rendered}"
     );
     println!(
-        "Applying saves the private route and rebuilds the idle team. Open tickets expire. Sign-in and a grant are separate."
+        "Applying saves the private route and rebuilds the idle team. Open tickets expire. Access still requires a grant."
     );
     warn_about_schedules(review);
     let expected = format!("connect {}", ContentDigest::of_bytes(rendered.as_bytes()));
@@ -214,9 +222,12 @@ pub(super) fn connect(
         return Ok(None);
     }
     let path = cache(bytes)?;
-    println!(
-        "Stored private read {digest}. After setup, check /reads for the new number. Use /login, /grant and /respawn in that order."
-    );
+    let steps = if public {
+        "Use /grant to review access. No sign-in is needed."
+    } else {
+        "Use /login, /grant and /respawn in that order."
+    };
+    println!("Stored private read {digest}. After setup, check /reads for the new number. {steps}");
     Ok(Some(Change::Addition(Addition {
         path,
         digest,
@@ -249,11 +260,12 @@ pub(super) fn request(
     }
     let path = PathBuf::from(path);
     let bytes = if guided {
-        draft::collect(
+        draft::collect_with_policy(
             &review.flows.project,
             &review.missing,
             &review.suggestions,
             input,
+            review.allow_public,
         )?
     } else {
         fs::read(&path)?

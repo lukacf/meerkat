@@ -1,8 +1,8 @@
-//! An explicit standalone host choice. No account, model credentials, arbitrary
+//! An explicit host choice. No account, model credentials, arbitrary
 //! server selection or additional MCP tools. The default authorized executor
 //! refuses delegated inference rather than silently dropping authorization.
+use crate::provisioning::lead::citation;
 use async_trait::async_trait;
-use meerkat_connect::provisioning::lead::citation;
 use meerkat_core::{
     McpServerConfig, WebSearchEvidence, WebSearchRequest, WebSearchResult, WebSearchStatus,
     mcp_config::{McpAccountDeclaration, McpServerAccess},
@@ -22,14 +22,23 @@ const OPERATION: &str = "web_search_exa";
 const LIMIT: usize = 8;
 
 #[derive(Default)]
-pub(super) struct Exa {
+pub struct Exa {
     attempts: AtomicUsize,
+    receipt: Option<fn(usize)>,
     excerpts: Mutex<Vec<WebSearchEvidence>>,
 }
 
 impl Exa {
+    /// The host may display the result count without logging queries or excerpts.
+    pub fn with_receipt(receipt: fn(usize)) -> Self {
+        Self {
+            receipt: Some(receipt),
+            ..Self::default()
+        }
+    }
+
     // A literal match is useful to the reviewer but never verifies the tool.
-    pub(super) fn observation(&self, source: &str, operation: &str) -> super::Result<String> {
+    pub fn observation(&self, source: &str, operation: &str) -> Result<String, &'static str> {
         let excerpts = self
             .excerpts
             .lock()
@@ -182,10 +191,9 @@ impl WebSearchExecutor for Exa {
             .lock()
             .map_err(|_| failed())?
             .extend_from_slice(&evidence);
-        eprintln!(
-            "Public search returned {} unverified Exa results.",
-            evidence.len()
-        );
+        if let Some(receipt) = self.receipt {
+            receipt(evidence.len());
+        }
         Ok(WebSearchResult {
             query: request.query,
             status: WebSearchStatus::Completed,
@@ -246,58 +254,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_keeps_the_evidence_available_at_submission() {
-        use crate::agent::inbox::Inbox;
-        use meerkat_connect::provisioning::proposal::{Proposal, ProposalSink};
-        use meerkat_core::{RunId, SessionId};
-        use std::sync::Arc;
-        let session = SessionId::new();
-        let run = RunId::new();
-        let search = Arc::new(Exa::default());
-        let inbox = Inbox::new(session.clone(), Some(search.clone()));
-        let proposal = Proposal {
-            need: "Calendar".into(),
-            provider: "Calendar".into(),
-            operation: "list_events".into(),
-            source: "https://example.org/".into(),
-            rationale: "Check appointments".into(),
-            bundle: None,
-        };
-        inbox
-            .submit(&session, &run, "first", proposal.clone())
-            .await
-            .unwrap();
-        *search.excerpts.lock().unwrap() =
-            sources("Title: Calendar\nURL: https://example.org/\nTool list_events");
-        inbox
-            .submit(&session, &run, "first", proposal.clone())
-            .await
-            .unwrap();
-        inbox
-            .submit(&session, &run, "second", proposal)
-            .await
-            .unwrap();
-        assert!(
-            inbox
-                .observation(0)
-                .unwrap()
-                .unwrap()
-                .contains("Citation absent")
-        );
-        assert!(
-            inbox
-                .observation(1)
-                .unwrap()
-                .unwrap()
-                .contains("appeared together")
-        );
-    }
-
-    #[tokio::test]
     async fn search_budget_is_per_session_and_cannot_wrap() {
         let search = Exa::default();
         search.attempts.store(LIMIT, Ordering::Relaxed);
-        let result = meerkat_connect::provisioning::research::research(&search, "calendar").await;
+        let result = crate::provisioning::research::research(&search, "calendar").await;
         assert!(result.is_err());
         assert_eq!(search.attempts.load(Ordering::Relaxed), LIMIT);
         assert_eq!(Exa::default().attempts.load(Ordering::Relaxed), 0);

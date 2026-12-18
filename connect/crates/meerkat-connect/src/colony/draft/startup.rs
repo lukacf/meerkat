@@ -1,10 +1,7 @@
 //! A suggestion can be replaced up to the moment of approval. Keep its
 //! provenance in the interview, outside the durable destination document.
 use super::super::finder::Finder;
-use super::{
-    Result, ask, choose_endpoint, choose_source, document_bytes, http_route, review_startup,
-    save_private,
-};
+use super::{Result, ask, choose_source, document_bytes, http_route, review_startup, save_private};
 use meerkat_connect::{
     embedded::ReadRequirement,
     portable::{
@@ -32,6 +29,7 @@ pub(in super::super) struct StartupDraft<'a> {
     project: &'a str,
     assignments: Vec<Assignment<'a>>,
     finder: Option<Finder<'a>>,
+    allow_public: bool,
 }
 
 fn describe(scope: ReadRequirement<'_>) {
@@ -45,6 +43,7 @@ fn manual(
     scope: ReadRequirement<'_>,
     input: &mut impl BufRead,
     finder: Option<Finder<'_>>,
+    allow_public: bool,
 ) -> Result<Binding> {
     let member = scope.member;
     let operation = &scope.access.operation;
@@ -53,21 +52,28 @@ fn manual(
     if finder.is_some() {
         eprintln!("Type /find for help finding a hosted read from a public description.");
     }
-    let tool = ask(
-        input,
-        "Unique tool name (1 to 64 ASCII letters, digits, _ or -) or /http",
-    )?;
-    if tool == "/find" {
-        let lead = finder
-            .ok_or("The host must enable --find-reads MODEL to offer /find")?
-            .find(input)?;
+    let tool = loop {
+        let tool = ask(
+            input,
+            "Unique tool name (1 to 64 ASCII letters, digits, _ or -) or /http",
+        )?;
+        if tool != "/find" {
+            break tool;
+        }
+        let finder = finder.ok_or("The host must enable --find-reads MODEL to offer /find")?;
+        let Some(lead) = finder.find(input)? else {
+            eprintln!(
+                "No read selected. Enter a local tool, /http, or /find to confirm a new search."
+            );
+            continue;
+        };
         let route = found(
             input,
             lead,
             json!({"member":member,"operation":operation,"resource":resource,"purpose":purpose}),
         )?;
         return Ok(Binding::Found(route));
-    }
+    };
     if tool == "/report" {
         eprintln!(
             "Use one private JSON report from a trusted producer. Every update will be readable by this member. Never include secrets."
@@ -88,9 +94,9 @@ fn manual(
         eprintln!(
             "When used, this binding authorizes a live read at startup without a separate grant."
         );
-        let source = choose_source(input, false)?;
+        let source = choose_source(input, false, allow_public)?;
         let row = json!({"member": member, "operation": operation, "resource": resource, "purpose": purpose});
-        return Ok(Binding::Live(http_route(input, source, row)?));
+        return Ok(Binding::Live(http_route(input, source, row, None)?));
     }
     let text = ask(input, "One line of local text this member may read")?;
     Ok(Binding::Local(json!({
@@ -106,27 +112,9 @@ pub(in super::super) fn found(
     row: Value,
 ) -> Result<Value> {
     super::super::finder::describe(&lead)?;
-    let source = choose_source(input, false)?;
-    let mut route = choose_endpoint(input, source, row)?;
-    if ask(
-        input,
-        "Type the independently verified read-only operation to select this suggestion",
-    )? != lead.operation
-    {
-        return Err("Operation did not match. No authorization issued.".into());
-    }
-    let args = ask(
-        input,
-        "Check all public arguments. Type use to accept them or enter a corrected JSON object",
-    )?;
-    let arguments = match args.as_str() {
-        "use" => lead.public_arguments,
-        _ => serde_json::from_str(&args).map_err(|_| "Invalid fixed public arguments")?,
-    };
-    route["raw_operation"] = json!(lead.operation);
-    route["public_arguments"] = json!(arguments);
-    route["account"] = json!(ask(input, "Verified account subject ID only")?);
-    Ok(route)
+    // Finder is only available to standalone hosts without confinement.
+    let source = choose_source(input, false, true)?;
+    http_route(input, source, row, Some(lead))
 }
 
 #[derive(Clone, Default)]
@@ -173,11 +161,22 @@ fn unique(names: &mut BTreeSet<String>, base: &str) -> String {
 }
 
 impl<'a> StartupDraft<'a> {
+    #[cfg(test)]
     pub(in super::super) fn collect(
         team: &'a PortableTeam,
         input: &mut impl BufRead,
         catalog: Option<&StartupCatalog>,
         finder: Option<Finder<'a>>,
+    ) -> Result<Self> {
+        Self::collect_with_policy(team, input, catalog, finder, true)
+    }
+
+    pub(in super::super) fn collect_with_policy(
+        team: &'a PortableTeam,
+        input: &mut impl BufRead,
+        catalog: Option<&StartupCatalog>,
+        finder: Option<Finder<'a>>,
+        allow_public: bool,
     ) -> Result<Self> {
         let project = team.definition.id.as_str();
         let required: Vec<_> = team
@@ -241,13 +240,14 @@ impl<'a> StartupDraft<'a> {
             }
             assignments.push(Assignment {
                 scope,
-                binding: manual(scope, input, finder)?,
+                binding: manual(scope, input, finder, allow_public)?,
             });
         }
         Ok(Self {
             project,
             assignments,
             finder,
+            allow_public,
         })
     }
 
@@ -315,7 +315,7 @@ impl<'a> StartupDraft<'a> {
                 }
                 if let Binding::Proposed { route, origin } = &item.binding {
                     eprintln!(
-                        "  {} gets server {} with its reviewed account from {origin}. To replace it type /change {}.",
+                        "  {} gets server {} from {origin}. To replace it type /change {}.",
                         item.scope.member,
                         route["server"],
                         index + 1
@@ -338,7 +338,7 @@ impl<'a> StartupDraft<'a> {
                     return Err("choose a proposed assignment".into());
                 }
                 describe(row.scope);
-                row.binding = manual(row.scope, input, self.finder)?;
+                row.binding = manual(row.scope, input, self.finder, self.allow_public)?;
                 continue;
             }
             if answer != self.project {
@@ -358,6 +358,34 @@ impl<'a> StartupDraft<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_a_proposal_keeps_the_original_inspection_policy() {
+        let team = PortableTeam::parse(
+            "launch-brief",
+            include_bytes!("../../../tests/fixtures/portable/team.json"),
+        )
+        .unwrap();
+        let mut draft = StartupDraft::collect_with_policy(
+            &team,
+            &mut "local_tool\nexcerpt\n".as_bytes(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        draft.assignments[0].binding = Binding::Proposed {
+            route: json!({"server":"docs","tool":"lookup"}),
+            origin: "prior team".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reads.json");
+        let mut input = "/change 1\n/http\npublic\nnext\n".as_bytes();
+        let error = draft.authorize(&path, &mut input, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("standalone"));
+        assert_eq!(input, b"next\n");
+        assert!(!path.exists());
+    }
 
     #[test]
     fn reserve_manual_and_catalog_names_before_naming_finder_routes() {
@@ -394,6 +422,7 @@ mod tests {
                 },
             ],
             finder: None,
+            allow_public: true,
         };
         let data = draft.document().unwrap();
         assert_eq!(draft.document().unwrap(), data);

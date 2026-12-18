@@ -39,6 +39,9 @@ pub(super) struct Open {
     /// Allow Core web search during a confirmed /find request.
     #[arg(long, requires = "find_reads")]
     web_search: bool,
+    /// Ask Exa once for public evidence before each confirmed finder turn.
+    #[arg(long, requires = "find_reads", conflicts_with = "web_search")]
+    exa_search: bool,
     /// Private directory for this team. Defaults to a per-export directory under HOME.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -177,13 +180,16 @@ impl Open {
             config_pin: None,
             interactive: true,
             playtest_runner: self.playtest_runner,
-            finder: self
-                .find_reads
-                .clone()
-                .map(|model| super::finder::Settings {
-                    model,
-                    web_search: self.web_search,
-                }),
+            finder: self.find_reads.map(|model| super::finder::Settings {
+                model,
+                search: if self.exa_search {
+                    super::finder::Search::Exa
+                } else if self.web_search {
+                    super::finder::Search::Core
+                } else {
+                    super::finder::Search::Off
+                },
+            }),
             daily_draft,
             add_reads: self.add_reads,
             add_reads_sha256: self.add_reads_sha256,
@@ -227,16 +233,20 @@ impl Open {
             }
             let catalog = load_catalog(&self.read_catalog)?;
             let mut input = io::stdin().lock();
-            let finder = self
-                .find_reads
-                .as_deref()
-                .map(|model| super::finder::Finder {
-                    model,
-                    web_search: self.web_search,
+            let finder = options
+                .finder
+                .as_ref()
+                .map(|settings| super::finder::Finder {
+                    settings,
                     config: &config,
                 });
-            let mut draft =
-                draft::StartupDraft::collect(&team, &mut input, catalog.as_ref(), finder)?;
+            let mut draft = draft::StartupDraft::collect_with_policy(
+                &team,
+                &mut input,
+                catalog.as_ref(),
+                finder,
+                super::allow_public(&config),
+            )?;
             let base = draft.authorize(&path, &mut input, |base| {
                 let records = super::catalog_with_additions(&team, Some(base), &[])?;
                 let (reads, _) = http::Accounts::attach(&records, None, &config)?;
@@ -270,6 +280,19 @@ mod tests {
                 .chain(flags.iter().copied()),
         )?;
         Open::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn exa_is_optional_and_exclusive_to_a_selected_finder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(parse(&dir, &["--exa-search"]).is_err());
+        for conflict in ["--web-search", "--exa-search"] {
+            assert!(parse(&dir, &["--find-reads", "model", "--exa-search", conflict]).is_err());
+        }
+        let open = parse(&dir, &["--find-reads", "model", "--exa-search"]).unwrap();
+        assert!(open.exa_search && !open.web_search);
+        let open = parse(&dir, &["--find-reads", "model"]).unwrap();
+        assert!(!open.exa_search && !open.web_search);
     }
 
     #[test]

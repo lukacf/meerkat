@@ -15,11 +15,26 @@ this from the workspace root.
 
 ## Check a real model
 
-On Linux or macOS with Python 3 and Node 22.2+, give this check an
-absolute path to a trusted Connect binary, a standalone Meerkat
-configuration and a model enabled on that route. Run this from the
-workspace root. The model provider receives a synthetic task and tool
-results. The check can incur inference charges.
+For acceptance, use a real model provider with tool calling enabled.
+Set `MODEL_CONFIG` to your standalone Meerkat configuration and `MODEL` to
+a model on that route. Run the checks from the workspace root on Linux
+or macOS with Python 3 and a trusted Connect binary. Each check drives
+the terminal and leaves model responses and tool choices to the provider.
+The provider receives the task and tool results. Calls can incur charges.
+Verify the route and record the provider and model with each result.
+
+| What to check | Live model exercise | Service coverage |
+| --- | --- | --- |
+| Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
+| Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
+| Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
+| Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
+
+### Verify a workbook
+
+This check requires Node 22.2+. Review the [fixture sources](../../tests/provisioning/fixtures)
+first. The test operator automatically approves only the two local
+packages it builds from those sources.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/connect_agent
@@ -27,13 +42,10 @@ python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-The test operator automatically approves only the two local packages
-it builds from the checked-out fixtures. Review those sources first.
 The test generates three fresh numbers for the simulated Slack channel.
 It gives the model the task without the values, connector IDs or tool
 instructions. It then checks the cells and total in the actual XLSX
-and removes the temporary directory. It starts no model server. Use a
-live provider and record the route and model with your results.
+and removes the temporary directory.
 
 This checks acquisition from reviewed recipes. The model can ask for
 both at once or acquire one at a time. No external Slack account,
@@ -259,17 +271,6 @@ registration and account identification. The terminal has no form for
 preregistered client details. Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
 
-On Linux, put Node 22.2+ on PATH to exercise the browser callback, denied read,
-approved read, workbook and logout with a scripted provider and local
-OAuth fixture. The fixture returns a fixed reply. In this test the workbook
-numbers come from the original prompt.
-
-```sh
-./scripts/repo-cargo test --locked --profile test -p meerkat-connect \
-  --no-default-features --features agent-cli --test connected_read \
-  http_agent:: -- --ignored
-```
-
 ### Prepare a suggested release
 
 For a self-contained Node MCPB the agent can include a public archive URL,
@@ -305,14 +306,6 @@ the current session without writing a recipe file.
    as in the workbook exercise. The operator checks the archive digest
    again at installation. The original proposal supplies no access.
    Use `--continue-after-approval` to resume the task after the last launch.
-
-To exercise this path without an external provider, run the following with
-the built `meerkat-connect` executable. It drives a real terminal with a scripted model, starts
-with an empty catalog and no recipes, and checks the resulting workbook.
-
-```sh
-python3 -B "$sample/prepare_acceptance.py" /absolute/path/to/meerkat-connect
-```
 
 ### When the release evidence is incomplete
 
@@ -384,3 +377,11 @@ router and removes its private temporary state. A crash can leave files
 or processes behind. A new session can reuse [verified installations](../../PROVISIONING.md)
 when requested. It cannot resume an interrupted turn. This exercise makes
 no upstream contribution, external release or public deployment.
+
+## Protocol fixtures for maintainers
+
+`acceptance.py` and the `*_acceptance.py` files in this directory use
+scripted model replies to reproduce terminal and protocol behavior.
+For example, `prepare_acceptance.py` supplies the release evidence and
+the HTTP fixture uses a local OAuth server with a fixed response. These
+checks provide no evidence of model decisions or live service access.

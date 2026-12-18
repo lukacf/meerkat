@@ -145,7 +145,7 @@ async def test_daily_draft_takes_only_one_time_zone_and_workflow(client, termina
                   *({**DAILY, key: value} for key, value in [
                       ("params", {}), ("confirm", True), ("flow", "--help"), ("flow", "briefing other"),
                       ("playtest_runner", sys.executable), ("playtest", True),
-                      ("find_reads", "model"), ("web_search", True),
+                      ("find_reads", "model"), ("web_search", True), ("exa_search", True),
                       ("timezone", None), ("timezone", "A//B"), ("timezone", "A/"),
                       ("timezone", "--read-catalog"), ("timezone", "UTC\n/quit"),
                       ("timezone", "a" * 129), ("time", "8:30"), ("time", "24:00"), ("time", "00:60"),
@@ -251,7 +251,7 @@ async def test_only_strict_unambiguous_json_selection_is_accepted(client, termin
                    {"blueprint": accepted["blueprint"]}, {"project": "other"},
                    {"read_catalog": ["catalog.json", "a" * 64]},
                    {"playtest_runner": sys.executable}, {"playtest": True},
-                   {"find_reads": "model"}, {"web_search": True}):
+                   {"find_reads": "model"}, {"web_search": True}, {"exa_search": True}):
         response = await client.post(path, json={**request, **change})
         assert response.status_code == 422 and terminal.pending is None
     raw = json.dumps(request)
@@ -323,6 +323,7 @@ def command_line(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("with_runner", "research"), [
     (False, []), (True, []), (False, ["--find-reads", "local/private-model:v2"]),
     (True, ["--find-reads", "local/private-model:v2", "--web-search"]),
+    (True, ["--find-reads", "local/private-model:v2", "--exa-search"]),
 ])
 def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily,
                                   with_runner, research):
@@ -371,7 +372,8 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
             for reply in (result, preview, response):
                 assert catalog.name not in reply.text and pin not in reply.text
                 assert runner.name not in reply.text and "playtest_runner" not in reply.text
-                assert "local/private-model:v2" not in reply.text and "--web-search" not in reply.text
+                assert "local/private-model:v2" not in reply.text
+                assert "--web-search" not in reply.text and "--exa-search" not in reply.text
             await asyncio.wait_for(done.wait(), 2)
 
     monkeypatch.setattr(uvicorn.Server, "serve", select)
@@ -399,6 +401,8 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
     ["--find-reads", "m\u200bodel"], ["--find-reads", "é" * 129], ["--find-reads=--web-search"],
     ["--find-reads", "model", "--find-reads", "other"],
     ["--find-reads", "model", "--web-search", "--web-search"],
+    ["--exa-search"], ["--find-reads", "model", "--exa-search", "--exa-search"],
+    ["--find-reads", "model", "--exa-search", "--web-search"],
 ])
 def test_cli_rejects_invalid_research_flags_before_serving(command_line, monkeypatch, flags):
     command_line.extend(flags)

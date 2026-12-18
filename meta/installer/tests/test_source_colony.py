@@ -15,22 +15,24 @@ from launchkit.guide import LOCAL_COLONY_GUIDANCE
 from test_game_studio_guide import IDEA, answer, studio
 
 
-async def test_serve_colony_uses_private_launcher_and_cli_environment(tmp_path):
+@pytest.mark.parametrize("search", ["--web-search", "--exa-search"])
+async def test_serve_colony_uses_private_launcher_and_cli_environment(tmp_path, search):
     calls = []
     result = await cli(["serve", "--colony", "--home", str(tmp_path), "--port", "8134",
-                        "--find-reads", "private-model", "--web-search"],
+                        "--find-reads", "private-model", search],
                        environ={"OPENAI_API_KEY": "fixture", "PATH": "/bin"},
                        executor=lambda *args: calls.append(args))
     assert result.code == 0, result.text
     (executable, args, env), = calls
     assert executable == sys.executable
     assert args == [sys.executable, "-B", "-I", "-m", "launchkit.source_colony", "--port", "8134",
-                    "--find-reads", "private-model", "--web-search"]
+                    "--find-reads", "private-model", search]
     assert "OPENAI_API_KEY" not in env and env["META_FORGE_HOME"] == str(tmp_path)
 
 
 @pytest.mark.parametrize("options", [
     ["--colony-config", "local.toml"], ["--find-reads", "local"], ["--web-search"], ["--colony", "--web-search"],
+    ["--exa-search"], ["--colony", "--exa-search"], ["--colony", "--find-reads", "model", "--web-search", "--exa-search"],
     ["--colony", "--find-reads", "a b"], ["--colony", "--find-reads="],
 ])
 async def test_refuse_ambiguous_colony_research(options):

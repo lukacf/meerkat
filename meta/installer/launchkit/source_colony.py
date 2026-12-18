@@ -139,13 +139,16 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--colony-config", type=Path)
     parser.add_argument("--find-reads")
-    parser.add_argument("--web-search", action="store_true")
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument("--web-search", action="store_true")
+    search.add_argument("--exa-search", action="store_true")
     args = parser.parse_args()
     if args.colony_config is not None and (not args.colony_config.is_absolute() or not args.colony_config.is_file()):
         parser.error("Choose an existing local model configuration for the colony.")
     if not 1 <= args.port <= 65535:
         parser.error("Choose a port from 1 to 65535.")
-    if args.find_reads is not None and not valid_model_id(args.find_reads) or args.web_search and not args.find_reads:
+    if ((args.find_reads is not None and not valid_model_id(args.find_reads))
+            or (args.web_search or args.exa_search) and not args.find_reads):
         parser.error("Choose one model ID for Connect research.")
     if not args.prepare_only and not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         parser.error("Use an interactive terminal for local colony review.")
@@ -157,7 +160,8 @@ def main():
             print("Guide and colony host prepared. No team started.")
             return
         bootstrap.configure_selected_guide_runtime(guide)
-        asyncio.run(serve(operator, args.colony_config, args.port, find_reads=args.find_reads, web_search=args.web_search))
+        asyncio.run(serve(operator, args.colony_config, args.port, find_reads=args.find_reads,
+                          web_search=args.web_search, exa_search=args.exa_search))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, bootstrap.GatewayInstallError, subprocess.CalledProcessError,

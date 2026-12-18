@@ -1,8 +1,9 @@
 //! Dedicated single-user terminal. Host input is separate from model output.
 //! The original agent, session, Core router and native decisions live together.
-use super::{Result, exa, grants::Grants, inbox::Inbox, software::Software};
+use super::{Result, grants::Grants, inbox::Inbox, software::Software};
 use clap::Args;
 use meerkat::{AgentBuildConfig, DynAgent, SystemPromptOverride};
+use meerkat_connect::provisioning::research::exa;
 use meerkat_connect::provisioning::{
     Catalog, Connector, ConnectorTools, acquisition::Installation, http::HttpOffer,
     http_routes::HttpRoutes, live::LiveSession,
@@ -135,7 +136,11 @@ impl<'a> Session<'a> {
     async fn start(options: &'a Options, root: &'a Path) -> Result<Self> {
         let config = config(&options.config)?;
         let grants = Grants::open(root, &config).await?;
-        let search = options.exa_search.then(|| Arc::new(exa::Exa::default()));
+        let search = options.exa_search.then(|| {
+            Arc::new(exa::Exa::with_receipt(|count| {
+                eprintln!("Public search returned {count} unverified Exa results.")
+            }))
+        });
         let inbox = Arc::new(Inbox::new(
             grants.bindings.session_id().clone(),
             search.clone(),

@@ -207,7 +207,7 @@ def exercise(binary, root, model):
 
 if __name__ == "__main__":
     if not __debug__ or os.name != "posix" or len(sys.argv) != 2:
-        raise SystemExit("Run with Forge Python -B live_studio_acceptance.py PATH_TO_MEERKAT_COLONY on Unix.")
+        raise SystemExit("Run with Forge Python -B studio_service_fixture.py PATH_TO_MEERKAT_COLONY on Unix.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server:
         worker = threading.Thread(target=server.serve_forever)

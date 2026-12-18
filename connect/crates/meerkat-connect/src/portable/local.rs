@@ -247,9 +247,26 @@ impl<'a> LocalDeployment<'a> {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self> {
+        let deployment = Self::with_public_reads(project, team, base, additions, permits, reports)?;
+        if deployment.records.has_public_reads() {
+            return Err("Public reads require explicit host opt-in".into());
+        }
+        Ok(deployment)
+    }
+
+    /// Explicitly permit fixed, account-free public reads on the reviewed host.
+    /// Verify required public definitions before booting or resuming the team.
+    pub fn with_public_reads(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self> {
         let parsed = PortableTeam::parse(project, team.bytes)?;
         let additions: Vec<_> = additions.into_iter().collect();
-        let records = DestinationReads::parse_with_reports(
+        let records = DestinationReads::parse_with_public_reads(
             &parsed,
             base.map(|f| f.bytes),
             additions.iter().map(|f| f.bytes),
@@ -421,7 +438,7 @@ impl<'a> LocalDeployment<'a> {
         drop(checked);
         let previous = |count: usize| -> Result<_> {
             let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
-            let sources = DestinationReads::parse_with_reports(
+            let sources = DestinationReads::parse_with_public_reads(
                 &base_team,
                 self.base.map(|f| f.bytes),
                 self.additions[..count].iter().map(|f| f.bytes),

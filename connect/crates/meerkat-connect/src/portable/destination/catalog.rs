@@ -34,7 +34,7 @@ impl StartupCatalog {
     /// shape. The digest must come from an independent operator review.
     pub fn parse(bytes: &[u8], approved: &ContentDigest) -> Result<Self, DestinationError> {
         ReviewedFile::new(bytes, approved).map_err(|_| DestinationError::Document)?;
-        let input = Destination::decode(bytes)?;
+        let input = Destination::decode(bytes, false)?;
         let mut routes = Vec::new();
         let mut names = BTreeSet::new();
         let mut servers = BTreeSet::new();

@@ -2338,7 +2338,7 @@ impl MetaConsoleAggregator {
                         error = %error.error,
                         stream = %error.stream,
                         "console event replay unavailable, recovering session history"
-                    )
+                    );
                 }
             }
             spawn_session_history_backfill(

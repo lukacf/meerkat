@@ -50,10 +50,11 @@ def unresolved(send, first, prompt):
     print("No query supplied. One correction, no candidate and no grant.")
 
 
-def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False):
+def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
+             single_request=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
-    if workbook:
+    if workbook or single_request:
         from report import Report
         writer = Report(root, args)
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
@@ -61,6 +62,11 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
             raise AssertionError("Expected a fresh empty catalog")
         print("Public research with", model, flush=True)
         task = TASK
+        if single_request:
+            task = ("Search official Microsoft Learn documentation for the exact query AzureFunctions. "
+                    "Show me one relevant article URL as soon as you have the search result. "
+                    + writer.request() + " Start with the public documentation search. "
+                    "I will review the tools you find before you use them.")
         if missing_query:
             task = ("Please research the official Microsoft Learn MCP server and propose its "
                     "documentation search operation for review with an official citation. "
@@ -154,10 +160,10 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         require(r'^Connector "learn_microsoft_docs_search" returned [1-9][0-9]* content blocks\.', result)
         require(r'^Agent reply +".*https://learn\.microsoft\.com/', result)
         print("Core recorded the read and the model returned a Microsoft Learn link.")
-        if workbook:
+        if workbook or single_request:
             reply = require(r'^Agent reply +".*https://learn\.microsoft\.com/.*', result)
-            writer.exercise(send, reply[0])
-    print("Session closed after local workbook creation." if workbook else
+            writer.exercise(send, reply[0], single_request=single_request)
+    print("Session closed after local workbook creation." if workbook or single_request else
           "Session closed. No account or software installation.")
 
 
@@ -171,11 +177,16 @@ if __name__ == "__main__":
                         help="Ask initially for a citation only, then request a draft with the inspected schema")
     parser.add_argument("--workbook", action="store_true",
                         help="Also install the reviewed in-tree workbook writer and verify its XLSX")
+    parser.add_argument("--single-request", action="store_true",
+                        help="Request the research and workbook together, then continue from operator reviews")
     parser.add_argument("--missing-query", action="store_true",
                         help="Check incomplete research never publishes a candidate after a correction")
     args = parser.parse_args()
+    if args.single_request and (args.edit or args.after_inspection or args.workbook or args.missing_query):
+        parser.error("--single-request runs on its own")
     if args.missing_query and (args.edit or args.after_inspection or args.workbook):
         parser.error("--missing-query runs on its own")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
-                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query)
+                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
+                 args.single_request)

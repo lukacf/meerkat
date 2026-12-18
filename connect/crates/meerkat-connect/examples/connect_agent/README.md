@@ -28,7 +28,7 @@ Verify the route and record the provider and model with each result.
 | Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
-| Add a local writer after a hosted read | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
+| Request research and a workbook in one task | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
 
@@ -222,18 +222,24 @@ Do not use a single page as evidence of a complete channel export.
 To verify a report from a real service on the same agent, run the command
 below after reviewing both the [public read](live_public_read.py) and the
 [local writer](../workbook/README.md). Add Node 22.2+ to the prerequisites.
-The exercise starts with no candidates. It asks the agent to discover and
-use Microsoft Learn as described below. The operator then uses `/offer` to
-add a reviewed local writer between turns. A mismatched digest and cancelled
-offer must leave the catalog unchanged. The exercise approves installation
-and launch for that writer alone. It checks the resulting workbook against
-the previous answer's URL and four newly generated daily view counts.
-The counts are test inputs, independent of the documentation service.
+The exercise starts with no candidates. With `--single-request` the user
+asks for both the Microsoft Learn search and an Excel workbook up front.
+The operator reviews the public read, then supplies the local writer with
+`/offer` and confirms `offer excel and continue`. The agent has to request
+the writer and finish the original task without a second user prompt.
+The host still selects the public endpoint and reviews software, grants,
+installation and launch. Only the writer is installed locally.
+
+Use `--workbook` instead to request the workbook in a second prompt.
+Both checks require that a mismatched digest and a cancelled offer leave
+the catalog unchanged. They compare the actual sheet with the agent's
+article URL and four generated daily view counts. The counts are example
+inputs, independent of the documentation service.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
-  --config "$MODEL_CONFIG" --model "$MODEL" --workbook
+  --config "$MODEL_CONFIG" --model "$MODEL" --single-request
 ```
 
 The [live Microsoft Learn exercise](live_public_read.py) asks a model to
@@ -426,10 +432,13 @@ the current session without writing a recipe file.
 
 If you have an independently reviewed recipe for a missing tool, use
 `/offer` in an agent started with `--node`. Supply the recipe path,
-its independent SHA-256 and the named confirmation. This adds an inactive
-candidate without tying it to a specific model suggestion. The next model
-turn can discover it and ask for access. Installation and launch still
-require their own decisions. For a local build supply `--mirror DIR`
+its independent SHA-256 and the named confirmation. For example,
+`offer excel` adds an inactive candidate and waits. Use
+`offer excel and continue` to let the same agent discover the new offer
+and request access now. This sends a model turn that can incur charges
+and use existing tools. Installation and launch still require their own
+decisions. Use `--continue-after-approval` at startup to resume the task
+after the last approval and launch. For a local build supply `--mirror DIR`
 at startup. See [the writer walkthrough](../workbook/README.md).
 
 ### When the release evidence is incomplete

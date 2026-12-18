@@ -304,18 +304,30 @@ impl<'a> Session<'a> {
 
     // A host may already have an independently reviewed local solution to
     // the missing capability. It need not come from a public suggestion.
-    async fn offer_recipe(&mut self, terminal: &Terminal) -> Result<()> {
+    async fn offer_recipe(&mut self, terminal: &Terminal) -> Result<prepare::AfterAcceptance> {
         let file = terminal.ask("Reviewed recipe path").await?;
         let pin = terminal.ask("Approved recipe SHA-256").await?;
         let candidate = Candidate::reviewed_recipe(Path::new(&file), pin, self.options)?;
         let next = offers(&self.candidates, Some(&candidate))?;
         candidate.describe()?;
-        terminal
-            .confirm(&format!("offer {}", candidate.offer().server))
-            .await?;
+        let command = format!("offer {}", candidate.offer().server);
+        let action = prepare::confirm_catalog_change(terminal, &command).await?;
         self.publish(candidate, next)?;
         eprintln!("Offer published. No software installed or access granted.");
-        Ok(())
+        Ok(action)
+    }
+
+    async fn after_publication(
+        &mut self,
+        action: prepare::AfterAcceptance,
+        terminal: &Terminal,
+    ) -> Result<()> {
+        match action {
+            prepare::AfterAcceptance::Wait => Ok(()),
+            prepare::AfterAcceptance::Request => self.turn(
+                "Check the updated connector catalog and request any newly available tools you need for the original task. Respect denials and skip any requests already open.".to_owned(), terminal
+            ).await,
+        }
     }
 
     async fn install(&mut self, index: usize, terminal: &Terminal) -> Result<()> {
@@ -521,16 +533,14 @@ impl<'a> Session<'a> {
                         _ => self.prepare(index, terminal).await,
                     };
                     match result {
-                        Ok(prepare::AfterAcceptance::Wait) => (),
-                        Ok(prepare::AfterAcceptance::Request) => self.turn(
-                            "Check the updated connector catalog and request any newly available tools you need for the original task. Respect denials and skip any requests already open.".to_owned(), terminal
-                        ).await?,
+                        Ok(action) => self.after_publication(action, terminal).await?,
                         Err(err) => eprintln!("Preparation stopped. {:?}", err.to_string()),
                     }
                 }
                 (Some("/offer"), _, _) if line.trim() == "/offer" => {
-                    if let Err(err) = self.offer_recipe(terminal).await {
-                        eprintln!("Offer stopped. {:?}", err.to_string());
+                    match self.offer_recipe(terminal).await {
+                        Ok(action) => self.after_publication(action, terminal).await?,
+                        Err(err) => eprintln!("Offer stopped. {:?}", err.to_string()),
                     }
                 }
                 (Some("/install"), Some(index), None) => {

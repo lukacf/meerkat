@@ -61,18 +61,28 @@ pub(super) enum AfterAcceptance {
 }
 
 pub(super) async fn acceptance(terminal: &Terminal, name: &Id) -> Result<AfterAcceptance> {
+    confirm_catalog_change(terminal, &format!("accept {name}")).await
+}
+
+pub(super) async fn confirm_catalog_change(
+    terminal: &Terminal,
+    command: &str,
+) -> Result<AfterAcceptance> {
     eprintln!(
         "Append 'and continue' to ask the agent to request the tools now. This sends a model turn and may use available tools or incur charges."
     );
-    let answer = terminal.ask(&format!("Type accept {name}")).await?;
-    let next_turn = if answer == format!("accept {name}") {
-        AfterAcceptance::Wait
-    } else if answer == format!("accept {name} and continue") {
-        AfterAcceptance::Request
+    let answer = terminal.ask(&format!("Type {command}")).await?;
+    next_turn(command, &answer)
+}
+
+fn next_turn(command: &str, answer: &str) -> Result<AfterAcceptance> {
+    if answer == command {
+        Ok(AfterAcceptance::Wait)
+    } else if answer == format!("{command} and continue") {
+        Ok(AfterAcceptance::Request)
     } else {
-        return Err("Cancelled".into());
-    };
-    Ok(next_turn)
+        Err("Cancelled".into())
+    }
 }
 
 impl Session<'_> {
@@ -201,6 +211,28 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_requires_the_exact_action_and_server() {
+        for command in ["accept learn", "offer excel"] {
+            assert!(matches!(
+                next_turn(command, command),
+                Ok(AfterAcceptance::Wait)
+            ));
+            assert!(matches!(
+                next_turn(command, &format!("{command} and continue")),
+                Ok(AfterAcceptance::Request)
+            ));
+            for other in [
+                "",
+                "accept excel",
+                "offer learn",
+                "offer excel and continue ",
+            ] {
+                assert!(next_turn(command, other).is_err());
+            }
+        }
+    }
 
     #[test]
     fn bounded_tool_names_preserve_short_names_and_distinguish_similar_operations() {

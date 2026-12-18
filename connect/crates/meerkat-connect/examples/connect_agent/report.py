@@ -27,6 +27,15 @@ class Report:
         self.pin = hashlib.sha256(data).hexdigest()
         self.archive = json.loads(data)["archive_digest"]
         args.extend(["--node", Path(node).resolve(strict=True), "--mirror", folder / "mirror"])
+        self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
+
+    def request(self):
+        return ("Create an Excel workbook with two columns, Article and Views. "
+                "Use that exact Microsoft Learn URL as plain text in Article for every row. "
+                "Here are four public example daily view counts in order: "
+                + ", ".join(map(str, self.numbers)) +
+                ". Put one number per row and include a final row summing Views. "
+                "Use the writer's built-in totals.")
 
     def offer(self, send, pin):
         send("/offer", b"Reviewed recipe path > ")
@@ -39,28 +48,25 @@ class Report:
         if self.archive not in review or "save_workbook" not in review:
             raise AssertionError("Unexpected local package")
 
-    def exercise(self, send, reply):
+    def exercise(self, send, reply, *, single_request=False):
         self.offer(send, "0" * 64)
         self.offer(send, self.pin)
         send("cancel")
         if re.search(r"^Candidate 2 ", send("/list"), re.M):
             raise AssertionError("Published unapproved software")
         self.offer(send, self.pin)
-        if "Offer published." not in send("offer excel"):
+        offer = send("offer excel and continue" if single_request else "offer excel")
+        if not re.search(r"^Offer published\.", offer, re.M):
             raise AssertionError("Expected one new offer")
         listing = send("/list")
-        if "Open access request." in listing or not re.search(
-                r"^Candidate 2 +excel / save_workbook as excel_save_workbook", listing, re.M):
-            raise AssertionError("Expected an inactive workbook candidate")
-        numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
-        request = send(
-            "Now make an Excel workbook with two columns, Article and Views. "
-            "Use exactly the Microsoft Learn URL you just gave me as plain text "
-            "in Article for every row. Here are four daily view counts in order: "
-            + ", ".join(map(str, numbers)) +
-            ". Put one number per row and include a final row summing Views. "
-            "Use the writer's built-in totals. Discover the new tool and request it."
-        )
+        if not re.search(r"^Candidate 2 +excel / save_workbook as excel_save_workbook", listing, re.M):
+            raise AssertionError("Expected a workbook candidate")
+        if single_request:
+            request = offer
+        else:
+            if "Open access request." in listing or re.search(r"^Agent reply ", offer, re.M):
+                raise AssertionError("Plain offer unexpectedly continued the session")
+            request = send(self.request() + " Discover the new tool and request it.")
         if not re.search(r"^Open access request\. Use /review 2\b", request, re.M):
             raise AssertionError("No workbook request in this session")
         review = send("/review 2", b"Type approve excel or deny excel > ")
@@ -75,7 +81,7 @@ class Report:
         result = send("launch excel")
         if not re.search(r'^Connector "excel_save_workbook" returned [1-9][0-9]* content blocks\.', result, re.M):
             raise AssertionError("Missing successful workbook result in Core")
-        verify(self.output, numbers, reply)
+        verify(self.output, self.numbers, reply)
 
 
 def verify(path, numbers, reply):

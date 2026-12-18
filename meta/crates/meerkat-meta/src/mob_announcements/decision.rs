@@ -297,9 +297,9 @@ impl BatchState {
         Ok(Decision {
             next,
             items,
-            after,
             gaps,
             schedule_late_read,
+            after,
         })
     }
 }

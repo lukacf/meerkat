@@ -129,6 +129,9 @@ def arguments(argv):
     parser.add_argument("--prepare-only", action="store_true", help="check the download without starting a team")
     parser.add_argument("--home", type=Path, help="private state folder (default: ~/.local/share/meerkat/forge-colony)")
     parser.add_argument("--port", type=int, default=8787, help="loopback port (default: 8787)")
+    # The download must verify launchkit before importing any of it.
+    parser.add_argument("--guide-host", nargs=4, metavar=("FILE", "PROVIDER", "MODEL", "REALM:BINDING"),
+                        help="pin the Guide to a private Linux host config and named binding")
     parser.add_argument("--colony-config", type=Path, help="local model configuration for the team")
     parser.add_argument("--inherit-provider-env", action="store_true",
                         help="allow Forge and the colony to inherit provider credentials on this private computer")
@@ -186,6 +189,8 @@ def run(args):
     if not args.prepare_only and not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         raise ValueError("Use an interactive terminal for local colony review.")
     from launchkit import local_team
+    from launchkit.colony_guide import guide_inputs
+    route = guide_inputs(args.guide_host)
     if args.find_reads is not None and not local_team.valid_model_id(args.find_reads):
         raise ValueError("Choose one model ID for Connect research.")
     version = manifest["version"]
@@ -201,7 +206,7 @@ def run(args):
     programs = check_programs(root, manifest)
     commit = manifest["commit"]
     guide = bootstrap.SelectedGuideRuntime(gateway=programs["rpc_gateway"], version=version,
-        core_version=version, meta_source=commit, core_source=commit, foreground_terminal=True)
+        core_version=version, meta_source=commit, core_source=commit, foreground_terminal=True, **route)
     bootstrap.configure_selected_guide_runtime(guide)
 
     # Import the server only after selecting its runtime, credentials and state.

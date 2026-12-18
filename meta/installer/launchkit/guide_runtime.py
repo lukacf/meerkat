@@ -86,7 +86,7 @@ def worker_persistent_state(selected, legacy_path):
     return str(legacy_path)
 
 
-def capture_worker_runtime(directory):
+def capture_worker_runtime(directory, *, environment=None):
     """Seal host-only runtime custody beside an owned worker's private log."""
     from pathlib import Path
     import hashlib
@@ -103,6 +103,9 @@ def capture_worker_runtime(directory):
         _create_json(path, value)
         content = _file(path, 256_000, private=True)
     selected_runtime().recheck()
+    if environment is not None and value["model_custody"] is not None:
+        # Carry only the verified root required to restore this sealed runtime.
+        environment["XDG_CONFIG_HOME"] = value["model_custody"]["credential_config_root"]
     return hashlib.sha256(content).hexdigest()
 
 

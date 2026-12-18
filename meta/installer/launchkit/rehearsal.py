@@ -934,13 +934,14 @@ class RehearsalService:
                 else:
                     source = str(Path(__file__).resolve().parents[1])
                     from .guide_runtime import capture_worker_runtime
-                    runtime_digest = capture_worker_runtime(directory)
+                    environment = worker_environment(directory, spec)
+                    runtime_digest = capture_worker_runtime(directory, environment=environment)
                     log = resources.enter_context((directory / "worker.log").open("w"))
                     os.chmod(directory / "worker.log", 0o600)
                     process, cancelled = await spawn_owned_worker(
                         *worker_command("-m", "launchkit.rehearsal_worker"), str(directory), "--owned-stdin",
                         "--agent-runtime-sha256", runtime_digest, cwd=source,
-                        env=worker_environment(directory, spec), stdin=asyncio.subprocess.PIPE,
+                        env=environment, stdin=asyncio.subprocess.PIPE,
                         stdout=log, stderr=log)
                     self.processes[identity] = process
                     if cancelled:

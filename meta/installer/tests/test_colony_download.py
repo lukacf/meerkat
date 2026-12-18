@@ -281,3 +281,15 @@ def test_download_workers_resolve_only_bundled_dependencies_and_keep_tree_clean(
     subprocess.run(owned_worker.worker_command(*args), cwd=tmp_path, check=True,
                    env={"PYTHONPATH": str(tmp_path)}, timeout=15)
     assert not list(root.rglob("__pycache__"))
+
+
+def test_download_checks_guide_selection_before_creating_state(launcher, bundle, monkeypatch):
+    root, _ = bundle
+    monkeypatch.setattr(launcher, "__file__", str(root / "launch.py"))
+    monkeypatch.syspath_prepend(root.parent)
+    monkeypatch.setattr(os, "environ", {})
+    monkeypatch.setattr(launcher, "private_home", lambda *args: pytest.fail("unexpected state creation"))
+    args = launcher.arguments(["serve", "--colony", "--prepare-only", "--guide-host",
+                               "relative.toml", "anthropic", "claude-opus-5-5", "global:guide"])
+    with pytest.raises(ValueError, match="XDG_CONFIG_HOME"):
+        launcher.run(args)

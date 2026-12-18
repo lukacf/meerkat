@@ -148,3 +148,106 @@ async def test_replaced_host_cannot_start_a_team(tmp_path, monkeypatch):
         worker.cancel()
         with pytest.raises(asyncio.CancelledError):
             await worker
+
+
+async def test_guide_binding_and_team_config_are_independent(tmp_path):
+    options = ["--guide-host", str(tmp_path / "guide.toml"), "anthropic", "claude-opus-5-5", "global:guide"]
+    refused = await cli(["serve", *options], executor=lambda *args: pytest.fail("unexpected launch"))
+    assert refused.code == 2
+    calls = []
+    team = str(tmp_path / "team.toml")
+    result = await cli(["serve", "--colony", *options, "--colony-config", team],
+                       environ={"XDG_CONFIG_HOME": str(tmp_path), "ANTHROPIC_API_KEY": "withheld"},
+                       executor=lambda *args: calls.append(args))
+    assert result.code == 0, result.text
+    (_, args, env), = calls
+    assert args[args.index("--guide-host"):] == [*options, "--colony-config", team]
+    assert "ANTHROPIC_API_KEY" not in env and env["XDG_CONFIG_HOME"] == str(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Guide custody requires Linux")
+def test_guide_pins_private_host_before_build_and_rechecks_afterwards(tmp_path, monkeypatch):
+    config = tmp_path / "guide.toml"
+    config.write_text("# native configuration")
+    config.chmod(0o600)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("META_FORGE_HOME", str(tmp_path / "forge"))
+    monkeypatch.setattr(source, "checkout", lambda: "a"*40)
+    builds = compiler_output(tmp_path)
+    monkeypatch.setattr(source, "build", lambda: source.artifacts(map(json.dumps, builds)))
+    selection = [str(config), "anthropic", "claude-opus-5-5", "global:guide"]
+    guide, _, _ = source.prepare(selection)
+    assert guide.model_configuration == {
+        "meerkat_config_path": str(config), "provider": "anthropic", "model": "claude-opus-5-5",
+        "auth_binding": {"realm": "global", "binding": "guide"}}
+    replacement = tmp_path / "other"
+    replacement.write_bytes(config.read_bytes())
+    replacement.chmod(0o600)
+    replacement.replace(config)
+    with pytest.raises(CustodyError):
+        guide.recheck()
+
+
+@pytest.mark.parametrize("problem", ["no-root", "relative", "provider", "binding", "permissions", "linked"])
+def test_guide_rejects_invalid_selection_before_build(tmp_path, monkeypatch, problem):
+    monkeypatch.setattr(source, "checkout", lambda: pytest.fail("unexpected checkout"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "guide.toml"
+    config.write_text("# private data")
+    config.chmod(0o600)
+    selection = [str(config), "anthropic", "claude-opus-5-5", "global:guide"]
+    if problem == "no-root":
+        monkeypatch.delenv("XDG_CONFIG_HOME")
+    elif problem == "relative":
+        selection[0] = config.name
+    elif problem == "provider":
+        selection[1] = "openai"
+    elif problem == "binding":
+        selection[-1] = "global:"
+    elif problem == "permissions":
+        config.chmod(0o644)
+    else:
+        link = tmp_path / "link"
+        link.symlink_to(config)
+        selection[0] = str(link)
+    with pytest.raises(ValueError) as error:
+        source.prepare(selection)
+    assert str(config) not in str(error.value) and "private data" not in str(error.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Guide custody requires Linux")
+def test_trial_restores_original_root_and_limits_binding_to_matching_models(tmp_path, monkeypatch):
+    import tomllib
+    from launchkit import bootstrap, guide_runtime, rehearsal, rehearsal_worker
+    from launchkit.blueprint import Blueprint, starter_blueprint
+    from launchkit.compiler import mob_toml
+
+    config = tmp_path / "guide.toml"
+    config.write_text("# private")
+    config.chmod(0o600)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("META_FORGE_HOME", str(tmp_path / "forge"))
+    monkeypatch.setattr(source, "checkout", lambda: "a"*40)
+    builds = compiler_output(tmp_path)
+    monkeypatch.setattr(source, "build", lambda: source.artifacts(map(json.dumps, builds)))
+    selection = [str(config), "openai", "gpt-6.1-sol", "global:_guide"]
+    guide, _, _ = source.prepare(selection)
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", guide)
+    value = starter_blueprint().model_dump(mode="json")
+    value["agent_classes"][1]["model"] = "gpt-5"
+    spec = Blueprint.model_validate(value)
+    env = rehearsal.worker_environment(tmp_path, spec)
+    assert "XDG_CONFIG_HOME" not in env
+    digest = guide_runtime.capture_worker_runtime(tmp_path, environment=env)
+    assert env["XDG_CONFIG_HOME"] == str(tmp_path)
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", None)
+    monkeypatch.setattr(source.os, "environ", env)
+    guide_runtime.restore_worker_runtime(tmp_path, digest)
+    profiles = tomllib.loads(rehearsal_worker.rehearsal_mob_toml(spec))["profiles"]
+    assert {row["model"] for row in profiles.values()} == {"gpt-6.1-sol", "gpt-5"}
+    for row in profiles.values():
+        if row["model"] == "gpt-6.1-sol":
+            assert row["auth_binding"] == {"realm": "global", "binding": "_guide"}
+        else:
+            assert "auth_binding" not in row
+    assert "auth_binding" not in mob_toml(spec)

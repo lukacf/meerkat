@@ -68,14 +68,43 @@ meta/installer/.venv/bin/python -B "$sample/live_interview.py" \
 ```
 
 The check sends one interview turn. It requires a saved answer and a team
-proposal. The native timeline must show that the architect inspected the
-blueprint and published a Guide edit or step. The check also reports
-whether Forge can export that proposal.
+proposal. For the latest answer, the native timeline must show that the
+architect inspected the blueprint and published a valid Guide edit or step
+in the same run. The check counts rejected edits, including any the model
+corrected, and reports whether Forge can export that proposal.
 An interview can pass while export is unavailable. Continue the saved
 interview in Forge as needed, then add `--inspect INTERVIEW_ID` to check
 it without another model turn. If the first turn times out, inspect that
 interview before starting another. The check leaves acceptance, team
 startup and scheduling to you.
+
+### Check a live game studio
+
+Use a fresh test home and the real interview above. Continue the conversation
+in Forge. Start small with a producer and a tester, one manual workflow,
+a single-file HTML game, a private save after review and a suggested touch
+test. Choose a provider and model you can run for both members. Leave the
+arcade, analytics, online publishing and scheduling for later. Confirm the
+tester receives the producer's result and only the producer can request
+`build.publish`. Check the revised interview with `--inspect`.
+
+Accept the plan and open the team from Forge. Keep the team JSON path and
+private state directory printed in the terminal. Run the workflow once
+using the IDs in `/flows`. After it completes, review both results and
+use `/publish NUMBER RUN_ID STEP_ID` on the producer step only if you
+want to save the game privately. For a separately approved browser check,
+follow [Play a private build](#play-a-private-build-and-request-a-revision).
+Finish without starting a revision and use `/quit`.
+
+```sh
+python3 -B "$sample/live_studio.py" /path/to/reviewed.team.json /path/to/private/team-digest
+```
+
+The check reads the two stopped member sessions and the private release.
+It requires a byte-for-byte match between the delivered game and the
+producer's proposal, the complete proposal in the tester's input, a
+reply with a playtest suggestion and no member tool calls. It never
+executes the HTML. Use the operator's playtest result for browser evidence.
 
 ### Start a reviewed team
 

@@ -1,5 +1,6 @@
 """Check an interview through a local Forge server with its configured provider."""
 import argparse
+import json
 import time
 from uuid import UUID
 
@@ -43,19 +44,50 @@ def begin(client, prompt):
     raise TimeoutError("Check the saved interview. The native turn may still be running.")
 
 
+def verify_publication(client, path, state):
+    """Require evidence from the saved answer, even after an earlier valid proposal."""
+    if (state.get("operation") or {}).get("status") in {"running", "failed"}:
+        raise RuntimeError("The latest Guide turn has not completed successfully.")
+    answer_id = state["answers"][-1]["message_id"]
+    after = None
+    completed = set()
+    publications = {}
+    while True:
+        page = data(client.get(path + "/timeline", params={"after": after} if after else {}))
+        interactions = {row["interaction_id"] for row in page["bindings"]
+                        if row["user_message_id"] == answer_id and row.get("assistant_message_id")}
+        for frame in page["frames"]:
+            if (frame["kind"] not in {"tool_execution_completed", "tool_result_received"}
+                    or frame["identity"] != "architect:main" or frame["interaction_id"] not in interactions
+                    or not frame.get("run_id")):
+                continue
+            payload = frame["payload"]
+            if payload.get("is_error") is not False or not payload.get("tool_call_id"):
+                continue
+            key = (frame["interaction_id"], frame["run_id"], payload["name"], payload["tool_call_id"])
+            if frame["kind"] == "tool_execution_completed":
+                completed.add(key)
+            if payload["name"] in {"publish_guide_edit", "publish_guide_step"} and payload.get("result"):
+                result = json.loads(payload["result"])
+                publications[key] = isinstance(result, dict) and result.get("valid") is True
+        if page["exhausted"]:
+            break
+        if not page["next_cursor"] or page["next_cursor"] == after:
+            raise RuntimeError("The Guide timeline stopped advancing.")
+        after = page["next_cursor"]
+    inspected = {key[:2] for key in completed if key[2] == "inspect_blueprint"}
+    print("Rejected Guide edits in this turn:", sum(not valid for valid in publications.values()))
+    if not any(valid and key in completed and key[:2] in inspected for key, valid in publications.items()):
+        raise RuntimeError("Missing native inspection and validated publication in the latest Guide turn")
+
+
 def verify(client, identity):
     path = f"/api/guide/{identity}"
     state = data(client.get(path))
     proposal = state.get("proposal") or state.get("blueprint")
     if not proposal or not state["answers"] or not proposal["agent_classes"]:
         raise RuntimeError("No saved team proposal with a user answer")
-    timeline = data(client.get(path + "/timeline"))
-    frames = timeline["frames"]
-    tools = {frame["payload"]["name"] for frame in frames
-             if frame["kind"] == "tool_execution_completed"
-             and frame["identity"] == "architect:main" and frame["payload"].get("is_error") is False}
-    if "inspect_blueprint" not in tools or not tools.intersection({"publish_guide_edit", "publish_guide_step"}):
-        raise RuntimeError("Missing native inspection or publication evidence in this interview")
+    verify_publication(client, path, state)
     preview = data(client.post("/api/blueprint/validate", json=proposal))
     print("Saved version", state["version"], "with", len(proposal["agent_classes"]), "agent classes.")
     print("Local colony export available:", bool(preview.get("local_team_terminal")))

@@ -379,8 +379,10 @@ conversation operation to associate it. Keep different sources distinct even whe
 they support the same feature. These links only describe the plan: they do not
 verify the source binding, its resources, receipt freshness or initial history.
 An empty or omitted association means its required operations still need selection.
-Do not omit a required service to offer Build or relabel it optional without the
-user's decision in the linked feature. Existing briefs without these rows have
+Keep every existing service_requirements ID, even when the user defers the
+feature and removes its member from the first team. Record the decision in
+the linked feature. Do not silently relabel a required service optional.
+Existing briefs without these rows have
 not thereby established that no service is needed. Refresh the inventory for the
 current design on every publication. Use an explicit empty service_requirements
 list only when the design needs no service operations; null or omission means the
@@ -453,6 +455,8 @@ prerequisite, deferred, cancelled or handoff. Preserve every requested interface
 channel, recurrence, isolation and ingestion feature. Actual missing host/app code
 is an open extension, not an installation prerequisite. Use supported only when
 the requested outcome needs no missing application work and extension is empty.
+For prerequisite, leave extension empty too. Describe the setup the operator
+must perform for existing functionality in supported_subset.
 For partly supported outcomes, record what exists in supported_subset and keep
 the remaining work open in extension. Explain the concrete gap
 when translating the design, and offer a supported first version, an existing
@@ -596,9 +600,11 @@ A tie has no selection. This is separate from a balanced A/B comparison.
 Keep the public service and its deployment explicit if requested. Never
 infer retention or a causal win from visits.
 For a private single-file HTML release with individual review, the producer
-may request build.publish with effect "write" and review "operator". Keep
-the producer's other tools off and make other profiles read-only. The portable
-export makes every profile read-only. Ask before choosing this local handoff.
+may request build.publish with effect "write" and review "operator". Put it
+in that member's may_request. In the Blueprint only, that producer needs
+tools {"read_only":false} because a read-only class cannot request a write.
+Keep other tools off. The portable export makes every profile read-only.
+Ask before choosing this local handoff.
 The producer can propose a build in chat. For a workflow handoff, give a
 different member a source review step that depends directly on the producer
 step. In the producer step prompt require exactly one self-contained HTML
@@ -1015,8 +1021,9 @@ Use the Local colony export check from validation to explain whether
 the plan fits. A valid package alone says nothing about this handoff.
 If they choose the local colony, use a mac or linux target, fixed members
 with at least one instance per class and api_key model authentication.
-Give each profile tools {"read_only":true} with native memory only. The
-only exception is a producer with its own reviewed build.publish request.
+Use native memory only. Give profiles tools {"read_only":true} except for
+a producer requesting reviewed build.publish, which needs {"read_only":false}
+in the Blueprint. Only the operator can save the proposed build.
 Declare logical service reads in requirements. Keep MCP grants, connections,
 knowledge, setup helpers and extra tool categories out of this handoff.
 Use plain step prompts without double-brace templates. The operator can

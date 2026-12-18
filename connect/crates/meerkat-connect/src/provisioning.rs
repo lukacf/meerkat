@@ -157,6 +157,27 @@ impl Catalog {
         Some((entries, matches.next().is_some()))
     }
 
+    // On a multi-word miss, suggest only terms from the original query.
+    // A partial match never returns an offer or a requestable candidate ID.
+    fn refinements<'a>(&self, need: &'a str) -> Vec<&'a str> {
+        if need.split_whitespace().nth(1).is_none() {
+            return Vec::new();
+        }
+        let mut terms = Vec::new();
+        for term in need
+            .split_whitespace()
+            .filter(|term| term.chars().count() >= 3)
+        {
+            if !terms.contains(&term) && self.0.iter().any(|entry| entry.matches(term)) {
+                terms.push(term);
+                if terms.len() == 4 {
+                    break;
+                }
+            }
+        }
+        terms
+    }
+
     /// Match a reviewed team's requirements using the same candidate IDs
     /// as agent discovery. The host maps the complete project, member,
     /// operation, resource and purpose. A missing, withdrawn or differently
@@ -222,7 +243,7 @@ fn find_definition(public_search: bool) -> Arc<ToolDef> {
         "additionalProperties": false
     });
     let mut description = String::from(
-        "Find reviewed integrations in the local catalog by service or keyword, one need at a time. Pass next_after as after with the same need for more. Candidates are available for review, not installed tools.",
+        "Find reviewed integrations by one short service name or keyword. All words must match. Try a single suggested local term on a miss. Pass next_after as after with the same need for more. Candidates require a separate access request.",
     );
     if public_search {
         schema["properties"]["public_search"] = json!({"type":"boolean"});
@@ -324,6 +345,16 @@ impl ConnectorTools {
                 candidates.last().expect("nonempty connector page")["id"].clone();
         }
         if entries.is_empty() && after.is_none() {
+            if !public_search {
+                let terms = catalog.refinements(&need);
+                if !terms.is_empty() {
+                    response["local_terms"] = json!(terms);
+                    response["next"] = json!(
+                        "No exact match. Search the local catalog again with a single term from local_terms. Check that the returned operation actually fits the task before requesting access."
+                    );
+                    return Ok(response);
+                }
+            }
             response["next"] = json!(
                 "Research public MCP providers and submit evidence to the host for software review. Retry discovery when a reviewed candidate is available."
             );
@@ -473,6 +504,18 @@ mod tests {
             description: "Create an Excel workbook in the output folder".into(),
             effect: DeclaredEffect::Write,
         }
+    }
+
+    #[test]
+    fn suggested_terms_do_not_turn_a_partial_match_into_a_candidate() {
+        let catalog = Catalog::new(vec![entry()]).unwrap();
+        assert!(catalog.page("Excel delete", None).unwrap().0.is_empty());
+        assert_eq!(catalog.refinements("Excel delete Excel"), ["Excel"]);
+        assert_eq!(catalog.page("Excel", None).unwrap().0.len(), 1);
+        assert!(catalog.refinements("other").is_empty());
+        assert!(catalog.refinements("unknown service").is_empty());
+        assert!(catalog.refinements("in an").is_empty());
+        assert!(Catalog::default().refinements("Excel workbook").is_empty());
     }
 
     #[test]

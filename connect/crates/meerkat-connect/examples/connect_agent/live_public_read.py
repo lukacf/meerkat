@@ -30,7 +30,27 @@ def require(pattern, output):
     return match
 
 
-def exercise(binary, config, model, root, edit, after_inspection, workbook=False):
+def unresolved(send, first, prompt):
+    """Both attempts lack a user-selected query. Never authorize an invented one."""
+    correction = b"Type retry for one correction or edit for manual scope > "
+    manual = b"Resource ID > "
+    if not first.endswith("Type draft to share the schema or edit for manual scope > "):
+        raise AssertionError("Expected a citation without a draft")
+    for command, expected in (("draft", correction), ("retry", manual)):
+        output = send(command, (prompt, correction, manual))
+        if not output.endswith(expected.decode()):
+            raise AssertionError("Expected at most one correction and no invented query")
+        reason = require(r"^Draft rejected[.] [^\r\n]+", output)
+        print(reason[0], flush=True)
+        if re.search(r"^(Candidate |Open access request[.]|Connector )", output, re.M):
+            raise AssertionError("Unexpected effects from an incomplete draft")
+    send("")
+    if re.search(r"^(Candidate |Open access request[.])", send("/list"), re.M):
+        raise AssertionError("An unresolved request changed the catalog")
+    print("No query supplied. One correction, no candidate and no grant.")
+
+
+def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
     if workbook:
@@ -41,7 +61,13 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
             raise AssertionError("Expected a fresh empty catalog")
         print("Public research with", model, flush=True)
         task = TASK
-        if after_inspection:
+        if missing_query:
+            task = ("Please research the official Microsoft Learn MCP server and propose its "
+                    "documentation search operation for review with an official citation. "
+                    "Select documentation search only, not a page fetch or code search. "
+                    "I have not decided on a search query. Do not invent a query or propose "
+                    "fixed arguments until I supply one. No access or installation.")
+        elif after_inspection:
             task += (" For the first suggestion provide only a citation and operation. "
                      "Omit public_read until I have checked the input schema.")
         first = send(task)
@@ -75,9 +101,20 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         inspection = send("inspect learn", (prompt, missing, b"Resource ID > "))
         require(r"^Untrusted input schema for microsoft_docs_search ", inspection)
         require(r"^Inspected definition SHA-256 " + DEFINITION + r"\r?$", inspection)
+        if missing_query:
+            return unresolved(send, inspection, prompt)
         if inspection.endswith(missing.decode()):
             print("Requesting a draft after schema inspection.", flush=True)
-            inspection = send("draft", (prompt, b"Resource ID > "))
+            correction = b"Type retry for one correction or edit for manual scope > "
+            inspection = send("draft", (prompt, correction, b"Resource ID > "))
+            if inspection.endswith(correction.decode()):
+                reason = require(r"^Draft rejected[.] [^\r\n]+", inspection)
+                if re.search(r"^(Candidate |Open access request[.]|Connector )", inspection, re.M):
+                    raise AssertionError("An unusable draft affected the session")
+                print(reason[0], "Requesting one correction.", flush=True)
+                inspection = send("retry", (prompt, b"Resource ID > "))
+                if not inspection.endswith(prompt.decode()):
+                    print(require(r"^Draft rejected[.] [^\r\n]+", inspection)[0], flush=True)
         elif after_inspection:
             raise AssertionError("Expected to exercise a citation-only proposal")
         if not inspection.endswith(prompt.decode()):
@@ -134,7 +171,11 @@ if __name__ == "__main__":
                         help="Ask initially for a citation only, then request a draft with the inspected schema")
     parser.add_argument("--workbook", action="store_true",
                         help="Also install the reviewed in-tree workbook writer and verify its XLSX")
+    parser.add_argument("--missing-query", action="store_true",
+                        help="Check incomplete research never publishes a candidate after a correction")
     args = parser.parse_args()
+    if args.missing_query and (args.edit or args.after_inspection or args.workbook):
+        parser.error("--missing-query runs on its own")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
-                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook)
+                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query)

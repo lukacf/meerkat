@@ -118,6 +118,10 @@ your shell. Run from the same workspace.
 ## Start with an empty catalog
 
 Omit the `--recipe` pairs. Ask the agent to find the missing service.
+If you add offers later, local discovery requires all search words to
+match a single candidate. On a miss, Connect can suggest individual
+terms from the query that matched local metadata. A suggested term
+contains no candidate ID and grants no access.
 It can submit a proposal with a public HTTPS citation and a raw operation.
 External search is off by default. Pick one route for a public task.
 Both can disclose model-selected queries to a third party. Keep private
@@ -250,9 +254,15 @@ The exercise acts as the operator for exactly `microsoft_docs_search` on
 `https://learn.microsoft.com/api/mcp` with `query=AzureFunctions`. It
 checks that a different operation stops review. It requires the agent
 to draft the exact arguments. If the first proposal lacks a usable
-draft, the exercise authorizes one more model turn with the pinned
-public schema. Use `--after-inspection` to exercise that path deliberately.
+draft, the exercise asks the model to draft one with the pinned
+public schema. It allows one correction if the host rejects that draft. Use `--after-inspection` to exercise that path deliberately.
 Use `--edit` to replace the draft with operator-supplied scope labels.
+
+Run `--missing-query` on its own to exercise the opposite outcome. The
+user has not chosen a query. The host shares the verified public schema
+and allows one correction. The check expects both turns to leave the
+request unresolved. It fails if the model invents a usable query. The
+operator cancels at manual entry and checks that no offer or grant exists.
 
 Before sharing the schema or publishing the candidate the exercise checks
 the inspected definition against an independent pin. A change requires
@@ -281,7 +291,9 @@ task, ask the agent for a proposal and check the service independently.
    This is a normal model turn with existing tools and possible charges.
    The host checks that exactly one new proposal matches the original
    provider, source and operation, then checks its arguments against
-   the schema. Review the proposed scope before choosing `use`.
+   the schema. If a draft fails, read the reason. Type `retry` to share
+   that reason and the same schema for one additional turn. The host
+   checks that turn independently. Review the scope before choosing `use`.
 4. To specify the scope yourself, choose `edit`. Enter the resource and
    purpose IDs, public description and fixed arguments, one per line.
    Use `query=AzureFunctions` for the example. End with an empty line.

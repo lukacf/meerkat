@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 mod handover;
-pub(super) use handover::Roster;
+pub(super) use handover::{Roster, warm};
 
 fn target(row: &Read) -> Value {
     json!(row.target())
@@ -340,19 +340,42 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
         Ok(None)
     }
 
-    fn members(&self) -> io::Result<Vec<String>> {
-        let list = self.call("meta/identity/list", json!({}))?;
-        list["agents"]
-            .as_array()
-            .ok_or_else(|| io::Error::other("Missing roster"))?
-            .iter()
-            .map(|member| {
-                member["name"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| io::Error::other("Missing member name"))
-            })
-            .collect()
+    fn members(&self) -> io::Result<BTreeMap<String, String>> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            agents: Vec<Agent>,
+            next: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Agent {
+            name: String,
+            profile: String,
+        }
+
+        let mut members = BTreeMap::new();
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut params = json!({});
+        loop {
+            let page: Page = serde_json::from_value(self.call("meta/identity/list", params)?)?;
+            let empty = page.agents.is_empty();
+            for agent in page.agents {
+                // Bound a changing listing by the portable team's roster limit.
+                if members.len() >= 4096
+                    || agent.name.is_empty()
+                    || agent.profile.is_empty()
+                    || members.insert(agent.name, agent.profile).is_some()
+                {
+                    return Err(io::Error::other("Invalid or oversized roster"));
+                }
+            }
+            let Some(next) = page.next else {
+                return Ok(members);
+            };
+            if empty || next.is_empty() || !cursors.insert(next.clone()) {
+                return Err(io::Error::other("Roster listing did not advance"));
+            }
+            params = json!({"after":next});
+        }
     }
 
     fn respawn(&self, row: &Read, input: &mut impl BufRead) -> io::Result<()> {
@@ -504,7 +527,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 }
 
 const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE.
-Commands   /handover   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
+Commands   /handover   /warm MEMBER   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
 Workflows   /flows   /run FLOW_ID [JSON_OBJECT]   /status RUN_ID [STEP_ID]
 Missing reads   /prepare-read NEW_FILE   /add-read SHA256 FILE
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
@@ -606,6 +629,7 @@ pub(super) fn offer_iteration(
 }
 
 pub(super) enum Local {
+    Warm(String),
     Service(std::path::PathBuf),
     Compare(Option<replay::Selection>),
     Playtest(release::Candidate),
@@ -955,6 +979,13 @@ pub(super) fn run_local<B: BufRead>(
                 }
             },
             "/status" => client.flow_status(review, args.trim()),
+            "/warm" => {
+                if review.roster.contains(args) {
+                    act(Local::Warm(args.to_owned()), input)?;
+                } else {
+                    println!("Use /warm MEMBER with one exact member from /handover.");
+                }
+            }
             "/handover" if args.is_empty() => {
                 client.handover(review);
                 if !review.flows.reviewed.is_empty() {
@@ -965,7 +996,7 @@ pub(super) fn run_local<B: BufRead>(
                 }
             }
             "/members" => {
-                for member in client.members()? {
+                for member in client.members()?.keys() {
                     println!("{member:?}");
                 }
             }
@@ -1043,7 +1074,7 @@ pub(super) fn run_local<B: BufRead>(
                 }
             }
             "/ask" | "/wait" => match args.trim().split_once(' ') {
-                Some((member, _)) if !client.members()?.iter().any(|m| m == member) => {
+                Some((member, _)) if !client.members()?.contains_key(member) => {
                     println!("Choose a current member from /members.");
                 }
                 Some((member, text)) if command == "/ask" => {
@@ -1613,7 +1644,7 @@ revise B
         let expected = RefCell::new([
             ("meta/send", json!({"turn":{"ticket":TICKET}})),
             ("meta/wait_for_turn", json!({"identity":MEMBER,"ticket":TICKET,"state":"pending","wait":"timed_out"})),
-            ("meta/identity/list", json!({"agents":[{"name":MEMBER}]})),
+            ("meta/identity/list", json!({"agents":[{"name":MEMBER,"profile":"editor"}]})),
             ("meta/wait_for_turn", json!({"identity":MEMBER,"ticket":TICKET,"state":"completed","output":"Friday","output_truncated":true})),
         ].into_iter());
         run(

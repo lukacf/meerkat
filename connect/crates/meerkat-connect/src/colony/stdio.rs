@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 enum Command {
     Rpc(String),
+    Warm(String),
     Iterate(String, Option<replay::Pair>),
     Account { server: Id, action: AccountAction },
 }
@@ -156,6 +157,10 @@ fn exchange(
             },
             |action, input| {
                 let candidate = match action {
+                    operator::Local::Warm(name) => {
+                        operator::warm(&reads, &name, |line| submit(Command::Warm(line)));
+                        return Ok(());
+                    }
                     operator::Local::Daily(action) => {
                         let (reply, response) = oneshot::channel();
                         requests
@@ -612,7 +617,13 @@ async fn serve_commands(
                     let _ = reply.send(String::new());
                     return;
                 }
-                Command::Rpc(line) | Command::Iterate(line, _) => {
+                Command::Warm(_)
+                    if !runtime.speaks_for_composition() || !inputs.files_unchanged() =>
+                {
+                    let _ = reply.send(String::new());
+                    return;
+                }
+                Command::Rpc(line) | Command::Warm(line) | Command::Iterate(line, _) => {
                     let scope = match &review {
                         Some(review) if !review.publications.is_empty() => {
                             Box::pin(release::capture(runtime, review, &line, &mut submitted)).await

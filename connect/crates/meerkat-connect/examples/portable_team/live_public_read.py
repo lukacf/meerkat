@@ -219,6 +219,32 @@ def handover(send, state):
     return binding
 
 
+def warm(send, read=None, *, expect_visible=False):
+    output = send("/warm researcher:main", "operator > ")
+    require(r"^Member researcher:main   Live inventory verified on the same session   [0-9]+ tools$", output)
+    if read:
+        state = require("^  " + read + " read azure_docs   (visible|not visible)$", output).group(1)
+        print("Public read in live inventory:", state, flush=True)
+        if expect_visible and state != "visible":
+            raise AssertionError("Expected the reviewed read in the live inventory")
+    print("Verified live researcher inventory.", flush=True)
+
+
+def conversation(root, team):
+    # Compare after clean shutdown. Building can refresh the system prompt.
+    database, = (root / "state").rglob("runtime.sqlite")
+    with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        members = verified_members(db, team)
+        messages = db.execute("""
+            SELECT session_id, strand, seq, message_json FROM session_strand_messages
+            WHERE json_extract(message_json, '$.role') != 'system'
+            ORDER BY session_id, strand, seq
+        """).fetchall()
+        usage = [(session, strand, json.loads(head)["usage"]) for session, strand, head in db.execute(
+            "SELECT session_id, strand, head_json FROM session_heads ORDER BY session_id, strand")]
+        return members, messages, usage
+
+
 def member_request(send):
     answer = send(REQUEST, "operator > ")
     require(r"^Member suggested a public lookup\. Use /connect 1 to review it\. Nothing has been sent\.$", answer)
@@ -383,6 +409,8 @@ def exercise(args, root):
             require("/connect 1", send("/reads", "operator > "))
             if args.member_request:
                 previous = handover(send, "missing")
+                require("Use /warm MEMBER", send("/warm absent:main", "operator > "))
+                warm(send)
                 phrase = member_request(send)
             initial = send("/connect 1")
             if phrase:
@@ -460,14 +488,29 @@ def exercise(args, root):
             deployed = handover(send, 1)
             if previous == deployed:
                 raise AssertionError("Read addition did not change the deployment binding")
+            warm(send, "Optional")
+        elif args.discover and not args.optional:
+            warm(send, "Required", expect_visible=True)
         result = send(CONTINUE if args.member_request else QUESTION, "operator > ")
         require(r'^Agent "researcher:main"  ".*https://learn\.microsoft\.com/', result)
         print("Member returned a Microsoft Learn link.", flush=True)
+        if args.member_request:
+            warm(send, "Optional", expect_visible=True)
         if args.discover and not args.optional:
             handover(send, "required")
         if args.optional:
             require("Revoked grant", send("/revoke 1", "operator > "))
     receipts = verify_receipt(root, result, team, phrase=phrase)
+    if args.member_request:
+        before = conversation(root, team)
+        with host(command, root) as send:
+            send()
+            require("Team ready. Entrypoint researcher:main", send(review, "operator > "))
+            warm(send, "Optional")
+            require("Active direct grants   0", send("/reads", "operator > "))
+        if conversation(root, team) != before:
+            raise AssertionError("Warm-only restart changed member history or usage")
+        print("Warm-only restart preserved conversation and usage with no grant.", flush=True)
     with host(command, root) as send:
         send()
         require("Team ready. Entrypoint researcher:main", send(review, "operator > "))

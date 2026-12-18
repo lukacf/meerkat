@@ -1448,8 +1448,8 @@ can change between requests.
 * Compare the project and deployment digest across restarts. The digest
   covers the reviewed team, destination and additions. It does not cover
   the executable or the host's model settings.
-* Check that Meta lists the reviewed members. Each entry names the
-  reviewed profile. A **live** inventory belongs to the active session.
+* Check that Meta lists the reviewed members and profiles. Forge
+  follows the roster across pages, up to 4,096 members. A **live** inventory belongs to the active session.
   **Recorded** means Meta returned an earlier tool record for this session.
   **No build recorded** means that session has no recorded tool list yet.
   When the identity or session cannot be matched, the inventory stays
@@ -1464,6 +1464,21 @@ can change between requests.
   next wake or an unfinished delivery. Use `/status RUN_ID STEP_ID` to
   inspect an actual handoff. Use `/unschedule ID` to stop future starts.
   Removing a schedule leaves work already admitted in progress.
+
+To check a recorded or missing inventory, type `/warm researcher:main`
+with the exact member name from `/handover`. Meta can build the member,
+contact configured tool servers and update its tool record. The command
+sends no chat message and requests no model turn or grant. Forge checks
+for a live list on the same session before reporting which reviewed read
+names are visible. A busy member may have only a saved record available.
+If the check is unconfirmed, inspect `/handover` before trying again.
+
+Visibility is a snapshot. In a resumed session a newly granted read
+can be absent from the list until the next turn. Check `/reads` before
+changing access. A missing name alone is no reason to grant again.
+Use a real request to check the model and service. The
+`--member-request` exercise compares the saved conversation (apart from
+system instructions) and token usage across a warm-only restart.
 
 Before leaving a team unattended, run one bounded job. Check the actual
 model and tool receipts, who received the output and what happened at

@@ -18,6 +18,17 @@ struct Member {
 }
 
 impl Roster {
+    fn matches(&self, current: &BTreeMap<String, String>) -> bool {
+        self.0
+            .iter()
+            .map(|(name, member)| (name, &member.profile))
+            .eq(current)
+    }
+
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
     pub(crate) fn reviewed(team: &PortableTeam, destination: &DestinationReads) -> Result<Self> {
         let mut members = BTreeMap::new();
         for member in &team.roster {
@@ -75,6 +86,94 @@ fn observation<'a>(name: &str, status: &Value, tools: &'a Value) -> Option<Obser
     })
 }
 
+impl Member {
+    fn report_required(&self, observed: Option<&Observation<'_>>) {
+        for tool in &self.required {
+            let visible = match observed {
+                Some(view) if view.source == "live" && view.tools.iter().any(|t| t == tool) => {
+                    "visible"
+                }
+                Some(view) if view.source == "live" => "not visible",
+                _ => "unverified",
+            };
+            println!("  Required read {tool}   {visible}");
+        }
+    }
+}
+
+// A warm may answer from a record while the member is busy. Require a
+// separate live view on the same session before reporting visibility.
+fn warmed<'a>(
+    name: &str,
+    before: &Value,
+    receipt: &Value,
+    tools: &'a Value,
+    after: &Value,
+) -> Option<Observation<'a>> {
+    let view = observation(name, after, tools)?;
+    (view.source == "live"
+        && receipt["identity"] == name
+        && receipt["session_id"] == before["current_session_id"]
+        && receipt["session_id"] == tools["session_id"]
+        && receipt["record_revision"].is_u64())
+    .then_some(view)
+}
+
+pub(crate) fn warm(review: &Review, name: &str, send: impl Fn(String) -> io::Result<String>) {
+    let Some(member) = review.roster.0.get(name) else {
+        return;
+    };
+    let client = Client(send);
+    let check = || -> io::Result<()> {
+        if !review.roster.matches(&client.members()?) {
+            println!("Current roster differs from the reviewed team. No warm requested.");
+            return Ok(());
+        }
+        let status = || client.call("meta/member_status", json!({"member_id":name}));
+        let before = status()?;
+        if before["current_session_id"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            println!("Member session unavailable. No warm requested.");
+            return Ok(());
+        }
+        let receipt = client.call("meta/identity/warm", json!({"identity":name}))?;
+        let tools = client.call("meta/identity/resolved_tools", json!({"identity":name}))?;
+        let after = status()?;
+        let view = warmed(name, &before, &receipt, &tools, &after)
+            .ok_or_else(|| io::Error::other("Unverified live inventory"))?;
+        println!(
+            "Member {name}   Live inventory verified on the same session   {} tools",
+            view.tools.len()
+        );
+        member.report_required(Some(&view));
+        for row in review
+            .available
+            .iter()
+            .filter(|row| row.identity.as_str() == name)
+        {
+            let visibility = if view
+                .tools
+                .iter()
+                .any(|tool| tool.as_str() == Some(row.name.as_str()))
+            {
+                "visible"
+            } else {
+                "not visible"
+            };
+            println!("  Optional read {}   {visibility}", row.name);
+        }
+        println!("Check /reads for grants. Warming does not test model or service responses.");
+        Ok(())
+    };
+    if check().is_err() {
+        println!(
+            "Member warm unconfirmed. Check /handover and the reviewed files before retrying."
+        );
+    }
+}
+
 impl<F: Fn(String) -> io::Result<String>> Client<F> {
     pub(super) fn handover(&self, review: &Review) {
         println!(
@@ -85,12 +184,11 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             "Operator snapshot. No model test or delivery verification. Recorded tools may be stale."
         );
         let roster = &review.roster.0;
-        let Ok(mut current) = self.members() else {
+        let Ok(current) = self.members() else {
             println!("Roster unavailable. No member checks performed.");
             return;
         };
-        current.sort();
-        if current.iter().ne(roster.keys()) {
+        if !review.roster.matches(&current) {
             println!("Current roster differs from the reviewed team. No member checks performed.");
             return;
         }
@@ -122,16 +220,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             } else {
                 println!("  Tool inventory   unverified");
             }
-            for tool in &member.required {
-                let visible = match &observed {
-                    Some(view) if view.source == "live" && view.tools.iter().any(|t| t == tool) => {
-                        "visible"
-                    }
-                    Some(view) if view.source == "live" => "not visible",
-                    _ => "unverified",
-                };
-                println!("  Required read {tool}   {visible}");
-            }
+            member.report_required(observed.as_ref());
             for (i, row) in review
                 .missing
                 .iter()
@@ -184,6 +273,87 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_checks_all_pages_and_profiles_and_rejects_stalled_listings() {
+        let first = json!({"agents":[{"name":"a","profile":"one"}],"next":"opaque"});
+        let list = |last: Value| {
+            Client(|line: String| {
+                let request: Value = serde_json::from_str(&line)?;
+                assert_eq!(request["method"], "meta/identity/list");
+                let page = match request["params"]["after"].as_str() {
+                    None => &first,
+                    Some("opaque") => &last,
+                    _ => panic!("unexpected cursor"),
+                };
+                Ok(json!({"id":1,"result":page}).to_string())
+            })
+            .members()
+        };
+        let mut current = list(json!({"agents":[{"name":"b","profile":"two"}]})).unwrap();
+        let mut roster = Roster::default();
+        for (name, profile) in [("a", "one"), ("b", "two")] {
+            assert!(!roster.matches(&current));
+            roster.0.insert(
+                name.into(),
+                Member {
+                    profile: profile.into(),
+                    required: vec![],
+                },
+            );
+        }
+        assert!(roster.matches(&current));
+        current.insert("b".into(), "other".into());
+        assert!(!roster.matches(&current));
+        assert!(list(first.clone()).is_err());
+        assert!(list(json!({"agents":[],"next":"opaque"})).is_err());
+        assert!(list(json!({"agents":[{"name":"b","profile":"two"}],"next":"opaque"})).is_err());
+    }
+
+    #[test]
+    fn warm_needs_one_session_and_live_evidence() {
+        let name = "editor:main";
+        let status = json!({"status":"active","current_session_id":"first"});
+        let changed = json!({"status":"active","current_session_id":"next"});
+        let receipt = json!({"identity":name,"session_id":"first","record_revision":7});
+        let mut tools = json!({"identity":name,"session_id":"first",
+            "tools_source":"live","tools":["docs"]});
+        assert!(warmed(name, &status, &receipt, &tools, &status).is_some());
+        assert!(warmed(name, &changed, &receipt, &tools, &status).is_none());
+        assert!(warmed(name, &status, &receipt, &tools, &changed).is_none());
+        for (key, value) in [
+            ("identity", json!("other:main")),
+            ("session_id", json!("next")),
+            ("record_revision", json!(null)),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong[key] = value;
+            assert!(warmed(name, &status, &wrong, &tools, &status).is_none());
+        }
+        tools["tools_source"] = json!("recorded");
+        assert!(warmed(name, &status, &receipt, &tools, &status).is_none());
+    }
+
+    #[test]
+    fn warm_stops_before_build_on_unknown_member_or_changed_roster() {
+        let mut review = Review::default();
+        review.roster.0.insert(
+            "editor:main".into(),
+            Member {
+                profile: "editor".into(),
+                required: vec![],
+            },
+        );
+        warm(&review, "other:main", |_| panic!("unexpected RPC"));
+        warm(&review, "editor:main", |line| {
+            let rpc: Value = serde_json::from_str(&line)?;
+            assert_eq!(rpc["method"], "meta/identity/list");
+            Ok(
+                json!({"id":1,"result":{"agents":[{"name":"other:main","profile":"editor"}]}})
+                    .to_string(),
+            )
+        });
+    }
 
     #[test]
     fn partial_grant_lists_cannot_prove_zero() {

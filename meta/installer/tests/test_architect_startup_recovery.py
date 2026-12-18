@@ -1163,8 +1163,9 @@ async def test_local_guide_keeps_original_identity_location_across_restart(start
     service.local_colony_available = lambda: True
     directory = module.setup_runtime_root(service.root) / ".mobkit"
     if prior != "missing":
-        (directory / "state").mkdir(parents=True, mode=0o700)
-        directory.chmod(0o700)
+        directory.parent.mkdir(parents=True, mode=0o700)
+        directory.mkdir(mode=0o700)
+        (directory / "state").mkdir(mode=0o700)
     for attempt in range(2):
         if attempt:
             service.local_colony_available = None  # Reopen from an ordinary local launcher.

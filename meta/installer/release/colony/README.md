@@ -83,6 +83,7 @@ unpack a fresh copy of the verified archive. Leave the terminal running
 and open the local address it prints. Choose a model provider for the
 Guide in the browser. The deployed team uses `--colony-config` separately.
 
+The team does not inherit keys saved in the Guide.
 Forge withholds shell provider credentials by default. Add
 `--inherit-provider-env` to the second command only if your provider
 requires those variables and you trust everyone with access to the

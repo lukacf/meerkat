@@ -249,8 +249,12 @@ async def _stop_operator(process: asyncio.subprocess.Process):
 
 
 async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, config: Path | None,
-                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None):
+                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None,
+                  *, colony_env: dict[str, str] | None = None):
     """Only the local process owner supplies the executable, settings and terminal."""
+    if colony_env is None:
+        from .cli.commands.host import child_environment
+        colony_env = child_environment(os.environ, inherit_provider=False)
     while True:
         team = await terminal.take()
         try:
@@ -272,7 +276,7 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
             if team.daily is not None:
                 args.extend(["--review-daily", team.daily.time, team.daily.timezone, team.daily.flow])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
-            process = await asyncio.create_subprocess_exec(*args)
+            process = await asyncio.create_subprocess_exec(*args, env=colony_env)
             try:
                 code = await process.wait()
             except asyncio.CancelledError:
@@ -292,7 +296,10 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
 
 async def serve(operator: Path | ExactFile, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
                 playtest_runner: Path | None = None, find_reads: str | None = None, web_search: bool = False,
-                exa_search: bool = False):
+                exa_search: bool = False, *, colony_env: dict[str, str] | None = None):
+    # Importing the server restores Guide settings into the process. The
+    # colony keeps the operator's original, separately selected credentials.
+    colony_env = dict(os.environ if colony_env is None else colony_env)
     import uvicorn
     from .server import STUDIO_ROOT, app
 
@@ -301,7 +308,8 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
-    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner))
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner,
+                                         colony_env=colony_env))
     # A failed receiver must never leave the browser offering a dead terminal.
     def receiver_stopped(_):
         http.should_exit = True

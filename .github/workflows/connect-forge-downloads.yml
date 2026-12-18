@@ -15,6 +15,11 @@ on:
         type: string
         required: true
 
+# Replace superseded PR rehearsals. Each release dispatch is independent.
+concurrency:
+  group: connect-forge-downloads-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

@@ -205,6 +205,7 @@ def run(args):
     bootstrap.configure_selected_guide_runtime(guide)
 
     # Import the server only after selecting its runtime, credentials and state.
+    colony_env = dict(os.environ)
     from launchkit import owned_worker, server
     owned_worker.select_worker_import_roots(root)
     from meerkat_meta import Meta
@@ -223,7 +224,8 @@ def run(args):
             print(f"{label}={shlex.quote(str(programs[name].path))}")
         return
     asyncio.run(local_team.serve(programs["meerkat-colony"], args.colony_config, args.port,
-                                 find_reads=args.find_reads, web_search=args.web_search, exa_search=args.exa_search))
+                                 find_reads=args.find_reads, web_search=args.web_search, exa_search=args.exa_search,
+                                 colony_env=colony_env))
 
 
 def main():

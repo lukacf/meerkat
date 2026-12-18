@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};
 use meerkat_connect::provisioning::research::{
     exa::Exa,
+    publisher::PublisherReference,
     registry::{Listing, Registry},
 };
 use meerkat_core::{RunId, SessionId};
@@ -22,23 +23,26 @@ pub(super) struct Inbox {
     session: SessionId,
     search: Option<Arc<Exa>>,
     registry: Option<Arc<Registry>>,
+    publisher: Option<Arc<PublisherReference>>,
     entries: Mutex<Vec<Entry>>,
 }
 
 impl Inbox {
     #[cfg(test)]
     pub(super) fn new(id: SessionId, search: Option<Arc<Exa>>) -> Self {
-        Self::with_registry(id, search, None)
+        Self::with_registry(id, search, None, None)
     }
     pub(super) fn with_registry(
         id: SessionId,
         search: Option<Arc<Exa>>,
         registry: Option<Arc<Registry>>,
+        publisher: Option<Arc<PublisherReference>>,
     ) -> Self {
         Self {
             session: id,
             search,
             registry,
+            publisher,
             entries: Mutex::new(Vec::new()),
         }
     }
@@ -101,7 +105,9 @@ impl Inbox {
 #[async_trait]
 impl ProposalSink for Inbox {
     fn review_reference(&self, proposal: &Proposal) -> Option<&'static str> {
-        self.search.as_ref()?;
+        if self.search.is_none() && self.publisher.is_none() {
+            return None;
+        }
         meerkat_connect::provisioning::slack::review_reference(proposal)
     }
 
@@ -136,7 +142,22 @@ impl ProposalSink for Inbox {
             .as_ref()
             .map(|s| s.observation(&proposal.source, &proposal.operation))
             .transpose()
-            .map_err(|_| ProposalError::Refused)?;
+            .map_err(|_| ProposalError::Refused)?
+            .or_else(|| {
+                let reference = self.publisher.as_ref()?;
+                if !meerkat_connect::provisioning::slack::suggestion(&proposal)
+                    || !proposal.provider.eq_ignore_ascii_case("slack")
+                {
+                    return None;
+                }
+                reference.receipt(&proposal.source, &proposal.operation)
+            });
+        if self.publisher.is_some() && observation.is_some() {
+            eprintln!(
+                "Recording suggestion {} with the direct publisher reference.",
+                entries.len() + 1
+            );
+        }
         entries.push(Entry {
             run: run.clone(),
             call: call_id.to_owned(),

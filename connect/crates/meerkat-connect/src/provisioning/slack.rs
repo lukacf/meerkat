@@ -1,7 +1,7 @@
 //! An account-backed Slack channel read for embedding hosts. Core owns
 //! the OAuth client, sign-in and grant. The host owns all operator choices.
 mod example;
-pub use example::publisher_example;
+pub use example::{publisher_example, publisher_reference};
 mod identity;
 use super::{
     ContentDigest, Id,
@@ -251,6 +251,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_reference_requires_both_mentions_and_never_supplies_setup_or_content() {
+        use crate::provisioning::research::publisher::{PublisherExample, PublisherReference};
+        let example = b"Private page text and `slack_read_channel`";
+        let check = |html: &[u8]| {
+            let pinned = PublisherExample::checked(
+                REFERENCE,
+                OPERATION,
+                "https://example.org/summarize.md",
+                ContentDigest::of_bytes(example),
+                example,
+            )
+            .unwrap();
+            PublisherReference::checked(pinned, ENDPOINT, SCOPE, html)
+        };
+        let html =
+            b"untrusted text <span>https://mcp.slack.com/mcp</span><code>channels:history</code>";
+        for invalid in [
+            &b"<code>channels:history</code>"[..],
+            b">https://mcp.slack.com/mcp<",
+            b">https://mcp.slack.com/mcp/x< <code>channels:history</code>",
+            b">https://mcp.slack.com/mcp< <code>channels:history.extra</code>",
+            &[0xff],
+            &vec![0; 524289],
+        ] {
+            assert!(check(invalid).is_none());
+        }
+        let reference = check(html).unwrap();
+        assert!(reference.receipt(REFERENCE, "other").is_none());
+        assert!(
+            reference
+                .receipt("https://elsewhere.example/", OPERATION)
+                .is_none()
+        );
+        let receipt = reference.receipt(REFERENCE, OPERATION).unwrap();
+        for bytes in [&html[..], &example[..]] {
+            assert!(receipt.contains(ContentDigest::of_bytes(bytes).as_str()));
+        }
+        let mut response = json!({"candidates":[]});
+        let catalog = crate::provisioning::Catalog::default();
+        let mut setup = research_lead();
+        assert!(LocalSetup::suggest(
+            std::slice::from_ref(&setup),
+            &catalog,
+            "Slack",
+            Some(&reference),
+            &mut response
+        ));
+        let data = &response["publisher_reference"];
+        assert_eq!(data["operation_mentioned"], OPERATION);
+        assert_eq!(data["overview"], REFERENCE);
+        assert_eq!(
+            data["observed_sha256"],
+            ContentDigest::of_bytes(html).as_str()
+        );
+        assert_eq!(
+            data["pinned_sha256"],
+            ContentDigest::of_bytes(example).as_str()
+        );
+        assert!(!response.to_string().contains("untrusted text"));
+        assert!(!response.to_string().contains("Private page text"));
+        assert_eq!(response["candidates"], json!([]));
+        assert!(response.get("local_setup").is_none());
+        assert!(response.get("research").is_none());
+        setup.operation = Id::new("other").unwrap();
+        let mut unrelated = json!({});
+        assert!(LocalSetup::suggest(
+            &[setup],
+            &catalog,
+            "Slack",
+            Some(&reference),
+            &mut unrelated
+        ));
+        assert!(unrelated.get("publisher_reference").is_none());
+    }
+
+    #[test]
     fn no_registration_yields_only_inert_research_metadata() {
         let mut response = json!({"candidates": [], "more": false});
         let setup = research_lead();
@@ -259,6 +335,7 @@ mod tests {
             std::slice::from_ref(&setup),
             &catalog,
             "Slack",
+            None,
             &mut response
         ));
         assert_eq!(response["research_leads"][0]["source"], REFERENCE);
@@ -281,6 +358,7 @@ mod tests {
             &[registered],
             &catalog,
             "Slack",
+            None,
             &mut response
         ));
         assert_eq!(response["local_setup"][0]["operation"], OPERATION);

@@ -108,13 +108,20 @@ def review_channel(send, number, writer=None, registration=None):
     print("Checked one fixed page, cancelled sign-in and denied the request.", flush=True)
 
 
-def discover(send, task, publisher_example=False):
+def discover(send, task, publisher_example=False, direct=False):
     screen = send(task)
     # Rust quotes the entire model reply on one line. Only count host rows.
     searches = re.findall(r"^Public search returned [1-5] unverified Exa results\.\r?$",
                           screen, re.M)
     print("Successful public searches", len(searches), flush=True)
-    if task in (TASK, REPORT) and not searches:
+    if direct:
+        if searches or re.search(r"^(Exa search stopped|Registry search started)", screen, re.M):
+            raise AssertionError("Unexpected external search in direct mode")
+        lookup = re.search(r"^Catalog lookup returned the checked Slack publisher reference\.\r?$",
+                           screen, re.M)
+        if not lookup:
+            raise AssertionError("No catalog lookup returned the direct publisher evidence")
+    if not direct and task in (TASK, REPORT) and not searches:
         raise AssertionError("No live public research returned")
     rows = send("/list")
     print("Channel history suggestions",
@@ -123,20 +130,24 @@ def discover(send, task, publisher_example=False):
         raise AssertionError("Unexpected catalog entry or grant request")
     if re.search(r"^Proposed public read of ", rows, re.M):
         raise AssertionError("The agent proposed an account-free read for a Slack channel")
-    # Requiring a publisher URL from actual results distinguishes this
-    # exercise from an answer based on memory. Check the suggested
-    # spelling, without treating any search snippet as a service schema.
+    # Require the evidence on the same proposal. An observed overview
+    # digest is a record of the response, not a pinned version.
+    observation = (
+        r'(Publisher overview   https://docs\.slack\.dev/ai/slack-mcp-server/   '
+        r'observed SHA-256 [0-9a-f]{64}   mentions https://mcp\.slack\.com/mcp and channels:history)'
+        if direct else
+        r'(Citation found\. Operation name absent from its Exa excerpts\.'
+        r'|Citation and operation name appeared together in an unverified Exa result\.)'
+    )
     matches = re.finditer(
         r'^Unverified suggestion [0-9]+   .* via "slack_read_channel"   '
-        r'"(https://docs\.slack\.dev/ai/slack-mcp-server/?)"\r?\n'
-        r'(Citation found\. Operation name absent from its Exa excerpts\.'
-        r'|Citation and operation name appeared together in an unverified Exa result\.)',
+        r'"(https://docs\.slack\.dev/ai/slack-mcp-server/?)"\r?\n' + observation,
         rows, re.M)
     for match in matches:
         # The terminal consumes startup output. Require the host's digest row
-        # immediately after this suggestion's Exa observation, never another's.
+        # immediately after this suggestion's overview observation, never another's.
         tail = rows[match.end():].split("\n", 3)
-        if publisher_example:
+        if publisher_example or direct:
             if len(tail) < 3 or tail[1].removesuffix("\r") != PUBLISHER_EVIDENCE:
                 continue
         elif "absent" in match[2] and "Name seen elsewhere in an unverified result" not in tail[0]:
@@ -144,7 +155,12 @@ def discover(send, task, publisher_example=False):
         # An unrelated bundle with the same operation and citation would
         # produce a /prepare row, never the channel review affordance.
         number = match[0].split()[2]
-        review = 2 if publisher_example else 1
+        if direct:
+            recorded = re.search(rf"^Recording suggestion {number} with the direct publisher reference\.\r?$",
+                                 screen, re.M)
+            if not recorded or recorded.start() < lookup.end():
+                continue
+        review = 2 if publisher_example or direct else 1
         if len(tail) > review and tail[review].startswith(f"Use /slack {number} to "):
             return match
     suggestions = re.findall(r"^Unverified suggestion .+$", rows, re.M)
@@ -172,9 +188,13 @@ def registered_report(send, writer):
     review_channel(send, slack[1], writer)
 
 
-def exercise(binary, config, model, root, review, workbook=False, late=False, publisher_example=False):
+def exercise(binary, config, model, root, review, workbook=False, late=False, publisher_example=False, direct=False):
     args = [binary, "agent", "--config", config, "--model", model]
-    if not (review and workbook):
+    if direct:
+        print("Direct mode needs the Slack overview and pinned example before the first prompt.",
+              "Requested model", model, flush=True)
+        args.extend(["--publisher-direct", "slack"])
+    elif not (review and workbook):
         args.append("--exa-search")
     if publisher_example:
         args.extend(["--publisher-example", "slack"])
@@ -196,12 +216,12 @@ def exercise(binary, config, model, root, review, workbook=False, late=False, pu
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
         if review and workbook:
             return registered_report(send, writer)
-        match = discover(send, REPORT if workbook else TASK, publisher_example)
+        match = discover(send, REPORT if workbook else TASK, publisher_example, direct)
         if workbook:
             if not re.search(r"^Local setup available\. Use /workbook ", send("/list"), re.M):
                 raise AssertionError("The model did not propose the built-in writer for the report")
             print("Agent proposed local Excel setup before any candidate was published.", flush=True)
-        if (review or late) and not match:
+        if (review or late) and not match and not direct:
             print("Asking for a new proposal citing the main tool reference.", flush=True)
             retry = (
                 "Please check the main Slack MCP server tool reference on Slack's "
@@ -214,12 +234,12 @@ def exercise(binary, config, model, root, review, workbook=False, late=False, pu
             retry += "If unverified, say what is missing. Do not install, sign in or access data."
             match = discover(send, retry, publisher_example)
         if not match:
-            evidence = " and pinned publisher example" if publisher_example else ""
+            evidence = " and pinned publisher example" if publisher_example or direct else ""
             raise AssertionError(f"No matching suggestion with a retrieved Slack citation{evidence}. "
                                  "Inspect a fresh interactive run for changed sources or tools.")
         print("Unverified proposal for slack_read_channel citing", match[1])
         print(match[2])
-        if publisher_example:
+        if publisher_example or direct:
             print("Pinned publisher example matched the operation name. The input schema remains unverified.")
         elif "absent" in match[2]:
             print("Name also seen in a separate result. Independent verification still required.")
@@ -243,10 +263,14 @@ if __name__ == "__main__":
                         help="Ask for a Slack-to-Excel report. With --review-channel, disable public search")
     parser.add_argument("--publisher-example", action="store_true",
                         help="Require a Slack documentation citation from Exa and a pinned example for the operation name")
+    parser.add_argument("--publisher-direct", action="store_true",
+                        help="Check two fixed public Slack references without Exa before registration")
     options = parser.parse_args()
+    if options.publisher_direct and (options.review_channel or options.publisher_example):
+        parser.error("--publisher-direct needs an unregistered host and excludes --publisher-example")
     if options.publisher_example and options.review_channel and options.workbook:
         parser.error("--publisher-example requires public search, disabled with --review-channel --workbook")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
                  options.model, Path(tmp).resolve(), options.review_channel, options.workbook,
-                 options.register_during_review, options.publisher_example)
+                 options.register_during_review, options.publisher_example, options.publisher_direct)

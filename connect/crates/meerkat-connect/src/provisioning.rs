@@ -238,6 +238,8 @@ pub struct ConnectorTools {
     #[cfg(feature = "connector-research")]
     proposals: Option<Arc<dyn proposal::ProposalSink>>,
     #[cfg(feature = "connector-research")]
+    publisher: Option<Arc<research::publisher::PublisherReference>>,
+    #[cfg(feature = "connector-research")]
     setups: Vec<proposal::LocalSetup>,
 }
 
@@ -312,6 +314,8 @@ impl ConnectorTools {
             #[cfg(feature = "connector-research")]
             proposals: None,
             #[cfg(feature = "connector-research")]
+            publisher: None,
+            #[cfg(feature = "connector-research")]
             setups: Vec::new(),
         })
     }
@@ -361,12 +365,31 @@ impl ConnectorTools {
         self
     }
 
+    /// Supply independently checked public documents before adding a
+    /// registration lead. No model query is sent to the publisher.
+    #[cfg(feature = "connector-research")]
+    pub fn with_publisher_reference(
+        mut self,
+        reference: Arc<research::publisher::PublisherReference>,
+    ) -> Result<Self, &'static str> {
+        if self.publisher.is_some() {
+            return Err("A publisher reference is already configured");
+        }
+        self.publisher = Some(reference);
+        Ok(self)
+    }
+
     /// Advertise a host setup option on a local miss. Register the proposal
     /// sink first. Actual catalog entries always take precedence.
     #[cfg(feature = "connector-research")]
     pub fn with_local_setup(mut self, setup: proposal::LocalSetup) -> Result<Self, &'static str> {
         if self.proposals.is_none()
-            || (setup.requires_registration && self.search.is_none())
+            || (setup.requires_registration
+                && self.search.is_none()
+                && !self
+                    .publisher
+                    .as_ref()
+                    .is_some_and(|p| p.supports(&setup.source, setup.operation.as_str())))
             || self.setups.len() >= 10
             || !lead::valid(
                 setup.server.as_str(),
@@ -444,7 +467,13 @@ impl ConnectorTools {
             }
             if !public_search {
                 #[cfg(feature = "connector-research")]
-                if proposal::LocalSetup::suggest(&self.setups, catalog, &need, &mut response) {
+                if proposal::LocalSetup::suggest(
+                    &self.setups,
+                    catalog,
+                    &need,
+                    self.publisher.as_deref(),
+                    &mut response,
+                ) {
                     return Ok(response);
                 }
                 let terms = catalog.refinements(&need, |_term| {

@@ -169,7 +169,8 @@ async fn turn(
         // Check the isolated agent and its tools before disclosing anything.
         // Exa runs on the host, outside the model's tool catalog and only once.
         let exa = if let Some((Search::Exa, need)) = research_request {
-            let executor = Exa::default();
+            let executor = Exa::default()
+                .with_failure_receipt(|stage| eprintln!("Exa search stopped. {stage}"));
             let evidence = Box::pin(research(&executor, need)).await?;
             append_evidence(&mut prompt, &evidence);
             Some(executor)

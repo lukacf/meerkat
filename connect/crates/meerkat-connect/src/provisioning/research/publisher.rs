@@ -78,6 +78,85 @@ impl PublisherExample {
     }
 }
 
+/// Two host-selected documents. An observation of exact text in the current
+/// overview is deliberately distinct from the independently pinned example.
+/// Neither document supplies the route, schema, permissions or tool settings.
+pub struct PublisherReference {
+    example: PublisherExample,
+    overview_digest: ContentDigest,
+    endpoint: &'static str,
+    scope: &'static str,
+    on_lookup: Option<fn()>,
+}
+
+impl PublisherReference {
+    /// Check literal HTML markers from the publisher's public reference.
+    /// Both expected values must come from the trusted host. The page's
+    /// digest identifies what was observed, not an approved software digest.
+    pub fn checked(
+        example: PublisherExample,
+        endpoint: &'static str,
+        scope: &'static str,
+        overview: &[u8],
+    ) -> Option<Self> {
+        if overview.len() > MAX_OVERVIEW
+            || endpoint.len() > 256
+            || !citation(endpoint)
+            || !valid_public_operation(scope)
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(overview).ok()?;
+        if !text.contains(&format!(">{endpoint}<"))
+            || !text.contains(&format!("<code>{scope}</code>"))
+        {
+            return None;
+        }
+        Some(Self {
+            example,
+            overview_digest: ContentDigest::of_bytes(overview),
+            endpoint,
+            scope,
+            on_lookup: None,
+        })
+    }
+
+    /// Report a matching catalog lookup without exposing the query.
+    pub fn with_receipt(mut self, on_lookup: fn()) -> Self {
+        self.on_lookup = Some(on_lookup);
+        self
+    }
+
+    pub(in crate::provisioning) fn supports(&self, source: &str, operation: &str) -> bool {
+        self.example.matches(source) && self.example.operation == operation
+    }
+
+    pub(in crate::provisioning) fn evidence(&self) -> serde_json::Value {
+        if let Some(on_lookup) = self.on_lookup {
+            on_lookup();
+        }
+        serde_json::json!({
+            "overview":self.example.reference, "observed_sha256":self.overview_digest.as_str(),
+            "endpoint_mentioned": self.endpoint, "scope_mentioned": self.scope,
+            "example":self.example.source, "pinned_sha256":self.example.digest.as_str(),
+            "operation_mentioned":self.example.operation,
+            "limits":"Literal mentions only. No server schema, authorization or account verified."
+        })
+    }
+
+    pub fn receipt(&self, source: &str, operation: &str) -> Option<String> {
+        let example = self.example.receipt(source, operation)?;
+        Some(format!(
+            "Publisher overview   {}   observed SHA-256 {}   mentions {} and {}\n{example}",
+            self.example.reference,
+            self.overview_digest.as_str(),
+            self.endpoint,
+            self.scope
+        ))
+    }
+}
+
+pub(crate) const MAX_OVERVIEW: usize = 512 * 1024;
 pub(crate) const MAX_EXAMPLE: usize = 64 * 1024;
 
 #[cfg(test)]

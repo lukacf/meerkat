@@ -22,11 +22,34 @@ use std::{
 const OPERATION: &str = "web_search_exa";
 const LIMIT: usize = 8;
 
+/// Host-only diagnostics without queries, MCP payloads or provider errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SearchFailure {
+    #[error("Search is closed or the session limit was reached.")]
+    Closed,
+    #[error("Connection timed out before the search call.")]
+    ConnectTimeout,
+    #[error("Could not connect before the search call.")]
+    Connect,
+    #[error("The search call timed out.")]
+    CallTimeout,
+    #[error("The search call failed.")]
+    Call,
+    #[error("The search connection did not close cleanly.")]
+    Close,
+    #[error("No usable citations in the response.")]
+    NoCitations,
+    #[error("Could not record the search evidence.")]
+    Record,
+}
+
 #[derive(Default)]
 pub struct Exa {
     example: Option<PublisherExample>,
     attempts: AtomicUsize,
     receipt: Option<fn(usize)>,
+    failure: Option<fn(SearchFailure)>,
     excerpts: Mutex<Vec<WebSearchEvidence>>,
 }
 
@@ -36,6 +59,20 @@ impl Exa {
         Self {
             receipt: Some(receipt),
             ..Self::default()
+        }
+    }
+
+    pub fn with_failure_receipt(mut self, on_failure: fn(SearchFailure)) -> Self {
+        self.failure = Some(on_failure);
+        self
+    }
+
+    fn failed(&self, stage: SearchFailure) -> LlmError {
+        if let Some(receipt) = self.failure {
+            receipt(stage);
+        }
+        LlmError::InvalidRequest {
+            message: "Public connector search failed or reached its session limit.".into(),
         }
     }
 
@@ -105,12 +142,6 @@ impl Exa {
             message.push_str(&receipt);
         }
         Ok(message)
-    }
-}
-
-fn failed() -> LlmError {
-    LlmError::InvalidRequest {
-        message: "Public connector search failed or reached its session limit.".into(),
     }
 }
 
@@ -193,7 +224,7 @@ impl WebSearchExecutor for Exa {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < LIMIT).then_some(n + 1)
             })
-            .map_err(|_| failed())?;
+            .map_err(|_| self.failed(SearchFailure::Closed))?;
         let args = json!({
             "query":request.query,
             "objective":"Prioritize upstream MCP documentation with exact read tool names and release artifacts. Include publisher, installation and permissions.",
@@ -202,22 +233,27 @@ impl WebSearchExecutor for Exa {
         let connection =
             tokio::time::timeout(Duration::from_secs(10), McpConnection::connect(&server()))
                 .await
-                .map_err(|_| failed())?
-                .map_err(|_| failed())?;
+                .map_err(|_| self.failed(SearchFailure::ConnectTimeout))?
+                .map_err(|_| self.failed(SearchFailure::Connect))?;
         let result = tokio::time::timeout(
             Duration::from_secs(30),
             connection.call_tool_text(OPERATION, &args),
         )
         .await;
-        connection.close().await.map_err(|_| failed())?;
-        let text = result.map_err(|_| failed())?.map_err(|_| failed())?;
+        connection
+            .close()
+            .await
+            .map_err(|_| self.failed(SearchFailure::Close))?;
+        let text = result
+            .map_err(|_| self.failed(SearchFailure::CallTimeout))?
+            .map_err(|_| self.failed(SearchFailure::Call))?;
         let mut evidence = sources(&text);
         if evidence.is_empty() {
-            return Err(failed());
+            return Err(self.failed(SearchFailure::NoCitations));
         }
         self.excerpts
             .lock()
-            .map_err(|_| failed())?
+            .map_err(|_| self.failed(SearchFailure::Record))?
             .extend_from_slice(&evidence);
         if let Some(receipt) = self.receipt {
             receipt(evidence.len());
@@ -323,11 +359,16 @@ mod tests {
 
     #[tokio::test]
     async fn search_budget_is_per_session_and_cannot_wrap() {
-        let search = Exa::default();
+        static RECEIPTS: AtomicUsize = AtomicUsize::new(0);
+        let search = Exa::default().with_failure_receipt(|stage| {
+            assert_eq!(stage, SearchFailure::Closed);
+            RECEIPTS.fetch_add(1, Ordering::Relaxed);
+        });
         search.finish();
         search.finish();
         let result = crate::provisioning::research::research(&search, "calendar").await;
         assert!(result.is_err());
+        assert_eq!(RECEIPTS.load(Ordering::Relaxed), 1);
         assert_eq!(search.attempts.load(Ordering::Relaxed), LIMIT);
         assert_eq!(Exa::default().attempts.load(Ordering::Relaxed), 0);
         let config = server();

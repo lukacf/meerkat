@@ -83,6 +83,10 @@ pub(crate) struct Options {
     /// Slack contacts raw.githubusercontent.com independently of search.
     #[arg(long, requires = "exa_search", value_parser = ["slack"])]
     publisher_example: Option<String>,
+    /// Check fixed Slack docs and a pinned example before the first task.
+    /// Contacts docs.slack.dev and raw.githubusercontent.com without search.
+    #[arg(long, conflicts_with_all = ["web_search", "exa_search", "slack_app", "registry_search"], value_parser = ["slack"])]
+    publisher_direct: Option<String>,
     /// Allow eight public keyword queries to the MCP Registry. Public tasks only.
     #[arg(long)]
     registry_search: bool,
@@ -154,13 +158,25 @@ impl<'a> Session<'a> {
         let search = if options.exa_search {
             let mut executor = exa::Exa::with_receipt(|count| {
                 eprintln!("Public search returned {count} unverified Exa results.")
-            });
+            })
+            .with_failure_receipt(|stage| eprintln!("Exa search stopped. {stage}"));
             if options.publisher_example.as_deref() == Some("slack") {
                 use meerkat_connect::provisioning::slack::{OPERATION, publisher_example};
                 executor = executor.with_publisher_example(publisher_example().await?);
                 eprintln!("Checked publisher example for {OPERATION} against its review digest.");
             }
             Some(Arc::new(executor))
+        } else {
+            None
+        };
+        let publisher = if options.publisher_direct.as_deref() == Some("slack") {
+            let reference = meerkat_connect::provisioning::slack::publisher_reference().await?;
+            eprintln!(
+                "Checked the public Slack overview and pinned example. Live schema unverified."
+            );
+            Some(Arc::new(reference.with_receipt(|| {
+                eprintln!("Catalog lookup returned the checked Slack publisher reference.")
+            })))
         } else {
             None
         };
@@ -173,6 +189,7 @@ impl<'a> Session<'a> {
             grants.bindings.session_id().clone(),
             search.clone(),
             registry.clone(),
+            publisher.clone(),
         ));
         let mut candidates = Vec::new();
         if let Some(output) = &options.workbook_output {
@@ -246,6 +263,10 @@ impl<'a> Session<'a> {
         };
         let tools = if let Some(app) = accounts.slack() {
             tools.with_local_setup(app.profile.setup())?
+        } else if let Some(reference) = publisher {
+            tools
+                .with_publisher_reference(reference)?
+                .with_local_setup(meerkat_connect::provisioning::slack::research_lead())?
         } else if search.is_some() {
             tools.with_local_setup(meerkat_connect::provisioning::slack::research_lead())?
         } else {

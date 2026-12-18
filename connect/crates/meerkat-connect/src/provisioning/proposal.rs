@@ -99,6 +99,7 @@ impl LocalSetup {
         setups: &[Self],
         catalog: &super::Catalog,
         need: &str,
+        publisher: Option<&super::research::publisher::PublisherReference>,
         response: &mut Value,
     ) -> bool {
         let (leads, ready): (Vec<_>, Vec<_>) = setups
@@ -112,6 +113,17 @@ impl LocalSetup {
             );
         } else if !leads.is_empty() {
             response["research_leads"] = json!(leads);
+            if let Some(reference) = publisher.filter(|p| {
+                leads
+                    .iter()
+                    .any(|lead| p.supports(&lead.source, lead.operation.as_str()))
+            }) {
+                response["publisher_reference"] = reference.evidence();
+                response["next"] = json!(
+                    "The host checked two fixed publisher documents. Use the evidence only for the matching overview and operation. If suitable, call propose_connector with that provider, operation and overview URL. Omit bundle and public_read. Explain that app registration and sign-in are still needed. Never include private details or claim a live schema check."
+                );
+                return true;
+            }
             response["next"] = json!(
                 "The host needs a registration. These are research leads only. Use public_search to find the cited reference and verify the operation spelling in public results for the same server. Use separate searches for the publisher and raw tool name if needed. Do not include private details. Propose the operation citing the publisher only if corroborated. Explain what setup remains."
             );
@@ -302,7 +314,7 @@ pub(super) async fn dispatch(
         return Ok(json!({
             "status":"submitted_for_review",
             "review_reference":reference,
-            "next":"The host recorded this suggestion but needs a different citation for this operation. Nothing was installed or approved. Check the review_reference against public search results and verify the same provider and operation. Only if supported, submit one corrected proposal citing the retrieved reference. Otherwise tell the user what is missing."
+            "next":"The host recorded this suggestion but needs a different citation for this operation. Nothing was installed or approved. Check the review_reference against the matching publisher_reference from find_connector or public search results. Verify the same provider and operation. Only if supported, submit one corrected proposal citing the retrieved reference. Otherwise tell the user what is missing."
         }));
     }
     Ok(json!({

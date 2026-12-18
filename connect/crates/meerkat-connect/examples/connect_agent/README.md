@@ -145,7 +145,12 @@ work, channel names and credentials out of these sessions.
   search attempts per session, using only `web_search_exa` and no account.
   It sends the model's search terms and research instructions. The model
   receives selected, untrusted excerpts from up to five results per search.
-  Connect never follows an Exa citation.
+  Connect never follows an Exa citation. On failure the terminal reports
+  the stage, such as connecting or extracting citations. It does not
+  forward provider error text or switch to a different search route.
+* `--publisher-direct slack` checks [two fixed publisher documents](#check-slack-directly)
+  at startup. Use it before app registration, on its own without any
+  web or registry search flags.
 * `--publisher-example slack` with `--exa-search` also fetches one
   [pinned Slack example](#check-the-operation-name-against-a-publisher-example)
   from `raw.githubusercontent.com` at startup, even before the first task.
@@ -174,6 +179,46 @@ for the cited source from one seen elsewhere. Later searches leave
 that record unchanged. A match only establishes that text appeared in an
 excerpt. Check the live service schema and read scope independently.
 Neither search nor a proposal installs software or grants access.
+
+### Check Slack directly
+
+To start without an app registration or web search provider, run
+
+```sh
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --node "$(command -v node)" --publisher-direct slack
+```
+
+Ask for a spreadsheet with the numbers from a Slack channel. Before the
+first task, Connect fetches [Slack's public overview](https://docs.slack.dev/ai/slack-mcp-server/)
+and a [pinned example](#check-the-operation-name-against-a-publisher-example)
+from `raw.githubusercontent.com`. These requests contain no task, search
+term or credentials. The host checks for literal mentions of the MCP
+endpoint and the channel history scope in the overview. It checks the
+example against the reviewed digest and operation name. If either check
+fails, startup stops. A change in page formatting can cause this.
+
+On a matching catalog miss, `find_connector` supplies the expected public
+identifiers, source URLs and observed digests. Page contents stay out of
+the conversation. A matching proposal records both references in `/list`.
+The overview digest records what the host saw on this run. Only the example
+is pinned. Neither reference verifies a running server, its input schema,
+or your access. Check the operation independently and
+[add the app during review](#add-the-app-during-review). Use `/workbook`
+for the separate Excel writer review.
+
+To check the proposal and denial flow with a real model, use
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --workbook --register-during-review \
+  --publisher-direct
+```
+
+The exercise checks that the agent looked up the publisher references
+before the host recorded the matching proposal. It uses a fictional app,
+denies the writer and cancels before sign-in. It reads no channel data.
 
 ### Check the operation name against a publisher example
 

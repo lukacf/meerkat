@@ -4236,7 +4236,7 @@ fn send_frame_transition(
         SendPlan::RecordAndDispatch => match note {
             None => {}
             Some(("attempt", attempt)) if attempt.is_u64() => {
-                set_payload_field(payload, "attempt", Some(attempt))?
+                set_payload_field(payload, "attempt", Some(attempt))?;
             }
             _ => return Err(boxed_error("invalid dispatch evidence")),
         },
@@ -4246,9 +4246,9 @@ fn send_frame_transition(
                     "a submitted send must record its bound session",
                 ));
             };
-            if !bound
+            if bound
                 .as_str()
-                .is_some_and(|id| meerkat_core::SessionId::parse(id).is_ok())
+                .is_none_or(|id| meerkat_core::SessionId::parse(id).is_err())
             {
                 return Err(boxed_error("invalid bound session for a submitted send"));
             }

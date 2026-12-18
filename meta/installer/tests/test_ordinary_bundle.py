@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from launchkit import application_host_launch, bootstrap, ordinary_bundle as bundle, runtime_selection
+from launchkit import application_host_launch, bootstrap, guide_sdk, ordinary_bundle as bundle, runtime_selection
 from launchkit.bootstrap import platform_target
 from test_application_host_launch import supplier
 from test_meta_runtime_catalog import approved
@@ -176,7 +176,7 @@ def test_manifest_must_be_independently_pinned_before_parsing(manifest, change, 
     ("ordinary inputs", "/tmp"), ("ordinary inputs", "../escape"), ("ordinary inputs", "."),
     ("ordinary inputs", "./ordinary inputs"), ("ordinary inputs", "other//inputs"),
     ("linux-x86_64", "macos-arm64"), ("linux-x86_64", "other"),
-    ('version = "0.9.26"', 'version = "0.9.25"'),
+    (f'version = "{guide_sdk.declared_core_version()}"', 'version = "0.9.25"'),
     ('gateway = ["rpc_gateway"', 'gateway = ["../rpc_gateway"'),
 ])
 def test_even_approved_manifest_requires_strict_local_selection(manifest, before, after):

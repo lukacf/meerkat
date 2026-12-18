@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from launchkit import guide_sdk
 from launchkit import runtime_candidates as candidates
 from launchkit import runtime_selection as selection
 from launchkit import sdk_wheel_integrity as integrity
@@ -15,7 +16,7 @@ from test_sdk_wheel_integrity import InertWheel
 def make_meta_product(tmp_path, *, target="linux-x86_64"):
     root = tmp_path.resolve() / "ordinary inputs"
     root.mkdir(mode=0o700, parents=True)
-    wheel = InertWheel("meerkat-meta", version="0.9.26")
+    wheel = InertWheel("meerkat-meta", version=guide_sdk.declared_core_version())
     content, meta = wheel.selected()
     meta_wheel = put(root / f"meerkat_meta-{wheel.version}-py3-none-any.whl", content)
     gateway = put(root / "rpc_gateway", b"inert Meta gateway, never executed\n")
@@ -100,7 +101,7 @@ def test_ordinary_read_cannot_reuse_changed_inputs_or_prefix_custody(meta_produc
 
 @pytest.mark.parametrize("name", ["meerkat_toolkit", "meerkat.mobkit", "Meerkat-Connect"])
 def test_ordinary_sdk_cannot_require_another_runtime(name):
-    wheel = InertWheel("meerkat-meta", version="0.9.26")
+    wheel = InertWheel("meerkat-meta", version=guide_sdk.declared_core_version())
     wheel.metadata["METADATA"] = wheel.metadata["METADATA"].rstrip() + f"\nRequires-Dist: {name}\n\n".encode()
     content, expectation = wheel.selected()
     with pytest.raises(integrity.WheelIntegrityError, match="dependency"):
@@ -189,3 +190,12 @@ def test_connect_dependency_refused_before_ordinary_selection_or_install(meta_pr
             dependency_requirements=requirements, dependency_wheels=(dependency,),
             execute_command=lambda *args, **kwargs: pytest.fail("pip ran before dependency validation"))
     assert not list(site.iterdir())
+
+
+@pytest.mark.parametrize("version", ["0.9.27", "0.9.28"])
+def test_standalone_release_wheels_keep_the_paired_reader_separate(version):
+    content, expected = InertWheel("meerkat-meta", version=version).selected()
+    assert integrity.check_meta_wheel(content, meta=expected).version == version
+    toolkit, paired = InertWheel("meerkat-toolkit", meta_version=version).selected()
+    with pytest.raises(integrity.WheelIntegrityError, match="not supported"):
+        integrity.check_meta_toolkit_wheels(content, toolkit, meta=expected, toolkit=paired)

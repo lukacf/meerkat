@@ -5194,7 +5194,7 @@ if (section()) {
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(meta.status, 0, `Meta host dependency tree: ${meta.stderr}`);
-  assert.match(meta.stdout, /^meerkat-connect .+\|mcp-host,meta-host$/m, "Meta host includes the reviewed MCP adapter");
+  assert.match(meta.stdout, /^meerkat-connect .+\|mcp-host,meta-host,public-mcp$/m, "Meta host includes only the reviewed MCP adapters");
   assert.match(meta.stdout, /^meerkat-meta /m, "Meta provides the session hook");
   assert.doesNotMatch(meta.stdout, /^(?:toolkit-mobkit|meerkat-forge) /m, "Meta host needs no setup adapter");
 }

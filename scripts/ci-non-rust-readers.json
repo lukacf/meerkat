@@ -796,6 +796,32 @@
         ]
       }
     ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/activation.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
+        ]
+      }
+    ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/package.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
+        ]
+      }
+    ],
     "connect/crates/toolkit-package/tests/fixtures/python-install/activation.json": [
       {
         "package": "meerkat-connect",

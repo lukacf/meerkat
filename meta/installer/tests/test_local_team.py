@@ -401,7 +401,12 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
     launched = []
     done = asyncio.Event()
 
-    async def start(*args):
+    monkeypatch.setenv("OPENAI_API_KEY", "explicit-shell-value")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    async def start(*args, env):
+        assert env["OPENAI_API_KEY"] == "explicit-shell-value"
+        assert "ANTHROPIC_API_KEY" not in env
         launched.append(args)
 
         async def wait():
@@ -411,6 +416,8 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
         return SimpleNamespace(wait=wait)
 
     async def select(_server):
+        monkeypatch.setenv("OPENAI_API_KEY", "changed-in-guide")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "saved-in-guide")
         async with browser() as client:
             client.headers["Origin"] = ORIGIN
             result = await client.post(f"/api/guide/{proposal['id']}/apply", json={"version": proposal["version"]})
@@ -497,3 +504,24 @@ def test_cli_rejects_invalid_read_catalog_before_serving(command_line, monkeypat
     with pytest.raises(SystemExit) as stopped:
         local_team.main()
     assert stopped.value.code == 2
+
+
+async def test_download_uses_the_environment_from_before_guide_startup(tmp_path, monkeypatch):
+    import uvicorn
+
+    received = asyncio.Event()
+    initial = {"PATH": "/bin"}
+    monkeypatch.setenv("OPENAI_API_KEY", "saved-in-guide")
+
+    async def receive(*args, colony_env):
+        assert colony_env == {"PATH": "/bin"}
+        received.set()
+        await asyncio.Event().wait()
+
+    async def serve_http(_server):
+        initial["OPENAI_API_KEY"] = "late-change"
+        await asyncio.wait_for(received.wait(), 2)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", serve_http)
+    monkeypatch.setattr(local_team, "operate", receive)
+    await local_team.serve(tmp_path / "operator", None, 8787, colony_env=initial)

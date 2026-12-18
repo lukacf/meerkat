@@ -75,7 +75,7 @@ def artifacts(lines):
     return selected
 
 
-def build():
+def build(*, release=False):
     env = child_environment(os.environ, inherit_provider=False)
     env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
     subprocess.run(["npm", "--prefix", "web", "run", "build", "--silent"], cwd=FORGE, env=env, check=True)
@@ -83,6 +83,8 @@ def build():
                "-p", "meerkat-connect", "-p", "meerkat-meta", "--no-default-features",
                "--features", "meerkat-connect/colony-host,meerkat-connect/agent-cli",
                *[arg for name in TARGETS for arg in ("--bin", name)]]
+    if release:
+        command.extend(["--profile", "release-meta"])
     with tempfile.TemporaryFile(mode="w+t") as messages:
         subprocess.run(command, check=True, cwd=ROOT, env=env, stdout=messages)
         messages.seek(0)

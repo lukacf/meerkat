@@ -35,8 +35,9 @@ Meta share a release version. Connect and Forge have their own packages.
 See [Releases](#releases).
 
 **[Build a colony or give one agent new tools](meta/installer/COLONY.md)**.
-The source quickstart covers Forge's local interview, the Connect agent CLI
-and the standalone colony host.
+Choose the [prebuilt Connect and Forge package](meta/installer/release/colony/README.md)
+when your platform is listed, or use the source quickstart. Both include
+Forge's local interview, the Connect agent CLI and the standalone colony host.
 
 ## Products
 
@@ -428,9 +429,10 @@ and behavior, and build a deployment package you can review and install. Forge
 is the setup and application authoring tool in Meerkat Meta. It is a developer
 alpha and keeps its own version line.
 
-To interview the Guide and run a local colony, use a clean Git checkout.
-Follow the [source quickstart](meta/installer/COLONY.md) to prepare the tools,
-then run `./meta/installer/meta-forge serve --colony` from the repository root.
+To interview the Guide and run a local colony, follow the
+[download guide](meta/installer/release/colony/README.md) for an available
+`colony-v` release or the [source quickstart](meta/installer/COLONY.md)
+for a clean Git checkout.
 
 To use the packaged application wizard, download a prepared ZIP for your
 platform from a Forge release. Unpack it into a new folder you will keep,

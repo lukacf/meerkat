@@ -4,6 +4,8 @@ Use [Forge](#start-a-colony-with-forge) to design and launch a team,
 [Connect](#give-one-agent-a-missing-tool) to find tools for one agent,
 or [the colony host](#run-an-exported-team) to run an existing design.
 You can use each independently. This guide builds the programs locally.
+For a release with a `colony-v` companion, the [prebuilt download](release/colony/README.md)
+includes the same three programs, web interface and Python dependencies.
 
 ## Prepare the checkout
 
@@ -45,6 +47,7 @@ The first command prepares the Python environment, web UI, Guide gateway,
 colony host and Connect CLI without starting a team. The second opens the operator
 terminal. Leave it open. Choose the Guide's provider in the browser at
 the printed local address. The Guide has its own model settings.
+The team does not inherit keys saved in the Guide.
 Forge withholds provider keys from the shell by default. If your route
 requires them, review [provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
 before adding `--inherit-provider-env` to the second command.

@@ -2370,28 +2370,29 @@ class DeploymentService:
                     update_id=expected["binding"]["update_id"], update_selection=update_selection)
                 return
             from .deployment_worker import clean_environment
+            from .owned_worker import worker_command
             source = str(Path(__file__).resolve().parents[1])
             environment = clean_environment()
             environment["PYTHONPATH"] = source
-            arguments = [sys.executable, "-m", "launchkit.deployment_worker", str(directory), mode]
+            arguments = worker_command("-m", "launchkit.deployment_worker", str(directory), mode)
             if receipt.get("execution_mode", "interactive") == "interactive":
                 # A fixed host wrapper records successful teardown, independently
                 # of the application's startup/health result. No authored code
                 # can supply the worker's completion signal.
-                arguments = [sys.executable, "-c",
+                arguments = worker_command("-c",
                     "import asyncio,sys; from launchkit.owned_worker import serve_as_owned_worker; "
                     "serve_as_owned_worker(); from launchkit.deployment import interactive_worker; "
                     "sys.exit(asyncio.run(interactive_worker(*sys.argv[1:])) or 0)",
-                    str(directory), mode, receipt.get("interactive_lifecycle_id", "")]
+                    str(directory), mode, receipt.get("interactive_lifecycle_id", ""))
             if bootstrap_selection is not None:
                 owner_argument = (", owner_source_sha256=" + repr(hashlib.sha256(bootstrap_owner_source).hexdigest())
                     if bootstrap_owner_source is not None else "")
-                arguments = [sys.executable, "-c",
+                arguments = worker_command("-c",
                     "import asyncio,sys; from launchkit.owned_worker import serve_as_owned_worker; "
                     "serve_as_owned_worker(); from launchkit.deployment import bootstrap_interactive_worker; "
                     "sys.exit(asyncio.run(bootstrap_interactive_worker(*sys.argv[1:]" + owner_argument + ")) or 0)",
                     str(directory), receipt.get("interactive_lifecycle_id", ""),
-                    bootstrap_selection["path"], bootstrap_selection["sha256"]]
+                    bootstrap_selection["path"], bootstrap_selection["sha256"])
                 require_bootstrap_admission_current(directory, bootstrap_selection, *bootstrap)
                 if bootstrap_lifecycle_binding(read_receipt(directory)) != original_lifecycle:
                     raise DraftConflict("The original bootstrap worker lifecycle changed before spawning.")

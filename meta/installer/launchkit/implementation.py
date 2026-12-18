@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import time
 import uuid
 import zipfile
@@ -23,7 +22,7 @@ from .application_inventory_contract import HELPERLESS_APPLICATION_CONTRACT
 from .architect import ArchitectUnavailable
 from .projects import DraftConflict, fingerprint
 from .templates.storage_setup import write_private
-from .owned_worker import spawn_owned_worker, stop_owned_worker
+from .owned_worker import spawn_owned_worker, stop_owned_worker, worker_command
 from .protected_worker import is_protected_worker, selected_worker
 from .deployment_deadlines import WORKER_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT
 from .service_requirements import required_service_operations
@@ -2165,8 +2164,8 @@ class ImplementationService:
                     runtime_control_sha256 = capture_worker_runtime(directory)
                     log = resources.enter_context((directory / "worker.log").open("w"))
                     os.chmod(directory / "worker.log", 0o600)
-                    process, cancelled = await spawn_owned_worker(sys.executable, "-m",
-                        "launchkit.implementation_worker", str(directory), "--owned-stdin",
+                    process, cancelled = await spawn_owned_worker(
+                        *worker_command("-m", "launchkit.implementation_worker"), str(directory), "--owned-stdin",
                         "--agent-runtime-sha256", runtime_control_sha256, cwd=source_root,
                         env=environment, stdin=asyncio.subprocess.PIPE, stdout=log, stderr=log)
                     self.processes[identity] = process

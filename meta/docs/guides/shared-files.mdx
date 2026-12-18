@@ -76,6 +76,13 @@ In the Console, open Files, select the revision and inspect its grants.
 Share only the operations the recipient needs. Sending a message with a
 file requires the recipient to have access. It creates no assignment.
 
+<Warning>
+**Upgrade every participant to 0.9.27 or later before attaching files to a
+work order.** A 0.9.26 reader cannot open an order containing `terms.files`
+or list a page that includes one. Direct reads of plain orders still work.
+See the [upgrade and rollback steps](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-27).
+</Warning>
+
 For a [work order](/guides/work-orders), identify every required input,
 the purpose, expiry and the initiating principal in `return_to`. Use
 `read` for inspection. Add `derive` and require a result when the

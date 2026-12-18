@@ -1,5 +1,6 @@
 """Verify a live session can discover and install a local writer between tasks."""
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -150,6 +151,36 @@ def workbook_cells(path):
         if value is not None:
             cells[cell.get("r")] = value if cell.get("t") == "inlineStr" else int(value)
     return cells
+
+
+def verify_departures(cells, digest):
+    expected = {f"{col}1": name for col, name in zip("ABCD", ("Time", "Destination", "Source", "Heading"))}
+    heading = cells.get("D2")
+    if not isinstance(heading, str) or not re.fullmatch(r"Departures from Bern, [^\n]+:", heading):
+        raise AssertionError("Missing the original Bern board heading")
+    original = [heading]
+    for row in range(2, 6):
+        source = cells.get(f"C{row}")
+        if not isinstance(source, str):
+            raise AssertionError("Missing a source line")
+        match = re.fullmatch(r"- (\d\d:\d\d) .+? to (.+) \([^()]+\)(?: · .*|, .*|)", source)
+        if not match:
+            raise AssertionError("Expected a board time and destination with carrier")
+        expected.update({f"A{row}": match[1], f"B{row}": match[2],
+                         f"C{row}": source, f"D{row}": heading})
+        original.append(source)
+    if cells != expected:
+        raise AssertionError("Workbook differs from the four printed departures")
+
+    def matches(lines):
+        return hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest
+
+    if not matches(original):
+        # These four rows are fixed by the reviewed read. Diagnose a reorder
+        # without logging service data or accepting an alternative digest.
+        if any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
+            raise AssertionError("Workbook changed the order of the four departures")
+        raise AssertionError("Workbook did not preserve the Core result byte for byte")
 
 
 def verify(path, numbers, reply):

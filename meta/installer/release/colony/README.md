@@ -127,20 +127,52 @@ delivery. It does not install custom applications or publish websites.
 A daily schedule needs a running host. Check `/schedules` before adding
 another schedule.
 
-## Use the native tools
+## Give one agent a tool during a conversation
 
-For a single agent, set `MODEL` to a tool-capable model on your configured
-route. Use a standalone configuration without preconfigured MCP servers,
-governance or confinement. Keep governed workloads on their native host.
+You can use Connect without Forge or a team. Set `MODEL` to a tool-capable
+model on your configured route. Use a standalone configuration without
+preconfigured MCP servers, governance or confinement. Keep governed
+workloads on their native host.
+
+Try a spreadsheet with no tools installed in the session. Set `NODE` to
+the absolute path of a trusted Node.js 22.2+ executable. The built-in
+writer runs as your user. The numbers below go to your model provider.
+External connector search stays off for this exercise.
 
 ```sh
-./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL"
+reports=$(mktemp -d) &&
+  reports=$(cd "$reports" && pwd -P) &&
+  printf 'Private output directory: %s\n' "$reports" &&
+  ./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+    --node "${NODE:?}" --continue-after-approval
 ```
 
-Use `/list` to inspect requests and `/quit` to end the session. External
-search is off by default. Add `--exa-search` only for public tasks.
-Review software before launch. Local Node connectors need Node.js 22.2+
-and run as your user.
+1. Ask “Can you put these shipments in Excel and total the units?
+   North shipped 42 units, South 37, Central 81.”
+2. When the agent suggests the writer, type `/workbook` and paste the
+   private directory printed above. Check the path and the built-in
+   package details. Type `offer excel and continue` to let the agent
+   request the tool. At this point nothing has been installed.
+3. Type `/list`. Use `/review N` with the **candidate** number for
+   `excel / save_workbook`. Check the operation, destination, duration
+   and archive digest against the offer. To proceed, enter `approve excel`,
+   `install excel` and `launch excel` at their separate prompts. To refuse
+   the request, enter `deny excel` at the approval prompt.
+4. After launch the agent can finish the task. Type `/quit` and open
+   `report.xlsx` in the printed directory. Check each region and the total
+   of **160**. The file survives shutdown. Use a fresh directory for
+   another run. The writer refuses to replace an existing report.
+
+For a public task that needs a missing hosted tool, start a separate
+session with `--registry-search` for the MCP Registry or `--exa-search`
+for web research. Model-selected queries leave your computer. Keep
+private details out of search sessions. Use `/list` to see suggestions.
+Before using `/explore N` on a registry lead, verify the publisher,
+HTTPS address and account-free access independently. Inspect the operation
+and exact arguments before granting access. Check any spreadsheet against
+the source data, especially when the model copied text or numbers.
+
+## Open an exported team
 
 For an existing team, set `TEAM` to the reviewed Forge JSON file. Keep
 the **Project and SHA-256** line from Forge separately and enter it at

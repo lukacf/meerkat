@@ -2884,7 +2884,7 @@ mod withdraw_tests {
         host.decide_gating_action(decide(&next, GatingDecision::Approve))
             .unwrap();
         check(&mut host);
-        for i in 0..GATING_PENDING_MAX_RETAINED + 1 {
+        for i in 0..=GATING_PENDING_MAX_RETAINED {
             let mut request = r3();
             request.action = format!("review {i} — 🔎 \"\\");
             let id = host.evaluate_gating_action(request).pending_id.unwrap();

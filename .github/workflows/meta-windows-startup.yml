@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
-      - name: Boot, refuse a second runtime and reject an unreadable neighbor
+      - name: Check startup, exclusive access and WorkGraph recovery after restarts
         shell: bash
         env:
           CARGO_TARGET_DIR: target
@@ -40,6 +40,7 @@ jobs:
           tests=(
             builder_refuses_a_state_directory_another_runtime_holds
             startup_under_claim_still_refuses_an_unreadable_neighbor
+            rpc_gateway_recovers_a_manual_workgraph_hold_across_restarts
           )
           ./scripts/repo-cargo test --locked -p meerkat-meta --test storage_layout_boot \
             -- --exact "${tests[@]}" --format pretty | tee startup.log

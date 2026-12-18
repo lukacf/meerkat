@@ -62,6 +62,10 @@ class Report:
             raise AssertionError("Unexpected local package")
 
     def exercise(self, send, reply, *, single_request=False):
+        self.install_and_write(send, single_request=single_request)
+        verify(self.output, self.numbers, reply)
+
+    def install_and_write(self, send, *, single_request):
         if not self.builtin:
             self.offer(send, wrong_pin=True)
         self.offer(send)
@@ -98,7 +102,7 @@ class Report:
         result = send("launch excel")
         if not re.search(r'^Connector "excel_save_workbook" returned [1-9][0-9]* content blocks\.', result, re.M):
             raise AssertionError("Missing successful workbook result in Core")
-        verify(self.output, self.numbers, reply)
+        return result
 
 
 def mentions_article(reply, article):
@@ -133,7 +137,7 @@ def mismatch(reply, article):
     return f"ambiguous URL boundary ({boundary(before[-1:])}, {boundary(after[:1])})"
 
 
-def verify(path, numbers, reply):
+def workbook_cells(path):
     with zipfile.ZipFile(path) as archive:
         if archive.testzip() is not None:
             raise ValueError("Bad workbook checksum")
@@ -145,6 +149,11 @@ def verify(path, numbers, reply):
         value = cell.findtext("{*}is/{*}t") if cell.get("t") == "inlineStr" else cell.findtext("{*}v")
         if value is not None:
             cells[cell.get("r")] = value if cell.get("t") == "inlineStr" else int(value)
+    return cells
+
+
+def verify(path, numbers, reply):
+    cells = workbook_cells(path)
     article = cells.get("A2")
     if not isinstance(article, str) or not re.fullmatch(r"https://learn\.microsoft\.com/[^ \n]+", article):
         raise AssertionError("Expected a Learn article URL")

@@ -205,7 +205,8 @@ pub(super) fn definition() -> Arc<ToolDef> {
             "type":"object",
             "properties":{
                 "need":{"type":"string","minLength":1,"maxLength":256},
-                "provider":{"type":"string","minLength":1,"maxLength":128},
+                "provider":{"type":"string","minLength":1,"maxLength":128,
+                    "description":"Short display name starting with a letter or digit. Letters, numbers, spaces and ._-() only. Never use a slash or a registry ID."},
                 "source":{"type":"string","pattern":"^https://","maxLength":2048},
                 "operation":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.:-]*$","maxLength":128},
                 "rationale":{"type":"string","minLength":1,"maxLength":1024},
@@ -262,6 +263,14 @@ fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
         toolkit_package::strict_mcpb_json(call.args.get().as_bytes()).map_err(|_| invalid())?;
     if !object_shape(&value) {
         return Err(invalid());
+    }
+    if let Some(provider) = value["provider"].as_str()
+        && !super::lead::provider_name(provider)
+    {
+        return Err(ToolError::invalid_arguments(
+            NAME,
+            "Invalid provider. Use a short display name starting with a letter or digit. Letters, numbers, spaces and ._-() only. Do not copy a registry ID containing a slash.",
+        ));
     }
     let proposal: Proposal = serde_json::from_value(value).map_err(|_| invalid())?;
     if !valid(&proposal) {
@@ -354,6 +363,17 @@ mod tests {
             "input_schema_json":r#"{"type":"object","properties":{"id":{"type":"string"}}}"#
         });
         value
+    }
+
+    #[test]
+    fn directory_id_is_not_a_display_name_and_errors_do_not_echo_it() {
+        let mut candidate = input();
+        candidate["provider"] = json!("org.example/secret-marker");
+        let error = decode(&candidate.to_string()).unwrap_err().to_string();
+        assert!(error.contains("display name"));
+        assert!(!error.contains("secret-marker"));
+        candidate["provider"] = json!("Example (Public)");
+        assert!(decode(&candidate.to_string()).is_ok());
     }
 
     #[test]

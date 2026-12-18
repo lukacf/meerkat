@@ -66,6 +66,9 @@ fn choose(input: &mut impl BufRead, leads: &[Listing]) -> Result<Option<String>>
             item.version,
             item.endpoint
         );
+        if let Some(website) = &item.website {
+            eprintln!("Unverified website   {website:?} (not visited)");
+        }
     }
     let number = ask(
         input,
@@ -135,6 +138,7 @@ mod tests {
             name: format!("com.example/{name}"),
             version: "1".into(),
             endpoint: format!("https://example.com/{name}"),
+            website: None,
         });
         assert_eq!(
             choose(&mut "2\n".as_bytes(), &rows).unwrap(),

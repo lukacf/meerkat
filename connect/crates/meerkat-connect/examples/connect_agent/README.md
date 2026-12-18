@@ -22,6 +22,10 @@ or macOS with Python 3 and a trusted Connect binary. Each check drives
 the terminal and leaves model responses and tool choices to the provider.
 The provider receives the task and tool results. Calls can incur charges.
 Verify the route and record the provider and model with each result.
+For an interactive session, add `--report-model-usage` to see Core's
+per-request provider, model, accounting convention and token counts after
+each turn. These identify the configured adapter and its accounting.
+Check the service behind a proxy separately.
 
 | What to check | Live model exercise | Service coverage |
 | --- | --- | --- |
@@ -31,6 +35,7 @@ Verify the route and record the provider and model with each result.
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
 | Propose both tools for a Slack report | [Slack to Excel](#ask-for-a-slack-report) | Local discovery, fictional registration, no login or public search |
 | Research first and register during review | [Add the app later](#add-the-app-during-review) | Live Exa, fictional registration, both access requests denied |
+| Compare a live snapshot with its spreadsheet | [Departures](#check-a-live-departure-board-against-a-spreadsheet) | MCP Registry, Swiss transport and a local Excel writer |
 | Request research and a workbook in one task | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
@@ -420,7 +425,11 @@ It considers the first 20 results and shows a limited subset of active
 latest listings. Each must have a single Streamable HTTP remote with a
 plain HTTPS URL, no supplied headers and a hostname matching the reversed
 publisher namespace or a subdomain. For example, `com.microsoft` matches
-`learn.microsoft.com`. Results are partial and untrusted. An empty result
+`learn.microsoft.com`. If the listing gives a simple website URL on
+the same origin as the MCP endpoint, the model can cite it as a lead.
+The host strips simple section anchors, ignores URLs with credentials
+or queries and never follows the link. Check the site independently.
+Results are partial and untrusted. An empty result
 can mean a keyword missed or a listing was excluded. If you have an
 independently verified address, use `/explore` without a number.
 
@@ -436,6 +445,39 @@ sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL" --registry
 ```
+
+### Check a live departure board against a spreadsheet
+
+To try a service that has no built-in Connect profile, review the
+[Swiss transport documentation](https://transport.opendata.ch/docs.html),
+[operator decisions](live_departures.py) and [Excel writer](../workbook/README.md).
+Use a trusted Node 22.2+ and a model that can call tools. From the workspace root run
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_departures.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+One request asks for the next four departures from Bern station in Excel.
+The agent starts without either tool. It looks up a public transport service
+in the MCP Registry, chooses the operation from the inspected listing and
+requests access. Each reply must have request records for the chosen model
+with positive input and output counts from one provider. The exercise
+rejects host-declared usage. It checks the expected directory entry, endpoint,
+citation, live definition and exact read before approving. The writer needs
+a separate review, grant and local installation. The exercise uses a temporary
+directory and removes the workbook on exit. It can fail if the service,
+model decisions or board format change.
+
+For a public HTTP read, `--public-result-digests` prints a SHA-256 fingerprint
+of the exact UTF-8 text in the paired Core result. This requires a pinned
+account-free operation, successful settlement and one text block. Use this
+only for public data. Someone who can guess the content can check it against
+the digest. The exercise reconstructs the original board from the workbook,
+compares its fingerprint and checks each time and destination. It needs no
+second timetable request. The fingerprint checks fidelity to the returned
+text. It cannot establish whether the timetable itself is accurate.
 
 ### Use an actual public service
 

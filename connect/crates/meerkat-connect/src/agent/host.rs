@@ -90,6 +90,13 @@ pub(crate) struct Options {
     /// Allow eight public keyword queries to the MCP Registry. Public tasks only.
     #[arg(long)]
     registry_search: bool,
+    /// Print SHA-256 for a successful, single-text public HTTP result.
+    /// For public data only. A digest can reveal matches for guessed content.
+    #[arg(long)]
+    public_result_digests: bool,
+    /// Report Core's model, provider and token accounting for each turn.
+    #[arg(long)]
+    report_model_usage: bool,
 }
 
 fn config(path: &Path) -> Result<Config> {
@@ -149,6 +156,18 @@ struct Session<'a> {
     catalog: Arc<RwLock<Catalog>>,
     candidates: Vec<Candidate>,
     writer: Option<LocalSetup>,
+}
+
+// Hash the exact UTF-8 text delivered through Core. No reformatting,
+// joining multiple blocks, or following URLs from the tool output.
+fn text_digest(
+    result: &meerkat_core::types::ToolResult,
+) -> Option<meerkat_connect::provisioning::ContentDigest> {
+    let [meerkat_core::types::ContentBlock::Text { text }] = result.content.as_slice() else {
+        return None;
+    };
+    (!result.is_error && result.settlement_failures.is_empty())
+        .then(|| meerkat_connect::provisioning::ContentDigest::of_bytes(text.as_bytes()))
 }
 
 impl<'a> Session<'a> {
@@ -723,6 +742,9 @@ impl<'a> Session<'a> {
     async fn turn(&mut self, line: String, terminal: &Terminal) -> Result<()> {
         self.agent
             .set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
+        // Publishing an offer does not reserve a tool name. A built-in
+        // could still own it until the router checks collisions at attach.
+        let attached = self.routes.router().active_server_names().await;
         let start = self.agent.session().messages().len();
         let reply = tokio::select! {
             biased;
@@ -732,13 +754,30 @@ impl<'a> Session<'a> {
         // Report only the tool and outcome from paired Core messages. Keep
         // inputs, service data and diagnostics out of the operator receipt.
         if let Some(messages) = self.agent.session().messages().get(start..) {
-            self.report_results(messages);
+            self.report_results(messages, &attached);
+        }
+        if self.options.report_model_usage {
+            let requests: Vec<_> = reply
+                .request_usage
+                .iter()
+                .map(|usage| {
+                    let row = usage.accounting();
+                    serde_json::json!({
+                        "provider": row.provider,
+                        "model": row.model,
+                        "convention": row.convention,
+                        "presented": usage.presented_tokens(),
+                        "output": usage.output_tokens,
+                    })
+                })
+                .collect();
+            eprintln!("Model usage   {}", serde_json::Value::Array(requests));
         }
         eprintln!("Agent reply   {:?}", reply.text);
         self.list()
     }
 
-    fn report_results(&self, messages: &[meerkat_core::Message]) {
+    fn report_results(&self, messages: &[meerkat_core::Message], attached: &[String]) {
         use meerkat_core::Message;
         let mut calls = std::collections::BTreeMap::new();
         for message in messages {
@@ -751,10 +790,10 @@ impl<'a> Session<'a> {
                 Message::ToolResults { results, .. } => {
                     for result in results {
                         if let Some(name) = calls.remove(result.tool_use_id.as_str())
-                            && self
+                            && let Some(candidate) = self
                                 .candidates
                                 .iter()
-                                .any(|entry| entry.offer().tool == name)
+                                .find(|entry| entry.matches_attached(name, attached))
                         {
                             let status = if result.is_error {
                                 "failed"
@@ -767,6 +806,14 @@ impl<'a> Session<'a> {
                                 "Connector {name:?} {status} {} content blocks.",
                                 result.content.len()
                             );
+                            if self.options.public_result_digests
+                                && let Candidate::Http(http) = candidate
+                                && http.account().is_none()
+                                && http.definition_digest().is_some()
+                                && let Some(digest) = text_digest(result)
+                            {
+                                eprintln!("Public result {name:?} text SHA-256 {digest}");
+                            }
                         }
                     }
                 }
@@ -861,6 +908,24 @@ fn turn_failure(error: &meerkat_core::AgentError) -> String {
 mod tests {
     use super::turn_failure;
     use meerkat_core::{AgentError, error::LlmFailureReason};
+
+    #[test]
+    fn text_digest_needs_one_successful_block_and_preserves_exact_bytes() {
+        use meerkat_core::types::ToolResult;
+        let mut result = ToolResult::new("first".into(), "Zürich\r\n".into(), false);
+        let digest = super::text_digest(&result).unwrap();
+        assert_eq!(
+            digest,
+            meerkat_connect::provisioning::ContentDigest::of_bytes("Zürich\r\n".as_bytes())
+        );
+        result.is_error = true;
+        assert!(super::text_digest(&result).is_none());
+        result.is_error = false;
+        result.content.extend(result.content.clone());
+        assert!(super::text_digest(&result).is_none());
+        result.content.clear();
+        assert!(super::text_digest(&result).is_none());
+    }
 
     #[test]
     fn turn_failure_omits_provider_text_and_model_input() {

@@ -77,6 +77,14 @@ impl Candidate {
         }
     }
 
+    pub(super) fn matches_attached(&self, name: &str, attached: &[String]) -> bool {
+        let offer = self.offer();
+        offer.tool == name
+            && attached
+                .iter()
+                .any(|server| server == offer.server.as_str())
+    }
+
     pub(super) fn offer(&self) -> &Connector {
         match self {
             Self::Local(local) => &local.software.offer,
@@ -246,6 +254,11 @@ mod tests {
             .unwrap();
         let output_path = output.path().canonicalize().unwrap();
         let candidate = Candidate::workbook(&output_path, root.path()).unwrap();
+        let name = "excel_save_workbook";
+        assert!(!candidate.matches_attached(name, &[]));
+        assert!(!candidate.matches_attached(name, &["other".into()]));
+        assert!(!candidate.matches_attached("excel_other", &["excel".into()]));
+        assert!(candidate.matches_attached(name, &["excel".into()]));
         let catalog = serde_json::to_string(candidate.offer()).unwrap();
         assert!(!catalog.contains(output_path.to_str().unwrap()));
         assert!(!catalog.contains(root.path().to_str().unwrap()));

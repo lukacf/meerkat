@@ -426,6 +426,8 @@ without governance or confinement offer this option.
    when you approve the team. For a later addition, reviewing the
    deployment and granting member access are separate steps.
 
+A directory entry can include an unverified website on the same origin
+as its endpoint. Check the link independently. The host never follows it.
 Only the reviewed route and its scope enter the destination. Reopening
 does not depend on a new registry search. Empty results can mean that a
 server is outside the supported subset. You can still use `public` with

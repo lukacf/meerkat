@@ -1,6 +1,6 @@
 //! Prove the workspace and user for Slack's user-only MCP OAuth flow.
 //! Core validates the observation against the admitted account and scopes.
-use super::{ISSUER, SCOPE, SlackApp as App};
+use super::{ISSUER, SCOPE, SlackApp as App, SlackRegistration};
 use async_trait::async_trait;
 use meerkat::{McpOAuthAccountStrategy, McpOAuthCeremonyContext, McpServerIdentity};
 use meerkat_auth_core::{
@@ -11,26 +11,43 @@ use meerkat_auth_core::{
     },
     connector_protocol::parse_slack_auth_test,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 const STRATEGY: &str = "slack-mcp-user-v1";
 
-pub(super) struct Strategy {
-    app: Arc<App>,
+pub(super) struct Strategy<T> {
+    registration: Arc<OnceLock<SlackRegistration<T>>>,
     ordinary: Arc<dyn McpOAuthAccountStrategy>,
 }
 
-impl Strategy {
-    pub(super) fn new(app: Arc<App>, ordinary: Arc<dyn McpOAuthAccountStrategy>) -> Self {
-        Self { app, ordinary }
+impl<T> Strategy<T> {
+    pub(super) fn new(
+        registration: Arc<OnceLock<SlackRegistration<T>>>,
+        ordinary: Arc<dyn McpOAuthAccountStrategy>,
+    ) -> Self {
+        Self {
+            registration,
+            ordinary,
+        }
+    }
+
+    fn app(&self) -> Result<&App, Refusal> {
+        self.registration
+            .get()
+            .map(|record| record.profile.as_ref())
+            .ok_or(Refusal::DescriptorMismatch)
     }
 
     fn subject(&self, body: &[u8]) -> Result<String, Refusal> {
+        let app = self.app()?;
         let proof = parse_slack_auth_test(body)?;
         if proof
             .app_id
             .as_ref()
-            .is_some_and(|id| id != &self.app.registration.app_id)
+            .is_some_and(|id| id != &app.registration.app_id)
         {
             return Err(Refusal::AccountMismatch);
         }
@@ -39,10 +56,10 @@ impl Strategy {
 }
 
 #[async_trait]
-impl McpOAuthAccountStrategy for Strategy {
+impl<T: Send + Sync> McpOAuthAccountStrategy for Strategy<T> {
     async fn preflight(&self, issuer: &str) -> Result<(), Refusal> {
         if issuer == ISSUER {
-            Ok(())
+            self.app().map(|_| ())
         } else {
             self.ordinary.preflight(issuer).await
         }
@@ -56,11 +73,12 @@ impl McpOAuthAccountStrategy for Strategy {
         if context.issuer != ISSUER && target.server_url() != super::ENDPOINT {
             return self.ordinary.descriptor(target, context);
         }
-        if !self.app.matches(target)
+        let app = self.app()?;
+        if !app.matches(target)
             || context.issuer != ISSUER
             || context.resource != ISSUER
-            || context.client != self.app.registration.client_id
-            || context.redirect_uri != self.app.redirect()
+            || context.client != app.registration.client_id
+            || context.redirect_uri != app.redirect()
             || context.account.known() != target.expected_account()
         {
             return Err(Refusal::DescriptorMismatch);
@@ -88,12 +106,13 @@ impl McpOAuthAccountStrategy for Strategy {
         if facts.issuer != ISSUER && facts.strategy_id != STRATEGY {
             return self.ordinary.observe_account(descriptor, tokens).await;
         }
+        let app = self.app()?;
         if facts.issuer != ISSUER
             || facts.resource != ISSUER
             || facts.strategy_id != STRATEGY
-            || facts.client != self.app.registration.client_id
-            || facts.redirect_uri != self.app.redirect()
-            || facts.expected_account.known() != Some(self.app.registration.account.as_str())
+            || facts.client != app.registration.client_id
+            || facts.redirect_uri != app.redirect()
+            || facts.expected_account.known() != Some(app.registration.account.as_str())
             || facts.client_auth_profile.is_none()
         {
             return Err(Refusal::DescriptorMismatch);
@@ -145,27 +164,72 @@ mod tests {
     use super::*;
     use meerkat_auth_core::connector_oauth::AccountSelection;
 
-    fn strategy() -> Strategy {
+    fn app() -> Arc<App> {
+        Arc::new(App {
+            registration: Registration {
+                app_id: "ATEAM".into(),
+                client_id: "123.456".into(),
+                account: "T1:U1".into(),
+                callback_port: 3118,
+            },
+        })
+    }
+
+    fn strategy() -> Strategy<()> {
         Strategy::new(
-            Arc::new(App {
-                registration: Registration {
-                    app_id: "ATEAM".into(),
-                    client_id: "123.456".into(),
-                    account: "T1:U1".into(),
-                    callback_port: 3118,
-                },
-            }),
+            Arc::new(OnceLock::from(SlackRegistration::from(app()))),
             Arc::new(meerkat::OidcUserInfoAccountStrategy::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn a_strategy_bound_before_review_rejects_slack_until_the_single_registration() {
+        let slot = Arc::new(OnceLock::new());
+        let strategy = App::deferred_account_strategy(
+            slot.clone(),
+            Arc::new(meerkat::OidcUserInfoAccountStrategy::new()),
+        );
+        let reviewed = app();
+        let offer = reviewed.offer("C1", 5).unwrap();
+        let target = offer.selected_read().unwrap().identity();
+        let expected = AccountSelection::Known("T1:U1".into());
+        let redirect = reviewed.redirect();
+        let context = McpOAuthCeremonyContext {
+            issuer: ISSUER,
+            resource: ISSUER,
+            client: "123.456",
+            redirect_uri: &redirect,
+            account: &expected,
+        };
+        assert!(strategy.preflight(ISSUER).await.is_err());
+        assert!(strategy.descriptor(target, &context).is_err());
+        let other = McpServerIdentity::from_server_config("other", "https://other.example/mcp");
+        let ordinary = strategy
+            .descriptor(
+                &other,
+                &McpOAuthCeremonyContext {
+                    issuer: "https://other.example",
+                    resource: "https://other.example/mcp",
+                    ..context
+                },
+            )
+            .unwrap();
+        assert!(ordinary.parameters().scopes.contains("openid"));
+        assert!(slot.set(SlackRegistration::from(reviewed)).is_ok());
+        strategy.preflight(ISSUER).await.unwrap();
+        assert!(slot.set(SlackRegistration::from(app())).is_err());
+        let descriptor = strategy.descriptor(target, &context).unwrap();
+        assert_eq!(descriptor.parameters().strategy_id, STRATEGY);
+        assert_eq!(descriptor.parameters().scopes, [SCOPE.to_owned()].into());
     }
 
     #[test]
     fn slack_is_bound_to_the_registered_issuer_resource_client_redirect_and_user() {
         let strategy = strategy();
-        let offer = strategy.app.offer("C1", 5).unwrap();
+        let offer = strategy.app().unwrap().offer("C1", 5).unwrap();
         let target = offer.selected_read().unwrap().identity();
         let expected = AccountSelection::Known("T1:U1".into());
-        let redirect = strategy.app.redirect();
+        let redirect = strategy.app().unwrap().redirect();
         let context = McpOAuthCeremonyContext {
             issuer: ISSUER,
             resource: ISSUER,
@@ -221,7 +285,7 @@ mod tests {
     #[test]
     fn core_checks_the_observed_pair_and_the_provider_must_prove_a_user() {
         let strategy = strategy();
-        let offer = strategy.app.offer("C1", 5).unwrap();
+        let offer = strategy.app().unwrap().offer("C1", 5).unwrap();
         let target = offer.selected_read().unwrap().identity();
         let descriptor = strategy
             .descriptor(
@@ -230,7 +294,7 @@ mod tests {
                     issuer: ISSUER,
                     resource: ISSUER,
                     client: "123.456",
-                    redirect_uri: &strategy.app.redirect(),
+                    redirect_uri: &strategy.app().unwrap().redirect(),
                     account: &AccountSelection::Known("T1:U1".into()),
                 },
             )

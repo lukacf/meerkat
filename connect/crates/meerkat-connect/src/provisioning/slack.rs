@@ -12,7 +12,7 @@ use meerkat::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum SlackError {
@@ -49,6 +49,23 @@ struct Registration {
 /// Non-secret, host-reviewed app registration for one workspace user.
 pub struct SlackApp {
     registration: Registration,
+}
+
+/// One reviewed app and its host-side settings, published together. Core's
+/// account strategy reads only the immutable profile. The host can use the
+/// settings to locate private input after separate login confirmation.
+pub struct SlackRegistration<T = ()> {
+    pub profile: Arc<SlackApp>,
+    pub settings: T,
+}
+
+impl From<Arc<SlackApp>> for SlackRegistration {
+    fn from(profile: Arc<SlackApp>) -> Self {
+        Self {
+            profile,
+            settings: (),
+        }
+    }
 }
 
 fn slack_id(value: &str, prefix: char) -> bool {
@@ -145,7 +162,20 @@ impl SlackApp {
         self: &Arc<Self>,
         ordinary: Arc<dyn McpOAuthAccountStrategy>,
     ) -> Arc<dyn McpOAuthAccountStrategy> {
-        Arc::new(identity::Strategy::new(self.clone(), ordinary))
+        Self::deferred_account_strategy(
+            Arc::new(OnceLock::from(SlackRegistration::from(self.clone()))),
+            ordinary,
+        )
+    }
+
+    /// Bind the strategy before creating the session resolver. A host can
+    /// supply a reviewed registration exactly once between turns. Until then
+    /// Slack account checks fail closed. Other issuers use the ordinary strategy.
+    pub fn deferred_account_strategy<T: Send + Sync + 'static>(
+        registration: Arc<OnceLock<SlackRegistration<T>>>,
+        ordinary: Arc<dyn McpOAuthAccountStrategy>,
+    ) -> Arc<dyn McpOAuthAccountStrategy> {
+        Arc::new(identity::Strategy::new(registration, ordinary))
     }
 
     fn matches(&self, target: &McpServerIdentity) -> bool {

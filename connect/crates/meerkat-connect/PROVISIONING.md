@@ -315,6 +315,16 @@ for the registration format and limits.
   into the session's `HostAuthService` with `with_mcp_account_strategy`
   before constructing its MCP resolver. The ordinary strategy handles
   unrelated issuers.
+* To [register after discovery](examples/connect_agent/README.md#add-the-app-during-review),
+  create a session-local `Arc<OnceLock<SlackRegistration>>`. Give a clone
+  to `SlackApp::deferred_account_strategy(slot, ordinary)` before creating
+  the resolver. Slack account checks fail until the slot is filled.
+  Between turns, review the registration and proposed read together.
+  Set the slot once with `SlackRegistration::from(app)` on acceptance
+  and keep the same Core authority and resolver throughout. To bind host
+  settings to the same decision, use `SlackRegistration<T>`. The terminal
+  stores the private file location in that record. Only the host reads
+  those settings. The account strategy uses the immutable reviewed app.
 * Use `app.offer(channel, limit)` for the operator's selection. End public
   research before publishing the offer. The terminal calls `Exa::finish`
   between turns. Review and register the offer as above.

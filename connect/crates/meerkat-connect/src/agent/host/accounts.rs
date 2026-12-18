@@ -9,11 +9,14 @@ use meerkat_connect::fixed_http_read::FixedHttpRead;
 use meerkat_core::{Config, RealmId};
 use meerkat_mcp::McpAuthResolver;
 use meerkat_runtime::MeerkatMachine;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 pub(super) struct Accounts {
     auth: HostAuthService,
-    pub(super) slack: Option<Arc<super::slack::App>>,
+    slack: Arc<OnceLock<super::slack::App>>,
     confinement: HostConfinement,
 }
 
@@ -27,17 +30,22 @@ impl Accounts {
             .map_err(|_| "Cannot open the session's account store")?;
         let auth = HostAuthService::new(store, machine.provider_auth_runtime_authority())
             .with_mcp_realm(RealmId::parse("connect")?);
+        let slack = Arc::new(OnceLock::new());
         Ok(Self {
-            auth,
+            auth: super::slack::bind(slack.clone(), auth),
             confinement,
-            slack: None,
+            slack,
         })
     }
 
-    pub(super) fn with_slack(mut self, app: Arc<super::slack::App>) -> Self {
-        self.auth = app.bind(self.auth);
-        self.slack = Some(app);
-        self
+    pub(super) fn register_slack(&mut self, app: super::slack::App) -> Result<()> {
+        self.slack
+            .set(app)
+            .map_err(|_| "A Slack app is already registered for this session".into())
+    }
+
+    pub(super) fn slack(&self) -> Option<&super::slack::App> {
+        self.slack.get()
     }
 
     pub(super) fn resolver(&self) -> Result<Arc<dyn McpAuthResolver>> {
@@ -86,8 +94,10 @@ impl Accounts {
             .confirm(&format!("login {}", read.server().name))
             .await?;
         if read.identity().server_url() == super::slack::ENDPOINT {
-            let app = self.slack.as_ref().ok_or("Slack requires --slack-app")?;
-            app.install(&self.auth, read.identity()).await?;
+            let app = self
+                .slack()
+                .ok_or("Slack requires a reviewed registration")?;
+            super::slack::install(app, &self.auth, read.identity()).await?;
         }
         let guard = self.confinement.launch_guard();
         self.browser_login(read, terminal.interrupted(), move |url| {

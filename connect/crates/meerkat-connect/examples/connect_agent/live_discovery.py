@@ -25,13 +25,31 @@ REPORT = (
 )
 
 
-def review_channel(send, number, writer=None):
+def supply_registration(send, number, registration, *, invalid=False):
+    path, digest, private = registration
+    send(f"/slack {number}", b"Slack app JSON path > ")
+    send(str(path), b"Approved Slack app SHA-256 > ")
+    send("0" * 64 if invalid else digest, b"Private client file path > ")
+    if invalid:
+        if "Preparation stopped." not in send(str(private)):
+            raise AssertionError("Wrong registration digest accepted")
+    else:
+        send(str(private), b"Public channel ID > ")
+
+
+def review_channel(send, number, writer=None, registration=None):
     for command in ("public", "http"):
         output = send(f"/{command} {number}")
-        if "Use --slack-app and /slack N" not in output:
+        if "Use /slack N" not in output:
             raise AssertionError("Unexpected account route")
-    for limit in ("101", "20"):
-        send(f"/slack {number}", b"Public channel ID > ")
+    if registration:
+        supply_registration(send, number, registration, invalid=True)
+    attempts = ("101", "20", "20") if registration else ("101", "20")
+    for index, limit in enumerate(attempts):
+        if registration:
+            supply_registration(send, number, registration)
+        else:
+            send(f"/slack {number}", b"Public channel ID > ")
         send("CEXAMPLE", b"Maximum messages (1 to 100) > ")
         if limit == "101":
             if "Choose a public Slack channel ID" not in send(limit):
@@ -43,8 +61,17 @@ def review_channel(send, number, writer=None):
             if not all(part in review for part in ('Account "TEXAMPLE:UEXAMPLE" on "https://mcp.slack.com/mcp"',
                     'Read only CEXAMPLE for channel-history', '"channel_id": String("CEXAMPLE")', '"limit": Number(20)')):
                 raise AssertionError("Wrong host read or account")
+            if index < len(attempts) - 1:
+                if "Preparation stopped." not in send("cancel"):
+                    raise AssertionError("Operator cancellation ignored")
+                listing = send("/list")
+                if re.search(r"^Candidate |^Open access request", listing, re.M):
+                    raise AssertionError("Cancelled review affected the catalog")
+                print("Wrong pin, invalid limit and cancellation left registration open.", flush=True)
     if "Public search closed for this session." not in send("accept slack"):
         raise AssertionError("Public search did not close at acceptance")
+    if registration and "already in use" not in send(f"/slack {number}"):
+        raise AssertionError("Second setup was not refused")
     if writer is None:
         task = send("Please request access to the reviewed Slack channel history read now. Wait for my decision.")
     else:
@@ -125,14 +152,15 @@ def registered_report(send, writer):
     review_channel(send, slack[1], writer)
 
 
-def exercise(binary, config, model, root, review, workbook=False):
+def exercise(binary, config, model, root, review, workbook=False, late=False):
     args = [binary, "agent", "--config", config, "--model", model]
     if not (review and workbook):
         args.append("--exa-search")
     if workbook:
         from report import Report
         writer = Report(root, args, builtin=True)
-    if review:
+    registration = None
+    if review or late:
         # No secret exists. The exercise stops before any login or Slack API call.
         app = root / "app.json"
         app.write_text(json.dumps({
@@ -140,7 +168,9 @@ def exercise(binary, config, model, root, review, workbook=False):
             "account": "TEXAMPLE:UEXAMPLE", "callback_port": 3118,
         }))
         app.chmod(0o600)
-        args.extend(["--slack-app", app, hashlib.sha256(app.read_bytes()).hexdigest(), root / "absent"])
+        registration = (app, hashlib.sha256(app.read_bytes()).hexdigest(), root / "absent")
+        if review:
+            args.extend(["--slack-app", *registration])
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
         if review and workbook:
             return registered_report(send, writer)
@@ -149,7 +179,7 @@ def exercise(binary, config, model, root, review, workbook=False):
             if not re.search(r"^Local setup available\. Use /workbook ", send("/list"), re.M):
                 raise AssertionError("The model did not propose the built-in writer for the report")
             print("Agent proposed local Excel setup before any candidate was published.", flush=True)
-        if review and not match:
+        if (review or late) and not match:
             print("Asking for a new proposal citing the main tool reference.", flush=True)
             match = discover(send, (
                 "Please check the main Slack MCP server tool reference on Slack's "
@@ -166,9 +196,9 @@ def exercise(binary, config, model, root, review, workbook=False):
         print(match[2])
         if "absent" in match[2]:
             print("Name also seen in a separate result. Independent verification still required.")
-        if review:
+        if review or late:
             number = match[0].split()[2]
-            review_channel(send, number)
+            review_channel(send, number, writer if workbook else None, registration if late else None)
     print("Session closed without software, access or sign-in.")
 
 
@@ -177,11 +207,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--review-channel", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--register-during-review", action="store_true",
+                      help="Research first and supply a fictional registration during operator review")
+    mode.add_argument("--review-channel", action="store_true",
                         help="Exercise review with a fictional app and stop before sign-in")
     parser.add_argument("--workbook", action="store_true",
                         help="Ask for a Slack-to-Excel report. With --review-channel, disable public search")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp).resolve(), options.review_channel, options.workbook)
+                 options.model, Path(tmp).resolve(), options.review_channel, options.workbook, options.register_during_review)

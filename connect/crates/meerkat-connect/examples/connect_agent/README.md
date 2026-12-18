@@ -29,6 +29,7 @@ Verify the route and record the provider and model with each result.
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
 | Propose both tools for a Slack report | [Slack to Excel](#ask-for-a-slack-report) | Local discovery, fictional registration, no login or public search |
+| Research first and register during review | [Add the app later](#add-the-app-during-review) | Live Exa, fictional registration, both access requests denied |
 | Request research and a workbook in one task | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
@@ -188,6 +189,26 @@ Omit `--review-channel` to exercise live Exa research without a registered
 app instead. This variant requires a retrieved Slack reference and an
 operation name in search results. It stops after both proposals.
 
+### Add the app during review
+
+Use this check when the agent starts without app metadata, an output
+directory or any configured operations. The same agent must research
+Slack, propose the Excel writer and request access to both after review.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --workbook --register-during-review
+```
+
+This sends a fictional report request to the model and permits public
+searches through Exa. If evidence is incomplete, the harness asks once
+for a better citation. It checks rejection of a wrong registration digest
+and invalid page size, cancels a complete review and starts again. Only
+acceptance binds the fictional registration. A second setup must fail.
+The operator denies the write, cancels sign-in and denies the read.
+There is no client secret, browser login, channel access or workbook.
+
 ### Review a Slack channel
 
 Run this check to follow discovery through a real model's request for
@@ -225,23 +246,38 @@ group or public permissions. Use mode 0600. Supply the SHA-256 of the
 exact reviewed JSON and an absolute path to the private client file.
 Never paste its contents into the terminal arguments or chat.
 
+If you already know which app to use, start with its registration.
+
 ```sh
 meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
   --slack-app "$APP_JSON" "$APP_SHA256" "$PRIVATE_FILE" \
   --node "$NODE" --continue-after-approval
 ```
 
+To let the agent research the integration first, start with the following
+command. Keep the initial request public. The agent can send queries to
+Exa until you accept the Slack offer. Leave workspace details and private
+channel names out of the conversation.
+
+```sh
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --exa-search --node "$NODE" --continue-after-approval
+```
+
 1. Ask the agent to put the numbers from a recent page of public channel
    messages in Excel. Use `/list` to see the agent's proposals.
    Verify the endpoint, operation and input fields independently.
    The shortcut expects `slack_read_channel` and the Slack reference URL.
-2. Type `/slack N` with the suggestion number. Choose the public channel
-   by ID and a limit from 1 to 100. Check the account and the exact
+2. Type `/slack N` with the suggestion number. If you started without
+   app metadata, enter the absolute registration JSON path, its
+   independently checked SHA-256 and the absolute private client file
+   path at the terminal prompts. Check the app, account and callback.
+   Choose the public channel by ID and a limit from 1 to 100. Check the exact
    arguments. Type `accept slack` to close public search for this
    session and publish the offer. To add the writer, type `/workbook`,
    supply a private output directory and confirm `offer excel and continue`.
    The provider sees the channel ID and any returned messages. The
-   built-in `--web-search` option cannot be used with `--slack-app`.
+   built-in `--web-search` option disables Slack setup in both modes.
 3. When the agent requests access, use `/review N` with the candidate
    number. Type `deny slack` to refuse or `approve slack` to proceed.
    Only `login slack` lets the terminal load the private client file
@@ -251,6 +287,11 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
    can request the tools in either order. Only approve the pair if you
    may share the messages with your model provider and store the results
    locally. Check the finished `report.xlsx` against the source page.
+
+Cancelling before `accept slack` discards metadata entered during that
+review. A session binds one registration. To change the app, start a
+new session. Denying access or cancelling sign-in does not change the
+registration.
 
 The user scope covers public channel history. The tool fixes the channel
 and page size for every call during the ten-minute grant. It can read

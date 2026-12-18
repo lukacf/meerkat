@@ -205,7 +205,7 @@ impl Session<'_> {
         let proposals = self.inbox.proposals()?;
         let proposal = proposals.get(index).ok_or("Unknown suggestion")?;
         if super::slack::suggestion(proposal) {
-            return Err("Use --slack-app and /slack N for this Slack channel read".into());
+            return Err("Use /slack N for this Slack channel read".into());
         }
         if proposal.public_read.is_some() && matches!(mode, Mode::Account) {
             return Err("This draft is only for a public read without an account".into());
@@ -250,7 +250,7 @@ impl Session<'_> {
             Mode::Account => {
                 let url = terminal.ask("Verified HTTP MCP endpoint").await?;
                 if url == super::slack::ENDPOINT {
-                    return Err("Use --slack-app and /slack N for Slack".into());
+                    return Err("Use /slack N for Slack".into());
                 }
                 Service::Account {
                     url,

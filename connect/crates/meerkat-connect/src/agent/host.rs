@@ -186,12 +186,12 @@ impl<'a> Session<'a> {
         }
         let mut accounts = Accounts::open(&grants.machine, &config)?;
         if !options.slack_app.is_empty() {
-            accounts = accounts.with_slack(slack::App::load(&options.slack_app, uid)?);
+            accounts.register_slack(slack::load_app(&options.slack_app, uid)?)?;
         }
         for pair in options.http_read.chunks_exact(2) {
             let candidate = Candidate::from_review(Path::new(&pair[0]), &pair[1])?;
             if matches!(&candidate, Candidate::Http(route) if route.url() == slack::ENDPOINT) {
-                return Err("Use --slack-app and /slack N for a Slack channel read".into());
+                return Err("Use /slack N for a Slack channel read".into());
             }
             candidates.push(candidate);
         }
@@ -218,8 +218,8 @@ impl<'a> Session<'a> {
         } else {
             tools
         };
-        let tools = if let Some(app) = &accounts.slack {
-            tools.with_local_setup(app.setup())?
+        let tools = if let Some(app) = accounts.slack() {
+            tools.with_local_setup(app.profile.setup())?
         } else if search.is_some() {
             tools.with_local_setup(meerkat_connect::provisioning::slack::research_lead())?
         } else {
@@ -307,16 +307,20 @@ impl<'a> Session<'a> {
                 );
             }
             if slack::suggestion(proposal) {
-                if let Some(app) = &self.accounts.slack {
-                    if app.setup().available(&catalog) {
+                if let Some(app) = self.accounts.slack() {
+                    if app.profile.setup().available(&catalog) {
                         eprintln!(
                             "Use /slack {} to review one public channel page with your registered Slack app.",
                             i + 1
                         );
                     }
-                } else {
+                } else if self.options.web_search {
+                    eprintln!("Slack setup is unavailable with --web-search.");
+                } else if meerkat_connect::provisioning::slack::research_lead().available(&catalog)
+                {
                     eprintln!(
-                        "Slack requires a registered application. Start with --slack-app to review this read."
+                        "Use /slack {} to supply a reviewed app registration and select a public channel page.",
+                        i + 1
                     );
                 }
             } else if proposal.bundle.is_some() {
@@ -640,7 +644,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N reviews one channel read with a registered Slack app. /profile N reviews a matching built-in public read. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N accepts a reviewed app registration and one channel read. /profile N reviews a matching built-in public read. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,

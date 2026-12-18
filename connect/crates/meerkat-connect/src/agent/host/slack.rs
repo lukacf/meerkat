@@ -6,65 +6,76 @@ use meerkat::{
 pub(super) use meerkat_connect::provisioning::slack::{ENDPOINT, suggestion};
 use meerkat_connect::provisioning::{
     ContentDigest,
-    slack::{OPERATION, SCOPE, SlackApp},
+    slack::{OPERATION, SCOPE, SlackApp, SlackRegistration},
 };
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
-pub(super) struct App {
-    profile: Arc<SlackApp>,
+pub(super) struct ClientFile {
     secret_file: PathBuf,
     uid: u32,
 }
 
-impl App {
-    pub(super) fn setup(&self) -> super::LocalSetup {
-        self.profile.setup()
-    }
+pub(super) type App = SlackRegistration<ClientFile>;
 
-    pub(super) fn load(files: &[String], uid: u32) -> Result<Arc<Self>> {
-        let [path, pin, secret] = files else {
-            return Err("Expected Slack app file, SHA-256 and private secret file".into());
-        };
-        if !Path::new(secret).is_absolute() {
-            return Err("Use an absolute private client file path".into());
-        }
-        let bytes = retained::read_private(Path::new(path), uid, 4096)
-            .map_err(|_| "Choose an owner-only Slack app file")?;
-        let profile = Arc::new(SlackApp::reviewed(&bytes, &ContentDigest::parse(pin)?)?);
-        Ok(Arc::new(Self {
-            profile,
+pub(super) fn load_app(files: &[String], uid: u32) -> Result<App> {
+    let [path, pin, secret] = files else {
+        return Err("Expected Slack app file, SHA-256 and private secret file".into());
+    };
+    if !Path::new(secret).is_absolute() {
+        return Err("Use an absolute private client file path".into());
+    }
+    let bytes = retained::read_private(Path::new(path), uid, 4096)
+        .map_err(|_| "Choose an owner-only Slack app file")?;
+    let profile = SlackApp::reviewed(&bytes, &ContentDigest::parse(pin)?)?;
+    Ok(App {
+        profile: Arc::new(profile),
+        settings: ClientFile {
             secret_file: secret.into(),
             uid,
-        }))
-    }
+        },
+    })
+}
 
-    pub(super) fn bind(&self, auth: HostAuthService) -> HostAuthService {
-        auth.with_mcp_account_strategy(
-            self.profile
-                .account_strategy(Arc::new(OidcUserInfoAccountStrategy::new())),
-        )
-    }
+pub(super) fn bind(slot: Arc<OnceLock<App>>, auth: HostAuthService) -> HostAuthService {
+    auth.with_mcp_account_strategy(SlackApp::deferred_account_strategy(
+        slot,
+        Arc::new(OidcUserInfoAccountStrategy::new()),
+    ))
+}
 
-    pub(super) async fn install(
-        &self,
-        auth: &HostAuthService,
-        target: &McpServerIdentity,
-    ) -> Result<()> {
-        self.profile
-            .install(auth, target, || {
-                let bytes = retained::read_private(&self.secret_file, self.uid, 4096).ok()?;
-                let mut secret = String::from_utf8(bytes).ok()?;
-                if secret.ends_with('\n') {
-                    secret.pop();
-                }
-                Some(McpOAuthClientSecret::new(secret))
-            })
-            .await?;
-        Ok(())
+async fn prompt(terminal: &Terminal, uid: u32) -> Result<App> {
+    eprintln!(
+        "Choose a reviewed Slack app registration. Enter only local file paths and the SHA-256 of the registration. Never paste a secret. Only login slack reads the private client file."
+    );
+    let path = terminal.ask("Slack app JSON path").await?;
+    if !Path::new(&path).is_absolute() {
+        return Err("Use an absolute registration path".into());
     }
+    let pin = terminal.ask("Approved Slack app SHA-256").await?;
+    let secret = terminal.ask("Private client file path").await?;
+    load_app(&[path, pin, secret], uid)
+}
+
+pub(super) async fn install(
+    app: &App,
+    auth: &HostAuthService,
+    target: &McpServerIdentity,
+) -> Result<()> {
+    app.profile
+        .install(auth, target, || {
+            let bytes =
+                retained::read_private(&app.settings.secret_file, app.settings.uid, 4096).ok()?;
+            let mut secret = String::from_utf8(bytes).ok()?;
+            if secret.ends_with('\n') {
+                secret.pop();
+            }
+            Some(McpOAuthClientSecret::new(secret))
+        })
+        .await?;
+    Ok(())
 }
 
 impl Session<'_> {
@@ -81,11 +92,30 @@ impl Session<'_> {
                     .into(),
             );
         }
+        if self.options.web_search {
+            return Err("Slack setup is unavailable with --web-search".into());
+        }
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|_| "Catalog unavailable")?
+            .clone();
+        if !meerkat_connect::provisioning::slack::research_lead().available(&catalog) {
+            return Err("Slack server or tool name already in use".into());
+        }
+        // The registration remains a draft until the operator accepts the
+        // complete scope. Cancellation leaves the session's slot untouched.
+        let pending = if self.accounts.slack().is_some() {
+            None
+        } else {
+            let uid = std::os::unix::fs::MetadataExt::uid(&self.root.metadata()?);
+            Some(prompt(terminal, uid).await?)
+        };
         let app = self
             .accounts
-            .slack
-            .as_ref()
-            .ok_or("Start with --slack-app and a registered Slack application")?;
+            .slack()
+            .or(pending.as_ref())
+            .ok_or("No Slack registration")?;
         eprintln!(
             "Check {OPERATION} at {ENDPOINT} independently. App {} for {}. Browser callback {}. The OAuth scope {SCOPE} covers public channel history. This tool will be limited to one fixed page. The model sees the channel ID and results.",
             app.profile.app_id(),
@@ -111,6 +141,9 @@ impl Session<'_> {
         self.inbox.finish_search();
         eprintln!("Public search closed for this session.");
         self.publish(candidate, next)?;
+        if let Some(app) = pending {
+            self.accounts.register_slack(app)?;
+        }
         Ok(action)
     }
 }
@@ -132,12 +165,12 @@ mod tests {
         json!({"app_id":"ATEST","client_id":"123.456","account":"TEXAMPLE:UEXAMPLE","callback_port":3118})
     }
 
-    fn load(dir: &Path, data: serde_json::Value) -> Result<Arc<App>> {
+    fn load(dir: &Path, data: serde_json::Value) -> Result<App> {
         let bytes = serde_json::to_vec(&data).unwrap();
         let file = dir.join("app");
         fs::write(&file, &bytes).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        App::load(
+        load_app(
             &[
                 file.display().to_string(),
                 ContentDigest::of_bytes(&bytes).to_string(),
@@ -151,7 +184,7 @@ mod tests {
     fn discovery_advertises_only_the_public_slack_operation() {
         let dir = tempfile::tempdir().unwrap();
         let app = load(dir.path(), metadata()).unwrap();
-        let info = app.setup();
+        let info = app.profile.setup();
         let encoded = serde_json::to_string(&info).unwrap();
         for value in [
             "ATEST",
@@ -170,7 +203,7 @@ mod tests {
         assert_eq!(info.operation, route.offer().operation);
         assert!(info.available(&super::super::Catalog::default()));
         assert!(!info.available(&super::super::Catalog::new(vec![route.offer().clone()]).unwrap()));
-        assert!(!app.secret_file.exists());
+        assert!(!app.settings.secret_file.exists());
     }
 
     #[test]
@@ -192,13 +225,13 @@ mod tests {
         }
         let app = load(dir.path(), metadata()).unwrap();
         assert!(
-            App::load(
+            load_app(
                 &[
                     dir.path().join("app").display().to_string(),
                     "0".repeat(64),
-                    app.secret_file.display().to_string()
+                    app.settings.secret_file.display().to_string()
                 ],
-                app.uid
+                app.settings.uid
             )
             .is_err()
         );
@@ -232,8 +265,10 @@ mod tests {
         let offer = app.profile.offer("CEXAMPLE", 20).unwrap();
         let target = offer.selected_read().unwrap().identity();
         let machine = MeerkatMachine::ephemeral();
+        let slot = Arc::new(OnceLock::new());
         let auth = |realm: &str| {
-            app.bind(
+            bind(
+                slot.clone(),
                 HostAuthService::new(
                     TokenStoreBackend::Ephemeral
                         .open_with_refresh_authority()
@@ -244,18 +279,20 @@ mod tests {
             )
         };
         let session = auth("connect");
-        assert!(app.install(&session, target).await.is_err());
+        let _resolver = session.mcp_oauth_authority().unwrap();
+        let app = slot.get_or_init(|| app);
+        assert!(install(app, &session, target).await.is_err());
         let private = dir.path().join("input");
         fs::write(&private, "local-test-canary\n").unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&private, &app.secret_file).unwrap();
-        assert!(app.install(&session, target).await.is_err());
-        fs::remove_file(&app.secret_file).unwrap();
-        fs::rename(&private, &app.secret_file).unwrap();
-        fs::set_permissions(&app.secret_file, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(app.install(&session, target).await.is_err());
-        fs::set_permissions(&app.secret_file, fs::Permissions::from_mode(0o600)).unwrap();
-        app.install(&session, target).await.unwrap();
+        symlink(&private, &app.settings.secret_file).unwrap();
+        assert!(install(app, &session, target).await.is_err());
+        fs::remove_file(&app.settings.secret_file).unwrap();
+        fs::rename(&private, &app.settings.secret_file).unwrap();
+        fs::set_permissions(&app.settings.secret_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(install(app, &session, target).await.is_err());
+        fs::set_permissions(&app.settings.secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+        install(app, &session, target).await.unwrap();
         let stored = session.mcp_client_profile(target).await.unwrap().unwrap();
         assert_eq!(stored.scopes, Some([SCOPE.to_owned()].into()));
         assert_eq!(stored.resource.as_deref(), Some(ISSUER));
@@ -283,7 +320,7 @@ mod tests {
                 .account_id
                 .is_none()
         );
-        fs::remove_file(&app.secret_file).unwrap();
-        app.install(&session, target).await.unwrap();
+        fs::remove_file(&app.settings.secret_file).unwrap();
+        install(app, &session, target).await.unwrap();
     }
 }

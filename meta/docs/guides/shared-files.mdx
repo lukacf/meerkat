@@ -54,7 +54,7 @@ the transport. Use the member's tool policy to restrict peer messaging.
 The shell or desktop application must already be available to the agent.
 The file bundle gives it no extra permission to run commands.
 
-[Map a private directory into the tool environment](/guides/deployment#give-an-agents-existing-tools-a-file).
+[Map a private directory into the tool environment](/guides/deployment#give-an-agent%E2%80%99s-existing-tools-a-file).
 A container or remote desktop needs an actual shared volume or an
 authorized transfer into its filesystem. The path returned by checkout
 uses the tool's view of that volume. A string naming a gateway directory
@@ -65,16 +65,25 @@ registration. If a response is lost, reuse the operation ID and the same
 arguments. When working under a temporary grant, include the accepted
 `work_order_id` on every scoped operation.
 
-The host manages copies in the workspace. Revoking a grant stops new
-retrievals. Copies already delivered to an application may remain there,
-so use an isolated workspace and clean it up once the work and any retries
-are complete.
+Revoking a grant stops future access through Meerkat. It does not delete
+copies already in a workspace or application or recall files sent to an
+external recipient. Use an isolated workspace and clean it up once the work
+and any retries are complete.
 
 ## Share, assign or return
 
 In the Console, open Files, select the revision and inspect its grants.
-Share only the operations the recipient needs. Sending a message with a
-file requires the recipient to have access. It creates no assignment.
+Share only the operations the recipient needs. Sending a file reference to a
+local peer grants no rights and creates no assignment. Both peers must be
+able to read the revision. The receiver checks access again before showing
+file metadata.
+
+<Warning>
+**Upgrade every participant to 0.9.27 or later before attaching files to a
+work order.** A 0.9.26 reader cannot open an order containing `terms.files`
+or list a page that includes one. Direct reads of plain orders still work.
+See the [upgrade and rollback steps](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-27).
+</Warning>
 
 For a [work order](/guides/work-orders), identify every required input,
 the purpose, expiry and the initiating principal in `return_to`. Use

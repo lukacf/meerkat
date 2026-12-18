@@ -59,6 +59,7 @@
       "gateway_composition::tests",
       "gateway_mcp_composition::tests",
       "gateway_wiring::member_keyed_continuity_tests",
+      "gating_persistence::tests",
       "host_store::tests",
       "http_console::console_actor_tests",
       "http_console::console_frame_witness_tests",

@@ -6164,11 +6164,10 @@ class MobHandle:
         request is followed along its escalations to the live successor,
         which is withdrawn; the result's ``pending_id`` names the id actually
         withdrawn. A request that was already decided, timed out or withdrawn
-        (or whose escalation chain ended so) answers an unknown id. The chain
-        is read from the gating audit, which keeps only the last 512 records:
-        if the escalation record has aged out, withdrawing the original id
-        answers an unknown id although the successor is still pending, so
-        withdraw the successor by its own id.
+        (or whose escalation chain ended so) answers an unknown id. The owner
+        retains each ID while the chain is open. For an old snapshot with
+        missing escalation records, use the current pending ID. If the
+        commit is unconfirmed, refresh pending requests before retrying.
         """
         params: dict[str, Any] = {"pending_id": pending_id}
         if reason is not None:

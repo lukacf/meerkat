@@ -69,9 +69,71 @@ A configured gating file is loaded strictly. `runtime_options.gating_config_path
 
 An `r3` evaluation creates a `GatingPendingEntry` with the action and actor identity, optional requested approver and notification fields, and `created_at_ms` and `deadline_at_ms` timestamps.
 
-If both `approval_recipient` and `approval_channel` are present, the runtime resolves a route, then commits the pending entry and its `pending_created` audit, and only then sends a `gating_approval_request` through the loaded router and delivery modules, so a notification never names a gate the runtime does not hold. A missing module or routing failure is recorded in the `pending_created` detail and as an `approval_notification` event with disposition `not_sent`. The send outcome is recorded as a separate `approval_notification` audit event with `disposition` `acknowledged` (the adapter accepted dispatch), `not_delivered` (the adapter refused it), `not_sent` (refused before the delivery module was called) or `unknown` (the dispatch is unconfirmed), plus the route and delivery ids. The outcome never changes the committed gate: there is no automatic retry, no restored or renewed entry, and an unknown outcome is not reported as delivered. After applying due timeout settlements, a refused decision leaves the requested pending entry, its position, the IDs and the audit unchanged. These commits are in memory; `gating_state_snapshot` exports state for a host to persist, and exporting it is not a durable commit.
+An owner keeps up to 512 open approvals. At capacity, the next evaluation
+returns `safe_draft` with `fallback_reason` set to `pending_capacity`.
+There is no pending ID and no notification for that request. Decide or
+withdraw an existing request before resubmitting the draft. No accepted
+request loses its place when the audit fills up.
 
-The stock gateways (`meta_gateway` and `rpc_gateway`) keep that state in the realm's metadata store themselves, as does a runtime built with `UnifiedRuntimeBuilder::keep_gating_state(true)`: they restore it before anything evaluates a gating action, and write it after every change and at shutdown, so pending entries and the audit survive a restart. It is as durable as the store: a state directory or a host store realm keeps it across restarts (`rpc_gateway` with `persistent_state`, and `meta_gateway` with `persistent_sessions: true`, keep it in the state directory's metadata store), while a launch without one keeps its metadata in memory, and so its gating state. The writes follow the changes they record, so a crash can lose the last ones. A stored state that cannot be read or restored is logged and left as it is, and that process keeps gating in memory only. A host that persists the snapshot itself leaves `keep_gating_state` off: an owner restores only once. `meta/gating/audit` reports which applies as `retention` (`durable` or `process`).
+### Storage and notices
+
+The stock gateways and embedders using
+`UnifiedRuntimeBuilder::keep_gating_state(true)` follow the metadata store.
+Check `retention` on `meta/gating/audit`.
+
+| Retention | What survives |
+| --- | --- |
+| `process` | Only this process holds the approval. A host using the synchronous runtime can export `gating_state_snapshot` and arrange its own persistence. |
+| `durable` | The realm keeps pending requests, their escalation chains, notification evidence, resolution records and the latest audit page. R3 acceptance, decisions and withdrawals wait for the write. R0–R2 audit writes can be combined in the background. |
+
+Concurrent requests can share a durable write. Each caller waits for a
+commit that covers its own change. A later write failure cannot undo an
+earlier commitment. Shutdown flushes the latest state.
+
+SQLite commits changed actions, audit entries and the ledger version in
+one transaction. For example, rejecting one of 512 open requests normally
+changes three rows. After a normal restart the new owner checks the stored
+version and updates only the head and any changes made during recovery.
+An import or failed write can trigger a full rebuild. Hosted document
+stores still commit one complete document. The request limits, decision
+rules and deadlines are the same.
+
+Use `persistent_state` on `rpc_gateway`, `persistent_sessions: true` on
+`meta_gateway`, or a durable host realm. Custom durable metadata stores
+must implement `compare_exchange_realm_document` atomically. A stale
+writer cannot overwrite a competing commit. If the gateway cannot read
+the ledger, it leaves the document intact and refuses changes.
+
+When both `approval_recipient` and `approval_channel` are present, the
+runtime resolves the route and records the request and its notification
+obligation together. Only then can it send `gating_approval_request`. The
+adapter runs outside the shared gateway lock. See the
+[delivery receipt contract](/concepts/delivery#delivery-records-and-adapters).
+
+| `approval_notification` disposition | Evidence |
+| --- | --- |
+| `acknowledged` | The adapter accepted dispatch. The approval still needs a decision. |
+| `not_delivered` | The adapter explicitly refused dispatch. |
+| `not_sent` | No call was made. Check route availability and the pending request. |
+| `unknown` | The dispatch could not be confirmed. Check the destination before sending another message. |
+
+A restart with an outstanding notice records `unknown` and keeps the
+original deadline. There is no automatic resend. A timeout or decision can
+win while an adapter is running. Its late answer can settle the notice
+only. An unconfirmed storage result warrants a refresh of pending work and
+audit before any retry. A failed response alone cannot establish that the
+store made no change.
+
+### Upgrading a realm
+
+Back up the state directory or host realm and stop the previous writer
+before upgrading. The first successful write upgrades a v1 or v2 snapshot
+to v3. The gateway preserves IDs and absolute deadlines, and imports
+only verifiable escalation links. Where older audit rows are already gone,
+use the current pending ID to withdraw an unresolved legacy request.
+A missing parent or mob is never filled in by guessing. Old binaries
+cannot operate on v3. To roll back, stop the writer, reconcile outstanding
+effects and restore the pre-upgrade backup before starting the old version.
 
 **Candidate gateways.** Here *candidate* means a gateway running with
 `mob_composition.authority = "candidate"` against the shared state. It is
@@ -134,7 +196,12 @@ Resolve a pending entry with:
 | `reject` | `safe_draft` | `rejection_decided` |
 | `escalate` | `pending_approval` | `escalation_decided` and a `pending_created` entry for the successor |
 
-Escalation goes to a configured successor approver. Withdrawing the original pending id after an escalation withdraws the live successor (see [Withdrawal](#withdrawal)). The successor entry keeps the same action, candidate and deadline, and its `requested_approver` is the successor. Routes map the escalated entry's requested approver to a successor, with an optional default for entries that name none or have no specific route. Without a route, escalation is refused (`NoEscalationRoute`, or invalid params over JSON-RPC) and the entry stays pending until it is decided, times out, or is withdrawn. Clearing the requested approver is not proof that every `gating.decide` holder is qualified, so an unrouted escalation never opens the request to anyone. Embedding hosts configure routes with `set_gating_escalation_routes`. `rpc_gateway` reads an `escalation` object from `gating_config_path`, and `meta_gateway` reads an `[escalation]` table from `config/gating.toml` (`default = "..."` and an `[escalation.routes]` table). An unknown key inside the escalation configuration fails startup. Successors created before this change and restored from a saved snapshot have no requested approver, so any `gating.decide` holder can decide them until they are decided or expire. For `rpc_gateway`:
+Escalation goes to a configured successor approver. Each hop gets a new
+pending ID. Only the current ID can be decided. A chain can grow to
+64 IDs. At that point, decide or withdraw the current request. A longer
+chain imported from an earlier version can still end.
+
+Withdrawing the original pending id after an escalation withdraws the live successor (see [Withdrawal](#withdrawal)). The successor entry keeps the same action, candidate and deadline, and its `requested_approver` is the successor. Routes map the escalated entry's requested approver to a successor, with an optional default for entries that name none or have no specific route. Without a route, escalation is refused (`NoEscalationRoute`, or invalid params over JSON-RPC) and the entry stays pending until it is decided, times out, or is withdrawn. Clearing the requested approver is not proof that every `gating.decide` holder is qualified, so an unrouted escalation never opens the request to anyone. Embedding hosts configure routes with `set_gating_escalation_routes`. `rpc_gateway` reads an `escalation` object from `gating_config_path`, and `meta_gateway` reads an `[escalation]` table from `config/gating.toml` (`default = "..."` and an `[escalation.routes]` table). An unknown key inside the escalation configuration fails startup. Successors created before this change and restored from a saved snapshot have no requested approver, so any `gating.decide` holder can decide them until they are decided or expire. For `rpc_gateway`:
 
 ```json
 {
@@ -152,7 +219,7 @@ Approval by the original `actor_id` is rejected. When `requested_approver` is se
 
 The requester can withdraw a pending entry it no longer needs with `meta/gating/withdraw`. A withdrawal is not a decision: the entry leaves the queue with no approver, its outcome is `safe_draft`, and the audit records `request_withdrawn` with `reason`, `withdrawn_by` (`host`), the route and delivery ids and the entry's origin in `detail`, never the action's payload. Only the embedding host withdraws (its stdio gateway, or the library's `withdraw_gating_action`), on behalf of the requests it minted; the console has no withdraw route (`-32601`), so a session that may decide a request still cannot withdraw it, and a candidate launch refuses it (`-32047` `candidate_launch`). An escalated request is followed hop by hop along the `next_pending_id` its escalations recorded to the live successor, which is withdrawn; the result names the id actually withdrawn. Observers (`GatingResolutionObserver`) receive cause `withdrawn` with `approved: false`, which is not a rejection. The console shows a withdrawn request as a departed card without decision buttons. The agent memory steward settles a withdrawn promotion gate as expired: the proposal behind it stays held, as after a timeout.
 
-A pending entry ends exactly once, in one of: `approval_decided`, `rejection_decided`, `escalation_decided` (the request continues under the successor), `timeout_fallback` or `request_withdrawn`. After any of them, a decision or a withdrawal of that id answers an unknown id.
+A pending entry ends exactly once, in one of: `approval_decided`, `rejection_decided`, `escalation_decided` (the request continues under the successor), `timeout_fallback` or `request_withdrawn`. An escalated ID remains an alias for host withdrawal while a successor is open. After the chain ends, a decision or withdrawal answers an unknown ID.
 
 ## Audit records
 
@@ -190,8 +257,14 @@ The current runtime writes these event types:
 - `timeout_fallback`
 - `request_withdrawn`
 
-The audit log and pending queue are bounded runtime collections: each keeps its newest 512 entries. A pending request raised while 512 already wait drops the oldest one without a decision, an audit row or a notice, so that request can no longer be decided (a decision of it answers an unknown id). They are not the unified event stream. They survive a restart where the runtime keeps the gating state (see [Pending approval](#pending-approval)).
-
+The audit retains the newest 512 rows. It can roll over without changing
+open approvals, host withdrawal aliases or deadlines. The gateway retains
+up to 512 recent closed chains independently. Steward promotions keep
+their decision evidence until the steward confirms that no stage still needs it.
+If an operator tombstones the source first, the terminal decision or timeout
+releases that reservation without a restart. A failed lookup or a pending
+mapping under an earlier ID keeps the evidence available for recovery.
+The owner refuses another promotion when 512 proofs are outstanding.
 
 ### Reading audit changes
 

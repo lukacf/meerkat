@@ -62,7 +62,9 @@ use gating_methods::{
     parse_gating_audit_params, parse_gating_decide_params, parse_gating_evaluate_params,
     parse_gating_pending_params, parse_gating_withdraw_params,
 };
-pub(crate) use gating_methods::{gating_ids_unavailable_rpc_error, parse_gating_audit_cursor};
+pub(crate) use gating_methods::{
+    gating_commit_unconfirmed_error, gating_ids_unavailable_rpc_error, parse_gating_audit_cursor,
+};
 use memory_methods::{
     MemoryParamsError, agent_memory_forget_answer, agent_memory_manifest_answer,
     agent_memory_recall_answer, agent_memory_remember_answer, agent_memory_target_rpc_error,

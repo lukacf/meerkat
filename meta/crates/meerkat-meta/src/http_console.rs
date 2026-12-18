@@ -1153,6 +1153,18 @@ pub(crate) struct GatingRequestTimes {
 }
 
 impl GatingRequestTimes {
+    /// Historical events may predate the ledger. For actions still
+    /// known to the owner, the original time and mob override any
+    /// partial evidence left in the rolling audit.
+    fn with_bindings(mut self, owner: &crate::runtime::MetaRuntimeHandle) -> Self {
+        for (action, slot) in &mut self.requests {
+            if let Some((at, mob)) = owner.gating_binding(action) {
+                *slot = (at, mob.clone());
+            }
+        }
+        self
+    }
+
     /// The request times `audit`, the owner's retained audit rows in the
     /// order they were written, holds, and each request's mob, as a door
     /// reads them whose host serves `other_mobs` beside its launch mob:
@@ -17508,6 +17520,11 @@ fn malformed_params_refusal(request: &JsonRpcRequest) -> Option<Value> {
 /// redacted invalid-params response.
 fn gating_decide_error_response(id: Value, err: crate::runtime::GatingDecideError) -> Value {
     match err {
+        crate::runtime::GatingDecideError::StateNotStored => response_value(
+            id,
+            None,
+            Some(crate::rpc::gating_commit_unconfirmed_error()),
+        ),
         crate::runtime::GatingDecideError::IdsUnavailable(reason) => response_value(
             id,
             None,
@@ -23434,7 +23451,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // the page is cut to `limit` last, after the records withheld
             // from the caller are left out: a page holds the newest records
             // its caller may read, and its size tells nothing of the others.
-            let (mut history, pending, audit) = {
+            let (mut history,pending,audit,times) = {
                 let mut owner = module_runtime.lock().await;
                 let history = owner.delivery_history(DeliveryHistoryRequest {
                     // The deliveries of the mob the request is served for,
@@ -23445,11 +23462,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                     sink: None,
                     limit: usize::MAX,
                 });
-                (
-                    history,
-                    owner.list_gating_pending(),
-                    owner.gating_audit_entries(usize::MAX),
-                )
+                let pending = owner.list_gating_pending();
+                let audit = owner.gating_audit_entries(usize::MAX);
+                let mut times = GatingRequestTimes::of(&audit,governance.served_mob.other_mobs).with_bindings(&owner);
+                for entry in &pending {
+                    if let Some((at,mob)) = owner.gating_binding(&entry.action_id) {
+                        times.requests.insert(entry.action_id.clone(),(at,mob.clone()));
+                    }
+                }
+                (history,pending,audit,times)
             };
             // The record of an approval notification is shown as the pending
             // list shows its request. A caller who cannot be told yet whose
@@ -23457,7 +23478,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             if gating_origins_not_read(access_view) {
                 return response_value(response_id, None, Some(gating_origins_not_read_error()));
             }
-            let times = GatingRequestTimes::of(&audit, governance.served_mob.other_mobs)
+            let times = times
                 .of_standing_mobs(governance.served_mob.standing_mobs.clone());
             history.deliveries.retain(|record| {
                 approval_notification_shown(record, &pending, &audit, &times, access_view)
@@ -23489,16 +23510,17 @@ async fn handle_console_runtime_rpc_with_visibility(
                     }),
                 );
             };
-            // The pending entries, and when each one's request was made:
-            // its action's opening audit row, read under the same hold.
-            let (pending, times) = {
-                let mut owner = module_runtime.lock().await;
-                let pending = owner.list_gating_pending();
-                let times = GatingRequestTimes::of(
-                    &owner.gating_audit_entries(usize::MAX),
-                    governance.served_mob.other_mobs,
-                )
-                .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            // Read the original request binding with its current hop.
+            let (pending,times) = {
+                let mut owner=module_runtime.lock().await;
+                let pending=owner.list_gating_pending();
+                let mut times=GatingRequestTimes::of(&[],governance.served_mob.other_mobs)
+                    .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+                for entry in &pending {
+                    if let Some((at,mob))=owner.gating_binding(&entry.action_id) {
+                        times.requests.insert(entry.action_id.clone(),(at,mob.clone()));
+                    }
+                }
                 (pending, times)
             };
             // A caller who cannot be told yet whose a request is asks again,
@@ -23621,12 +23643,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     // rows the caller is not shown are left out.
                     None => (owner.gating_audit_entries(usize::MAX), false),
                 };
-                // When each row's request was made, from the whole retained
-                // audit: a page need not hold the row that opens an action.
+                // Use the same revision for page and attribution. Historical
+                // rows can predate the ledger. Read them by reference.
                 let times = GatingRequestTimes::of(
-                    &owner.gating_audit_entries(usize::MAX),
+                    owner.retained_gating_audit(),
                     governance.served_mob.other_mobs,
-                )
+                ).with_bindings(&owner)
                 .of_standing_mobs(governance.served_mob.standing_mobs.clone());
                 (entries, gap, owner.gating_retention(), times)
             };
@@ -23800,6 +23822,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // owner.
             #[cfg(test)]
             console_decide_holds::pass(&console_decide_holds::before_owner(pending_id)).await;
+            let (decided,notices,writer) = {
             let mut owner = module_runtime.lock().await;
             // Test hook: the decide waits here while it holds the gating
             // owner, after the route's last await and before the apply.
@@ -23822,13 +23845,13 @@ async fn handle_console_runtime_rpc_with_visibility(
             // origin private to someone else, or one the console does not
             // know, is not one they may decide for). A request the person is
             // not shown is decided as an id that is not pending.
-            // When the request was made: its action's opening audit row,
-            // read while the owner is held, before the fence is taken.
-            let times = GatingRequestTimes::of(
-                &owner.gating_audit_entries(usize::MAX),
-                governance.served_mob.other_mobs,
-            )
-            .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            // The authorization fence remains held through the exact
+            // transition. The stable binding is a point lookup.
+            let mut times = GatingRequestTimes::of(&[],governance.served_mob.other_mobs)
+                .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            if let Some((action,(at,mob))) = owner.gating_pending_binding(pending_id) {
+                times.requests.insert(action.to_owned(),(at,mob.clone()));
+            }
             let fence = access.map(|controller| {
                 controller.decision_fence(
                     Some(&decider.principal),
@@ -23878,8 +23901,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                 },
             );
             drop(fence);
-            drop(owner);
+            (decided,notices,owner.gating_writer())
+            };
             notices.deliver();
+            if matches!(decided,Ok(Ok(_))) && let Some(writer)=writer && !writer.persist(module_runtime).await {
+                return gating_decide_error_response(response_id,crate::runtime::GatingDecideError::StateNotStored);
+            }
             match decided {
                 Err(refusal) => refusal.into_rpc_error(response_id),
                 Ok(Ok(result)) => response_value(

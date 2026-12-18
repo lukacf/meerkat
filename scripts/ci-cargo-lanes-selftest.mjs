@@ -5781,6 +5781,18 @@ if (section()) {
     "Core's own closure-check row is no downstream row",
   );
   const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+  // Connect's console and native host depend on meerkat-meta through
+  // the meerkat-mobkit alias, even when a different Meta package has
+  // the widest build closure. Verify these two edges independently.
+  const connectDocs = meta.rustdoc_rows.filter((row) => row.product === "connect");
+  for (const consumer of ["meerkat-connect", "toolkit-mobkit"]) {
+    assert.ok(meta.closure.includes(consumer), `Meta reaches ${consumer} through the workspace alias`);
+    assert.equal(
+      connectDocs.filter((row) => row.flags.split(" ").includes(consumer)).length,
+      1,
+      `a Meta push documents ${consumer} exactly once`,
+    );
+  }
   assert.deepEqual(meta.row_products.closure_check.filter((row) => row.downstream), [], "without a Core change no row is downstream");
   // A Core change can break a product's test targets, which no pull request
   // row checks when it invalidates meerkat-mob's build: the products'

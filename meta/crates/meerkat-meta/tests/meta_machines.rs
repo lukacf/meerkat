@@ -3,8 +3,12 @@
 //! integration shard also checks the bounded models and action coverage.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "../src/runtime/gating/machine.rs"]
+mod approval;
 #[path = "../src/runtime/delivery/machine.rs"]
 mod calls;
+#[path = "../src/runtime/gating/notice.rs"]
+mod notice;
 #[path = "meta_machines/owners.rs"]
 mod owners;
 
@@ -50,6 +54,69 @@ fn call_schema() -> MachineSchema {
         require_ci_transition_coverage: true,
     });
     schema
+}
+
+// Pin nonvacuous model inputs in the schema. The stock CI domain has just one
+// time and one identifier. No hold could satisfy deadline_ms > now there.
+fn approval_domains(schema: &mut meerkat_machine_schema::MachineSchema) {
+    use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+    use meerkat_machine_schema::{InputFieldDomain, InputFieldDomainKind, TlcValue};
+
+    let mut add = |variant: &str, name: &str, domain: InputFieldDomainKind| {
+        schema.input_field_domains.push(InputFieldDomain {
+            input: InputVariantId::parse(variant).unwrap(),
+            field: FieldId::parse(name).unwrap(),
+            domain,
+        });
+    };
+    for (variant, field) in [
+        ("Admit", "pending"),
+        ("Escalate", "pending"),
+        ("Escalate", "successor"),
+        ("Withdraw", "pending"),
+        ("Decide", "pending"),
+    ] {
+        add(
+            variant,
+            field,
+            InputFieldDomainKind::CiSamples(
+                ["", "alpha", "beta", "gamma"]
+                    .into_iter()
+                    .map(|s| TlcValue::String(s.into()))
+                    .collect(),
+            ),
+        );
+    }
+    for variant in ["Admit", "Escalate", "Withdraw", "Decide", "Expire"] {
+        add(
+            variant,
+            "now",
+            InputFieldDomainKind::CiValues([0, 1, 2].into_iter().collect()),
+        );
+    }
+    add(
+        "Admit",
+        "deadline_ms",
+        InputFieldDomainKind::CiValues([1, 2].into_iter().collect()),
+    );
+    use meerkat_machine_schema::{MachineTlcModel, MachineTlcProfile, MachineTlcStateLimits};
+    // A held request and two successors occupy three entries. Deep has an
+    // independent two-element set bound. It is not a superset of this CI run.
+    schema.tlc_model = Some(MachineTlcModel {
+        ci: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        deep: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        ci_limits: MachineTlcStateLimits {
+            step_limit: 6,
+            seq_limit: 1,
+            set_limit: 3,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    });
 }
 
 /// Credit generated states of a checked action, never mere evaluations
@@ -173,7 +240,16 @@ fn verify(schema: &MachineSchema) -> String {
 
 #[test]
 fn current_machine_artifacts() {
-    let fingerprints = verify(&call_schema());
+    let mut chain = approval::ApprovalChainMachineState::schema();
+    approval_domains(&mut chain);
+    let fingerprints = [
+        call_schema(),
+        chain,
+        notice::ApprovalNoticeMachineState::schema(),
+    ]
+    .iter()
+    .map(verify)
+    .collect::<String>();
     if let Some(root) = env::var_os("META_MACHINE_EXPORT") {
         fs::write(Path::new(&root).join("meta-machines.sha256"), &fingerprints)
             .expect("export fingerprints");
@@ -183,6 +259,116 @@ fn current_machine_artifacts() {
         include_str!("meta-machines.sha256"),
         "review changed models before replacing the fingerprints"
     );
+}
+
+#[test]
+fn recovery_checks_deadline_lineage_and_malformed_state() {
+    use approval::*;
+    let mut chain = ApprovalChainMachineAuthority::new();
+    let hold = ApprovalInput::Admit {
+        pending: "first".into(),
+        deadline_ms: 10,
+        now: 1,
+        room: true,
+        notify: false,
+    };
+    chain.apply(hold).expect("held");
+    for (from, to) in [("first", "second"), ("second", "third")] {
+        chain
+            .apply(ApprovalInput::Escalate {
+                pending: from.into(),
+                successor: to.into(),
+                now: 2,
+            })
+            .expect("superseded");
+    }
+    let state = chain.state().clone();
+    let mut corrupt = state.clone();
+    corrupt.lineage.clear();
+    assert!(ApprovalChainMachineAuthority::recover_from_state(corrupt).is_err());
+    let recover = || ApprovalChainMachineAuthority::recover_from_state(state.clone()).unwrap();
+    for (id, now, same) in [
+        ("first", 3, false),
+        ("second", 3, false),
+        ("third", 10, false),
+        ("third", 3, true),
+    ] {
+        let mut restored = recover();
+        assert!(
+            restored
+                .apply(ApprovalInput::Decide {
+                    pending: id.into(),
+                    approve: true,
+                    actor_is_decider: same,
+                    now
+                })
+                .is_err()
+        );
+        assert_eq!(restored.state(), &state);
+    }
+    for via in ["first", "second", "third"] {
+        let mut restored = recover();
+        assert!(
+            matches!(restored.apply(ApprovalInput::Withdraw {pending:via.into(),now:9}).unwrap().into_effects().as_slice(),
+            [ApprovalEffect::Withdrawn{pending}] if pending=="third")
+        );
+        assert!(restored.apply(ApprovalInput::Expire { now: 10 }).is_err());
+    }
+    let mut restored = recover();
+    assert!(restored.apply(ApprovalInput::Expire { now: 9 }).is_err());
+    restored
+        .apply(ApprovalInput::Expire { now: 10 })
+        .expect("deadline inclusive");
+}
+
+#[test]
+fn no_publication_or_acknowledgement_without_the_committed_key() {
+    use notice::*;
+    let mut owner = ApprovalNoticeMachineAuthority::new();
+    let commit = || NoticeInput::Commit {
+        pending: "a".into(),
+        current: true,
+    };
+    assert!(owner.apply(commit()).is_err());
+    owner
+        .apply(NoticeInput::Reserve {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(
+        owner
+            .apply(NoticeInput::Commit {
+                pending: "b".into(),
+                current: true
+            })
+            .is_err()
+    );
+    let mut restart =
+        ApprovalNoticeMachineAuthority::recover_from_state(owner.state().clone()).unwrap();
+    restart
+        .apply(NoticeInput::Lost {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(restart.apply(commit()).is_err());
+    assert_eq!(
+        owner.apply(commit()).unwrap().into_effects(),
+        [NoticeEffect::Publish]
+    );
+    assert!(owner.apply(commit()).is_err());
+    assert!(
+        owner
+            .apply(NoticeInput::Accept {
+                pending: "b".into()
+            })
+            .is_err()
+    );
+    owner
+        .apply(NoticeInput::Accept {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(owner.apply(commit()).is_err());
 }
 
 #[test]

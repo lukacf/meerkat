@@ -255,7 +255,8 @@ impl PublicInspection {
         })
     }
 
-    /// Untrusted service data for operator review only.
+    /// Untrusted service data for operator review. Share with a model
+    /// only after the operator explicitly confirms that disclosure.
     pub fn input_schema(&self) -> &Value {
         &self.definition.input_schema
     }

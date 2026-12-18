@@ -165,7 +165,7 @@ pub(super) fn connect(
     args: &str,
     suggested: Option<&str>,
     input: &mut impl BufRead,
-    find: impl FnOnce(super::finder::ConfirmedNeed) -> Result<super::finder::Found>,
+    mut find: impl FnMut(super::finder::ConfirmedNeed) -> Result<super::finder::Found>,
     preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
     cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
 ) -> Result<Option<Change>> {
@@ -185,7 +185,8 @@ pub(super) fn connect(
         scope.identity, scope.operation, scope.resource, scope.purpose
     );
     let need = super::finder::confirm(settings, suggested, input)?;
-    let lead = find(need)?;
+    let original = need.description().to_owned();
+    let lead = super::finder::review(input, settings, original, find(need)?, find)?;
     let mut route = draft::found(
         input,
         lead,

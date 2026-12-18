@@ -232,7 +232,7 @@ fn inspect_public(
     Ok(inspection)
 }
 
-fn show_inspection(inspection: &PublicInspection) {
+pub(super) fn show_inspection(inspection: &PublicInspection) {
     eprintln!(
         "Untrusted provider description   {:?}\nAudience   {:?}\nUntrusted input schema   {:?}\nDefinition SHA-256   {}",
         inspection.provider_description(),

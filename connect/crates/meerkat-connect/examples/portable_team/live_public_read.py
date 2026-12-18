@@ -141,14 +141,14 @@ def verify_receipt(root, result, team, expected=None):
     return successes, tokens
 
 
-def approve_addition(send, approval):
+def approve_addition(send, approval, query):
     start = approval.index('{\n')
     proposal, end = json.JSONDecoder().raw_decode(approval, start)
     read, = proposal["proposal"]["additional_reads"]
     route = read["public_read"]
     if (route["url"] != ENDPOINT or route["raw_operation"] != OPERATION
             or route["public_definition_sha256"] != DEFINITION
-            or route["public_arguments"] != {"query": "AzureFunctions"}
+            or route["public_arguments"] != {"query": query}
             or read["identity"] != "researcher:main" or read["resource"] != "azure-docs"
             or read["operation"] != "documents.read" or read["purpose"] != "weekly-summary"):
         raise AssertionError("Unexpected optional read")
@@ -158,7 +158,7 @@ def approve_addition(send, approval):
     review = send("/grant 1")
     require("Active direct grants   0", review)
     require("Type the tool name", review)
-    for field in (ENDPOINT, OPERATION, DEFINITION, "AzureFunctions"):
+    for field in (ENDPOINT, OPERATION, DEFINITION, query):
         require(re.escape(field), review)
     require("Granted for ten minutes", send("azure_docs", "operator > "))
     print("Verified separate grant for the reviewed public read.", flush=True)
@@ -216,7 +216,7 @@ def review_suggestion(send, found, args):
     return send(ARGUMENTS)
 
 
-def explore_server(send, registry):
+def explore_server(send, registry, defer):
     require("Public MCP URL or registry", send("/explore"))
     inspection = select_registry_lead(send, explore=True) if registry else send(ENDPOINT)
     require(r'^List public operations at "' + re.escape(ENDPOINT) + r'"\.', inspection)
@@ -227,18 +227,40 @@ def explore_server(send, registry):
             or OPERATION not in names or len(set(names)) != len(names)):
         raise AssertionError("Expected unique operation names including the reviewed read")
     require("Public need for this server", listing)
-    disclosure = send(EXPLORE_NEED)
+    need = ("Find the Microsoft Learn documentation search operation. I will provide "
+            "the search term later. Cite the official Microsoft Learn MCP server documentation."
+            if defer else EXPLORE_NEED)
+    disclosure = send(need)
     require(r"Share endpoint and listed names with Finder\.", disclosure)
     return disclosure
 
 
-def review_exploration(send, found):
+def review_exploration(send, found, args, query):
     require(r'^Selected "' + re.escape(OPERATION) + '" at "' + re.escape(ENDPOINT) + r'"\.$', found)
     require("^Definition SHA-256   " + DEFINITION + "$", found)
     require("Type read to confirm this operation", found)
+    expected = json.dumps({"query": query}, separators=(",", ":"))
+    if args.draft:
+        initial = "{}" if args.defer else ARGUMENTS
+        require("^Public arguments " + re.escape(initial) + "$", found)
+        if args.defer:
+            require("^No selectors proposed", found)
+        require("Type draft for help", found)
+        require("Type same", send("draft"))
+        selectors = "Use " + query + " as the exact search term."
+        consent = send(selectors)
+        require("^Send " + re.escape(json.dumps(selectors)) + ", the selected operation name "
+                "and its displayed input schema to " + re.escape(json.dumps(args.model)), consent)
+        require("Web search is off", consent)
+        require("Type share-schema", consent)
+        revised = send("share-schema")
+        require("^Schema-checked draft for " + re.escape(json.dumps(OPERATION)) + "   "
+                + re.escape(expected) + "$", revised)
+        require("Type read to confirm this operation", revised)
+        print("Verified a fresh argument draft for the original operation.", flush=True)
     suggestion = send("read")
-    if re.findall(r"^Suggested public arguments   (.*)$", suggestion, re.M) != [ARGUMENTS]:
-        raise AssertionError("Expected only the reviewed AzureFunctions query")
+    if re.findall(r"^Suggested public arguments   (.*)$", suggestion, re.M) != [expected]:
+        raise AssertionError("Expected only the reviewed search term")
     require("Type use", suggestion)
     return send("use")
 
@@ -262,7 +284,7 @@ def exercise(args, root):
             require("Unique tool name", send(review))
             initial = send("/find")
         require("What should a hosted MCP service read", initial)
-        disclosure = explore_server(send, args.registry) if args.explore else send(NEED)
+        disclosure = explore_server(send, args.registry, args.defer) if args.explore else send(NEED)
         if args.no_search:
             require(r"^Web search is off\.", disclosure)
             print("Selection from the live server listing with web search disabled.", flush=True)
@@ -301,12 +323,13 @@ def exercise(args, root):
         require(rf'^Operation "{OPERATION}"$', found)
         require(r'^Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"$', found)
         print("Finder suggested the reviewed operation with a Microsoft citation.", flush=True)
+        query = "DurableFunctions" if args.draft else "AzureFunctions"
         if args.explore:
-            approval = review_exploration(send, found)
+            approval = review_exploration(send, found, args, query)
         else:
             approval = review_suggestion(send, found, args)
         if args.optional:
-            approve_addition(send, approval)
+            approve_addition(send, approval, query)
         else:
             # Verify the final route, even after a successful inspection. A
             # definition digest alone cannot bind a URL or a team member.
@@ -314,7 +337,7 @@ def exercise(args, root):
                 "member": "researcher:main", "operation": "documents.read",
                 "resource": "azure-docs", "purpose": "weekly-summary", "tool": "azure_docs",
                 "raw_operation": OPERATION, "public_definition_sha256": DEFINITION,
-                "public_arguments": {"query": "AzureFunctions"},
+                "public_arguments": {"query": query},
                 "Public endpoint without an account": ENDPOINT,
             }
             for key, value in fields.items():
@@ -355,6 +378,10 @@ if __name__ == "__main__":
     source.add_argument("--registry", action="store_true", help="Find Microsoft Learn in the public MCP Registry")
     parser.add_argument("--explore", action="store_true",
                         help="List operations before asking Finder. Works with --registry and excludes --profile.")
+    parser.add_argument("--draft", action="store_true",
+                        help="Ask a fresh model turn to revise the query from the selected live schema.")
+    parser.add_argument("--defer", action="store_true",
+                        help="With --draft, withhold the search term until after selecting the operation.")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--no-search", action="store_true",
                         help="Test --explore without Exa. Still uses a real model and live MCP tools.")
@@ -365,6 +392,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.no_search or args.list_only) and not args.explore:
         parser.error("--no-search and --list-only require --explore")
+    if args.defer and not args.draft:
+        parser.error("--defer requires --draft")
+    if args.draft and not args.explore:
+        parser.error("--draft requires --explore")
     if args.explore and args.profile:
         parser.error("--explore cannot be used with --profile")
     with TemporaryDirectory() as work:

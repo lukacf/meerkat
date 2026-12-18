@@ -55,10 +55,23 @@ pub(super) struct Found {
 // Only the terminal confirmation below constructs this request. Keep the
 // approved model and search route bound to it across the stdio channel.
 pub(super) struct ConfirmedNeed {
-    inventory: Option<Box<PublicInventory>>,
     need: String,
     settings: Settings,
-    approved_search: Search,
+    task: Task,
+}
+
+impl ConfirmedNeed {
+    pub(super) fn description(&self) -> &str {
+        &self.need
+    }
+}
+
+enum Task {
+    Select {
+        inventory: Option<Box<PublicInventory>>,
+        approved_search: Search,
+    },
+    Arguments(Box<Found>),
 }
 
 fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Search> {
@@ -74,18 +87,46 @@ impl Finder<'_> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
         }
+        let (inventory, approved_search) = match request.task {
+            Task::Select {
+                inventory,
+                approved_search,
+            } => (inventory, approved_search),
+            Task::Arguments(mut found) => {
+                let inspection = found
+                    .inspection
+                    .as_ref()
+                    .ok_or("Missing inspected definition")?;
+                let args = Box::pin(agent::draft(
+                    self.config,
+                    &self.settings.model,
+                    &found.lead.operation,
+                    inspection.input_schema(),
+                    &request.need,
+                ))
+                .await?;
+                inspection.check_arguments(&args)?;
+                if args.is_empty() {
+                    return Err(
+                        "No selectors drafted. Enter {} manually for an unfiltered read.".into(),
+                    );
+                }
+                found.lead.public_arguments = args;
+                return Ok(*found);
+            }
+        };
         let effective = Settings {
-            search: request.approved_search,
+            search: approved_search,
             ..request.settings
         };
         let lead = Box::pin(agent::suggest(
             self.config,
             &effective,
             &request.need,
-            request.inventory.as_deref(),
+            inventory.as_deref(),
         ))
         .await?;
-        let inspection = if let Some(inventory) = request.inventory {
+        let inspection = if let Some(inventory) = inventory {
             Some(Box::new(inventory.select(Id::new(&lead.operation)?)?))
         } else {
             None
@@ -96,11 +137,16 @@ impl Finder<'_> {
     pub(super) fn find(&self, input: &mut impl BufRead) -> Result<Option<Found>> {
         let request = confirm(self.settings, None, input)?;
         // The local operator holds the stdin lock while collecting a draft.
-        let result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(Box::pin(self.query(request)))
-        });
-        match result {
-            Ok(lead) => Ok(Some(lead)),
+        let run = |request| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(Box::pin(self.query(request)))
+            })
+        };
+        let original = request.need.clone();
+        match run(request) {
+            // Only the first model failure can return to local setup. Any
+            // cancellation during review must stop consuming startup input.
+            Ok(found) => review(input, self.settings, original, found, run).map(Some),
             Err(error) => {
                 eprintln!("Finder stopped. {error}");
                 Ok(None)
@@ -147,7 +193,7 @@ pub(super) fn confirm(
     );
     if inventory.is_some() {
         eprintln!(
-            "Share endpoint and listed names with Finder. No schemas, descriptions or account data will be sent."
+            "Share endpoint and listed names with Finder. This selection sends no schemas, descriptions or account data."
         );
     }
     match settings.search {
@@ -170,11 +216,98 @@ pub(super) fn confirm(
         eprintln!("Finder will use the listing with web search off.");
     }
     Ok(ConfirmedNeed {
-        approved_search,
-        inventory,
+        task: Task::Select {
+            approved_search,
+            inventory,
+        },
         need,
         settings: settings.clone(),
     })
+}
+
+// Use the same inspection for the initial suggestion, optional argument
+// draft and final scope check. Never give Finder a second choice of service.
+pub(super) fn review(
+    input: &mut impl BufRead,
+    settings: &Settings,
+    original: String,
+    found: Found,
+    run: impl FnOnce(ConfirmedNeed) -> Result<Found>,
+) -> Result<Found> {
+    let Some(inspection) = &found.inspection else {
+        return Ok(found);
+    };
+    describe(&found.lead)?;
+    eprintln!(
+        "Selected {:?} at {:?}.",
+        found.lead.operation,
+        inspection.endpoint()
+    );
+    super::draft::show_inspection(inspection);
+    if found.lead.public_arguments.is_empty() {
+        eprintln!(
+            "No selectors proposed. Ask for a draft, or enter exact JSON after read, including {{}} for no arguments."
+        );
+    } else if inspection
+        .check_arguments(&found.lead.public_arguments)
+        .is_err()
+    {
+        eprintln!(
+            "The proposed arguments do not match the live schema. Ask for a draft or correct them manually after read."
+        );
+    }
+    eprintln!("Type draft for help preparing arguments from this operation's input schema.");
+    let question = "Type read to confirm this operation is read-only or press Enter to cancel";
+    match ask(input, question)?.as_str() {
+        "read" => Ok(found),
+        "draft" => {
+            let need = confirm_schema(input, &settings.model, &original)?;
+            let revised = run(ConfirmedNeed {
+                need,
+                settings: settings.clone(),
+                task: Task::Arguments(Box::new(found)),
+            })?;
+            eprintln!(
+                "Schema-checked draft for {:?}   {}",
+                revised.lead.operation,
+                serde_json::to_string(&revised.lead.public_arguments)?
+            );
+            if ask(input, question)? != "read" {
+                return Err("Read selection cancelled".into());
+            }
+            Ok(revised)
+        }
+        _ => Err("Read selection cancelled".into()),
+    }
+}
+
+fn confirm_schema(input: &mut impl BufRead, model: &str, original: &str) -> Result<String> {
+    eprintln!(
+        "Keep selectors public. No credentials, account identifiers or team details. Original description   {original:?}"
+    );
+    let answer = ask(
+        input,
+        "Type same for the original description or enter the exact public selectors",
+    )?;
+    let need = if answer == "same" {
+        original.to_owned()
+    } else {
+        answer
+    };
+    if need.len() > 256 {
+        return Err("Expected public selectors of 1–256 bytes".into());
+    }
+    eprintln!(
+        "Send {need:?}, the selected operation name and its displayed input schema to {model:?} in a fresh session. Check the schema for sensitive data. Web search is off. Model charges apply."
+    );
+    if ask(
+        input,
+        "Type share-schema for one draft or press Enter to cancel",
+    )? != "share-schema"
+    {
+        return Err("Draft cancelled".into());
+    }
+    Ok(need)
 }
 
 pub(super) fn describe(lead: &ReadLead) -> Result<()> {
@@ -222,6 +355,24 @@ mod tests {
             for listed in [true, false] {
                 assert!(approve_search(&settings, listed, "find").unwrap() == search);
             }
+        }
+    }
+
+    #[test]
+    fn schema_sharing_needs_separate_consent_for_the_public_selectors() {
+        let confirm = |row: &str| confirm_schema(&mut row.as_bytes(), "provider/model", "original");
+        assert_eq!(confirm("same\nshare-schema\n").unwrap(), "original");
+        assert_eq!(confirm("new value\nshare-schema\n").unwrap(), "new value");
+        for bad in [
+            "same\n",
+            "same\nshare-schema",
+            "same\nfind\n",
+            "same\nread\n",
+            "same\n\n",
+            "same\nuse\n",
+            &format!("{}\nshare-schema\n", "x".repeat(257)),
+        ] {
+            assert!(confirm(bad).is_err());
         }
     }
 

@@ -735,6 +735,9 @@ pub(super) fn run_local<B: BufRead>(
                     line,
                     "find"
                         | "list-only"
+                        | "draft"
+                        | "same"
+                        | "share-schema"
                         | "use"
                         | "url"
                         | "read"
@@ -1463,7 +1466,7 @@ revise B
         let hints = RefCell::new(Vec::new());
         let turns = std::cell::Cell::new(0);
         let input = format!(
-            "Check\n/connect 2\n/connect 1\nfind\nlist-only\nuse\nurl\nsuggested\nregistry\nsearch\ninspect example.org\nread\nconnect {}\ninspect the reports\n/connect 1\n/quit\n",
+            "Check\n/connect 2\n/connect 1\nfind\nlist-only\ndraft\nsame\nshare-schema\nuse\nurl\nsuggested\nregistry\nsearch\ninspect example.org\nread\nconnect {}\ninspect the reports\n/connect 1\n/quit\n",
             "a".repeat(64)
         );
         run_local(MEMBER, &review,&mut input.as_bytes(),|line| {

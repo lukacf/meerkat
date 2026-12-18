@@ -285,6 +285,11 @@ for a running team.
   Use `--no-search` to start the host without web search or `--list-only`
   to turn it off for one request on a host configured with Exa. Both
   paths still use a live MCP service and the selected model.
+  Add `--draft` to change the query from `AzureFunctions` to
+  `DurableFunctions` with a separate schema review. Add `--defer` as
+  well to supply the first search term only after selecting the operation.
+  The exercise checks the revised arguments at approval and, for a
+  running team, again when granting access.
 * With no extra flag, the exercise enters a known Microsoft Learn URL.
 * `--profile` selects the built-in endpoint and operation.
 * `--registry` exercises [public directory lookup](#look-up-a-hosted-server).
@@ -370,11 +375,22 @@ no account.
    endpoint and names. Verify its citation yourself.
 3. Finder proposes one read from that listing. Check the citation,
    selected operation and original definition. A missing operation or
-   changed built-in definition stops the selection. Confirm `read` only
-   if the operation is read-only and appropriate. Type `use` to accept
-   the fixed public arguments or enter corrected JSON. The host checks
-   the arguments against the selected schema.
-4. Check the final member, purpose and destination before authorizing
+   changed built-in definition stops the selection.
+4. For help filling in the arguments, type `draft`. Type `same` to reuse
+   your public description or supply the exact public selectors in plain
+   language. For example, “Use DurableFunctions as the exact search term.”
+   Verify the displayed schema is safe to share. Type `share-schema` to
+   send the chosen text, operation name and input schema to the selected
+   model in a fresh session. This additional turn can incur charges.
+   Web search and tools are disabled. The model can propose only fixed
+   arguments for that operation. The host checks them against the same
+   schema. A failed draft stops setup for this read.
+5. Confirm `read` only if the operation is read-only and appropriate.
+   Review each value. Type `use` to accept the fixed public arguments or
+   enter corrected JSON. If the initial proposal has no selectors or
+   fails schema validation and you skip the draft, supply the exact JSON
+   yourself. Enter `{}` only for a reviewed read that needs no arguments.
+6. Check the final member, purpose and destination before authorizing
    startup or a deployment update. Adding an optional read still
    requires a separate grant. Reopening the team uses the saved scope
    without running discovery again.
@@ -997,8 +1013,8 @@ apply as at startup. Forge can be closed throughout.
    phrase for that one scope. It cannot initiate a search.
 2. Type `/explore` to [select from a live listing](#choose-a-read-from-the-servers-tool-list),
    enter your own public description or type `suggested` to select the
-   member's wording. Check it for private details. Only `find` sends
-   the displayed question to a fresh finder session. If setup stops and
+   member's wording. Check it for private details. Confirm `find` or
+   `list-only` to send the displayed question to a fresh Finder session. If setup stops and
    the terminal asks for `/resume-chat`, it discards input until you
    type that command or `/quit`.
 3. Check the cited source independently. Select a verified endpoint.

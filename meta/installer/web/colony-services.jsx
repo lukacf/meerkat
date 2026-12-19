@@ -77,7 +77,8 @@ function LinkedSuggestion({ draft, change }) {
     <p>Suggested documentation · <code><bdi>{lead.source}</bdi></code></p>
     {!inspection ? <p>Choose an endpoint independently and inspect the suggested operation to compare inputs.</p>
       : !matches ? <p>The inspected operation does not match this suggestion.</p>
-      : !rows?.length || !matchesInputs(inspection.input_schema, lead.public_arguments)
+      : !rows?.length ? <p>No arguments were suggested. Check whether this operation needs any.</p>
+      : !matchesInputs(inspection.input_schema, lead.public_arguments)
         ? <p>Check the inspected inputs and enter the arguments manually.</p>
       : draft.args?.length || draft.confirmed ? <p>Review the arguments below. Your entries will be kept.</p>
       : <>
@@ -86,7 +87,9 @@ function LinkedSuggestion({ draft, change }) {
         <pre>{JSON.stringify(lead.public_arguments, null, 2)}</pre>
         <Action onClick={() => change({ args: rows, finderLead: null })}>I verified the endpoint and operation · Fill arguments</Action>
       </>}
-    <Action onClick={() => change({ finderLead: null })}>Remove suggestion</Action>
+    <Action onClick={() => change(draft.fromLink && !draft.registry && !url
+      ? { kind: "", source: "", fromLink: false, finderLead: null }
+      : { finderLead: null })}>Remove suggestion</Action>
   </section>;
 }
 
@@ -380,7 +383,9 @@ function ServiceEditor({ services, request, busy, onReady }) {
             transfer={(key, suggestion) => {
               setError("");
               setDrafts(current => ({ ...current,
-                [key]: { ...(current[key]?.kind ? current[key] : { kind: "public", source: "public" }), ...suggestion },
+                [key]: { ...(current[key]?.kind ? current[key] : {
+                  kind: "public", source: "public", fromLink: !!suggestion.finderLead,
+                }), ...suggestion },
               }));
             }} />}
         {required.length > 0 && <>

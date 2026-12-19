@@ -634,3 +634,28 @@ test("Finder cannot link malformed arguments or offer registry handoff without p
   await render({ ...finderServices, allow_public: false });
   assert.ok(!button("Review search for “maps”"));
 });
+
+test("removing a no-argument lead restores an untouched optional read and keeps a manual source", async t => {
+  const ui = await mount(t, { ...finderServices, required: [], optional: [scope] });
+  const { button, click, edit, calls } = ui;
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { lead: { ...suggestion, public_arguments: {} } });
+  const skip = "Continue without optional sources";
+  assert.ok(button(skip));
+  await click(link);
+  assert.ok(!button(skip));
+  await click("Remove suggestion");
+  assert.ok(button(skip));
+  await edit("Source", "public");
+  await click(link);
+  await click("Remove suggestion");
+  assert.ok(!button(skip));
+  assert.equal(calls.length, 2);
+  await click(link);
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  await inspectPublic(ui, operation, { type: "object", properties: {} });
+  assert.ok(!button(fill));
+  await click("Remove suggestion");
+  assert.ok(button("Choose again"));
+});

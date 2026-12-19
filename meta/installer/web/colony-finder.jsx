@@ -84,7 +84,7 @@ function Suggestion({ keywords, lead, services, drafts, transfer }) {
         </Action>
         : <bdi>{term}</bdi>}
     </li>)}</ul>}
-    {lead && allowPublic && (suggestedRows(lead.public_arguments)?.length
+    {lead && allowPublic && (suggestedRows(lead.public_arguments) !== null
       ? <Action disabled={!canTransfer} onClick={() => transfer(target, { finderLead: lead })}>Link suggestion to read</Action>
       : <p>No fixed public arguments to suggest. Review the server’s inputs manually.</p>)}
   </div>;

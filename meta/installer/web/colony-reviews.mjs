@@ -86,6 +86,45 @@ function checkedMissingReads({ missing_reads, reads }) {
   return missing_reads;
 }
 
+const exactFields = (row, fields) => object(row) && Object.keys(row).length === fields.length &&
+  fields.every(field => Object.hasOwn(row, field));
+
+// Required and optional tools both appear here. A missing or malformed
+// observation inventory must leave access reviews and schedules usable.
+function checkedPublicTools(tools) {
+  if (tools === undefined) return undefined;
+  if (!Array.isArray(tools)) return null;
+  const seen = new Set();
+  for (const row of tools) {
+    if (!exactFields(row, ["identity", "tool", "result_kib"]) || !readId(row.identity) ||
+        typeof row.tool !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.tool) ||
+        ![16, 64].includes(row.result_kib)) return null;
+    const key = JSON.stringify([row.identity, row.tool]);
+    if (seen.has(key)) return null;
+    seen.add(key);
+  }
+  return tools;
+}
+
+export function checkedPublicReads(value, identity, tools) {
+  const limits = new Map(tools.filter(row => row.identity === identity).map(row => [row.tool, row.result_kib * 1024]));
+  if (!limits.size || !exactFields(value, ["identity", "earlier_messages", "more_reads", "reads"]) ||
+      value.identity !== identity || typeof value.earlier_messages !== "boolean" ||
+      typeof value.more_reads !== "boolean" || !Array.isArray(value.reads) ||
+      value.reads.length > 8 || (value.more_reads && value.reads.length !== 8)) return null;
+  for (const row of value.reads) {
+    if (!exactFields(row, ["tool", "returned_bytes", "total_bytes", "truncated"])) return null;
+    const { tool, returned_bytes, total_bytes, truncated } = row;
+    const limit = limits.get(tool);
+    if (!limit || !Number.isSafeInteger(returned_bytes) || !Number.isSafeInteger(total_bytes) ||
+        returned_bytes < 0 || returned_bytes > Math.min(total_bytes, limit) ||
+        truncated !== (total_bytes > limit)) return null;
+    // Connect rounds down to a UTF-8 character boundary at the limit.
+    if (truncated ? returned_bytes < limit - 3 : returned_bytes !== total_bytes) return null;
+  }
+  return value;
+}
+
 // Only a verified step can suggest a read for its own member. Keep model
 // text out of controls and carry it only as an optional, unsent Finder draft.
 function suggestedRead(output, member, missing, controls) {
@@ -198,7 +237,8 @@ export function checkedControls(value) {
       !Array.isArray(value.schedules) || !value.schedules.every(schedule) || !buildHistory(value)) {
     throw new Error("The host returned incomplete colony information. Refresh to check again.");
   }
-  return { ...value, ...checkedRuns(value), missing_reads: checkedMissingReads(value) };
+  return { ...value, ...checkedRuns(value), missing_reads: checkedMissingReads(value),
+    public_read_tools: checkedPublicTools(value.public_read_tools) };
 }
 
 // The host supplies a text rendering of the schedule for display. Compare

@@ -230,7 +230,7 @@ test('an earlier colony revision can be managed without deploying the latest gui
     return null;
   }, async ({ document, calls, click, button, settle, opened }) => {
     assert.match(document.body.textContent, /Local colony · Revision 2/);
-    await click('Open and manage');
+    assert.ok(!button('Open and manage'));
     assert.equal(commands.length, 0);
     await click('Manage colony');
     await act(settle);
@@ -289,7 +289,6 @@ for (const { name, pending, mismatch } of [
     if (url === providers) return { ...selection, host_configured: true, providers: [] };
     return null;
   }, async ({ document, calls, click, button, settle }) => {
-    await click('Open and manage');
     await click('Manage colony');
     assert.deepEqual(calls.filter(call => call.url.startsWith(colony + '?')), [{ url: management, method: 'GET' }]);
     assert.ok(calls.every(call => call.method === 'GET'));
@@ -400,7 +399,6 @@ test('a verified member suggestion crosses an explicit stop and restart review w
         addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false } } };
     throw new Error('Unexpected command');
   }, async ({ document, button, click, settle }) => {
-    await click('Open and manage');
     await click('Manage colony');
     await act(settle);
     assert.ok(button('Review stop for setup'));
@@ -426,5 +424,67 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     assert.ok(!JSON.stringify(commands).includes(public_search));
     assert.deepEqual(Object.values(window.sessionStorage), ['z'.repeat(43)]);
     assert.equal(window.localStorage.length, 0);
+  }, true);
+});
+
+test('a new digest for the same local revision requires a fresh selection', async () => {
+  const item = { version: 4, sha256: 'a'.repeat(64) };
+  const changed = { ...item, sha256: 'b'.repeat(64) };
+  const base = `/api/guide/${setup.id}`;
+  let reads = 0;
+  await mounted(async url => {
+    if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+    if (url === base) return { id: setup.id, version: 4 };
+    if (url === base + '/colony') return { deployments: [reads++ === 0 ? item : changed] };
+    if (url.startsWith(base + '/colony?')) return { ...changed, status: 'stopped' };
+    return null;
+  }, async ({ document, calls, click, button }) => {
+    await click('Manage colony');
+    assert.match(document.body.textContent, /records changed/);
+    assert.ok(!button('Review restart'));
+    assert.ok(!calls.some(call => call.url.includes('/colony?')));
+    await click('Refresh deployment records');
+    assert.ok(!calls.some(call => call.url.includes('/colony?')));
+    await click('Manage colony');
+    assert.deepEqual(calls.filter(call => call.url.includes('/colony?')), [
+      { method: 'GET', url: base + '/colony?' + new URLSearchParams({ ...changed, view: 'deployment' }) },
+    ]);
+  }, true);
+});
+
+test('several colony records or an unknown application keep the deployment chooser', async () => {
+  for (const unknown of [false, true]) {
+    const base = `/api/guide/${setup.id}`;
+    const item = { version: 5, sha256: 'a'.repeat(64) };
+    await mounted(async url => {
+      if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+      if (url === base) return { id: setup.id, version: 5 };
+      if (url === base + '/colony') return { deployments: unknown ? [item] : [item, { ...item, version: 3 }] };
+      if (unknown && url.endsWith('/remote-deployment')) throw new Error('offline');
+      return null;
+    }, async ({ calls, click, button }) => {
+      assert.ok(!button('Manage colony'));
+      await click('Open and manage');
+      assert.ok(button('Manage colony'));
+      assert.ok(!calls.some(call => call.url.includes('/colony?')));
+    }, true);
+  }
+});
+
+test('returning to the list during a colony recheck discards the pending shortcut', async () => {
+  const base = `/api/guide/${setup.id}`;
+  let release;
+  await mounted(async url => {
+    if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+    if (url === base) return new Promise(resolve => { release = resolve; });
+    if (url === base + '/colony') return { deployments: [{ version: 2, sha256: 'c'.repeat(64) }] };
+    return null;
+  }, async ({ calls, click, button, settle }) => {
+    await click('Manage colony');
+    await click('All my deployments');
+    await act(async () => { release({ id: setup.id, version: 2 }); await settle(); });
+    assert.ok(button('Manage colony'));
+    assert.ok(!calls.some(call => call.url.includes('/colony?')));
+    assert.ok(calls.every(call => call.method === 'GET'));
   }, true);
 });

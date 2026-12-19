@@ -88,6 +88,10 @@ In Forge, use **My deployments** and **Manage colony** to review access
 or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
 A stopped host cannot run scheduled work.
 
+If the setup lists several deployments or an unknown status, choose
+**Open and manage** first. Check the revision and team fingerprint
+before choosing **Manage colony** for the colony you want.
+
 For a single run, open **Manage colony** in Forge. Under **Run a workflow
 once**, choose the workflow and enter a message or a JSON object. Choose
 **Review one-time run**. Every step receives your input, and dependent
@@ -306,6 +310,16 @@ increase model costs. The host tells the member when it returns only a
 prefix and how many bytes of text it received and returned. Calling the
 same fixed read again cannot request the next page. The service may have
 its own page limit, and the model's context limit still applies.
+
+To check what reached a member, open **Service access** in the running
+colony, choose the member under **Recent public reads** and select
+**Check recent reads**. Forge shows up to eight successful public reads
+from the last 32 messages in that member’s current session. The counts
+cover UTF-8 text and exclude the surrounding message. For example, a
+partial read of 16,384 out of 21,534 bytes means the member received only
+the first 16 KiB. Checking these receipts makes no new service call and
+shows no response text. Receipts describe the session and can span
+multiple workflows.
 
 Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change

@@ -4,8 +4,8 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedReview, checkedRunResults, dailyReview,
-  replacementDraft, validProposedRead } from "./colony-reviews.mjs";
+import { accessOperations, checkedBuildReview, checkedControls, checkedPublicReads, checkedReview, checkedRunResults,
+  dailyReview, replacementDraft, validProposedRead } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -108,6 +108,121 @@ async function mount(t, respond, busy = false, onPrepareRead) {
   }
   return { calls, click, edit, button, render, document, text: () => document.body.textContent };
 }
+
+const publicTool = { identity: read.identity, tool: "learn_docs", result_kib: 16 };
+const expandedTool = { identity: "editor:main", tool: "reference", result_kib: 64 };
+const publicTools = [publicTool, { ...publicTool, tool: "learn_search" }, expandedTool];
+const partial = { tool: publicTool.tool, returned_bytes: 16384, total_bytes: 21534, truncated: true };
+const receipts = { identity: read.identity, earlier_messages: true, more_reads: false,
+  reads: [partial, { tool: "learn_search", returned_bytes: 1024, total_bytes: 1024, truncated: false }] };
+const publicSection = '[aria-label="Service access"] [aria-label="Recent public reads"]';
+
+test("public read history is an explicit member check, separate from workflow results and grants", async t => {
+  const snapshot = { ...controls, reads: [], public_read_tools: publicTools };
+  const expanded = { ...receipts, identity: expandedTool.identity, earlier_messages: false, more_reads: true,
+    reads: Array(8).fill({ tool: expandedTool.tool, returned_bytes: 65533, total_bytes: 65537, truncated: true }) };
+  const { calls, click, edit, document, text } = await mount(t, command => command.action === "controls" ? snapshot
+    : command.identity === expandedTool.identity ? expanded : receipts);
+  const section = () => document.querySelector(publicSection);
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  assert.deepEqual([...section().querySelectorAll("option")].map(node => node.value), [read.identity, expandedTool.identity]);
+  assert.match(section().textContent, /8 successful reads.*reviewed public MCP tools, newest first/);
+  assert.match(section().textContent, /last 32 messages.*current session/);
+  assert.match(section().textContent, /no link to a specific workflow run.*do not establish current access/);
+  assert.match(section().textContent, /service may omit results/);
+  await click("Check recent reads");
+  assert.deepEqual(calls.at(-1), { action: "recent_public_reads", identity: read.identity });
+  assert.deepEqual([...section().querySelectorAll("li")].map(node => node.textContent), [
+    "learn_docs · Partial text · 16,384 of 21,534 UTF-8 bytes",
+    "learn_search · All supplied text · 1,024 of 1,024 UTF-8 bytes",
+  ]);
+  assert.match(section().textContent, /analyst:main received with the text the service supplied/);
+  assert.match(section().textContent, /Earlier messages/);
+  assert.doesNotMatch(document.querySelector('[aria-label="Recent workflow runs"]').textContent, /learn_docs/);
+  await edit(publicSection + " select", expandedTool.identity);
+  assert.doesNotMatch(text(), /Partial text|Earlier messages/);
+  assert.equal(calls.length, 2);
+  await click("Check recent reads");
+  assert.deepEqual(calls.at(-1), { action: "recent_public_reads", identity: expandedTool.identity });
+  assert.equal(section().querySelectorAll("li").length, 8);
+  assert.match(section().textContent, /65,533 of 65,537 UTF-8 bytes/);
+  assert.match(section().textContent, /More matching reads/);
+  assert.doesNotMatch(section().textContent, /Earlier messages/);
+  await click("Refresh");
+  assert.doesNotMatch(text(), /Partial text|More matching reads/);
+  assert.equal(calls.length, 4);
+});
+
+test("a public read check cannot overlap another action or follow the operator to a new deployment", async t => {
+  let finish;
+  const { calls, render, button, text } = await mount(t, command => command.action === "controls"
+    ? { ...controls, public_read_tools: publicTools } : new Promise(resolve => { finish = resolve; }));
+  const check = button("Check recent reads");
+  await act(async () => { check.click(); check.click(); });
+  assert.ok(check.disabled && button("Refresh").disabled && button("Review 10-minute grant").disabled);
+  await render("two");
+  await act(async () => finish(receipts));
+  assert.doesNotMatch(text(), /Partial text|Earlier messages/);
+  assert.deepEqual(calls.map(command => command.action), ["controls", "recent_public_reads", "controls"]);
+});
+
+test("absent and malformed public tool inventories leave other controls available", async t => {
+  let snapshot = controls;
+  const { button, click, text } = await mount(t, () => snapshot);
+  assert.doesNotMatch(text(), /Recent public reads/);
+  for (const tools of [[], null, "bad", [null], [publicTool, publicTool], [{ ...publicTool, identity: "" }],
+    [{ ...publicTool, tool: "bad name" }], [{ ...publicTool, result_kib: "16" }],
+    [{ ...publicTool, result_kib: 32 }], [{ ...publicTool, account: "private" }]]) {
+    snapshot = { ...controls, public_read_tools: tools };
+    await click("Refresh");
+    assert.ok(!button("Check recent reads"));
+    assert.ok(!button("Review 10-minute grant").disabled);
+    assert.ok(!button("Review one-time run").disabled);
+    assert.doesNotMatch(text(), /private/);
+  }
+});
+
+test("public receipts require a known member and tool, exact fields and consistent byte counts", () => {
+  const check = (value, identity = read.identity) => checkedPublicReads(value, identity, publicTools);
+  assert.deepEqual(check(receipts), receipts);
+  const zero = { ...receipts, reads: [{ ...partial, truncated: false, total_bytes: 0, returned_bytes: 0 }] };
+  assert.deepEqual(check(zero), zero);
+  assert.equal(check({ ...receipts, identity: "other", reads: [] }, "other"), null);
+  for (const change of [{ identity: expandedTool.identity }, { session_id: "private" }, { earlier_messages: 0 },
+    { more_reads: "false" }, { more_reads: true }, { reads: null }, { reads: [null] }, { reads: Array(9).fill(partial) }])
+    assert.equal(check({ ...receipts, ...change }), null);
+  for (const change of [{ tool: expandedTool.tool }, { tool: read.tool }, { text: "private" }, { arguments: {} },
+    { truncated: false }, { truncated: 1 }, { returned_bytes: -1 }, { returned_bytes: 16385 },
+    { returned_bytes: 16380 }, { returned_bytes: 16383.5 }, { total_bytes: 16384 },
+    { total_bytes: Number.MAX_SAFE_INTEGER + 1 }, { total_bytes: "21534" },
+    { total_bytes: 5, returned_bytes: 4, truncated: false }])
+    assert.equal(check({ ...receipts, reads: [partial, { ...partial, ...change }] }), null);
+});
+
+test("empty public read history differs from unavailable history and clears on the next action", async t => {
+  const snapshot = { ...controls, public_read_tools: publicTools };
+  let reply = { ...receipts, reads: [] };
+  const { button, click, text, document } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "review") return review;
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  await click("Check recent reads");
+  assert.match(text(), /No matching successful reads for analyst:main/);
+  for (reply of [{ ...receipts, reads: [partial, { ...partial, body: "private" }] }, new Error("private")]) {
+    await click("Check recent reads");
+    assert.match(document.querySelector(publicSection + ' [role="alert"]').textContent, /unavailable/);
+    assert.doesNotMatch(text(), /No matching successful reads|private|Partial text/);
+    assert.ok(!button("Review 10-minute grant").disabled);
+  }
+  reply = receipts;
+  await click("Check recent reads");
+  assert.match(text(), /Partial text/);
+  await click("Review 10-minute grant");
+  assert.doesNotMatch(text(), /Partial text/);
+  assert.ok(button("Grant access"));
+});
 
 test("the service inventory and host grant review show the public read's result text limit", async t => {
   const standard = { ...read, public_read: { definition_sha256: teamSha256 } };

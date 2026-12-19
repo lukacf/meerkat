@@ -127,6 +127,10 @@ You can review service access and set a daily schedule. Closing your
 browser leaves the colony running. Use **Stop colony**
 and confirm to stop the host. Scheduled work requires a running host.
 
+If the setup lists several deployments or an unknown status, choose
+**Open and manage** first. Check the revision and team fingerprint
+before choosing **Manage colony** for the colony you want.
+
 Under **Daily schedules**, choose the workflow, local time and time zone.
 Enter a message, leave it blank, or choose **JSON object (advanced)**.
 Use **Review daily schedule** to see which members will receive the inputs

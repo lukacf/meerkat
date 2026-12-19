@@ -2,9 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit } from "./colony-services.mjs";
 import { PublicSearchDetails } from "./colony-services-fields.jsx";
-import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
-  checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, replacementAvailable,
-  replacementDraft, runOnceReview } from "./colony-reviews.mjs";
+import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
+  checkedPublicReads, checkedReview, checkedRunResults, checkedRunStatus, dailyReview, publicationOptions,
+  replacementAvailable, replacementDraft, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -64,6 +64,38 @@ function ReadAccess({ row, disabled, review }) {
         {actions[action]}</button>)}
     </div>
   </li>;
+}
+
+function RecentPublicReads({ tools, disabled, perform, observation, clear }) {
+  const members = [...new Set(tools.map(row => row.identity))];
+  const [identity, select] = useState(members[0]);
+  const result = observation?.result;
+  return <section aria-label="Recent public reads">
+    <h4>Recent public reads</h4>
+    <p>Check up to 8 successful reads from reviewed public MCP tools, newest first.
+      The host matches receipts in the last 32 messages of the member’s current session.</p>
+    <p>Receipts have no link to a specific workflow run and do not establish current access.
+      The service may omit results even when the member receives all supplied text.</p>
+    <div className="portable-daily-fields">
+      <label>Member<select disabled={disabled} value={identity}
+        onChange={event => { clear(); select(event.target.value); }}>
+        {members.map(member => <option key={member}>{member}</option>)}
+      </select></label>
+      <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => perform({ action: "recent_public_reads", identity })}>Check recent reads</button>
+    </div>
+    {observation && !result && <p role="alert">Recent public reads are unavailable for {identity}. Try again.</p>}
+    {result && <div role="status">
+      {result.reads.length ? <>
+        <p>Each count compares the text <strong>{identity}</strong> received with the text the service supplied.</p>
+        <ul>{result.reads.map(({ tool, truncated, returned_bytes, total_bytes }, index) =>
+          <li key={index}><code>{tool}</code> · <strong>{truncated ? "Partial text" : "All supplied text"}</strong>
+            {" · "}{returned_bytes.toLocaleString("en-US")} of {total_bytes.toLocaleString("en-US")} UTF-8 bytes</li>)}</ul>
+      </> : <p>No matching successful reads for {identity} in these messages.</p>}
+      {result.more_reads && <p>More matching reads were found. Only the newest 8 are shown.</p>}
+      {result.earlier_messages && <p>Earlier messages were outside this check.</p>}
+    </div>}
+  </section>;
 }
 
 function SetupNotice({ canPrepare }) {
@@ -453,6 +485,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   const [replacement, setReplacement] = useState(null);
   const [found, setFound] = useState(null);
   const [results, setResults] = useState(null);
+  const [observation, setObservation] = useState(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -475,9 +508,18 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
     locked.current = true;
     if (action !== "run_results") setFound(null);
     setResults(null);
+    setObservation(null);
     setError("");
     setMessage("");
     try {
+      if (action === "recent_public_reads") {
+        setProgress("Checking recent public reads…");
+        const reply = await request(command);
+        if (panel.current) {
+          setObservation({ result: checkedPublicReads(reply, command.identity, controls.public_read_tools) });
+        }
+        return;
+      }
       if (action === "run_status") {
         setProgress("Checking workflow run…");
         const reply = await request(command);
@@ -553,6 +595,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
       }
       setControls(next);
     } catch (failure) {
+      if (action === "recent_public_reads") {
+        // Never display unverified response details, including error bodies.
+        if (panel.current) setObservation({ result: null });
+        return;
+      }
       const detail = failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
       if (decision || action === "controls") setControls(null);
@@ -576,6 +623,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   }
 
   useEffect(() => {
+    if (busy) setObservation(null);
     if (busy || started.current) return;
     started.current = true;
     perform({ action: "controls" });
@@ -610,6 +658,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
           <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
             row={row} disabled={editingDisabled} review={perform} />)}</ul>
         </> : <p>No optional reads configured.</p>}
+        {controls.public_read_tools === null &&
+          <p role="alert">The host could not verify the public tools for read history. Refresh to check again.</p>}
+        {controls.public_read_tools?.length > 0 &&
+          <RecentPublicReads key={JSON.stringify(controls.public_read_tools)} tools={controls.public_read_tools}
+            disabled={editingDisabled} perform={perform} observation={observation} clear={() => setObservation(null)} />}
         {controls.missing_reads === null &&
           <p role="alert">The host could not verify which optional reads need setup. Refresh to check again.</p>}
       </section>

@@ -294,7 +294,10 @@ def test_source_shortcut_reuses_only_verified_build_and_reopens_existing_browser
     monkeypatch.setattr(source.os, "environ", {})
     monkeypatch.setattr(source.os, "umask", lambda mask: None)
     monkeypatch.setattr(sys, "stdin", None)
-    monkeypatch.setattr(source, "checkout", lambda: "a" * 40)
+    git = tmp_path / "Shell tools/git"
+    monkeypatch.setattr(source.shutil, "which", lambda name: str(git) if name == "git" else None)
+    checks = []
+    monkeypatch.setattr(source, "checkout", lambda selected=None: checks.append(selected) or "a" * 40)
     monkeypatch.setenv("META_FORGE_HOME", str(tmp_path / "forge"))
     outputs = source.artifacts(map(json.dumps, compiler_output(tmp_path)))
     monkeypatch.setattr(source, "build", lambda: outputs)
@@ -305,6 +308,8 @@ def test_source_shortcut_reuses_only_verified_build_and_reopens_existing_browser
     monkeypatch.setattr(sys, "argv", ["source_colony", "--install-shortcut"])
     source.main()
     (command,) = commands
+    assert command[5:7] == ["--installed-git", str(git)]
+    monkeypatch.setenv("PATH", "")
     assert command[:5] == [sys.executable, "-B", "-I", "-m", "launchkit.source_colony"]
     monkeypatch.setattr(source, "build", lambda: pytest.fail("shortcut must not rebuild"))
     monkeypatch.setattr(sys, "argv", command[4:])
@@ -320,6 +325,7 @@ def test_source_shortcut_reuses_only_verified_build_and_reopens_existing_browser
     monkeypatch.setattr(local_team, "serve", serve)
     source.main()
     (pin, browser), = launches
+    assert checks == [None, None, git]
     assert browser and pin.path.parent == tmp_path / "forge/colony-tools"
     monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", lambda home: home == tmp_path / "forge")
     source.main()

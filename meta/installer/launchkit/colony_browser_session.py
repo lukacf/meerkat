@@ -68,8 +68,19 @@ async def _open_file(path: Path) -> bool:
     env["PATH"] = os.defpath
     command = "/usr/bin/open" if sys.platform == "darwin" else "/usr/bin/xdg-open"
     null = asyncio.subprocess.DEVNULL
-    process = await asyncio.create_subprocess_exec(
-        command, path.as_uri(), env=env, stdin=null, stdout=null, stderr=null, start_new_session=True)
+
+    async def spawn(*args):
+        return await asyncio.create_subprocess_exec(
+            *args, path.as_uri(), env=env, stdin=null, stdout=null, stderr=null, start_new_session=True)
+
+    try:
+        process = await spawn(command)
+    except FileNotFoundError:
+        # Some Linux desktops have GIO without the optional xdg-utils package.
+        # Never retry an opener that started and may already have delivered the file.
+        if sys.platform != "linux":
+            raise
+        process = await spawn("/usr/bin/gio", "open")
     try:
         return await asyncio.wait_for(process.wait(), 1) == 0
     except TimeoutError:

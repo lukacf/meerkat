@@ -24,6 +24,9 @@ pub struct BundleLead {
 }
 
 impl BundleLead {
+    /// Upper bound for a public input schema, including JSON whitespace.
+    pub const MAX_SCHEMA_BYTES: usize = MAX_SCHEMA_BYTES;
+
     /// Parse the bounded, duplicate-free schema as inert evidence. The host
     /// still needs to verify its meaning and match the installed operation.
     pub fn input_schema(&self) -> Option<Value> {
@@ -34,7 +37,7 @@ impl BundleLead {
         (schema.get("type")?.as_str()? == "object").then_some(schema)
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.archive_url.len() <= 2048
             && https(&self.archive_url)
                 .is_some_and(|url| url.as_str() == self.archive_url && url.port() != Some(0))

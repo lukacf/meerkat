@@ -52,17 +52,36 @@ def unresolved(send, first, prompt):
     print("No query supplied. One correction, no candidate and no grant.")
 
 
-def guided_selection(menu, listing):
+def recommended_listing(output, name, endpoint):
+    # Never select a listing just because the independently pinned server
+    # appeared in the results. The agent must have singled it out.
+    pattern = (
+        r'^Registry lead ([1-9][0-9]*)   ("' + re.escape(name) +
+        r'" version "[^"\r\n]+" at "' + re.escape(endpoint) +
+        r'")\. Use /explore \1 to review\.\r?$')
+    lead = require(pattern, output)
+    if len(re.findall(pattern, output, re.M)) != 1:
+        raise AssertionError("Ambiguous expected registry listing")
+    if len(re.findall(r"^Agent recommends registry lead ", output, re.M)) != 1:
+        raise AssertionError("Expected exactly one registry recommendation")
+    note = require(r'^Agent recommends registry lead ' + lead[1] +
+                   r'   (for "[^\r\n]+" · Unverified rationale "[^\r\n]+")\r?$', output)
+    return lead, note[1]
+
+
+def guided_selection(menu, listing, note):
     # Setup numbers belong to this menu alone. Match the entire operator
     # listing, including its version, before using the host's current number.
     matches = re.findall(r"^Setup ([1-9][0-9]*)   Public registry · " +
                          re.escape(listing) + r"\r?$", menu, re.M)
     if len(matches) != 1:
         raise AssertionError("Expected exactly one matching registry setup choice")
+    require(r"^Setup " + matches[0] + "   Public registry · " + re.escape(listing) +
+            r"\r?\n    Agent recommends this server " + re.escape(note) + r"\r?$", menu)
     return matches[0]
 
 
-def explore_server(send, prompt, missing, first, registry, guided=False):
+def explore_server(send, prompt, missing, first, registry, guided=False, web=False):
     premature_access = r"^(Candidate |Open access request|Grant request |Review SHA-256 |Offer published\.)"
 
     def research_only(output):
@@ -76,26 +95,37 @@ def explore_server(send, prompt, missing, first, registry, guided=False):
     confirmation = "inspect learn"
     if registry:
         require(r"^Registry search started\.\r?$", first)
-        # Only follow a host-issued index for the independently expected name and URL.
-        lead_pattern = (
-            r'^Registry lead ([1-9][0-9]*)   ("' + re.escape(REGISTRY_NAME) +
-            r'" version "[^"\r\n]+" at "' + re.escape(ENDPOINT) +
-            r'")\. Use /explore \1 to review\.\r?$')
-        lead = require(lead_pattern, first)
-        if guided and len(re.findall(lead_pattern, first, re.M)) != 1:
-            raise AssertionError("Ambiguous Microsoft Learn registry listing")
+        lead, note = recommended_listing(first, REGISTRY_NAME, ENDPOINT)
         command += " " + lead[1]
         confirmation += " at learn.microsoft.com"
-        print("Matched the Microsoft Learn registry listing and public endpoint.", flush=True)
+        print("Matched the agent recommendation to the Microsoft Learn listing and endpoint.", flush=True)
+
+    elif web:
+        pattern = (r'^Untrusted web suggestion · "[^"\r\n]+" for "[^\r\n]+" at "' + re.escape(ENDPOINT)
+                   + r'" · Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"'
+                   + r' · Rationale "[^\r\n]+"\r?$')
+        if len(re.findall(r"^Untrusted web suggestion ", first, re.M)) != 1:
+            raise AssertionError("Expected one public web suggestion")
+        lead = require(pattern, first)
+        confirmation += " at learn.microsoft.com"
+        print("Matched the web suggestion against the independently expected endpoint.", flush=True)
 
     def setup_number():
         menu = research_only(send("/setup", b"Setup number or cancel > "))
-        return guided_selection(menu, lead[2])
+        if web:
+            rows = re.findall(r"^Setup ([1-9][0-9]*)   " + re.escape(lead[0].rstrip("\r")) + r"\r?$", menu, re.M)
+            if len(rows) != 1:
+                raise AssertionError("Expected a single unchanged Microsoft Learn web suggestion")
+            return rows[0]
+        return guided_selection(menu, lead[2], note)
 
     def begin():
         review = research_only(send(setup_number() if guided else command, b"Server name > "))
         if registry:
             require(r"^Unverified registry listing   " + re.escape(lead[2]) + r"\r?$", review)
+            response = "learn"
+        elif web:
+            require("^" + re.escape(lead[0].rstrip("\r")) + r"\r?$", review)
             response = "learn"
         else:
             research_only(send("learn", b"Verified public HTTPS MCP endpoint > "))
@@ -110,26 +140,31 @@ def explore_server(send, prompt, missing, first, registry, guided=False):
                               output, re.M):
             raise AssertionError("Menu cancellation started inspection or a model turn")
         catalog = research_only(send("/list"))
-        if registry:
+        if registry or web:
             require("^" + re.escape(lead[0].rstrip("\r")) + r"\r?$", catalog)
+        if registry and recommended_listing(catalog, REGISTRY_NAME, ENDPOINT)[1] != note:
+            raise AssertionError("Registry recommendation changed after cancellation")
 
     if guided:
         setup_number()
         cancelled(send("cancel"), menu=True)
-        print("Cancelled guided setup before inspection. Registry lead preserved.", flush=True)
+        print("Cancelled guided setup before inspection. Suggestion preserved.", flush=True)
 
-    if registry:
+    if registry or web:
         begin()
         refused = send("inspect learn", (CONNECT, b"Type choose learn > "))
         if re.search(r"^Untrusted operation names ", refused, re.M):
-            raise AssertionError("Inspected a registry lead without confirming the host")
+            raise AssertionError("Inspected a lead without confirming the host")
         cancelled(refused)
-        print("Confirmed that inspection requires the registry hostname.", flush=True)
+        print("Confirmed that inspection requires the selected hostname.", flush=True)
 
     for attempt in range(2):
         begin()
         listed = research_only(send(confirmation, b"Type choose learn > "))
         shared = re.search(r"^The agent will also see which public registry listing", listed, re.M)
+        web_shared = re.search(r"^The agent will also see the selected public need", listed, re.M)
+        if bool(web_shared) != web:
+            raise AssertionError("Unexpected web suggestion disclosure before selection")
         if bool(shared) != registry:
             raise AssertionError("Unexpected directory disclosure before operation selection")
         names = json.loads(require(r"^Untrusted operation names   (.+)$", listed)[1])
@@ -157,8 +192,10 @@ def explore_server(send, prompt, missing, first, registry, guided=False):
 
 
 def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
-             single_request=False, builtin_writer=False, explore=False, registry=False, guided=False):
+             single_request=False, builtin_writer=False, explore=False, registry=False, guided=False, web=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search"]
+    if web:
+        guided = explore = True
     if not guided:
         args.append("--continue-after-approval")
     if registry:
@@ -187,8 +224,15 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
             else:
                 task += ("Please research the public Microsoft Learn MCP server and find its official "
                          "documentation using public search now. ")
-            task += ("Wait for the host to share the live operation names before proposing anything. "
-                     "Do not submit any proposal yet.")
+            if web:
+                task += ("Suggest just the public server address for inspection with a publisher citation. "
+                         "Wait for live names before choosing an operation.")
+            elif registry:
+                task += ("Recommend a matching registry listing for inspection. "
+                         "Wait for live operation names before proposing an operation.")
+            else:
+                task += ("Wait for the host to share the live operation names before proposing anything. "
+                         "Do not submit any proposal yet.")
         if single_request:
             task = ("Search official Microsoft Learn documentation for the exact query AzureFunctions. "
                     "Show me one relevant article URL as soon as you have the search result. "
@@ -215,7 +259,7 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         prompt = b"Type use to review this scope or edit to replace it > "
         missing = b"Type draft to share the schema or edit for manual scope > "
         if explore:
-            inspection = explore_server(send, prompt, missing, first, registry, guided)
+            inspection = explore_server(send, prompt, missing, first, registry, guided, web)
         else:
             proposal = require(
                 r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
@@ -344,7 +388,12 @@ if __name__ == "__main__":
                         help="Discover Microsoft Learn through the public MCP registry and Exa, then explore it")
     parser.add_argument("--guided", action="store_true",
                         help="Use /setup with --registry and opt into continuation at connection time")
+    parser.add_argument("--web-server", action="store_true",
+                        help="Discover and inspect a publisher's public server without a registry lookup")
     args = parser.parse_args()
+    if args.web_server and (args.registry or args.workbook or args.single_request or args.missing_query
+                            or args.after_inspection or args.guided or args.explore):
+        parser.error("--web-server includes its own guided discovery")
     if args.guided and (not args.registry or args.workbook):
         parser.error("--guided requires --registry and cannot be combined with --workbook")
     if (args.explore or args.registry) and (args.after_inspection or args.single_request or args.missing_query):
@@ -358,4 +407,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
                  args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
-                 args.single_request, args.builtin_writer, args.explore, args.registry, args.guided)
+                 args.single_request, args.builtin_writer, args.explore, args.registry, args.guided, args.web_server)

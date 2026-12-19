@@ -92,7 +92,7 @@ export function excerptNumbers(text) {
   return build(pastedLines(text), false);
 }
 
-export function readerNumbers(text) {
+export function readerNumbers(text, { direct = false } = {}) {
   if (typeof text !== "string" || !/^\s*(?:```(?:json)?\s*)?\{/i.test(text)) return null;
   const readerKey = /"(?:lines|gaps)"\s*:/;
   if (oversized(text)) return readerKey.test(text) ? { error: tooLarge } : null;
@@ -100,7 +100,11 @@ export function readerNumbers(text) {
   const source = raw.match(/^```(?:json)?[ \t]*\r?\n([\s\S]*)\n```$/i)?.[1] ?? raw;
   try {
     const input = JSON.parse(source);
-    if (!Object.hasOwn(input, "lines") && !Object.hasOwn(input, "gaps")) return null;
+    const lines = Object.hasOwn(input, "lines");
+    const gaps = Object.hasOwn(input, "gaps");
+    // Only a full extract opts an arbitrary reply into the standalone
+    // preview. For a writer comparison, keep rejecting partial inputs.
+    if (direct ? !(lines && gaps) : !(lines || gaps)) return null;
     if (Object.keys(input).length !== 2 || !Array.isArray(input.lines) || !Array.isArray(input.gaps) ||
         tokens(source) !== JSON.stringify(input)) return { error: invalidReader };
     if (input.gaps.length) return { error: "The reader reported gaps. Resolve them before creating a number table." };

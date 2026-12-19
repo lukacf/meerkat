@@ -92,3 +92,14 @@ test("bounds both incoming UTF-8 bytes and expansion, including repeated origina
   rejected(excerptNumbers(("id\t" + large + "\n").repeat(44) + "id\t1"));
   rejected(readerNumbers(JSON.stringify({ lines: [line, ...Array(44).fill({ ...skipped, original: large })], gaps: [] })));
 });
+
+test("direct preview recognizes a complete extract while the writer check flags partial input", () => {
+  const direct = { direct: true };
+  for (const reply of ['{"lines":["unrelated"]}', '{"gaps":[]}']) {
+    assert.equal(readerNumbers(reply, direct), null);
+    rejected(readerNumbers(reply));
+  }
+  assert.deepEqual(readerNumbers(reader, direct), excerptNumbers(paste));
+  rejected(readerNumbers(JSON.stringify({ lines, gaps: ["partial"] }), direct));
+  rejected(readerNumbers(JSON.stringify({ lines: [{ ...line, numbers: ["-2"] }], gaps: [] }), direct));
+});

@@ -330,10 +330,7 @@ fn account_endpoint(value: &str) -> Result<url::Url> {
     if parsed.as_str() != value {
         return Err("Use the canonical endpoint with a trailing slash for the root path.".into());
     }
-    if parsed
-        .host_str()
-        .is_some_and(|host| host.trim_end_matches('.') == "mcp.slack.com")
-    {
+    if meerkat_connect::provisioning::slack::requires_registration(value) {
         return Err("Choose the registered Slack channel source for this service.".into());
     }
     Ok(parsed)
@@ -791,6 +788,11 @@ impl Review {
                     return Err(
                         "Expected a canonical public HTTPS URL without credentials or query."
                             .into(),
+                    );
+                }
+                if meerkat_connect::provisioning::slack::requires_registration(&url) {
+                    return Err(
+                        "Choose the registered Slack channel source for this service.".into(),
                     );
                 }
                 let parsed = url::Url::parse(&url)?;

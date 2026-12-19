@@ -31,7 +31,7 @@ def require(condition, reason):
         raise AssertionError(reason)
 
 
-def exercise(binary, config, model, root, mismatch):
+def exercise(binary, config, model, root, mismatch, registry=False):
     node = Path(os.environ["CONNECT_FIXTURE_NODE"]).resolve(strict=True)
     mirror = root / "mirror"
     mirror.mkdir(mode=0o700)
@@ -58,6 +58,8 @@ def exercise(binary, config, model, root, mismatch):
     )
     args = [binary, "agent", "--config", config, "--model", model, "--report-model-usage",
             "--node", node, "--mirror", mirror]
+    if registry:
+        args.append("--registry-search")
     with terminal(args, root, os.environ.copy(), timeout=240, private=True, expect_failure=mismatch) as send:
         def turn(text):
             screen = send(text)
@@ -70,12 +72,40 @@ def exercise(binary, config, model, root, mismatch):
             print("Verified model turn", rows[0]["provider"], model, flush=True)
             return screen
 
+        if registry:
+            research = turn(
+                "Look for a local MCPB for UK air quality in the official MCP registry. "
+                "Use the public keyword mcpb with registry_search=true. Report the exact "
+                "matching registry name and version, if present. Only look up metadata. "
+                "No proposals, downloads or setup yet."
+            )
+            packages = re.findall(r'^Package lead (\d+)   "([^"]+)" version "([^"]+)" at "([^"]+)"',
+                                  send("/list"), re.M)
+            require("Registry search started." in research and packages, "No public MCPB results")
+            matches = [row for row in packages if row[1].endswith("/uk-air-quality")]
+            require(len(matches) == 1 and matches[0][1] in research and matches[0][2] in research,
+                    "Could not match the agent's answer to a registry package")
+            print(f"Found {len(packages)} public package leads. Matched {matches[0][1]}.", flush=True)
         turn(task)
         listing = send("/list")
         suggestions = re.findall(r"^Unverified suggestion (\d+) .* via (.+)\r?$", listing, re.M)
         require(len(suggestions) == 1 and suggestions[0][0] == "1"
                 and suggestions[0][1].strip() == f'"create_workbook"   "{SOURCE}"'
                 and "Node MCPB use /prepare 1." in listing, "Expected only the operator's citation")
+        if registry:
+            # Deliberately use the wrong package. Only the generated test
+            # workbook exists in the offline mirror. No third-party code runs.
+            number, _, _, url = matches[0]
+            selection = send("/prepare 1", b"Verified HTTPS archive URL > ")
+            require(url in selection, "Package missing at selection")
+            send("package " + number, b"Public input schema JSON file > ")
+            preview = send(str(schema), b"Verified archive SHA-256 > ")
+            require(url in preview, "Package changed during selection")
+            rejection = send(digest)
+            require("Archive digest differs" in rejection, "Missing mismatch refusal before inspection")
+            require(not re.search(r"^Candidate |^Open access request", send("/list"), re.M),
+                    "Unexpected activation after a mismatched archive pin")
+            print("Unrelated registry package rejected before inspection.", flush=True)
         send("/prepare 1", b"Verified HTTPS archive URL > ")
         send("cancel")
         require(not re.search(r"^Candidate |^Open access request", send("/list"), re.M),
@@ -126,7 +156,9 @@ if __name__ == "__main__":
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--model", required=True)
     parser.add_argument("--mismatch", action="store_true")
+    parser.add_argument("--registry", action="store_true",
+                        help="Use a real public registry search and check rejection of an unrelated archive first")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp).resolve(), options.mismatch)
+                 options.model, Path(tmp).resolve(), options.mismatch, options.registry)

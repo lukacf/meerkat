@@ -1,22 +1,44 @@
 //! Untrusted suggestions live only for the lifetime of this agent session.
 
 use async_trait::async_trait;
-use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};
+use meerkat_connect::provisioning::lead::HostedLead;
+use meerkat_connect::provisioning::proposal::{
+    Proposal, ProposalError, ProposalSink, PublicServerSink,
+};
 use meerkat_connect::provisioning::research::{
     exa::Exa,
     publisher::PublisherReference,
-    registry::{Listing, Registry},
+    registry::{Listing, PackageListing, Registry},
 };
 use meerkat_core::{RunId, SessionId};
 use std::sync::{Arc, Mutex};
 
+pub(super) mod recommend;
+
 const CAPACITY: usize = 32;
+
+#[derive(PartialEq)]
+enum Suggestion {
+    Connector(Box<Proposal>),
+    Server(String, HostedLead),
+    Registry(Listing, String, String),
+}
 
 struct Entry {
     run: RunId,
     call: String,
-    proposal: Proposal,
+    suggestion: Suggestion,
     observation: Option<String>,
+}
+
+impl Entry {
+    // Server leads have separate numbering and no operation to corroborate.
+    fn proposal(&self) -> Option<(&Proposal, Option<&str>)> {
+        match &self.suggestion {
+            Suggestion::Connector(proposal) => Some((proposal, self.observation.as_deref())),
+            Suggestion::Server(..) | Suggestion::Registry(..) => None,
+        }
+    }
 }
 
 pub(super) struct Inbox {
@@ -65,16 +87,26 @@ impl Inbox {
             .unwrap_or_default())
     }
 
+    pub(super) fn packages(&self) -> super::Result<Vec<PackageListing>> {
+        Ok(self
+            .registry
+            .as_deref()
+            .map(Registry::packages)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     pub(super) fn observation(&self, index: usize) -> super::Result<Option<String>> {
         let entries = self
             .entries
             .lock()
             .map_err(|_| "Proposal inbox unavailable")?;
-        Ok(entries
-            .get(index)
-            .ok_or("Unknown suggestion")?
-            .observation
-            .clone())
+        let (_, observation) = entries
+            .iter()
+            .filter_map(Entry::proposal)
+            .nth(index)
+            .ok_or("Unknown suggestion")?;
+        Ok(observation.map(str::to_owned))
     }
 
     pub(super) fn software_proposal(&self, index: usize) -> super::Result<Proposal> {
@@ -82,7 +114,11 @@ impl Inbox {
             .entries
             .lock()
             .map_err(|_| "Proposal inbox unavailable")?;
-        let proposal = &entries.get(index).ok_or("Unknown suggestion")?.proposal;
+        let (proposal, _) = entries
+            .iter()
+            .filter_map(Entry::proposal)
+            .nth(index)
+            .ok_or("Unknown suggestion")?;
         if proposal.public_read.is_some() {
             return Err(format!(
                 "This draft is for a public read. Use /public {} to review it",
@@ -98,7 +134,88 @@ impl Inbox {
             .entries
             .lock()
             .map_err(|_| "Proposal inbox unavailable")?;
-        Ok(entries.iter().map(|e| e.proposal.clone()).collect())
+        Ok(entries
+            .iter()
+            .filter_map(Entry::proposal)
+            .map(|(proposal, _)| proposal.clone())
+            .collect())
+    }
+
+    pub(super) fn servers(&self) -> super::Result<Vec<(String, HostedLead)>> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Proposal inbox unavailable")?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| match &entry.suggestion {
+                Suggestion::Server(need, lead) => Some((need.clone(), lead.clone())),
+                Suggestion::Connector(_) | Suggestion::Registry(..) => None,
+            })
+            .collect())
+    }
+
+    fn record(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        call_id: &str,
+        suggestion: Suggestion,
+    ) -> Result<(), ProposalError> {
+        if session != &self.session {
+            return Err(ProposalError::Refused);
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| ProposalError::OutcomeUnknown)?;
+        // A replay can still confirm receipt when the inbox is full.
+        if let Some(existing) = entries.iter().find(|e| &e.run == run && e.call == call_id) {
+            return if existing.suggestion == suggestion {
+                Ok(())
+            } else {
+                Err(ProposalError::Refused)
+            };
+        }
+        if entries.len() >= CAPACITY {
+            return Err(ProposalError::Refused);
+        }
+        // Later searches and replays must not change the original evidence.
+        let observation = match &suggestion {
+            Suggestion::Connector(proposal) => self.evidence(proposal)?,
+            Suggestion::Server(..) | Suggestion::Registry(..) => None,
+        };
+        if self.publisher.is_some() && observation.is_some() {
+            eprintln!(
+                "Recording suggestion {} with the direct publisher reference.",
+                entries.iter().filter_map(Entry::proposal).count() + 1
+            );
+        }
+        entries.push(Entry {
+            run: run.clone(),
+            call: call_id.to_owned(),
+            suggestion,
+            observation,
+        });
+        Ok(())
+    }
+
+    fn evidence(&self, proposal: &Proposal) -> Result<Option<String>, ProposalError> {
+        Ok(self
+            .search
+            .as_ref()
+            .map(|s| s.observation(&proposal.source, &proposal.operation))
+            .transpose()
+            .map_err(|_| ProposalError::Refused)?
+            .or_else(|| {
+                let reference = self.publisher.as_ref()?;
+                if !meerkat_connect::provisioning::slack::suggestion(proposal)
+                    || !proposal.provider.eq_ignore_ascii_case("slack")
+                {
+                    return None;
+                }
+                reference.receipt(&proposal.source, &proposal.operation)
+            }))
     }
 }
 
@@ -118,53 +235,29 @@ impl ProposalSink for Inbox {
         call_id: &str,
         proposal: Proposal,
     ) -> Result<(), ProposalError> {
-        if session != &self.session {
+        self.record(
+            session,
+            run,
+            call_id,
+            Suggestion::Connector(Box::new(proposal)),
+        )
+    }
+}
+
+#[async_trait]
+impl PublicServerSink for Inbox {
+    async fn submit_server(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        call_id: &str,
+        need: String,
+        lead: HostedLead,
+    ) -> Result<(), ProposalError> {
+        if meerkat_connect::provisioning::slack::requires_registration(lead.endpoint()) {
             return Err(ProposalError::Refused);
         }
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| ProposalError::OutcomeUnknown)?;
-        // A replay can still confirm receipt when the inbox is full.
-        if let Some(existing) = entries.iter().find(|e| &e.run == run && e.call == call_id) {
-            return if existing.proposal == proposal {
-                Ok(())
-            } else {
-                Err(ProposalError::Refused)
-            };
-        }
-        if entries.len() >= CAPACITY {
-            return Err(ProposalError::Refused);
-        }
-        // Later searches and replays must not change the original evidence.
-        let observation = self
-            .search
-            .as_ref()
-            .map(|s| s.observation(&proposal.source, &proposal.operation))
-            .transpose()
-            .map_err(|_| ProposalError::Refused)?
-            .or_else(|| {
-                let reference = self.publisher.as_ref()?;
-                if !meerkat_connect::provisioning::slack::suggestion(&proposal)
-                    || !proposal.provider.eq_ignore_ascii_case("slack")
-                {
-                    return None;
-                }
-                reference.receipt(&proposal.source, &proposal.operation)
-            });
-        if self.publisher.is_some() && observation.is_some() {
-            eprintln!(
-                "Recording suggestion {} with the direct publisher reference.",
-                entries.len() + 1
-            );
-        }
-        entries.push(Entry {
-            run: run.clone(),
-            call: call_id.to_owned(),
-            proposal,
-            observation,
-        });
-        Ok(())
+        self.record(session, run, call_id, Suggestion::Server(need, lead))
     }
 }
 
@@ -182,6 +275,171 @@ mod tests {
             operation: operation.into(),
             rationale: "Summarize the current sprint.".into(),
         }
+    }
+
+    const NEED: &str = "Public calendar";
+    const ENDPOINT: &str = "https://calendar.example.org/mcp";
+
+    fn server(endpoint: &str) -> HostedLead {
+        HostedLead::parse(
+            NEED,
+            &serde_json::json!({
+                "provider": "Calendar",
+                "source": "https://calendar.example.org/docs",
+                "rationale": "Check holidays",
+                "keywords": ["calendar"],
+                "endpoint": endpoint
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_replays_require_the_same_session_kind_need_and_lead() {
+        let session = SessionId::new();
+        let inbox = Inbox::new(session.clone(), None);
+        let run = RunId::new();
+        for _ in 0..2 {
+            inbox
+                .submit_server(&session, &run, "a", NEED.into(), server(ENDPOINT))
+                .await
+                .unwrap();
+        }
+        for (id, need, address) in [
+            (SessionId::new(), NEED, ENDPOINT),
+            (session.clone(), "Other calendar", ENDPOINT),
+            (session.clone(), NEED, "https://calendar.example.org/other"),
+        ] {
+            assert_eq!(
+                inbox
+                    .submit_server(&id, &run, "a", need.into(), server(address))
+                    .await,
+                Err(ProposalError::Refused)
+            );
+        }
+        assert_eq!(
+            inbox.submit(&session, &run, "a", proposal("read")).await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit(&session, &run, "b", proposal("list"))
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox
+                .submit_server(&session, &run, "b", NEED.into(), server(ENDPOINT))
+                .await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit_server(&session, &RunId::new(), "a", NEED.into(), server(ENDPOINT))
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox.servers().unwrap(),
+            vec![(NEED.to_owned(), server(ENDPOINT)); 2]
+        );
+        assert_eq!(inbox.proposals().unwrap(), [proposal("list")]);
+    }
+
+    #[tokio::test]
+    async fn server_leads_do_not_renumber_connectors_or_their_evidence() {
+        let session = SessionId::new();
+        let inbox = Inbox::new(session.clone(), Some(Arc::new(Exa::default())));
+        let run = RunId::new();
+        let other = server("https://calendar.example.org/other");
+        inbox
+            .submit_server(&session, &run, "a", NEED.into(), server(ENDPOINT))
+            .await
+            .unwrap();
+        assert!(inbox.software_proposal(0).is_err());
+        assert!(inbox.observation(0).is_err());
+        inbox
+            .submit(&session, &run, "b", proposal("read"))
+            .await
+            .unwrap();
+        inbox
+            .submit_server(&session, &run, "c", NEED.into(), other.clone())
+            .await
+            .unwrap();
+        inbox
+            .submit(&session, &run, "d", proposal("list"))
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox.servers().unwrap(),
+            [
+                (NEED.to_owned(), server(ENDPOINT)),
+                (NEED.to_owned(), other)
+            ]
+        );
+        assert_eq!(
+            inbox.proposals().unwrap(),
+            [proposal("read"), proposal("list")]
+        );
+        for (index, operation) in ["read", "list"].into_iter().enumerate() {
+            assert_eq!(inbox.software_proposal(index).unwrap(), proposal(operation));
+            assert!(
+                inbox
+                    .observation(index)
+                    .unwrap()
+                    .unwrap()
+                    .contains("Citation absent")
+            );
+        }
+        assert!(inbox.software_proposal(2).is_err());
+        assert!(inbox.observation(2).is_err());
+    }
+
+    #[tokio::test]
+    async fn server_leads_share_capacity_but_never_accept_the_slack_endpoint() {
+        let session = SessionId::new();
+        let inbox = Inbox::new(session.clone(), None);
+        let run = RunId::new();
+        assert_eq!(
+            inbox
+                .submit_server(
+                    &session,
+                    &run,
+                    "a",
+                    NEED.into(),
+                    server(meerkat_connect::provisioning::slack::ENDPOINT)
+                )
+                .await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit_server(&session, &run, "a", NEED.into(), server(ENDPOINT))
+            .await
+            .unwrap();
+        for i in 1..CAPACITY {
+            inbox
+                .submit(&session, &run, &i.to_string(), proposal("read"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            inbox
+                .submit_server(&session, &run, "extra", NEED.into(), server(ENDPOINT))
+                .await,
+            Err(ProposalError::Refused)
+        );
+        assert_eq!(
+            inbox
+                .submit(&session, &run, "extra", proposal("read"))
+                .await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit_server(&session, &run, "a", NEED.into(), server(ENDPOINT))
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox.servers().unwrap(),
+            [(NEED.to_owned(), server(ENDPOINT))]
+        );
+        assert_eq!(inbox.proposals().unwrap().len(), CAPACITY - 1);
     }
 
     #[tokio::test]
@@ -374,6 +632,19 @@ mod tests {
             panic!("interrupt submission");
         });
         assert!(inbox.proposals().is_err());
+        assert!(inbox.servers().is_err());
+        assert_eq!(
+            inbox
+                .submit_server(
+                    &session,
+                    &RunId::new(),
+                    "call",
+                    NEED.into(),
+                    server(ENDPOINT)
+                )
+                .await,
+            Err(ProposalError::OutcomeUnknown)
+        );
         assert_eq!(
             inbox
                 .submit(&session, &RunId::new(), "call", proposal("read"))

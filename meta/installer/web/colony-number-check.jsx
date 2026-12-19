@@ -27,8 +27,9 @@ function difference(actual, expected) {
   return actual.rows === expected.rows ? "" : "Expected " + expected.rows + " rows and found " + actual.rows + ".";
 }
 
-export function NumberCheck({ report, inputs = [], disabled, children }) {
-  const reader = useMemo(() => fromReader(inputs), [inputs]);
+export function NumberCheck({ report, inputs = [], direct = false, disabled, children }) {
+  // An earlier step cannot verify the selected extract or replace it.
+  const reader = useMemo(() => direct ? null : fromReader(inputs), [direct, inputs]);
   const [draft, setDraft] = useState("");
   const [checked, setChecked] = useState(null);
   const [rebuilt, setRebuilt] = useState(null);
@@ -50,6 +51,8 @@ export function NumberCheck({ report, inputs = [], disabled, children }) {
       <p>Each match gets a row with the full message. IDs stay as text. This check uses ASCII digits,
         an optional + or - and a decimal point between digits. Commas split numbers.
         Dates and ranges count too, so 5-10 gives 5 and -10.</p>
+      {direct && <p>Forge used only this extract. Earlier steps were not checked. The reader may have omitted or changed
+        messages. A Slack read can miss older messages and thread replies. Check against the originals.</p>}
       {!checked && reader?.label && <p>Comparing with {reader.label} from this run.
         That model’s extract can omit or change messages. Paste the original to check it independently.</p>}
       <label>Original messages
@@ -63,12 +66,12 @@ export function NumberCheck({ report, inputs = [], disabled, children }) {
         onClick={() => edit("")}>Clear messages</button>}
       {pending ? <p role="status">Check or clear the pasted messages before downloading.</p>
         : source?.error ? <p role="alert">{source.error}</p>
-        : !source ? <p>Unchecked member table. Paste messages to verify the rows.</p>
+        : !source ? <p>{direct ? "No independent check yet." : "Unchecked member table."} Paste messages to verify the rows.</p>
         : mismatch ? <>
-          <p role="alert">The member’s table differs from the {checked ? "pasted messages" : "reader’s extract"}. {mismatch}</p>
+          <p role="alert">{direct ? "The extracted table" : "The member’s table"} differs from the {checked ? "pasted messages" : "reader’s extract"}. {mismatch}</p>
           <button type="button" className="setup-action" disabled={disabled}
             onClick={() => setRebuilt(usingSource ? null : source)}>
-            {usingSource ? "Show member table" : "Review rebuilt table"}
+            {usingSource ? (direct ? "Show extracted table" : "Show member table") : "Review rebuilt table"}
           </button>
           {usingSource && <p role="status">Showing rows rebuilt from the {checked ? "pasted messages" : "reader’s extract"}.
             The member’s reply stays unchanged.</p>}

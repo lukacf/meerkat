@@ -59,9 +59,9 @@ pub(super) fn provider_name(provider: &str) -> bool {
 use crate::fixed_http_read::PublicReadArguments;
 use serde::Deserialize;
 
-#[cfg(feature = "colony-host")]
+#[cfg(any(feature = "agent-host", feature = "colony-host"))]
 mod hosted;
-#[cfg(feature = "colony-host")]
+#[cfg(any(feature = "agent-host", feature = "colony-host"))]
 pub use hosted::HostedLead;
 
 /// One lead for a required read. No host settings, authority or executable

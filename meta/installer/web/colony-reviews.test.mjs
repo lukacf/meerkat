@@ -1959,3 +1959,78 @@ test("workflow review rejects malformed Slack limits and unrelated members", () 
     assert.throws(() => check(invalid), /Nothing was confirmed/);
   }
 });
+
+async function reviewExtract(t, text) {
+  const ui = await mount(t, command => command.action === "controls" ? runs :
+    { ...results, outputs: [{ ...outputs[0], text }, outputs[1]] });
+  await ui.click("View results");
+  await ui.click("Review Excel download");
+  return ui;
+}
+
+test("a reader alone can supply Excel rows without certifying its own extract", async t => {
+  const { click, button, document, calls, text, edit } = await reviewExtract(t, JSON.stringify(extraction));
+  const cells = () => [...document.querySelectorAll(".workbook-preview td")].map(td => td.textContent);
+  assert.ok(!button("Download Excel workbook"));
+  await click("Review reply as text");
+  assert.deepEqual(cells(), [JSON.stringify(extraction)]);
+  await click("Close preview");
+  await click("Review Excel download");
+  await click("Review number table");
+  assert.deepEqual(cells(), correctRows.flat().map(String));
+  assert.match(text(), /No independent check yet/);
+  assert.match(text(), /older messages and thread replies/);
+  assert.doesNotMatch(text(), /All rows match/);
+  let url;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () { url = this.href; };
+  await click("Download Excel workbook");
+  const bytes = new TextDecoder().decode(await (await fetch(url)).arrayBuffer());
+  assert.equal(bytes.split("<v>-3</v>").length - 1, 2);
+  assert.ok(bytes.includes("00031") && bytes.includes("=Total is 7") && !bytes.includes("<f>"));
+  await edit('[aria-label="Check number table"] textarea', "035\tCount 9");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Check pasted messages");
+  assert.match(text(), /extracted table differs from the pasted messages/);
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  assert.deepEqual(cells(), ["035", "Count 9", "9"]);
+  await click("Show extracted table");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Close preview");
+  await click("Review Excel download");
+  assert.ok(button("Review number table") && !button("Download Excel workbook"));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+});
+
+test("a long single-line extract can fit in separate Excel cells even if its JSON cannot", async t => {
+  const lines = Array.from({ length: 80 }, () => extraction.lines[1]);
+  const { click, button, text } = await reviewExtract(t, JSON.stringify({ lines, gaps: [] }));
+  assert.match(text(), /raw reply is too large/);
+  assert.ok(!button("Download Excel workbook"));
+  await click("Review number table");
+  assert.match(text(), /80 data rows/);
+  await click("Next rows");
+  assert.match(text(), /Rows 11–20/);
+  assert.ok(!button("Download Excel workbook").disabled);
+});
+
+test("reported gaps leave only the original text export", async t => {
+  const raw = JSON.stringify({ ...extraction, gaps: ["more messages"] });
+  const { text, document, button } = await reviewExtract(t, raw);
+  assert.match(text(), /reader reported gaps/);
+  assert.ok(!button("Review number table"));
+  assert.equal(document.querySelector(".workbook-preview td").textContent, raw);
+});
+
+test("building from the selected extract does not treat earlier steps as its source", async t => {
+  const { click, button, document, text } = await mount(t, command => command.action === "controls" ? runs :
+    { ...results, outputs: [{ ...outputs[0], text: '{"lines":["unrelated"]}' },
+      { ...outputs[1], text: JSON.stringify(extraction) }] });
+  await click("View results");
+  const previews = [...document.querySelectorAll("button")].filter(b => b.textContent === "Review Excel download");
+  await act(async () => previews[1].click());
+  await click("Review number table");
+  assert.match(text(), /Earlier steps were not checked/);
+  assert.match(text(), /No independent check yet/);
+  assert.ok(!button("Download Excel workbook").disabled && !button("Review rebuilt table"));
+});

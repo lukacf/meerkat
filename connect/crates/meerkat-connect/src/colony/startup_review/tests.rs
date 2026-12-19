@@ -997,6 +997,22 @@ async fn lookup_requires_its_own_domain_confirmation_and_never_accepts_slack_or_
     let preview = review
         .act(&team, TEAM, &config, dir.path(), prepare())
         .await?;
+    for (url, domain) in [
+        ("https://mcp.slack.com/mcp", "mcp.slack.com"),
+        ("https://mcp.slack.com/other", "mcp.slack.com"),
+        ("https://mcp.slack.com./mcp", "mcp.slack.com."),
+    ] {
+        let action = Action::Discover {
+            url: url.into(),
+            confirm: format!("inspect {domain}"),
+        };
+        let error = review
+            .act(&team, TEAM, &config, dir.path(), action)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("registered Slack"), "{error}");
+        assert!(review.inventory.is_none());
+    }
     for (url, confirm, reason) in [
         (
             "https://example.invalid",

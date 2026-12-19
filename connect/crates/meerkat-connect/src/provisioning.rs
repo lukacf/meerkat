@@ -69,6 +69,7 @@ pub use toolkit_package::{ContentDigest, DeclaredEffect, Id};
 
 const FIND: &str = "find_connector";
 const REQUEST: &str = "request_connector";
+const SUGGEST_PUBLIC_SERVER: &str = "suggest_public_server";
 
 fn argument_limit(name: &str) -> usize {
     match name {
@@ -155,6 +156,7 @@ impl Catalog {
                         | REQUEST_TOOL_GRANT_TOOL
                         | "request_connected_read"
                         | "propose_connector"
+                        | SUGGEST_PUBLIC_SERVER
                         | meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME
                         | meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME
                 )
@@ -240,6 +242,8 @@ pub struct ConnectorTools {
     registry: Option<Arc<research::registry::Registry>>,
     #[cfg(feature = "connector-research")]
     proposals: Option<Arc<dyn proposal::ProposalSink>>,
+    #[cfg(feature = "agent-host")]
+    servers: Option<Arc<dyn proposal::PublicServerSink>>,
     #[cfg(feature = "connector-research")]
     publisher: Option<Arc<research::publisher::PublisherReference>>,
     #[cfg(feature = "connector-research")]
@@ -289,7 +293,7 @@ fn find_definition(public_search: bool, registry_search: bool) -> Arc<ToolDef> {
         schema["properties"]["registry_search"] = json!({"type":"boolean"});
         schema["properties"]["registry_after"] =
             json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
-        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). For more directory results pass registry.next_after as registry_after with registry_search=true and the same need. Never send private details. Listing a server grants no access.");
+        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads and unverified MCPB packages. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). For more directory results pass registry.next_after as registry_after with registry_search=true and the same need. Never send private details. Listing a server grants no access.");
     }
     Arc::new(ToolDef::new(FIND, description, schema))
 }
@@ -321,6 +325,8 @@ impl ConnectorTools {
             registry: None,
             #[cfg(feature = "connector-research")]
             proposals: None,
+            #[cfg(feature = "agent-host")]
+            servers: None,
             #[cfg(feature = "connector-research")]
             publisher: None,
             #[cfg(feature = "connector-research")]
@@ -370,6 +376,22 @@ impl ConnectorTools {
             self.definitions = definitions.into();
         }
         self.proposals = Some(sink);
+        self
+    }
+
+    /// Accept unverified public addresses for separate operator review.
+    /// This does not enable search or authorize a connection.
+    #[cfg(feature = "agent-host")]
+    pub fn with_public_server_suggestions(
+        mut self,
+        sink: Arc<dyn proposal::PublicServerSink>,
+    ) -> Self {
+        if self.servers.is_none() {
+            let mut definitions = self.definitions.to_vec();
+            definitions.push(proposal::server::definition());
+            self.definitions = definitions.into();
+        }
+        self.servers = Some(sink);
         self
     }
 
@@ -545,6 +567,8 @@ impl AgentToolDispatcher for ConnectorTools {
             REQUEST => ToolMutationClass::Mutating,
             #[cfg(feature = "connector-research")]
             proposal::NAME if self.proposals.is_some() => ToolMutationClass::Mutating,
+            #[cfg(feature = "agent-host")]
+            SUGGEST_PUBLIC_SERVER if self.servers.is_some() => ToolMutationClass::Mutating,
             _ => ToolMutationClass::Unknown,
         }
     }
@@ -584,6 +608,12 @@ impl AgentToolDispatcher for ConnectorTools {
         if call.name == proposal::NAME {
             let sink = self.proposals.as_deref().ok_or_else(denied)?;
             let result = proposal::dispatch(sink, call, context).await?;
+            return Ok(ToolResult::new(call.id.into(), result.to_string(), false).into());
+        }
+        #[cfg(feature = "agent-host")]
+        if call.name == SUGGEST_PUBLIC_SERVER {
+            let sink = self.servers.as_deref().ok_or_else(denied)?;
+            let result = proposal::server::dispatch(sink, call, context).await?;
             return Ok(ToolResult::new(call.id.into(), result.to_string(), false).into());
         }
         let catalog = (self.catalog)()
@@ -832,6 +862,7 @@ mod tests {
             FIND,
             REQUEST,
             "propose_connector",
+            "suggest_public_server",
             REQUEST_TOOL_GRANT_TOOL,
             "",
         ] {

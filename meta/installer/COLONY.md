@@ -81,9 +81,7 @@ home. A bookmark of the local address does not grant access to colony controls.
 5. **Open in Meta Console** to talk to the team and follow its work.
 
 In Forge, use **My deployments** and **Manage colony** to review access
-or set a daily schedule. Select a workflow, time and time zone, review
-the inputs and recipients, then confirm and check the next run. Closing
-the tab leaves the colony running. **Stop colony** asks for confirmation.
+or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
 A stopped host cannot run scheduled work.
 
 For a single run, open **Manage colony** in Forge. Under **Run a workflow
@@ -95,6 +93,14 @@ your schedules unchanged. If the start is uncertain, check **Recent workflow
 runs**. The list can be incomplete and include scheduled runs of the same
 workflow. If a duplicate would cause harm, wait until you can verify the
 outcome before starting another run.
+
+Under **Daily schedules**, choose the workflow, local time and time zone.
+Enter a message, leave it blank, or choose **JSON object (advanced)**.
+Use **Review daily schedule** to see which members will receive the inputs
+and which steps share their outputs. Check any differences between your
+inputs and the host’s values. Quote long IDs as strings to preserve them.
+Choose **Schedule daily run** to confirm. Every run uses the same inputs.
+Keep secrets out of them. Runs can overlap and incur model charges.
 
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows

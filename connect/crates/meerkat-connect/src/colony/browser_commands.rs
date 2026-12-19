@@ -391,7 +391,8 @@ impl<'a> Host<'a> {
                 params_json,
             } => {
                 let owner = self.calendar()?;
-                let spec = daily_request(self.review, time, timezone, flow, params_json)?;
+                let (spec, details) =
+                    daily_request(self.review, time, timezone, flow, params_json)?;
                 if owner
                     .list()
                     .await
@@ -405,7 +406,7 @@ impl<'a> Host<'a> {
                 }
                 Plan {
                     summary: "Run this workflow every day. Each step gets all inputs and the full output of its dependencies. Late runs can be skipped and runs can overlap.",
-                    details: json!({"time":time,"timezone":timezone,"flow":flow,"params_json":params_json,"spec":spec}),
+                    details,
                     account: None,
                     effect: Effect::Create(Box::new(spec)),
                 }
@@ -611,28 +612,44 @@ fn check_grants(operation: Operation, view: &Value) -> Result<Option<String>> {
     }
 }
 
-fn activation(review: &Review, flow: &str, params: &str) -> Result<Value> {
-    review
-        .flows
-        .activation(flow, params)
-        .ok_or("Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.")
+struct Activation<'a> {
+    workflow: &'a ReviewedWorkflow,
+    request: Value,
+    details: Value,
+}
+
+fn activation<'a>(
+    review: &'a Review,
+    flow: &str,
+    params_json: &str,
+    operation: &'static str,
+) -> Result<Activation<'a>> {
+    let request = review.flows.activation(flow, params_json).ok_or(
+        "Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.",
+    )?;
+    let workflow = review.flows.reviewed.get(flow).ok_or(STALE)?;
+    // The review and the effect share the same request. Keep the effective
+    // inputs as text so a browser cannot round integers for display.
+    let details = json!({
+        "operation":operation, "flow":flow, "params_json":params_json,
+        "effective_params_json":request["params"].to_string(),
+        "definition_digest":workflow.definition_digest(),
+        "all_steps_receive_parameters":true, "steps":workflow.steps(),
+    });
+    Ok(Activation {
+        workflow,
+        request,
+        details,
+    })
 }
 
 fn run_once_plan<'a>(review: &'a Review, flow: &str, params_json: &str) -> Result<Plan<'a>> {
-    let request = activation(review, flow, params_json)?;
-    let workflow = review.flows.reviewed.get(flow).ok_or(STALE)?;
+    let activation = activation(review, flow, params_json, "run_once")?;
     Ok(Plan {
         summary: "Run this workflow once now. Every step receives all inputs and the full output of its dependencies. The run can incur model costs.",
-        details: json!({
-            "operation":"run_once", "flow":flow, "params_json":params_json,
-            // Pass the effective input as text. A browser reparsing the object
-            // could round an integer that the host preserved exactly.
-            "effective_params_json":request["params"].to_string(),
-            "definition_digest":workflow.definition_digest(),
-            "all_steps_receive_parameters":true, "steps":workflow.steps(),
-        }),
+        details: activation.details,
         account: None,
-        effect: Effect::RunOnce(workflow, request),
+        effect: Effect::RunOnce(activation.workflow, activation.request),
     })
 }
 
@@ -649,16 +666,28 @@ fn daily_request(
     time: &str,
     zone: &str,
     flow: &str,
-    params: &str,
-) -> Result<CreateScheduleRequest> {
-    let request = activation(review, flow, params)?;
+    params_json: &str,
+) -> Result<(CreateScheduleRequest, Value)> {
+    let Activation {
+        request,
+        mut details,
+        ..
+    } = activation(review, flow, params_json, "daily")?;
     if !zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         || zone.split('/').any(str::is_empty)
     {
         return Err("Choose a valid time zone.");
     }
-    daily::schedule(review, time, zone, request)
-        .ok_or("Check the daily time, time zone and workflow inputs.")
+    let spec = daily::schedule(review, time, zone, request)
+        .ok_or("Check the daily time, time zone and workflow inputs.")?;
+    let unavailable = "Could not prepare the daily workflow review.";
+    details["time"] = json!(time);
+    details["timezone"] = json!(zone);
+    details["spec"] = serde_json::to_value(&spec).map_err(|_| unavailable)?;
+    details["spec_json"] = serde_json::to_string_pretty(&details["spec"])
+        .map_err(|_| unavailable)?
+        .into();
+    Ok((spec, details))
 }
 
 #[cfg(test)]

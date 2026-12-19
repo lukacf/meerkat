@@ -119,10 +119,17 @@ workflow. If a duplicate would cause harm, wait until you can verify the
 outcome before starting another run.
 
 Return to **My deployments** in Forge and choose **Manage colony**.
-You can review service access and set a daily schedule. Check the workflow,
-inputs, recipients, time and time zone before confirming. Verify the next
-run. Closing your browser leaves the colony running. Use **Stop colony**
+You can review service access and set a daily schedule. Closing your
+browser leaves the colony running. Use **Stop colony**
 and confirm to stop the host. Scheduled work requires a running host.
+
+Under **Daily schedules**, choose the workflow, local time and time zone.
+Enter a message, leave it blank, or choose **JSON object (advanced)**.
+Use **Review daily schedule** to see which members will receive the inputs
+and which steps share their outputs. Check any differences between your
+inputs and the host’s values. Quote long IDs as strings to preserve them.
+Choose **Schedule daily run** to confirm. Every run uses the same inputs.
+Keep secrets out of them. Runs can overlap and incur model charges.
 
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows

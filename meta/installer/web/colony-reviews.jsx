@@ -51,72 +51,51 @@ function WorkflowRecipients({ steps }) {
   </>;
 }
 
-function RunOnce({ workflows, disabled, review }) {
-  const flows = Object.keys(workflows);
+function WorkflowForm({ workflows, flows, disabled, review, daily = false }) {
   const [flow, select] = useState(flows[0]);
   const [format, setFormat] = useState("text");
   const [drafts, setDrafts] = useState({});
   const inputs = drafts[format] ?? "";
-  return <section className="portable-workflows" aria-label="Run a workflow once">
-    <h3>Run a workflow once</h3>
-    <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
+  const [zones] = useState(() => daily ? [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
+  const [timezone, setTimezone] = useState(zones[0]);
+  const [time, setTime] = useState("");
+  const command = daily ? dailyReview({ flow, time, timezone, inputs, format }) : runOnceReview(flow, format, inputs);
+  return <>
     <div className="portable-daily-fields">
-      <label>Workflow to run<select disabled={disabled} value={flow} onChange={event => {
+      <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled} value={flow} onChange={event => {
         select(event.target.value);
         setDrafts({});
       }}>
         {flows.map(id => <option key={id}>{id}</option>)}
       </select></label>
-      <label>Input format<select disabled={disabled} value={format} onChange={event => setFormat(event.target.value)}>
-        <option value="text">Plain text</option>
-        <option value="json">JSON object (advanced)</option>
-      </select></label>
+      <label>{daily ? "Daily input format" : "Input format"}
+        <select disabled={disabled} value={format} onChange={event => setFormat(event.target.value)}>
+          <option value="text">Plain text</option>
+          <option value="json">JSON object (advanced)</option>
+        </select>
+      </label>
+      {daily && <>
+        <label>Daily start time<input type="time" disabled={disabled} value={time}
+          onChange={event => setTime(event.target.value)} /></label>
+        <label>Time zone<select disabled={disabled} value={timezone}
+          onChange={event => setTimezone(event.target.value)}>
+          {zones.map(zone => <option key={zone}>{zone}</option>)}
+        </select></label>
+      </>}
     </div>
     <label className="deployment-use-field">
-      {format === "text" ? "Message for all steps (optional)" : "JSON inputs for all steps (optional)"}
+      {daily && "Daily run · "}{format === "text" ? "Message for all steps (optional)" : "JSON inputs for all steps (optional)"}
       <textarea rows={3} disabled={disabled} autoComplete="off" value={inputs} spellCheck={false}
         placeholder={format === "json" ? "{}" : "Leave blank to run without inputs"}
         onChange={event => setDrafts({ ...drafts, [format]: event.target.value })} />
     </label>
     <p>Keep secrets out of these inputs.{format === "json" && " Use unique keys and up to 16 KiB."}</p>
     <WorkflowRecipients steps={workflows[flow].steps} />
-    <button type="button" className="setup-action" disabled={disabled}
-      onClick={() => review(runOnceReview(flow, format, inputs), { format })}>Review one-time run</button>
-  </section>;
-}
-
-function DailySchedule({ workflows, flows, disabled, review }) {
-  const [flow, select] = useState(flows[0]);
-  const [zones] = useState(() => [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])]);
-  const [timezone, setTimezone] = useState(zones[0]);
-  const [time, setTime] = useState("");
-  const [inputs, setInputs] = useState("");
-  const command = dailyReview({ flow, time, timezone, inputs });
-  return <>
-    <div className="portable-daily-fields">
-      <label>Workflow<select disabled={disabled} value={flow} onChange={event => {
-        select(event.target.value);
-        setInputs("");
-      }}>
-        {flows.map(id => <option key={id}>{id}</option>)}
-      </select></label>
-      <label>Daily start time<input type="time" disabled={disabled} value={time}
-        onChange={event => setTime(event.target.value)} /></label>
-      <label>Time zone<select disabled={disabled} value={timezone}
-        onChange={event => setTimezone(event.target.value)}>
-        {zones.map(zone => <option key={zone}>{zone}</option>)}
-      </select></label>
-    </div>
-    <WorkflowRecipients steps={workflows[flow].steps} />
-    <label className="deployment-use-field">Workflow inputs (optional JSON object, up to 16 KiB)
-      <textarea rows={3} disabled={disabled} autoComplete="off" placeholder="{}" value={inputs} spellCheck={false}
-        onChange={event => setInputs(event.target.value)} />
-    </label>
-    <p>Keep secrets out of workflow inputs. Runs can overlap and incur model costs.
-      The colony must be running at the scheduled time.</p>
+    {daily && <p>Each day the colony uses the same inputs. Runs can overlap and incur model costs.
+      The colony must be running at the scheduled time.</p>}
     <button type="button" className="setup-action" disabled={disabled || !command}
-      onClick={() => review(command)}>Review daily schedule</button>
+      onClick={() => review(command, { format })}>{daily ? "Review daily schedule" : "Review one-time run"}</button>
   </>;
 }
 
@@ -298,7 +277,7 @@ function BuildReview({ details }) {
   </>;
 }
 
-function OneTimeInputs({ details, messageText }) {
+function WorkflowInputs({ details, messageText }) {
   const { params_json: original, effective_params_json: effective } = details;
   if (original !== effective) return <>
     <h4>Inputs you entered</h4>
@@ -316,6 +295,7 @@ function OneTimeInputs({ details, messageText }) {
 function Decision({ pending, disabled, decide }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
+  const workflow = pending.operation === "run_once" || pending.operation === "daily";
   return <section className="portable-workflows" aria-label="Host review">
     <h4 ref={heading} tabIndex={-1}>{pending.summary}</h4>
     {pending.details.read && <>
@@ -326,14 +306,14 @@ function Decision({ pending, disabled, decide }) {
     </>}
     {pending.details.flow && <p><strong>{pending.details.flow}</strong>
       {pending.details.time && <> · {pending.details.time} ({pending.details.timezone})</>}</p>}
-    {pending.operation === "run_once" ? <>
+    {workflow ? <>
       <WorkflowRecipients steps={pending.details.steps} />
-      <OneTimeInputs details={pending.details} messageText={pending.messageText} />
+      <WorkflowInputs details={pending.details} messageText={pending.messageText} />
     </> : pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
     <p>This review expires after five minutes.</p>
-    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open={pending.operation !== "run_once"}>
-      <summary>Full host review</summary>
-      <pre tabIndex={0}>{JSON.stringify(pending.details, null, 2)}</pre>
+    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open={!workflow}>
+      <summary>{pending.operation === "daily" ? "Full schedule from the host" : "Full host review"}</summary>
+      <pre tabIndex={0}>{pending.operation === "daily" ? pending.details.spec_json : JSON.stringify(pending.details, null, 2)}</pre>
     </details>}
     <div className="portable-export-actions">
       <button type="button" className="setup-action" disabled={disabled}
@@ -422,7 +402,7 @@ function RunningControls({ teamSha256, request, busy }) {
           : checkedReview(offer, command, controls);
         // Only decode text that this form encoded and the host echoed exactly.
         // Advanced JSON stays verbatim, including integers outside JS precision.
-        const messageText = action === "run_once" && selection.format === "text"
+        const messageText = (action === "run_once" || action === "daily") && selection.format === "text"
           ? JSON.parse(review.details.params_json).text : undefined;
         setPending({ ...review, operation: command.operation ?? action, messageText });
         return;
@@ -466,8 +446,12 @@ function RunningControls({ teamSha256, request, busy }) {
     {pending && <Decision pending={pending} disabled={disabled}
       decide={action => perform({ action, review_id: pending.review_id })} />}
     {controls && <div hidden={Boolean(pending)}>
-      {workflows.length > 0 && <RunOnce key={workflowKey(workflows)}
-        workflows={controls.workflows} disabled={editingDisabled} review={perform} />}
+      {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
+        <h3>Run a workflow once</h3>
+        <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
+        <WorkflowForm key={workflowKey(workflows)} flows={workflows}
+          workflows={controls.workflows} disabled={editingDisabled} review={perform} />
+      </section>}
       <RecentRuns controls={controls} disabled={editingDisabled} perform={perform}
         found={found} clear={() => { setFound(null); setResults(null); }}
         results={results} hide={() => setResults(null)} />
@@ -483,7 +467,7 @@ function RunningControls({ teamSha256, request, busy }) {
         <h3>Daily schedules</h3>
         <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />
         {flows.length
-          ? <DailySchedule key={workflowKey(flows)}
+          ? <WorkflowForm daily key={workflowKey(flows)}
             workflows={controls.workflows} flows={flows} disabled={editingDisabled} review={perform} />
           : <p>{workflows.length
             ? "Remove an existing schedule before changing its time."

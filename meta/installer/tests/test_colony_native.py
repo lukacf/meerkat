@@ -169,10 +169,23 @@ async def _exercise(tmp_path, monkeypatch, config):
 
         # Review only. No schedule may activate or run as a side effect.
         daily = {"action": "daily", "time": "12:00", "timezone": "UTC", "flow": "briefing"}
-        review = await reopened.control(team.digest, daily, instance)
-        assert review["details"]["flow"] == daily["flow"]
+        invalid = {**daily, "params_json": '{"id":1,"id":2}'}
+        assert "error" in await reopened.control(team.digest, invalid, instance)
+        inputs = '{"text":"Keep this message","id":18446744073709551615}'
+        review = await reopened.control(team.digest, {**daily, "params_json": inputs}, instance)
+        details = review["details"]
+        assert details["flow"] == daily["flow"] and details["operation"] == "daily"
+        assert details["params_json"] == inputs and json.loads(details["effective_params_json"]) == json.loads(inputs)
+        assert details["steps"] == controls["workflows"]["briefing"]["steps"]
+        assert details["all_steps_receive_parameters"] is True
+        assert json.loads(details["spec_json"]) == details["spec"]
+        payload = details["spec"]["target"]["params"]
+        assert payload["request"]["params"] == json.loads(inputs)
+        assert payload["deployment"] == details["deployment"]
+        assert payload["definition"] == controls["workflows"]["briefing"]["definition_digest"]
         cancel = {"action": "cancel", "review_id": review["review_id"]}
         assert "message" in await reopened.control(team.digest, cancel, instance)
+        assert "error" in await reopened.control(team.digest, {**cancel, "action": "confirm"}, instance)
         assert (await reopened.control(team.digest, {"action": "controls"}, instance))["schedules"] == []
         if config is not None:
             await _live_run(reopened, team.digest, instance, exited)

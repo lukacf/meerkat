@@ -1,3 +1,5 @@
+import { canonicalJson } from "./state.mjs";
+
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -103,15 +105,40 @@ export function checkedControls(value) {
   return { ...value, ...checkedRuns(value) };
 }
 
+// The host supplies a text rendering of the schedule for display. Compare
+// the projections here but never use browser-parsed numbers for the review.
+function matchesSchedule(details, command) {
+  if (details.time !== command.time || details.timezone !== command.timezone ||
+      !object(details.spec) || !text(details.spec_json)) return false;
+  const { trigger, target } = details.spec;
+  const [hour, minute] = command.time.split(":").map(Number);
+  const at = (field, value) => field?.kind === "values" && Array.isArray(field.values) &&
+    field.values.length === 1 && field.values[0] === value;
+  if (trigger?.type !== "calendar" || trigger.timezone !== command.timezone ||
+      !at(trigger.hour, hour) || !at(trigger.minute, minute) || trigger.year != null ||
+      ![trigger.day_of_month, trigger.month, trigger.day_of_week].every(field => field?.kind === "any")) return false;
+  const payload = target?.params;
+  if (details.spec.name !== command.flow || target?.target_kind !== "host_runnable" ||
+      payload?.deployment !== details.deployment || payload.definition !== details.definition_digest ||
+      payload.request?.flow_id !== command.flow) return false;
+  try {
+    return canonicalJson(JSON.parse(details.spec_json)) === canonicalJson(details.spec) &&
+      canonicalJson(JSON.parse(details.effective_params_json)) === canonicalJson(payload.request.params);
+  } catch {
+    return false;
+  }
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
       details.read.identity === command.identity && details.read.tool === command.tool;
   }
-  if (command.action === "run_once") {
+  if (command.action === "run_once" || command.action === "daily") {
+    if (command.action === "daily" && !matchesSchedule(details, command)) return false;
     const selected = controls?.workflows[command.flow];
-    return details.operation === "run_once" && details.flow === command.flow &&
+    return details.operation === command.action && details.flow === command.flow &&
       details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&
       workflow([command.flow, details]) && details.definition_digest === selected?.definition_digest &&
       details.steps.length === selected.steps.length && details.steps.every((step, index) => {
@@ -120,14 +147,13 @@ function matchesSelection(details, command, controls) {
           JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
       });
   }
-  if (command.action === "daily") {
-    return details.flow === command.flow && details.time === command.time && details.timezone === command.timezone &&
-      details.params_json === (command.params_json ?? "{}") && object(details.spec);
-  }
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }
 
 export function checkedReview(value, command, controls) {
+  if (command.action === "daily" && typeof value?.error === "string") {
+    throw new Error("The host could not prepare this schedule. Check the time, time zone and workflow. Use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Refresh to check existing schedules. Nothing was confirmed.");
+  }
   if (command.action === "run_once" && typeof value?.error === "string") {
     throw new Error("The host could not prepare this run. Check the workflow and use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Nothing was confirmed.");
   }
@@ -149,19 +175,20 @@ export function accessOperations({ server, complete, gated, active }) {
   return operations;
 }
 
-export function runOnceReview(flow, format, inputs) {
-  const command = { action: "run_once", flow };
+function withInputs(command, format, inputs) {
+  // Preserve raw JSON so the host can reject duplicate keys and read large
+  // numbers without a lossy round trip through the browser.
   if (inputs.trim()) command.params_json = format === "json" ? inputs : JSON.stringify({ text: inputs });
   return command;
 }
 
-export function dailyReview({ flow, time, timezone, inputs }) {
+export function runOnceReview(flow, format, inputs) {
+  return withInputs({ action: "run_once", flow }, format, inputs);
+}
+
+export function dailyReview({ flow, time, timezone, inputs, format = "json" }) {
   if (!flow || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) || !timezone) return null;
-  const command = { action: "daily", flow, time, timezone };
-  // Pass the original text through so the host can reject duplicate keys
-  // and read numeric values without a lossy JavaScript round trip.
-  if (inputs.trim()) command.params_json = inputs;
-  return command;
+  return withInputs({ action: "daily", flow, time, timezone }, format, inputs);
 }
 
 // Offer only producer steps named in the reviewed team. A manual run ID

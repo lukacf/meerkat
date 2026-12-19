@@ -158,7 +158,7 @@ meerkat-machine-dsl = { version = "=0.9.28", path = "crates/meerkat-machine-dsl"
 meerkat-machine-dsl-core = { version = "=0.9.28", path = "crates/meerkat-machine-dsl-core" }
 meerkat-store = { version = "=0.9.28", path = "crates/meerkat-store", default-features = false }
 meerkat-store-conformance = { version = "=0.9.28", path = "crates/meerkat-store-conformance" }
-oai-rt-rs = { version = "=0.6.0", features = ["experimental-gpt-live"] }
+oai-rt-rs = { version = "=0.7.0", features = ["experimental-gpt-live"] }
 
 # Meerkat Meta crates (Meta's version line; a Meta release moves these).
 meta-extension-state = { version = "=0.9.28", path = "meta/crates/meta-extension-state" }

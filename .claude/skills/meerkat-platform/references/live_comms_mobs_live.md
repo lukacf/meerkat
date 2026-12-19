@@ -55,7 +55,7 @@ spawn the server with these flags: Python
 | Model | Status | Notes |
 |---|---|---|
 | `gpt-realtime-2` | stable, recommended | Ordinary OpenAI Realtime adapter: both turning modes, image input, WebSocket or WebRTC |
-| `gpt-live-1.2` | stable row, preview host composition | Opt in through the host identity on the same audio-only WebRTC route as 1.1 |
+| `gpt-live-1.2` | stable row, preview host composition | Opt in through the host identity. WebRTC voice with optional send-only H.264 camera via `answerGptLiveVideoOffer`. The broker drops sampled image fragments and delegates text. |
 | `gpt-live-1.1` | stable row; host composition is preview | Public OpenAI Live API: provider-managed turns, WebRTC only, needs `openai-live` and a host authority. The default since 0.9.20 |
 | `gpt-live-1` | stable row; host composition is preview | The original public Live model, for a host that names it in its identity; same path and profile id |
 | `gpt-live-1-codex` | experimental, deprecated | Private path behind `experimental-gpt-live`; to be removed |

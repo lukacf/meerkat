@@ -71,6 +71,10 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
+    if name == "registry" and "after" in command:
+        if not isinstance(command["after"], str) or not re.fullmatch("[0-9a-f]{64}", command["after"]):
+            raise ValueError
+        fields = fields | {"after"}
     if name == "review" and command.get("operation") == "revoke":
         fields = fields | {"grant_id"}
         if not command.get("grant_id"):

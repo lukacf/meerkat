@@ -420,6 +420,86 @@ async fn interrupted_setup_requires_exact_fresh_review_without_disclosing_the_or
     Ok(())
 }
 
+#[test]
+fn registry_accepts_only_an_omitted_or_exact_page_digest() {
+    let mut request = json!({"action":"registry","keyword":"example","confirm":"search"});
+    assert!(matches!(
+        serde_json::from_value::<Action>(request.clone()),
+        Ok(Action::Registry { after: None, .. })
+    ));
+    let digest = ContentDigest::of_bytes(b"page");
+    request["after"] = json!(digest);
+    assert!(matches!(
+        serde_json::from_value::<Action>(request.clone()),
+        Ok(Action::Registry { after: Some(after), .. }) if after == digest
+    ));
+    let mut extra = request.clone();
+    extra["cursor"] = json!("untrusted");
+    assert!(serde_json::from_value::<Action>(extra).is_err());
+    for invalid in [
+        Value::Null,
+        json!(0),
+        json!(""),
+        json!("opaque"),
+        json!("a".repeat(63)),
+        json!("A".repeat(64)),
+        json!({"digest":digest}),
+    ] {
+        request["after"] = invalid;
+        assert!(serde_json::from_value::<Action>(request.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn registry_page_requires_new_confirmation_and_a_known_host_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, root).await?;
+    review.registry = Registry::with_receipt(|| panic!("unexpected registry request"));
+    let page = |confirm: &str| Action::Registry {
+        keyword: "example".into(),
+        confirm: confirm.into(),
+        after: Some(ContentDigest::of_bytes(b"unknown")),
+    };
+    let preview = review.act(&team, TEAM, &config, root, prepare()).await?;
+    for (confirm, expected) in [
+        ("Search", "Confirm the public keyword before searching."),
+        (
+            "search",
+            "Unknown registry page for this keyword. Start a new search.",
+        ),
+    ] {
+        let error = review
+            .act(&team, TEAM, &config, root, page(confirm))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    assert!(review.registry.listings()?.is_empty());
+    assert!(
+        review
+            .act(&team, TEAM, &config, root, authorize(&preview))
+            .await
+            .is_err()
+    );
+    assert!(!review.ready());
+    assert!(root.read_dir()?.next().is_none());
+
+    let preview = review.act(&team, TEAM, &config, root, prepare()).await?;
+    review
+        .act(&team, TEAM, &config, root, authorize(&preview))
+        .await?;
+    assert!(review.ready());
+    let error = review
+        .act(&team, TEAM, &config, root, page("search"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "This selection has no missing reads.");
+    Ok(())
+}
+
 #[tokio::test]
 async fn public_discovery_obeys_the_destination_host_before_touching_any_service() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -434,6 +514,7 @@ async fn public_discovery_obeys_the_destination_host_before_touching_any_service
         Action::Registry {
             keyword: "invalid keyword".into(),
             confirm: "search".into(),
+            after: Some(ContentDigest::of_bytes(b"disabled")),
         },
         Action::Discover {
             url: "https://example.invalid/mcp".into(),

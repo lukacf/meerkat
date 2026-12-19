@@ -471,10 +471,15 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
    A registry lead is never an installation, a tool or a grant.
 
 The agent uses `find_connector` with `registry_search=true` and one short
-public keyword. The host sends up to eight such queries to the
-[MCP Registry](https://registry.modelcontextprotocol.io/docs) per session.
-It considers the first 20 results and shows a limited subset of active
-latest listings. Each must have a single Streamable HTTP remote with a
+public keyword. The host requests up to 20 results at a time from the
+[MCP Registry](https://registry.modelcontextprotocol.io/docs). Even if no
+server on this page qualifies, the agent can pass `registry.next_after`
+as `registry_after` with the same keyword and `registry_search=true` to
+request another page. Each request counts toward the session limit of
+eight, including failed requests. You can ask the agent to check another
+page before you choose a server from `/list`.
+
+Only active, latest listings qualify. Each must have a single Streamable HTTP remote with a
 plain HTTPS URL, no supplied headers and a hostname matching the reversed
 publisher namespace or a subdomain. For example, `com.microsoft` matches
 `learn.microsoft.com`. If the listing gives a simple website URL on

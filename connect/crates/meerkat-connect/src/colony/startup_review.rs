@@ -20,7 +20,7 @@ use meerkat_connect::{
     provisioning::{
         http::{PublicInspection, PublicInventory, PublicReadProfile},
         lead::citation,
-        research::registry::Registry,
+        research::registry::{Registry, registry_after},
     },
 };
 use meerkat_core::Config;
@@ -45,6 +45,8 @@ pub(super) enum Action {
     Registry {
         keyword: String,
         confirm: String,
+        #[serde(default, deserialize_with = "registry_after")]
+        after: Option<ContentDigest>,
     },
     Discover {
         url: String,
@@ -422,6 +424,7 @@ impl Review {
             "finder_models":providers.keys().collect::<Vec<_>>(), "finder_providers":providers,
             "addition":addition,"additions_sha256":pins,
             "saved_sources":self.saved_sources,
+            "registry_remaining":self.registry.remaining(),
             "ready":self.ready(), "authorized":!matches!(self.state, State::Choosing(_)),
             "destination_sha256":self.destination_sha256(), "required":required, "optional":optional, "servers":servers,
             "interrupted":self.interrupted,
@@ -573,11 +576,24 @@ impl Review {
                 let preview = question.ok_or("Review the public question first.")?;
                 Box::pin(preview.query(team, config, review_id, confirm)).await
             }
-            Action::Registry { keyword, confirm } => {
+            Action::Registry {
+                keyword,
+                confirm,
+                after,
+            } => {
                 if confirm != "search" {
                     return Err("Confirm the public keyword before searching.".into());
                 }
-                Ok(json!({"listings":Box::pin(self.registry.lookup(&keyword)).await?}))
+                let remaining = self.registry.remaining();
+                match Box::pin(self.registry.lookup_page(&keyword, after.as_ref())).await {
+                    Ok(page) => Ok(serde_json::to_value(page)?),
+                    // A failed outbound call still costs a search. Refresh the
+                    // count for every read, even if retries are still available.
+                    Err(_) if self.registry.remaining() < remaining => {
+                        Ok(json!({"registry_failed": true}))
+                    }
+                    Err(reason) => Err(reason.into()),
+                }
             }
             Action::Discover { url, confirm } => {
                 self.inventory = None;

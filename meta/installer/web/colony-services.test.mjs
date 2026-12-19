@@ -158,6 +158,128 @@ test("registry selection never sends an inspection or grants a read implicitly",
   assert.doesNotMatch(document.body.textContent, /Definition SHA-256/);
 });
 
+test("registry pages require a click even after an empty page and preserve distinct listings", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  const first = "a".repeat(64), second = "b".repeat(64);
+  const search = { action: "registry", keyword: "maps", confirm: "search" };
+  const listing = { name: "Maps", endpoint, version: "1" };
+  const choices = () => [...document.querySelectorAll("button")].filter(b => b.textContent === "Use this address");
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [], next_after: first });
+  assert.deepEqual(calls, [search]);
+  assert.match(document.body.textContent, /8 public searches.*No new eligible servers/);
+  assert.ok(!document.body.innerHTML.includes(first));
+  assert.ok(!button("Use this address"));
+  await click("Load more", { listings: [listing, { ...listing }], next_after: second });
+  assert.deepEqual(calls, [search, { ...search, after: first }]);
+  assert.ok(!document.body.innerHTML.includes(second));
+  assert.equal(choices().length, 1);
+  await click("Load more", { listings: [
+    { endpoint, version: "1", name: "Maps" }, { ...listing, version: "2" },
+    { ...listing, name: "Trails" }, { ...listing, website: "https://maps.example/docs" },
+  ] });
+  assert.equal(choices().length, 4);
+  assert.match(document.body.textContent, /Maps · 1.*Maps · 2.*Trails · 1.*maps.example\/docs/);
+  assert.ok(!button("Load more"));
+  assert.ok(!button("List tools at maps.example"));
+  await click("Use this address");
+  assert.ok(button("List tools at maps.example").disabled);
+  assert.deepEqual(calls, [search, { ...search, after: first }, { ...search, after: second }]);
+});
+
+test("registry continuation failures preserve choices and require an explicit retry until the keyword changes", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  const after = "f".repeat(64);
+  const search = { action: "registry", keyword: "maps", confirm: "search" };
+  const listing = { name: "Maps", endpoint, version: "1" };
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [listing], next_after: after });
+  await click("Load more", new Error("Registry unavailable"));
+  assert.match(document.body.textContent, /Registry unavailable/);
+  assert.ok(button("Use this address"));
+  assert.deepEqual(calls, [search, { ...search, after }]);
+  await click("Load more", { listings: [listing], next_after: "e".repeat(64) });
+  assert.deepEqual(calls, [search, { ...search, after }, { ...search, after }]);
+  assert.ok(button("Load more"));
+  assert.ok(button("Use this address"));
+  await edit("Public keyword", "trains");
+  assert.ok(!button("Use this address"));
+  assert.ok(!button("Load more"));
+  await click("Search public registry for “trains”", { listings: [] });
+  assert.deepEqual(calls.at(-1), { ...search, keyword: "trains" });
+});
+
+test("the host's last registry search disables paging across reads but leaves endpoint choices available", async t => {
+  const optional = { ...scope, resource: "train-times", tool: "trains", server: "connect-2" };
+  const view = registry_remaining => ({ ...services, optional: [optional], registry_remaining });
+  const { edit, click, render, calls, button, document } = await mount(t, view(2));
+  await edit("Source", "public");
+  await edit("Source", "public", 1);
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", {
+    listings: [{ name: "Maps", endpoint, version: "1" }], next_after: "a".repeat(64),
+  });
+  await render(view(1));
+  assert.ok(!button("Load more").disabled);
+  assert.match(document.body.textContent, /1 remaining/);
+  await edit("Public keyword", "trains", 1);
+  await click("Search public registry for “trains”", { listings: [] });
+  await render(view(0));
+  assert.ok(button("Load more").disabled);
+  assert.ok(button("Search public registry for “maps”").disabled);
+  assert.ok(button("Search public registry for “trains”").disabled);
+  assert.match(document.body.textContent, /No public registry searches remain.*choose earlier results or enter a verified endpoint/);
+  assert.doesNotMatch(document.body.textContent, /Try another keyword|again for the next page/);
+  await click("Use this address");
+  await edit("Public HTTPS MCP endpoint", "https://trains.example/mcp", 1);
+  assert.ok(button("List tools at maps.example").disabled);
+  assert.ok(button("List tools at trains.example").disabled);
+  assert.equal(calls.length, 2);
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url: endpoint, operations: [operation] });
+  assert.deepEqual(calls.at(-1), { action: "discover", url: endpoint, confirm: "inspect maps.example" });
+});
+
+test("a failed repeat search keeps prior choices through the final registry attempt", async t => {
+  const { edit, click, render, button, document, calls } = await mount(t, { ...services, registry_remaining: 3 });
+  const search = "Search public registry for “maps”";
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click(search, { listings: [{ name: "Maps", endpoint, version: "1" }], next_after: "a".repeat(64) });
+  await click(search, { registry_failed: true });
+  await render({ ...services, registry_remaining: 1 });
+  assert.match(document.body.textContent, /1 remaining/);
+  assert.match(document.body.textContent, /last public registry search failed/);
+  assert.ok(button("Use this address"));
+  assert.ok(!button("Load more").disabled);
+  await click(search, { registry_failed: true });
+  await render({ ...services, registry_remaining: 0 });
+  assert.match(document.body.textContent, /last public registry search failed/);
+  assert.ok(button(search).disabled);
+  assert.ok(button("Load more").disabled);
+  await click("Use this address");
+  assert.ok(button("List tools at maps.example").disabled);
+  assert.equal(calls.length, 3);
+});
+
+test("malformed or repeated registry continuations never become actions or displayed metadata", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  const after = "c".repeat(64);
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  for (const next_after of ["private-cursor", after.toUpperCase(), after.slice(1), after + "f", [after], null]) {
+    await click("Search public registry for “maps”", { listings: [], next_after });
+    assert.ok(!button("Load more"));
+    assert.ok(!document.body.innerHTML.includes(String(next_after)));
+  }
+  assert.ok(calls.every(call => !Object.hasOwn(call, "after")));
+  await click("Search public registry for “maps”", { listings: [], next_after: after });
+  await click("Load more", { listings: [], next_after: after });
+  assert.ok(!button("Load more"));
+});
+
 test("a profile pin mismatch consumes the listing and withholds read confirmation", async t => {
   const { edit, click, button, document } = await mount(t);
   await edit("Source", "profile:0");
@@ -509,13 +631,18 @@ test("a Finder keyword opens just the selected read’s registry review and keep
   assert.deepEqual(calls.map(c => c.action), ["finder_preview", "finder_query"]);
   await edit("Public keyword", "edited");
   assert.ok(button(review).disabled);
-  await click("Search public registry for “edited”", { listings: [{ name: "Trains", version: "1", endpoint }] });
+  const after = "a".repeat(64);
+  await click("Search public registry for “edited”", { listings: [], next_after: after });
   assert.deepEqual(calls.at(-1), { action: "registry", keyword: "edited", confirm: "search" });
+  assert.equal(calls.length, 3);
+  assert.ok(button("Review search for “times”").disabled);
+  await click("Load more", { listings: [{ name: "Trains", version: "1", endpoint }] });
+  assert.deepEqual(calls.at(-1), { action: "registry", keyword: "edited", confirm: "search", after });
   await click("Use this address");
   assert.equal(second.querySelector("details").open, false);
   assert.equal(button("Use this address").disabled, true);
   assert.equal(button("List tools at maps.example").disabled, true);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   await edit("Public keyword", "");
   assert.ok(button(review).disabled);
   await edit("Type inspect maps.example to allow this connection", "inspect maps.example");

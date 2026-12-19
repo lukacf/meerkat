@@ -28,6 +28,7 @@ const BASE_CAPS: ModelCapabilities = ModelCapabilities {
     tier: ModelTier::Supported,
     release_stage: ModelReleaseStage::Stable,
     model_family: "test-family",
+    google_backend_scope: None,
     context_window: Some(200_000),
     max_input_tokens: None,
     max_output_tokens: Some(64_000),

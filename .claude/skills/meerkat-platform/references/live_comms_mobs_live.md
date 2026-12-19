@@ -21,7 +21,7 @@ changes in live_comms_mobs_mobs.md.
   macOS are built with it; the Windows `rkat-rpc.exe` and a default
   `cargo install` are not. Mob member live channels never use WebRTC.
 - Live audio is 16-bit signed little-endian PCM, 24 kHz, mono.
-- GPT Live (`gpt-live-1.1`) is not in stock binaries: it needs the `openai-live`
+- GPT Live (default `gpt-live-1.1`) is not in stock binaries: it needs the `openai-live`
   Cargo feature plus a Rust host that installs the public GPT Live authority.
 
 ## Live channels
@@ -55,6 +55,7 @@ spawn the server with these flags: Python
 | Model | Status | Notes |
 |---|---|---|
 | `gpt-realtime-2` | stable, recommended | Ordinary OpenAI Realtime adapter: both turning modes, image input, WebSocket or WebRTC |
+| `gpt-live-1.2` | stable row, preview host composition | Opt in through the host identity on the same audio-only WebRTC route as 1.1 |
 | `gpt-live-1.1` | stable row; host composition is preview | Public OpenAI Live API: provider-managed turns, WebRTC only, needs `openai-live` and a host authority. The default since 0.9.20 |
 | `gpt-live-1` | stable row; host composition is preview | The original public Live model, for a host that names it in its identity; same path and profile id |
 | `gpt-live-1-codex` | experimental, deprecated | Private path behind `experimental-gpt-live`; to be removed |
@@ -233,7 +234,7 @@ still queued when the channel closes commit after the close, in order.
 
 ### GPT Live (public OpenAI Live API, preview)
 
-`gpt-live-1.1` (or `gpt-live-1`, when the host names it) runs continuous voice with provider-managed turns. The voice
+`gpt-live-1.1` (or `gpt-live-1.2` or `gpt-live-1` by host selection) runs continuous voice with provider-managed turns. The voice
 model has no tools: work that needs tools, files or reasoning is delegated to
 the session's durable executor (up to 4 delegations per channel in parallel,
 tracked as WorkGraph items; serial without a WorkGraph store) and the result

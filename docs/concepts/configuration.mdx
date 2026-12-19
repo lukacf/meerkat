@@ -404,13 +404,12 @@ whose stream reports no events for the window is aborted with the retryable
 event re-arms the window, so long-but-alive responses are unaffected. Set
 `stream_inactivity_timeout = "disabled"` to opt out, or a duration
 (`"120s"`) for an explicit window for every model. Like `call_timeout`, an
-omitted value inherits from the model profile: a model whose provider
-documents responses that can stay silent for minutes has its own catalog
-window (`gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen`: 900 s; `gemini-4-neon`: 900 s from 0.9.18;
-`gpt-5.5-pro`: 7200 s), a self-hosted model
-can declare one with `stream_inactivity_timeout_secs` (at least 60 seconds;
-config validation refuses a shorter one), and every other model uses the
+omitted value inherits from the model profile. `gemini-4-carbon`,
+`gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` (from 0.9.18)
+use 900 s. `gemini-helium` uses [1200 s](https://aistudio.google.com/docs/long-decode?generate-content=true)
+for both call and stream inactivity timeouts. `gpt-5.5-pro` uses 7200 s.
+A self-hosted model can declare a window of at least 60 seconds with
+`stream_inactivity_timeout_secs`. Every other model uses the
 built-in 300 s. The window is resolved for each LLM call, so a model change or
 fallback uses the new model's window. The watchdog covers all built-in
 provider clients; a custom `AgentLlmClient` that does not report stream

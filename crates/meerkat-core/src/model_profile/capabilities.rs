@@ -14,6 +14,7 @@
 
 use crate::Provider;
 use crate::model_profile::catalog::{ModelReleaseStage, ModelTier};
+use crate::provider_matrix::google::GoogleBackendKind;
 use serde::{Deserialize, Serialize};
 
 /// GPT-5.6 Responses execution mode.
@@ -208,6 +209,10 @@ pub struct ModelCapabilities {
     pub release_stage: ModelReleaseStage,
     /// Model family identifier (a stable grouping key for related model ids).
     pub model_family: &'static str,
+    /// Restrict the Google backends covered by this catalog row. `None`
+    /// leaves the existing backend policy in effect. A row can narrow
+    /// catalog evidence but cannot establish account access.
+    pub google_backend_scope: Option<&'static [GoogleBackendKind]>,
 
     // ── Context / output ──────────────────────────────────────────────
     /// Shared input-plus-output context window in tokens (default, no beta).
@@ -335,6 +340,14 @@ pub struct ModelCapabilities {
 }
 
 impl ModelCapabilities {
+    /// Whether the row can supply catalog facts for this Google backend.
+    pub fn covers_google_backend(&self, backend: GoogleBackendKind) -> bool {
+        self.provider == Provider::Gemini
+            && self
+                .google_backend_scope
+                .is_none_or(|scope| scope.contains(&backend))
+    }
+
     /// Why this Anthropic row refuses the request-shaping knobs in `tag`, or
     /// `None` when the provider would accept them. Checked locally, before
     /// the provider call, so an unsupported explicit setting is a typed

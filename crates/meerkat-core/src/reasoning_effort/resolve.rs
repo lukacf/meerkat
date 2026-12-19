@@ -603,6 +603,7 @@ fn catalog_statement(
             }
         }
         ReasoningBackend::Anthropic(_) => Statement::Levels(row.effort_levels),
+        ReasoningBackend::Google(kind) if !row.covers_google_backend(kind) => Statement::Unknown,
         // A thinking-level row lists the levels it accepts; one that lists
         // none records nothing to check a level against.
         ReasoningBackend::Google(_) => match row.thinking {
@@ -631,7 +632,7 @@ fn catalog_statement(
 /// intersected with the levels the route takes: the levels its API can
 /// express, and a Gemini model's `xhigh`, which the Gemini thinking level
 /// has no value for, only on a backend the provider documents it for (the
-/// Gemini API and Vertex AI, not Code Assist). With
+/// Gemini API and, for rows covering it, Vertex AI). With
 /// no observation the levels are unknown; a route that takes no level (the
 /// realtime API) states the empty set. These are the facts a level the
 /// request names is judged by; [`resolve_reasoning_effort`] says what a

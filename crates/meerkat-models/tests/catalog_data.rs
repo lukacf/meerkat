@@ -294,6 +294,71 @@ fn gemini_4_hydrogen_is_cataloged_without_changing_the_defaults() {
     assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
+#[test]
+fn gemini_helium_is_an_opt_in_native_model_with_five_thinking_levels() {
+    use meerkat_core::provider_matrix::google::GoogleBackendKind;
+    let id = "gemini-helium";
+    for row in all_capabilities() {
+        if row.id == id {
+            assert_eq!(
+                row.google_backend_scope,
+                Some(&[GoogleBackendKind::GoogleGenAi][..])
+            );
+        } else {
+            assert_eq!(
+                row.google_backend_scope, None,
+                "preserve the route policy for {}",
+                row.id
+            );
+        }
+    }
+    let caps = capabilities_for(Provider::Gemini, id).expect("Helium capabilities");
+    assert_eq!(caps.display_name, "Gemini Helium");
+    assert_eq!(caps.release_stage, meerkat_core::ModelReleaseStage::Stable);
+    assert_eq!(infer_provider(id), Some(Provider::Gemini));
+    assert_eq!(caps.context_window, Some(1_048_576));
+    assert_eq!(caps.max_input_tokens, None);
+    assert_eq!(caps.max_output_tokens, Some(65_536));
+    assert_eq!(caps.thinking, ThinkingSupport::GeminiThinkingLevel);
+    assert_eq!(
+        caps.effort_levels,
+        [
+            EffortLevel::Minimal,
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ]
+    );
+    assert!(!caps.supports_temperature && !caps.supports_top_p && !caps.supports_top_k);
+    assert!(caps.vision && caps.inline_video && caps.image_tool_results);
+    assert!(caps.supports_structured_output && caps.supports_web_search);
+    assert!(!caps.realtime && !caps.image_generation && !caps.supports_thinking_budget_legacy);
+    assert_eq!(caps.call_timeout_secs, Some(1_200));
+    assert_eq!(caps.stream_inactivity_timeout_secs, Some(1_200));
+    assert!(entry_for(Provider::Gemini, "gemini-4-helium").is_none());
+}
+
+#[test]
+fn gpt_live_1_2_is_an_opt_in_voice_session_model() {
+    let id = "gpt-live-1.2";
+    let caps = capabilities_for(Provider::OpenAI, id).expect("GPT Live 1.2 capabilities");
+    assert_eq!(caps.display_name, "GPT Live 1.2");
+    assert_eq!(caps.tier, ModelTier::Supported);
+    assert_eq!(caps.release_stage, meerkat_core::ModelReleaseStage::Stable);
+    assert_eq!(caps.model_family, "gpt-live");
+    assert_eq!(infer_provider(id), Some(Provider::OpenAI));
+    assert!(allowed_models(Provider::OpenAI).any(|model| model == id));
+    assert!(caps.realtime && caps.realtime_supports_provider_managed_turns);
+    assert!(caps.realtime_interrupt_supported && caps.realtime_transcript_supported);
+    assert!(!caps.realtime_supports_explicit_commit);
+    assert!(!caps.vision && !caps.inline_video && !caps.image_generation);
+    assert!(caps.transcription_companion_model.is_none());
+    assert!(caps.openai_responses_params.is_none());
+    assert_eq!(caps.context_window, None);
+    assert_eq!(caps.max_output_tokens, None);
+}
+
 /// Neon is the Gemini default on paid API tiers, with the synchronous output cap.
 #[test]
 fn gemini_4_neon_is_cataloged_without_changing_global_or_image_defaults() {
@@ -354,6 +419,7 @@ fn gemini_default_and_discovery_keep_hydrogen_and_supported_pro_available() {
     for (id, tier) in [
         ("gemini-4-neon", ModelTier::Recommended),
         ("gemini-4-hydrogen", ModelTier::Recommended),
+        ("gemini-helium", ModelTier::Recommended),
         ("gemini-4-argon", ModelTier::Recommended),
         ("gemini-3.1-pro-preview", ModelTier::Supported),
     ] {
@@ -2592,6 +2658,7 @@ fn stream_inactivity_windows_follow_documented_long_silent_responses() {
                 Provider::Gemini,
                 "gemini-4-argon" | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-neon",
             ) => Some(900),
+            (Provider::Gemini, "gemini-helium") => Some(1_200),
             // OpenAI: requests may take several minutes; no streaming.
             (Provider::OpenAI, "gpt-5.5-pro") => Some(7200),
             _ => None,
@@ -2952,6 +3019,7 @@ mod schema {
             "gpt-5.4-mini",
             "gpt-5.3-codex",
             "gpt-live-1-codex",
+            "gpt-live-1.2",
             "gpt-live-1.1",
             "gpt-live-1",
             "gpt-realtime-2",
@@ -3109,7 +3177,8 @@ mod schema {
     /// `xhigh`, the one level of a Gemini row that the Gemini provider tag
     /// has no value for: the parameter schema of the tag's `thinking_level`
     /// stays at low, medium and high, and the level is asked for with
-    /// `reasoning_effort`.
+    /// `reasoning_effort`. Helium adds `minimal` to those four levels on
+    /// the native API and likewise takes `xhigh` via `reasoning_effort`.
     #[test]
     fn gemini_rows_advertise_only_the_thinking_levels_the_model_accepts() {
         const REFUSES_MINIMAL: &[&str] = &[
@@ -3127,11 +3196,12 @@ mod schema {
         assert!(!gemini_rows.is_empty());
         for caps in gemini_rows {
             // The levels a row records beyond the tag's own four values.
-            let beyond_the_tag: &[EffortLevel] = if caps.id == "gemini-4-hydrogen" {
-                &[EffortLevel::Xhigh]
-            } else {
-                &[]
-            };
+            let beyond_the_tag: &[EffortLevel] =
+                if matches!(caps.id, "gemini-4-hydrogen" | "gemini-helium") {
+                    &[EffortLevel::Xhigh]
+                } else {
+                    &[]
+                };
             assert_eq!(
                 caps.effort_levels
                     .iter()
@@ -3145,7 +3215,7 @@ mod schema {
                     ))
                     .collect::<Vec<_>>(),
                 beyond_the_tag,
-                "{} records Gemini thinking levels, and xhigh only on the Hydrogen row",
+                "{} records Gemini thinking levels, and xhigh only on Hydrogen and Helium",
                 caps.id
             );
             let expected = if REFUSES_MINIMAL.contains(&caps.id) {

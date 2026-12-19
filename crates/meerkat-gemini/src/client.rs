@@ -469,13 +469,28 @@ impl GeminiClient {
     /// Schema proto. It is not a supported host API.
     #[doc(hidden)]
     pub fn build_request_body(&self, request: &LlmRequest) -> Result<Value, LlmError> {
+        // Enforce the catalog route even for a request built by hand,
+        // including one that leaves the provider's thinking default intact.
+        let backend = match self.wire_mode {
+            GeminiWireMode::PublicGenerateContent => self.google_backend_kind,
+            GeminiWireMode::CodeAssist => GoogleBackendKind::GoogleCodeAssist,
+        };
+        let row = meerkat_models::capabilities_for(Provider::Gemini, &request.model);
+        if row.is_some_and(|row| !row.covers_google_backend(backend)) {
+            return Err(LlmError::InvalidRequest {
+                message: format!(
+                    "Gemini model '{}' has no catalog support for the {} backend",
+                    request.model,
+                    backend.as_str()
+                ),
+            });
+        }
         // Refuse a thinking level the cataloged model does not accept before
         // anything is lowered, so it fails typed here and never as a provider
         // 400. Uncatalogued models keep the pass-through.
-        if let Some(message) = gemini_tag(request).and_then(|tag| {
-            meerkat_models::capabilities_for(Provider::Gemini, &request.model)?
-                .gemini_provider_tag_rejection(tag)
-        }) {
+        if let Some(message) =
+            gemini_tag(request).and_then(|tag| row?.gemini_provider_tag_rejection(tag))
+        {
             return Err(LlmError::InvalidRequest { message });
         }
         // The request-local level is sent only on a backend the provider
@@ -5095,6 +5110,7 @@ mod tests {
             ("gemini-4-hydrogen", GeminiThinkingLevel::Low, "low"),
             ("gemini-4-hydrogen", GeminiThinkingLevel::Medium, "medium"),
             ("gemini-4-hydrogen", GeminiThinkingLevel::High, "high"),
+            ("gemini-helium", GeminiThinkingLevel::Minimal, "minimal"),
             ("gemini-4-neon", GeminiThinkingLevel::Low, "low"),
             ("gemini-4-neon", GeminiThinkingLevel::Medium, "medium"),
             ("gemini-4-neon", GeminiThinkingLevel::High, "high"),
@@ -5430,12 +5446,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn helium_rejects_non_native_generate_content_even_without_a_level() {
+        use meerkat_core::lifecycle::run_primitive::GeminiResolvedThinkingLevel;
+
+        let model = "gemini-helium";
+        let default = LlmRequest::new(
+            model,
+            vec![Message::User(UserMessage::text("test".to_string()))],
+        );
+        let minimal = thinking_level_request(model, GeminiThinkingLevel::Minimal, false);
+        let mut resolved = default.clone();
+        resolved.provider_params = Some(ProviderTag::Gemini(GeminiProviderTag {
+            resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+            ..Default::default()
+        }));
+        let client = || GeminiClient::new("test-key".to_string());
+        for route in [
+            client().with_google_backend_kind(GoogleBackendKind::VertexAi),
+            client().with_code_assist_wire(),
+            client().with_google_backend_kind(GoogleBackendKind::Copilot),
+        ] {
+            for request in [&default, &minimal, &resolved] {
+                assert!(matches!(
+                    route.build_request_body(request),
+                    Err(LlmError::InvalidRequest { message })
+                        if message.contains(model) && message.contains(route.google_backend_kind.as_str())
+                ));
+            }
+        }
+    }
+
     /// Gemini 4 Argon and Gemini 4 Carbon ignore sampling parameters, do not
     /// support explicit context caching, and think at their default level
     /// (`medium`) unless the caller picks one. Gemini 4 Hydrogen's row is
     /// theirs under its own identity, with a fourth thinking level. Hydrogen
-    /// and Neon default to `high`. A default request carries none of those
-    /// fields and keeps the caller's output budget.
+    /// and Neon, like Helium, default to `high`. A default request carries
+    /// none of those fields and keeps the caller's output budget.
     #[test]
     fn test_gemini_4_default_request_sends_no_sampling_caching_or_thinking_override()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5444,6 +5491,7 @@ mod tests {
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
+            "gemini-helium",
             "gemini-4-neon",
         ] {
             let mut request = LlmRequest::new(

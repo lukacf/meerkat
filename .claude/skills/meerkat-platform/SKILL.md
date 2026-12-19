@@ -422,16 +422,17 @@ surface, not the old live-adapter/docs-refresh snapshot:
 - Default hosted text selections are OpenAI `gpt-6.3-astra` (backend availability
   remains independent; Azure, Copilot, and custom support are not implied),
   Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
-  Gemini API tiers only; `gemini-4-hydrogen`, in the catalog from 0.9.15, is
+  Gemini API tiers only). On the native Gemini API, opt in to `gemini-helium`
+  for all five thinking levels from `minimal` through `xhigh`.
+  `gemini-4-hydrogen`, in the catalog from 0.9.15, is
   Google's fast Gemini 4 model and is also on the free tier, and from 0.9.23
   takes `xhigh` through `reasoning_effort` on the Gemini API and on Vertex AI
-  (for Vertex AI: documented for the model on Google Cloud's model page; not
-  confirmed by a live request);
+  (Google documents Vertex AI support, which we have not verified live).
   `gemini-4-neon` has low/medium/high
-  thinking (provider default high; Meerkat does not send xhigh for it);
+  thinking (provider default high). Meerkat does not send xhigh for it.
   `gemini-3.8-flash` is the recommended Flash model,
   the free-tier choice, and the `rkat auth login google` / Copilot Gemini route
-  default).
+  default.
 - WorkGraph is available through agent `workgraph_*` tools plus host
   observability (`workgraph/list`, `ready`, `snapshot`, `events`,
   `goal/status`, `attention/list`, REST and SDK equivalents). CLI and trusted
@@ -484,7 +485,7 @@ surface, not the old live-adapter/docs-refresh snapshot:
   clients reporting a monotonic raw-event count through
   `stream_activity_count()`; `"disabled"` opts out. An explicit window applies
   to every model; omitted, each call uses the current model's own window
-  (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s,
+  (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s, `gemini-helium` 1200s,
   `gpt-5.5-pro` 7200s, a
   self-hosted model's
   `stream_inactivity_timeout_secs`), else 300s. Stalls surface as retryable
@@ -616,7 +617,7 @@ and a `WireLiveChannelCapabilities` advert describing modalities, continuity,
 and tool semantics. Optional positive `seed_max_chars` requests a core-owned
 whole-turn seed suffix; omission preserves the full canonical seed.
 
-The catalog also has public `gpt-live-1.1` (the default since 0.9.20) and
+The catalog also has public `gpt-live-1.2`, `gpt-live-1.1` (the default since 0.9.20) and
 `gpt-live-1`, and experimental `gpt-live-1-codex`.
 Public GPT Live requires opt-in `openai-live` (including WebRTC and session-store
 dependencies), a supported OpenAI API backend with API-key material, WebRTC
@@ -1416,7 +1417,7 @@ stream_inactivity_timeout = "120s"       # explicit window, every model
 The window is resolved for each model call, so a model switch or fallback
 uses the new model's window. The catalog sets one where a provider documents
 long silent responses (`gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen` and `gemini-4-neon` 900s,
+`gemini-4-hydrogen` and `gemini-4-neon` 900s, `gemini-helium` 1200s,
 `gpt-5.5-pro` 7200s); a
 self-hosted model can set `stream_inactivity_timeout_secs` in
 `[self_hosted.models.<id>]` (at least 60, for a long prefill, for example).

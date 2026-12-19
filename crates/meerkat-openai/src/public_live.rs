@@ -1,5 +1,4 @@
-//! Public OpenAI Live (`gpt-live-1.1`, `gpt-live-1`) broker adapter over
-//! `oai_rt_rs::live`.
+//! Public OpenAI Live broker adapter over `oai_rt_rs::live`.
 //!
 //! This module owns provider mechanics only. It validates a registry-minted
 //! realtime target for the public Live API, creates the WebRTC session with a
@@ -982,6 +981,17 @@ impl std::fmt::Debug for PublicLiveContextSeed {
     }
 }
 
+// Additional API names from the 2026-12-18 Live release. Remove this
+// supplement when the pinned oai-rt-rs VOICES table includes them.
+// https://developers.openai.com/api/docs/guides/live-conversations#voice-options
+const ADDITIONAL_LIVE_VOICES: &[&str] = &[
+    "aabha", "bailin", "lino", "nader", "orkun", "sandeul", "senda", "tanyang", "yaz", "yomna",
+];
+
+fn is_known_public_live_voice(voice: &str) -> bool {
+    oai_rt_rs::live::VOICES.contains(&voice) || ADDITIONAL_LIVE_VOICES.contains(&voice)
+}
+
 impl PublicLiveOpenConfig {
     /// Construct the minimum verified public session shape.
     ///
@@ -1000,14 +1010,15 @@ impl PublicLiveOpenConfig {
         if voice.trim().is_empty() {
             return Err(GptLiveBrokerError::MissingVoice);
         }
-        if !oai_rt_rs::live::VOICES.contains(&voice.as_str()) {
+        if !is_known_public_live_voice(&voice) {
             // Public voice names are extensible and custom voices exist, so
             // this is not a rejection; the provider answers an unknown name
             // with HTTP 403 "Voice session access denied", which this note
             // makes diagnosable without exposing the configured value.
             tracing::warn!(
                 known_voices = ?oai_rt_rs::live::VOICES,
-                "public Live voice is not one of the released public voice names"
+                additional_voices = ?ADDITIONAL_LIVE_VOICES,
+                "unrecognized public Live voice name"
             );
         }
         Ok(Self {
@@ -1234,9 +1245,8 @@ impl PublicLiveBrokerFactory {
     /// `gpt-live` family, not experimental, realtime-capable. This is the
     /// one statement of them: the broker applies it to the resolved target's
     /// witness, and a host composing a public Live authority applies it to
-    /// its identity's catalog profile, so both admit the same rows
-    /// (`gpt-live-1.1`, `gpt-live-1`) and a new released Live model is a
-    /// catalog row and nothing else.
+    /// its identity's catalog profile. Both admit the same rows when a
+    /// new released Live model joins the catalog.
     pub fn admit_model_profile(profile: &ModelProfile) -> Result<(), ProviderClientError> {
         if profile.model_family != GPT_LIVE_MODEL_FAMILY {
             return Err(ProviderClientError::MissingFeature(
@@ -5291,34 +5301,54 @@ mod tests {
                 "openai-live-released-model"
             ))
         ));
-        assert!(matches!(
-            PublicLiveBrokerFactory::try_from_target(realtime_target(
-                "gpt-live-1.1",
-                OpenAiBackendKind::ChatGptBackend
-            )),
-            Err(ProviderClientError::MissingFeature(
-                "openai-live-openai-api-backend"
+        for model in ["gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"] {
+            assert!(matches!(
+                PublicLiveBrokerFactory::try_from_target(realtime_target(
+                    model,
+                    OpenAiBackendKind::ChatGptBackend
+                )),
+                Err(ProviderClientError::MissingFeature(
+                    "openai-live-openai-api-backend"
+                ))
+            ));
+            let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
+                model,
+                OpenAiBackendKind::OpenAiApi,
             ))
-        ));
-        // The original public Live model stays admitted for hosts that pin
-        // it; the session then names that model, not the default.
-        let pinned = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
-            OpenAiBackendKind::OpenAiApi,
-        ))
-        .expect("the original released public row admits");
-        let pinned_session = pinned.session_config(
-            &PublicLiveOpenConfig::new("v=0\r\nOFFER", "marin").expect("valid config"),
-        );
-        assert_eq!(pinned_session.model, "gpt-live-1");
+            .expect("released public row admits");
+            let config = PublicLiveOpenConfig::new("v=0\r\nOFFER", "marin").expect("valid config");
+            assert_eq!(factory.session_config(&config).model, model);
+            let rendered = format!("{factory:?}");
+            assert!(!rendered.contains("credential-secret"));
+            assert!(!rendered.contains("gpt-live"));
+        }
+    }
+
+    #[test]
+    fn public_live_voice_names_are_advisory_and_custom_names_survive() {
+        for voice in [
+            "marin", "aabha", "bailin", "lino", "nader", "orkun", "sandeul", "senda", "tanyang",
+            "yaz", "yomna",
+        ] {
+            assert!(is_known_public_live_voice(voice), "{voice}");
+        }
+        let custom = "custom-private-voice";
+        assert!(!is_known_public_live_voice(custom));
+        let config = PublicLiveOpenConfig::new("v=0", custom).expect("custom name");
+        assert!(!format!("{config:?}").contains(custom));
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1.1",
+            "gpt-live-1.2",
             OpenAiBackendKind::OpenAiApi,
         ))
-        .expect("released public row admits");
-        let rendered = format!("{factory:?}");
-        assert!(!rendered.contains("credential-secret"));
-        assert!(!rendered.contains("gpt-live"));
+        .expect("admitted factory");
+        let session = factory.session_config(&config);
+        assert_eq!(
+            session
+                .audio
+                .and_then(|audio| audio.output)
+                .and_then(|output| output.voice),
+            Some(Voice::Named(custom.to_string()))
+        );
     }
 
     #[test]
@@ -13695,7 +13725,15 @@ mod tests {
     }
 
     async fn serve_sideband(mut socket: WebSocket, capture: SharedCapture) {
-        let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
+        let model = capture
+            .lock()
+            .expect("capture lock")
+            .create_body
+            .as_ref()
+            .expect("create body")["session"]["model"]
+            .clone();
+        let snapshot =
+            json!({"id":"live_fixture","model":model,"status":"active","expires_at":12345.5});
         send_json(
             &mut socket,
             json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -13760,13 +13798,22 @@ mod tests {
 
     #[tokio::test]
     async fn broker_creates_attaches_seeds_and_lowers_public_events() {
+        check_public_session("gpt-live-1.1", "marin").await;
+    }
+
+    #[tokio::test]
+    async fn broker_opens_opt_in_gpt_live_1_2_with_new_voice() {
+        check_public_session("gpt-live-1.2", "sandeul").await;
+    }
+
+    async fn check_public_session(model: &str, voice: &str) {
         let (base_url, capture, server) = local_server().await;
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
+            realtime_target(model, OpenAiBackendKind::OpenAiApi),
             &base_url,
         )
         .expect("admitted factory");
-        let config = PublicLiveOpenConfig::new("v=0\r\nOFFER_SDP", "marin")
+        let config = PublicLiveOpenConfig::new("v=0\r\nOFFER_SDP", voice)
             .expect("valid config")
             .with_instructions("Catalog guidance.");
         let bootstrap = factory.open(config).await.expect("public bootstrap");
@@ -13776,9 +13823,9 @@ mod tests {
         {
             let capture = capture.lock().expect("capture lock");
             let body = capture.create_body.as_ref().expect("create body");
-            assert_eq!(body["session"]["model"], "gpt-live-1.1");
+            assert_eq!(body["session"]["model"], model);
             assert_eq!(body["session"]["delegation"]["type"], "client");
-            assert_eq!(body["session"]["audio"]["output"]["voice"], "marin");
+            assert_eq!(body["session"]["audio"]["output"]["voice"], voice);
             assert!(body["session"]["audio"].get("format").is_none());
             assert_eq!(body["session"]["instructions"], "Catalog guidance.");
             assert_eq!(body["transport"]["type"], "webrtc");

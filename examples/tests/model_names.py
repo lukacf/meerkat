@@ -67,7 +67,7 @@ NAME = re.compile(
     # A shell default like ${MODEL:-gpt-...} begins after its operator,
     # not inside a hyphenated model name. Keep the ordinary boundary elsewhere.
     r"(?:(?<![A-Za-z0-9_.-])|(?<=:-))"
-    r"(?:claude-(?:fable|opus|sonnet|haiku)-\d|gpt-(?:\d|live-|realtime-)|gemini-\d)"
+    r"(?:claude-(?:fable|opus|sonnet|haiku)-\d|gpt-(?:\d|live-|realtime-)|gemini-(?:\d|helium))"
     r"[A-Za-z0-9.-]*"
 )
 KEEP = re.compile(r"model-names: keep (?P<id>[A-Za-z0-9.-]+) \((?P<reason>[^)]+)\)")
@@ -94,6 +94,10 @@ def version(text: str) -> tuple[int, ...]:
 
 def place(model: str) -> tuple[str, tuple[int, ...]] | None:
     """The line and version of a model id, by the first rule that matches it whole."""
+    # Helium has an unversioned public id. Its native-only route keeps
+    # it separate from Hydrogen examples that also exercise other routes.
+    if model == "gemini-helium":
+        return model, ()
     for pattern, line in LINES:
         match = re.fullmatch(pattern, model)
         if match:

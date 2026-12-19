@@ -174,6 +174,7 @@ pub use guidance::{
 };
 pub use machine::{
     ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine, WorkGraphPublicErrorClass,
+    WorkItemEnd,
 };
 #[cfg(test)]
 mod admission_tests;

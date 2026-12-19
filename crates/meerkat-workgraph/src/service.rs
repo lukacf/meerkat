@@ -125,15 +125,6 @@ const MAX_COLLECTION_LIMIT: usize = 1000;
 const ATTENTION_MARK_NOT_MADE_DETAIL: &str =
     "a record of the attention weighing ledger could not be read or written; nothing was committed";
 
-/// Whether `item` is terminal (`completed`, `cancelled`, `failed`). A terminal
-/// item has no transition back to `open`, so it is never ready again; it still
-/// resolves blockers and child joins for the live items that reference it. An
-/// item whose terminality cannot be classified counts as live, so `ready`
-/// still hands it to the readiness classifier.
-fn is_terminal_item(item: &WorkItem) -> bool {
-    WorkGraphMachine::classify_terminality(item).unwrap_or(false)
-}
-
 /// One page of a read whose rows are sorted in the read's order: the rows
 /// after the cursor's position (from the first row on a first page), cut at
 /// `limit`.
@@ -2450,6 +2441,106 @@ impl WorkGraphService {
         }
     }
 
+    /// Every open item claimed by any of these owners in this service's
+    /// namespace, in item ID order. Includes lapsed leases, so callers can
+    /// observe expiry. An observation never grants a right to write.
+    ///
+    /// The empty answer must come from a complete selection. Walking pages
+    /// could miss a claim updated past the cursor between two reads.
+    pub async fn open_items_claimed_by(
+        &self,
+        owners: &[WorkOwnerKey],
+    ) -> Result<Vec<WorkItem>, WorkGraphError> {
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (realm_id, namespace) = self.scope(None, None)?;
+        let filter = WorkItemFilter {
+            realm_id: Some(realm_id.clone()),
+            namespace: Some(namespace.clone()),
+            include_terminal: false,
+            ..Default::default()
+        };
+        let (rows, _) = self
+            .matching_list_rows(filter, &realm_id, &namespace, ItemTargetsRead::Unread)
+            .await?;
+        let mut held = Vec::new();
+        for row in rows {
+            // Check even the apparent absence of a claim. A store can
+            // return a typed row with a stale public projection.
+            WorkGraphMachine::validate_item_projection(&row)?;
+            if row
+                .claim
+                .as_ref()
+                .is_some_and(|claim| owners.contains(&claim.owner.key))
+            {
+                if WorkGraphMachine::classify_terminality(&row)? {
+                    return Err(WorkGraphError::Store(
+                        "terminal item in the store's open work set".into(),
+                    ));
+                }
+                held.push(row);
+            }
+        }
+        held.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        if held.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(WorkGraphError::Store(
+                "multiple observations of one claimed work item".into(),
+            ));
+        }
+        Ok(held)
+    }
+
+    /// The common complete selection for pagination and claim observations.
+    async fn matching_list_rows(
+        &self,
+        filter: WorkItemFilter,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        targets: ItemTargetsRead,
+    ) -> Result<(Vec<WorkItem>, ReadTargets), WorkGraphError> {
+        // The reader's rows, before any total, cut or cursor: an item that
+        // is not in the reader's observation is not given. A reader an
+        // audience could hide something from is judged over the namespace's
+        // items and parent edges, and its rows, and their targets when they
+        // are asked for, are selected from that same observation, so the
+        // namespace is read once and a row, its judgment and its targets
+        // are of one moment. Where the store did not read the targets with
+        // the items at once, a row is the reader's only when a read made
+        // after the targets gives it too. A reader no audience hides
+        // anything from reads the store's own list, as before.
+        let rows = if self.reader_grant().reads_every_audience() {
+            match targets {
+                ItemTargetsRead::Unread => {
+                    (self.store.list_items(filter).await?, ReadTargets::default())
+                }
+                ItemTargetsRead::WithItems => {
+                    let (items, targets) = self.store.list_items_with_targets(filter).await?;
+                    let read_targets = ReadTargets::beside(&items, targets);
+                    (items, read_targets)
+                }
+            }
+        } else {
+            let read = self
+                .reader_observation_with_targets(realm_id, namespace, targets)
+                .await?;
+            let reader = RowsJudgment::new(
+                self.reader_grant(),
+                &read.items,
+                &read.edges,
+                read.later.as_ref(),
+            );
+            let mut items = Vec::new();
+            for item in &read.items {
+                if reader.reads(&item.id) && crate::store::item_matches_filter(item, &filter)? {
+                    items.push(item.clone());
+                }
+            }
+            (items, read.targets)
+        };
+        Ok(rows)
+    }
+
     /// [`Self::read_list_page`] for the reader this service's grant names.
     async fn read_list_page_judged(
         &self,
@@ -2471,47 +2562,9 @@ impl WorkGraphService {
             Some(cursor) => cursor.anchor,
             None => self.ledger_high_water_mark(&realm_id, &namespace).await?,
         };
-        // The reader's rows, before any total, cut or cursor: an item that
-        // is not in the reader's observation is not given. A reader an
-        // audience could hide something from is judged over the namespace's
-        // items and parent edges, and its rows, and their targets when they
-        // are asked for, are selected from that same observation, so the
-        // namespace is read once and a row, its judgment and its targets
-        // are of one moment. Where the store did not read the targets with
-        // the items at once, a row is the reader's only when a read made
-        // after the targets gives it too. A reader no audience hides
-        // anything from reads the store's own list, as before.
-        let (mut items, read_targets) = if self.reader_grant().reads_every_audience() {
-            match targets {
-                ItemTargetsRead::Unread => {
-                    (self.store.list_items(filter).await?, ReadTargets::default())
-                }
-                ItemTargetsRead::WithItems => {
-                    let (items, targets) = self.store.list_items_with_targets(filter).await?;
-                    let read_targets = ReadTargets::beside(&items, targets);
-                    (items, read_targets)
-                }
-            }
-        } else {
-            let read = self
-                .reader_observation_with_targets(&realm_id, &namespace, targets)
-                .await?;
-            let reader = RowsJudgment::new(
-                self.reader_grant(),
-                &read.items,
-                &read.edges,
-                read.later.as_ref(),
-            );
-            let items: Vec<WorkItem> = read
-                .items
-                .iter()
-                .filter(|item| {
-                    crate::store::item_matches_filter(item, &filter) && reader.reads(&item.id)
-                })
-                .cloned()
-                .collect();
-            (items, read.targets)
-        };
+        let (mut items, read_targets) = self
+            .matching_list_rows(filter, &realm_id, &namespace, targets)
+            .await?;
         items.sort_by(read_page::updated_order);
         let bounds = PageBounds::new(
             &items,
@@ -2636,16 +2689,14 @@ impl WorkGraphService {
         let reader = RowsJudgment::new(self.reader_grant(), &all_items, &edges, later.as_ref());
         let labels = filter.labels;
         let mut ready = Vec::new();
-        // Terminal items are never ready: only the live set is classified.
-        // The ready items stay references into the observation until the
-        // cut, so only the page is cloned. Readiness is classified against
-        // the whole namespace; the reader is given only its own rows of it.
-        for item in all_items.iter().filter(|item| {
-            !is_terminal_item(item)
-                && labels.iter().all(|label| item.labels.contains(label))
+        // A page is cut only after membership has been witnessed. Keep
+        // references and check independent constraints before classification.
+        for item in &all_items {
+            if labels.iter().all(|label| item.labels.contains(label))
                 && reader.reads(&item.id)
-        }) {
-            if graph.is_ready(item, now)? {
+                && !WorkGraphMachine::classify_terminality(item)?
+                && graph.is_ready(item, now)?
+            {
                 ready.push(item);
             }
         }
@@ -2837,20 +2888,19 @@ impl WorkGraphService {
             &read.edges,
             later.as_ref(),
         );
-        let mut matching = read
-            .items
-            .iter()
-            .filter(|item| {
-                (filter.statuses.is_empty() || filter.statuses.contains(&item.status))
-                    && filter
-                        .labels
-                        .iter()
-                        .all(|label| item.labels.contains(label))
-                    && (filter.include_terminal
-                        || !WorkGraphMachine::classify_terminality(item).unwrap_or(true))
-                    && reader.reads(&item.id)
-            })
-            .collect::<Vec<_>>();
+        let mut matching = Vec::new();
+        for item in &read.items {
+            if reader.reads(&item.id)
+                && WorkGraphMachine::matches_work_set(
+                    item,
+                    &filter.statuses,
+                    &filter.labels,
+                    filter.include_terminal,
+                )?
+            {
+                matching.push(item);
+            }
+        }
         matching.sort_by(|left, right| read_page::updated_order(left, right));
         let bounds = PageBounds::new(
             &matching,
@@ -5859,19 +5909,8 @@ impl<'a> NamespaceGraphIndex<'a> {
             .get(&item.id)
             .into_iter()
             .flatten()
-            .filter_map(|child_id| self.items_by_id.get(child_id));
-        let mut active = 0u64;
-        let mut failed = 0u64;
-        let mut cancelled = 0u64;
-        for child in children {
-            match child.status {
-                WorkStatus::Completed => {}
-                WorkStatus::Failed => failed = failed.saturating_add(1),
-                WorkStatus::Cancelled => cancelled = cancelled.saturating_add(1),
-                _ => active = active.saturating_add(1),
-            }
-        }
-        WorkGraphMachine::classify_child_join(item, active, failed, cancelled)
+            .map(|child_id| self.items_by_id.get(child_id).copied());
+        WorkGraphMachine::child_join_for(item, children)
     }
 
     /// Count the unresolved blocking edges for `item`.
@@ -11591,6 +11630,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_link_without_a_child_witness_cannot_prove_a_join() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        let parent = service.create(create_req("parent")).await.unwrap();
+        let other = service.create(create_req("independent")).await.unwrap();
+        let mut child = service.create(create_req("child")).await.unwrap();
+        let edges = [WorkEdge {
+            realm_id: parent.realm_id.clone(),
+            namespace: parent.namespace.clone(),
+            from_id: child.id.clone(),
+            to_id: parent.id.clone(),
+            kind: WorkEdgeKind::Parent,
+            created_at: Utc::now(),
+        }];
+        // Both absence and projection drift make the observation
+        // incomplete. The unrelated item needs neither endpoint.
+        child.status = crate::WorkStatus::Completed;
+        for items in [
+            vec![parent.clone(), other.clone()],
+            vec![parent.clone(), other.clone(), child],
+        ] {
+            let graph = super::NamespaceGraphIndex::new(&items, &edges);
+            assert!(graph.child_join_disposition(&parent).is_err());
+            assert!(
+                crate::store::child_join_disposition_with_graph(&parent, &items, &edges).is_err()
+            );
+            assert!(graph.child_join_disposition(&other).is_ok());
+            assert!(
+                crate::store::child_join_disposition_with_graph(&other, &items, &edges).is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_candidate_cannot_prove_an_exact_work_set_or_move_its_cursor() {
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        let service = WorkGraphService::new(store.clone());
+        let mut bad = service.create(create_req("candidate")).await.unwrap();
+        let mut request = create_req("independent");
+        request.labels.insert("selected".into());
+        let good = service.create(request).await.unwrap();
+        // Inject a drifted projection after commit, even if a limit would
+        // place it beyond the first row in this observation.
+        bad.status = crate::WorkStatus::Cancelled;
+        let key = crate::store::item_key(&bad.realm_id, &bad.namespace, &bad.id);
+        store.inner.write().await.items.insert(key, bad);
+        let filter = WorkItemFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert!(store.list_items(filter.clone()).await.is_err());
+        assert!(service.list_page(filter).await.is_err());
+        assert!(
+            service
+                .snapshot(crate::WorkGraphSnapshotFilter::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .ready_page(crate::ReadyWorkFilter::default())
+                .await
+                .is_err()
+        );
+        // A label outside the query cannot invalidate its witness.
+        let labels = vec!["selected".to_owned()];
+        let list = service
+            .list_page(WorkItemFilter {
+                labels: labels.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.total_items, Some(1));
+        assert_eq!(list.items[0].id, good.id);
+        let ready = service
+            .ready_page(crate::ReadyWorkFilter {
+                labels: labels.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ready.items[0].id, good.id);
+        let snapshot = service
+            .snapshot(crate::WorkGraphSnapshotFilter {
+                labels,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot.ready_item_ids, [good.id]);
+    }
+
+    #[tokio::test]
     async fn snapshot_over_a_thousand_live_items_returns_a_bounded_page() {
         let service = WorkGraphService::with_scope(
             Arc::new(MemoryWorkGraphStore::new()),
@@ -12999,6 +13131,52 @@ mod tests {
 
         let ready = service.ready(Default::default()).await.expect("ready");
         assert!(!ready.iter().any(|item| item.id == blocked.id));
+    }
+
+    #[tokio::test]
+    async fn one_open_claim_observation_checks_each_name_in_the_services_scope()
+    -> Result<(), WorkGraphError> {
+        let store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+        let service =
+            WorkGraphService::with_scope(Arc::clone(&store), "realm", WorkNamespace::default());
+        let other = WorkGraphService::with_scope(store, "other-realm", WorkNamespace::default());
+        let member = WorkOwnerKey::agent("worker")?;
+        let session = WorkOwnerKey::session("session")?;
+        let neighbor = WorkOwnerKey::agent("other")?;
+        let mut expected = Vec::new();
+        for (target, key, given) in [
+            (&service, &member, true),
+            (&other, &member, false),
+            (&service, &neighbor, false),
+            (&service, &session, true),
+        ] {
+            let item = target.create(create_req("claim observation")).await?;
+            let held = target
+                .claim(ClaimWorkItemRequest {
+                    id: item.id,
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    owner: WorkOwner::new(key.clone()),
+                    lease_seconds: Some(60),
+                    lease_expires_at: None,
+                })
+                .await?;
+            if given {
+                expected.push(held.id);
+            }
+        }
+        service.create(create_req("unclaimed")).await?;
+        expected.sort();
+        let held = service
+            .open_items_claimed_by(&[member.clone(), session, member])
+            .await?;
+        assert_eq!(
+            held.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(service.open_items_claimed_by(&[]).await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

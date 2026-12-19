@@ -238,6 +238,30 @@ and `terminal_items_cannot_be_claimed` in `crates/meerkat-workgraph/src/machine.
 `ClaimExpiredInProgress` guards in
 `crates/meerkat-machine-schema/src/catalog/dsl/workgraph_lifecycle.rs`.
 
+### Reading a work set
+
+`WorkGraphMachine::terminal_outcome` reports a live item, the witnessed
+end of an item, or a classification error. `close_target` checks a
+requested status. A valid close request tells you nothing about whether
+an item has already ended.
+
+Counts and cursors describe an exact selection. A candidate whose
+lifecycle cannot be classified prevents the service from issuing a
+live-work page, ready page or filtered snapshot that would rely on that
+classification. A worker searching for claims needs that distinction
+before treating an empty result as permission to resume. Rows outside
+the requested labels have no effect on membership. When a parent depends
+on a child, that child's end still matters to the join. A missing child
+cannot count as completed. An independent work order can record its own
+standing as `not_classified` while its neighbors remain readable.
+
+A worker checks its claims with
+`WorkGraphService::open_items_claimed_by`. The call reads one complete
+selection in the service's namespace, including lapsed leases, and
+returns matches in item ID order. A sequence of list pages can miss a
+claim that moves across the cursor between reads. After the observation,
+expiry still requires the regular revision-checked operation.
+
 ### Unblocking an item
 
 `workgraph_unblock` accepts the item's `id`, current `expected_revision` and

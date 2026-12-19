@@ -54,24 +54,12 @@
 //! more, so the gate cannot see the move and the run continues. Its later
 //! WorkGraph writes are still revision-checked and conflict.
 //!
-//! The claim scan pages through every open item with the WorkGraph list
-//! cursor and does not use the pages' `changed_since_anchor`. A claimed item
-//! that a write moves ahead of the cursor before the scan reaches it is not
-//! seen, so the run continues, as in the known limit, and its later writes
-//! conflict on revision. An item comes back twice only after the store clock
-//! moved back; the scan then keeps the newest claimed sighting.
-//!
-//! The claim scan has no end of its own. One page is one full list of the
-//! namespace's open items, and the scan reads until its walk is done or
-//! until Meerkat drops the attempt at
-//! [`RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT`]: a list that answers anywhere
-//! inside the attempt decides the run. A scan that Meerkat drops has
-//! answered nothing, so nothing is admitted, and Meerkat's own detail for
-//! that attempt is that the admission did not answer in time. The scan has
-//! drawn no verdict from the pages it read, because an earlier page may hold
-//! an older sighting of an item, and it has written nothing: a lapsed
-//! lease's expiry is committed only after the whole walk. The next attempt
-//! starts the scan again from its first page.
+//! The claim scan asks Core for one observation of all open items held by
+//! either worker name. A cursor walk can miss a claim that moved past the
+//! cursor between reads. No expiry is written and no verdict is drawn
+//! until Core returns the complete observation. Meerkat can still drop
+//! the read at [`RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT`]. A new attempt
+//! reads afresh.
 //!
 //! A dropped answer cannot say why, so the gate says what it was reading in
 //! its log, as the scan is dropped ([`ClaimScanWatch`]). It is not told why
@@ -80,10 +68,8 @@
 //! started when it was entered, so its warning speaks of time and never of
 //! who dropped the scan or of why it took the time it took. A scan dropped
 //! within one timer tick of the attempt's limit is logged as dropped at the
-//! limit: unfinished after a whole attempt, with the pages read and the
-//! time. A scan dropped earlier is logged as dropped before the limit, with
-//! what it had read, and the gate says that it does not know why. A scan
-//! that ended logs neither.
+//! limit. An earlier drop is reported without a cause. A scan that
+//! returned a result logs neither.
 //!
 //! An unavailable answer's reason is the gate's own sentence. It is shown to
 //! whoever reads the held run, so it carries no text of a store's error or
@@ -93,24 +79,18 @@
 //! warning about a dropped scan, so that a text cut for length keeps what
 //! it says.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use meerkat::{
     AttentionBindingRequest, AttentionContextProjection, ObserveLeaseExpiryRequest,
-    WorkAttentionTarget, WorkClaim, WorkGraphError, WorkGraphService, WorkItem, WorkItemFilter,
-    WorkItemId, WorkOwnerKey, WorkStatus,
+    WorkAttentionTarget, WorkClaim, WorkGraphError, WorkGraphService, WorkItem, WorkOwnerKey,
 };
 use meerkat_core::SessionId;
 use meerkat_core::lifecycle::RunId;
 use meerkat_runtime::RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT;
-
-/// How many non-terminal items one page of the claim scan reads: the
-/// WorkGraph's largest list page. The scan pages through every open item
-/// with the list cursor.
-const CLAIM_SCAN_PAGE: usize = 1000;
 
 /// One tick of the runtime's timers. A claim scan dropped within one tick of
 /// the attempt's limit, as the gate measures it from its own entry, is
@@ -236,10 +216,10 @@ impl<'a> WorkerKeys<'a> {
 }
 
 /// A claim scan in flight, kept so that the gate can say what it was reading
-/// when the scan is dropped before its walk ended. Meerkat drops the gate's
+/// when the scan is dropped before the read answered. Meerkat drops the gate's
 /// answer when an attempt outlasts its timeout, and a dropped answer can say
 /// nothing itself: the warning this writes as it is dropped is the gate's
-/// word then. A walk that ended, with its last page or with a failed read,
+/// word then. A completed observation, including a failed read,
 /// has its own answer and writes none.
 ///
 /// The gate is not told why it is dropped, and has only its own clock,
@@ -248,7 +228,7 @@ impl<'a> WorkerKeys<'a> {
 /// is slow and a process that was held up read the same on that clock. A
 /// scan dropped within [`TIMER_TICK`] of the attempt's limit is logged as
 /// dropped at the limit, unfinished after a whole attempt. A scan dropped
-/// earlier is logged as dropped before the limit, with what it had read and
+/// earlier is logged as dropped before the limit with
 /// no cause: it may be a caller that gave the check up, a shutdown, or
 /// Meerkat's cut of an attempt whose clock had been running for a while
 /// before the gate was entered.
@@ -258,8 +238,7 @@ struct ClaimScanWatch<'a> {
     run: &'a str,
     /// When the gate was entered.
     entered: tokio::time::Instant,
-    pages_read: usize,
-    walk_ended: bool,
+    answered: bool,
 }
 
 impl<'a> ClaimScanWatch<'a> {
@@ -268,20 +247,19 @@ impl<'a> ClaimScanWatch<'a> {
             gate,
             run,
             entered,
-            pages_read: 0,
-            walk_ended: false,
+            answered: false,
         }
     }
 
-    /// The walk is over: there is nothing to say when this is dropped.
+    /// The read answered. The caller handles both success and failure.
     fn end(mut self) {
-        self.walk_ended = true;
+        self.answered = true;
     }
 }
 
 impl Drop for ClaimScanWatch<'_> {
     fn drop(&mut self) {
-        if self.walk_ended {
+        if self.answered {
             return;
         }
         let waited = self.entered.elapsed();
@@ -289,20 +267,18 @@ impl Drop for ClaimScanWatch<'_> {
         if waited.saturating_add(TIMER_TICK) >= limit {
             tracing::warn!(
                 run = %self.run,
-                pages_read = self.pages_read,
                 elapsed_ms = %waited.as_millis(),
                 attempt_limit_ms = %limit.as_millis(),
-                reason = %self.gate.scan_dropped_at_the_limit(self.pages_read, waited),
+                reason = %self.gate.scan_dropped_at_the_limit(waited),
                 "durable resume gate: a claim scan was dropped at the attempt's limit; no \
                  verdict was drawn"
             );
         } else {
             tracing::warn!(
                 run = %self.run,
-                pages_read = self.pages_read,
                 elapsed_ms = %waited.as_millis(),
                 attempt_limit_ms = %limit.as_millis(),
-                reason = %self.gate.scan_dropped_early(self.pages_read, waited),
+                reason = %self.gate.scan_dropped_early(waited),
                 "durable resume gate: a claim scan was dropped before the attempt's limit; no \
                  verdict was drawn"
             );
@@ -376,8 +352,7 @@ impl WorkGraphResumeGate {
     /// on an item confidential to a named audience is the worker's claim
     /// all the same, and a projected item with an audience still exists;
     /// read as a reader of no audience the first would never be seen and
-    /// the second would end a live run. It also reads each page with one
-    /// list of the store. The grant is this value's alone: the service the
+    /// the second would end a live run. The grant is this value's alone: the service the
     /// launch hands to callers is not changed.
     pub(crate) fn new(service: WorkGraphService) -> Self {
         Self {
@@ -617,68 +592,19 @@ impl WorkGraphResumeGate {
         SUPERSEDED_WITHOUT_CAUSE.to_string()
     }
 
-    /// The run named no item: every claim the worker holds decides. The scan
-    /// pages through every open item with the list cursor and has no end of
-    /// its own: it reads until its walk is done, or until it is dropped,
-    /// and then [`ClaimScanWatch`] says what it was reading. `entered` is
-    /// when the gate was entered, the start of the gate's own clock.
+    /// A run without an item needs a complete answer before it can
+    /// continue on the strength of an empty claim set.
     async fn decide_by_claims(
         &self,
         keys: &WorkerKeys<'_>,
         run: &str,
         entered: tokio::time::Instant,
     ) -> Result<ResumeCheck, WorkGraphError> {
-        if keys.member.is_none() && keys.session.is_none() {
-            return Ok(ResumeCheck::Continue);
-        }
-        let mut watch = ClaimScanWatch::start(self, run, entered);
-        // The worker's claimed items by id. A walk returns an item twice only
-        // when a write moved it back past the cursor; the newer revision
-        // decides.
-        let mut held = BTreeMap::<WorkItemId, WorkItem>::new();
-        let mut cursor = None;
-        loop {
-            // A page is one full list of the store, and a single list can
-            // outlast the attempt. When Meerkat drops the attempt here,
-            // nothing below this loop has run: no verdict is drawn and
-            // nothing is written.
-            let read = self
-                .service
-                .list_page(WorkItemFilter {
-                    limit: Some(CLAIM_SCAN_PAGE),
-                    cursor,
-                    ..WorkItemFilter::default()
-                })
-                .await;
-            let page = match read {
-                Ok(page) => page,
-                Err(error) => {
-                    watch.end();
-                    return Err(error);
-                }
-            };
-            watch.pages_read += 1;
-            // A page that took no item cannot move the walk on.
-            let advanced = !page.items.is_empty();
-            for item in page.items {
-                let claimed = item
-                    .claim
-                    .as_ref()
-                    .is_some_and(|claim| keys.names(&claim.owner.key));
-                if claimed
-                    && held
-                        .get(&item.id)
-                        .is_none_or(|seen| seen.revision < item.revision)
-                {
-                    held.insert(item.id.clone(), item);
-                }
-            }
-            match page.next_cursor {
-                Some(next) if advanced => cursor = Some(next),
-                _ => break,
-            }
-        }
+        let owners: Vec<_> = keys.member.iter().chain(&keys.session).cloned().collect();
+        let watch = ClaimScanWatch::start(self, run, entered);
+        let held = self.service.open_items_claimed_by(&owners).await;
         watch.end();
+        let held = held?;
         if held.is_empty() {
             return Ok(ResumeCheck::Continue);
         }
@@ -686,10 +612,10 @@ impl WorkGraphResumeGate {
         // Observe every lapsed claim, not only the first: the superseded run
         // gives all of them up.
         let mut verdict = ResumeCheck::Continue;
-        for item in held.values() {
-            let Some(claim) = item.claim.as_ref() else {
-                continue;
-            };
+        for item in &held {
+            let claim = item.claim.as_ref().ok_or_else(|| {
+                WorkGraphError::Store("the claim read returned an unclaimed item".into())
+            })?;
             if let Some(lapsed) = self.lapsed_claim(item, claim, now, run).await
                 && verdict == ResumeCheck::Continue
             {
@@ -699,37 +625,25 @@ impl WorkGraphResumeGate {
         Ok(verdict)
     }
 
-    /// What the gate's warning says of a claim scan that was dropped at the
-    /// limit of one attempt, its walk unfinished. It is a fact of time, as
-    /// the gate's clock has it, and gives no reason for the time. It is read
-    /// by an operator: it names the list by the realm and namespace the gate
-    /// reads, the number of pages read, the time waited and how long one
-    /// attempt lasts, and nothing of any item. The names come last, as in an
-    /// unavailable reason: where a long text is cut for display, what was
-    /// unfinished, the counts and the times are kept. They are the only text
-    /// in it that the gate did not write ([`Self::names_shown`]).
-    fn scan_dropped_at_the_limit(&self, pages_read: usize, waited: Duration) -> String {
+    /// Keep the times and lack of a verdict before the potentially long
+    /// names. A drop gives no information about the cause of the delay.
+    fn scan_dropped_at_the_limit(&self, waited: Duration) -> String {
         format!(
             "the resume gate's claim scan of the WorkGraph open work item list was unfinished \
-             after a whole admission attempt: {pages_read} page(s) of up to {CLAIM_SCAN_PAGE} \
-             items read in {} ms, one admission attempt lasts {} ms; the scan was dropped at \
-             that limit, no verdict was drawn from the pages read and nothing was written; {}",
+             after a whole admission attempt. Waited {} ms. One admission attempt lasts {} ms. \
+             The read was incomplete, so no verdict was drawn and nothing was written. {}",
             waited.as_millis(),
             RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT.as_millis(),
             self.names_shown(),
         )
     }
 
-    /// What the gate's warning says of a claim scan that was dropped before
-    /// the limit of one attempt. The gate is not told why, so it names no
-    /// cause: it says what it had read and for how long, with the names last
-    /// as in [`Self::scan_dropped_at_the_limit`].
-    fn scan_dropped_early(&self, pages_read: usize, waited: Duration) -> String {
+    fn scan_dropped_early(&self, waited: Duration) -> String {
         format!(
             "the resume gate's claim scan was dropped before the limit of one admission \
-             attempt: {pages_read} page(s) of up to {CLAIM_SCAN_PAGE} items read in {} ms, one \
-             admission attempt lasts {} ms; the gate does not know why it was dropped; no \
-             verdict was drawn from the pages read and nothing was written; {}",
+             attempt. Waited {} ms. One admission attempt lasts {} ms. \
+             The gate does not know why it was dropped. \
+             The read was incomplete, so no verdict was drawn and nothing was written. {}",
             waited.as_millis(),
             RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT.as_millis(),
             self.names_shown(),
@@ -745,7 +659,8 @@ impl WorkGraphResumeGate {
         item: &WorkItem,
         run: &str,
     ) -> Result<Option<ResumeCheck>, WorkGraphError> {
-        if let Some(terminal) = terminal_status_name(item.status) {
+        if let Some(end) = meerkat::WorkGraphMachine::terminal_outcome(item)? {
+            let terminal = end.as_str();
             return Ok(Some(ResumeCheck::Superseded(
                 self.reason_handed_on(item, format!("its work item {} is {terminal}", item.id))
                     .await,
@@ -828,16 +743,6 @@ impl WorkGraphResumeGate {
 /// longer exists is told the same, so the sentence does not say which of
 /// the two it is.
 const SUPERSEDED_WITHOUT_CAUSE: &str = "its work is no longer this run's to continue";
-
-/// The wire name of a terminal work status; `None` for a live one.
-fn terminal_status_name(status: WorkStatus) -> Option<&'static str> {
-    match status {
-        WorkStatus::Completed => Some("completed"),
-        WorkStatus::Cancelled => Some("cancelled"),
-        WorkStatus::Failed => Some("failed"),
-        WorkStatus::Open | WorkStatus::InProgress | WorkStatus::Blocked => None,
-    }
-}
 
 /// `name` with every control character replaced by `?`, for a reason that is
 /// shown to a caller: an escape sequence, a line break or a NUL in a name
@@ -934,11 +839,12 @@ mod tests {
         AttentionListRequest, AttentionProjectionRequest, ClaimWorkItemRequest,
         CloseWorkItemRequest, DisabledWorkGraphStore, GoalAttentionTarget, GoalCreateRequest,
         MemoryWorkGraphStore, ReleaseWorkItemRequest, WorkAttentionBinding, WorkEdge,
-        WorkGraphEvent, WorkGraphEventFilter, WorkGraphStore, WorkGraphStoreKind, WorkItemId,
-        WorkNamespace, WorkOwner,
+        WorkGraphEvent, WorkGraphEventFilter, WorkGraphStore, WorkGraphStoreKind, WorkItemFilter,
+        WorkItemId, WorkNamespace, WorkOwner,
     };
 
     use super::*;
+    use meerkat::WorkStatus;
 
     const MOB: &str = "durable-mob";
     const WORKER: &str = "worker-1";
@@ -1536,24 +1442,24 @@ mod tests {
         assert!(kept.claim.is_some(), "a live claim is left alone");
     }
 
-    /// A lapsed claim on an item past the first page of the claim scan still
-    /// supersedes the run: the scan reads every page.
+    /// A claim older than 1,000 newer rows remains part of one
+    /// observation. A public list page would omit this row.
     #[tokio::test]
-    async fn resume_gate_checks_claims_past_the_first_page() {
-        let service = service();
+    async fn resume_checks_past_the_page_limit_in_one_observation() {
+        let store = SlowListStore::new();
+        let service = store.direct();
         let worker = Worker::named(WORKER);
         let lapsed = plain_item(&service).await;
         claim(&service, &lapsed, member_key(WORKER), lapsing_soon()).await;
-        // A full page of newer open items (the WorkGraph maximum, 1000) puts
-        // the claimed item on the second page.
         for _ in 0..1000 {
             plain_item(&service).await;
         }
         let_the_lease_lapse().await;
 
-        let gate = WorkGraphResumeGate::new(service.clone());
+        let gate = WorkGraphResumeGate::new(store.service());
         let check = gate.check_worker(worker.resuming(None)).await;
         assert!(superseded_reason(&check).contains("lapsed"), "{check:?}");
+        assert_eq!(store.lists(), 1, "the whole open set was read once");
         let after = service
             .get(None, None, lapsed.id.clone())
             .await
@@ -1823,7 +1729,7 @@ mod tests {
 
     /// The memory store behind a list of the open items that can be made
     /// slow: from a chosen `list_items` call on, each list waits a set time
-    /// before it reads. Nothing fails. It counts the writes it passes on, so
+    /// after it reads and before it answers. It counts the writes it passes on, so
     /// a row can assert that the gate wrote nothing.
     struct SlowListStore {
         inner: Arc<MemoryWorkGraphStore>,
@@ -1837,6 +1743,7 @@ mod tests {
         /// When set, every read of an item or of the item list fails with a
         /// store error of this text.
         failing_with: Mutex<Option<String>>,
+        omit_claim: std::sync::atomic::AtomicBool,
     }
 
     impl SlowListStore {
@@ -1849,6 +1756,7 @@ mod tests {
                 writes: AtomicUsize::new(0),
                 stalled: tokio::sync::Notify::new(),
                 failing_with: Mutex::new(None),
+                omit_claim: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1879,7 +1787,7 @@ mod tests {
         }
 
         /// From the `call`th list made after this on, each list of the items
-        /// waits `wait` before it reads.
+        /// waits `wait` before it returns the observation.
         fn slow_from(&self, call: usize, wait: Duration) {
             self.list_calls.store(0, Ordering::SeqCst);
             *self.slow_for.lock().unwrap() = wait;
@@ -1999,13 +1907,19 @@ mod tests {
         ) -> Result<Vec<WorkItem>, WorkGraphError> {
             self.read_fault()?;
             let call = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut rows = self.inner.list_items(filter).await?;
+            if self.omit_claim.load(Ordering::SeqCst) {
+                for row in &mut rows {
+                    row.claim = None;
+                }
+            }
             let slow_from = self.slow_from_call.load(Ordering::SeqCst);
             if slow_from != 0 && call >= slow_from {
                 let wait = *self.slow_for.lock().unwrap();
                 self.stalled.notify_one();
                 tokio::time::sleep(wait).await;
             }
-            self.inner.list_items(filter).await
+            Ok(rows)
         }
 
         async fn list_attention_matching_bounded(
@@ -2126,13 +2040,30 @@ mod tests {
         );
     }
 
-    /// The gate's claim scan makes one list of the store for each page it
-    /// reads. The store here cannot say that it never held an audience, so
-    /// a reader that some audience could hide something from is judged
-    /// with a second read beside every page; the gate reads as the host,
-    /// which no audience hides anything from, and reads each page once.
     #[tokio::test]
-    async fn a_claim_scan_makes_one_store_list_for_each_page() {
+    async fn a_missing_projection_cannot_establish_the_absence_of_a_claim() {
+        let store = SlowListStore::new();
+        let direct = store.direct();
+        let item = plain_item(&direct).await;
+        claim(&direct, &item, member_key(WORKER), in_an_hour()).await;
+        let gate = WorkGraphResumeGate::new(store.service());
+        let worker = Worker::named(WORKER);
+
+        store.omit_claim.store(true, Ordering::SeqCst);
+        let check = gate.check_worker(worker.resuming(None)).await;
+        assert!(matches!(check, ResumeCheck::Unavailable(_)), "{check:?}");
+        assert_eq!(store.writes(), 0);
+        store.omit_claim.store(false, Ordering::SeqCst);
+        assert_eq!(
+            gate.check_worker(worker.resuming(None)).await,
+            ResumeCheck::Continue
+        );
+    }
+
+    /// The gate reads an open set in one store list, including when
+    /// the namespace would fit on a single page.
+    #[tokio::test]
+    async fn a_small_claim_scan_still_reads_the_store_once() {
         let store = SlowListStore::new();
         let direct = store.direct();
         let live = plain_item(&direct).await;
@@ -2146,31 +2077,22 @@ mod tests {
             gate.check_worker(worker.resuming(None)).await,
             ResumeCheck::Continue
         );
-        assert_eq!(store.lists(), 1, "one page of items, one list of the store");
+        assert_eq!(store.lists(), 1, "one list of the store");
     }
 
-    /// A scan dropped after its first page draws no verdict, whatever that
-    /// page held. Here it held the worker's live claim, which is released
-    /// while the second page is awaited: the sighting is older than the item,
-    /// and a verdict drawn from it would let the run continue on work the
-    /// worker no longer holds. The second page does not answer, Meerkat cuts
-    /// the attempt, nothing is admitted, and the gate's warning counts the
-    /// one page it read.
+    /// The store has observed a claim, but its answer has not reached
+    /// the gate. The worker releases the claim before the attempt ends.
     #[tokio::test(start_paused = true)]
-    async fn a_dropped_claim_scan_never_continues_on_a_claim_it_sighted_earlier() {
+    async fn a_dropped_claim_scan_never_continues_on_an_unreturned_observation() {
         let attempt = meerkat_runtime::RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT;
         let store = SlowListStore::new();
         let direct = store.direct();
-        // A full page of older open items puts one item on a second page.
-        for _ in 0..CLAIM_SCAN_PAGE {
-            plain_item(&direct).await;
-        }
         let item = plain_item(&direct).await;
         let claimed = claim(&direct, &item, member_key(WORKER), in_an_hour()).await;
         let gate = WorkGraphResumeGate::new(store.service());
         let request = plain_resume_request();
 
-        store.slow_from(2, attempt * 100);
+        store.slow_from(1, attempt * 100);
         let (asked, ()) = tokio::join!(one_attempt(&gate, &request), async {
             store.stalled.notified().await;
             direct
@@ -2183,10 +2105,10 @@ mod tests {
                 .await
                 .expect("release the claim");
         });
-        assert_eq!(store.lists(), 2, "the scan was on its second page");
+        assert_eq!(store.lists(), 1, "one pending observation");
         assert!(
             asked.answer.is_none(),
-            "a dropped scan draws no verdict from the page it read: {:?}",
+            "a dropped scan draws no verdict: {:?}",
             asked.answer
         );
         assert_eq!(
@@ -2200,24 +2122,19 @@ mod tests {
             );
         };
         assert!(
-            warning.contains("pages_read=1") && warning.contains("1 page(s)"),
-            "the warning counts the page that was read: {warning}"
+            warning.contains("no verdict was drawn and nothing was written"),
+            "the warning describes an incomplete observation: {warning}"
         );
         assert_eq!(store.writes(), 0, "a dropped scan wrote nothing");
     }
 
-    /// As above, with the worker's lapsed claim on the first page: a dropped
-    /// scan answers no superseded verdict, writes no expiry and remembers
-    /// nothing for the run, so the same run asked again over a list that
-    /// answers is decided then.
+    /// A lapsed claim in the store's undelivered result cannot be
+    /// observed or released. A subsequent attempt reads afresh.
     #[tokio::test]
     async fn a_dropped_claim_scan_never_supersedes_and_writes_nothing() {
         let attempt = meerkat_runtime::RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT;
         let store = SlowListStore::new();
         let direct = store.direct();
-        for _ in 0..CLAIM_SCAN_PAGE {
-            plain_item(&direct).await;
-        }
         let item = plain_item(&direct).await;
         let claimed = claim(&direct, &item, member_key(WORKER), lapsing_soon()).await;
         let_the_lease_lapse().await;
@@ -2226,12 +2143,12 @@ mod tests {
         let request = plain_resume_request();
 
         tokio::time::pause();
-        store.slow_from(2, attempt * 100);
+        store.slow_from(1, attempt * 100);
         let asked = one_attempt(&gate, &request).await;
-        assert_eq!(store.lists(), 2, "the scan was on its second page");
+        assert_eq!(store.lists(), 1, "one pending observation");
         assert!(
             asked.answer.is_none(),
-            "a dropped scan draws no verdict from the page it read: {:?}",
+            "a dropped scan draws no verdict: {:?}",
             asked.answer
         );
         let &[warning] = asked.dropped_at_the_limit().as_slice() else {
@@ -2241,8 +2158,8 @@ mod tests {
             );
         };
         assert!(
-            warning.contains("pages_read=1") && warning.contains("1 page(s)"),
-            "the warning counts the page that was read: {warning}"
+            warning.contains("no verdict was drawn and nothing was written"),
+            "the warning describes an incomplete observation: {warning}"
         );
         assert_eq!(store.writes(), 0, "a dropped scan wrote nothing");
         assert_eq!(
@@ -2525,7 +2442,7 @@ mod tests {
     /// Meerkat counts as timed out. The round lasts as in the released
     /// version. Each time its scan is dropped the gate writes one warning:
     /// dropped at the attempt's limit, unfinished after a whole attempt, with
-    /// the run, the pages read and the time waited, and no word of why. The
+    /// the run, the time waited, and no word of why. The
     /// same run asked again once the list answers is decided as ever.
     #[tokio::test(start_paused = true)]
     async fn timeout_through_a_whole_round_meerkats_cut_wins_and_the_gate_logs_each_drop() {
@@ -2564,12 +2481,10 @@ mod tests {
             };
             for part in [
                 format!("run={}/{}", request.session_id, request.run_id),
-                "pages_read=0".to_string(),
                 format!("elapsed_ms={}", attempt.as_millis()),
                 format!("attempt_limit_ms={}", attempt.as_millis()),
                 "open work item list was unfinished after a whole admission attempt".to_string(),
-                format!("0 page(s) of up to {CLAIM_SCAN_PAGE} items"),
-                "no verdict was drawn from the pages read and nothing was written".to_string(),
+                "no verdict was drawn and nothing was written".to_string(),
                 format!(
                     "realm '{}' namespace '{}'",
                     mob_realm(),
@@ -2640,7 +2555,7 @@ mod tests {
     /// released version. The gate's word is the warning it writes as its
     /// scan is dropped. A drop within one tick of the limit is still
     /// logged as a drop at the limit, the scan unfinished after a whole
-    /// attempt, with the run, the pages read and the time waited.
+    /// attempt, with the run, the time waited.
     #[tokio::test(start_paused = true)]
     async fn timeout_not_aligned_meerkats_cut_wins_and_the_gate_logs_the_drop_at_the_limit() {
         let attempt = meerkat_runtime::RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT;
@@ -2671,12 +2586,10 @@ mod tests {
         };
         for part in [
             format!("run={}/{}", request.session_id, request.run_id),
-            "pages_read=0".to_string(),
             format!("elapsed_ms={}", attempt.saturating_sub(tick).as_millis()),
             format!("attempt_limit_ms={}", attempt.as_millis()),
             "open work item list was unfinished after a whole admission attempt".to_string(),
-            format!("0 page(s) of up to {CLAIM_SCAN_PAGE} items"),
-            "no verdict was drawn from the pages read and nothing was written".to_string(),
+            "no verdict was drawn and nothing was written".to_string(),
             format!(
                 "realm '{}' namespace '{}'",
                 mob_realm(),
@@ -2708,8 +2621,7 @@ mod tests {
     /// run for a quarter of its time by then, so Meerkat's cut drops the
     /// scan well before the limit as the gate measures it. The cut wins,
     /// nothing is admitted and nothing is written. The gate's warning says
-    /// what it knows: a scan dropped before the attempt's limit, the pages
-    /// read and the time waited. It names no cause, and it is not the
+    /// what it knows: a scan dropped before the attempt's limit, the time waited. It names no cause, and it is not the
     /// warning of a scan unfinished after a whole attempt.
     #[tokio::test(start_paused = true)]
     async fn timeout_after_a_late_entry_the_gate_logs_a_drop_without_a_cause() {
@@ -2735,10 +2647,9 @@ mod tests {
         };
         for part in [
             format!("run={}/{}", request.session_id, request.run_id),
-            "pages_read=0".to_string(),
             format!("elapsed_ms={}", attempt.saturating_sub(late).as_millis()),
             format!("attempt_limit_ms={}", attempt.as_millis()),
-            "the gate does not know why".to_string(),
+            "The gate does not know why".to_string(),
         ] {
             assert!(
                 warning.contains(&part),
@@ -2759,7 +2670,7 @@ mod tests {
     /// UNRELATED DROP. A caller that drops the gate's answer early, after a
     /// quarter of an attempt, has cancelled the check; no attempt timed out.
     /// The gate's warning says that its scan was dropped before the
-    /// attempt's limit, with the pages read and the time waited, and that it
+    /// attempt's limit, with the time waited, and that it
     /// does not know why. Nothing says that a whole attempt had passed or
     /// that anything was slow, and nothing is written. The same run asked
     /// again is decided as ever.
@@ -2790,10 +2701,9 @@ mod tests {
         };
         for part in [
             format!("run={}/{}", request.session_id, request.run_id),
-            "pages_read=0".to_string(),
             format!("elapsed_ms={}", early.as_millis()),
             format!("attempt_limit_ms={}", attempt.as_millis()),
-            "the gate does not know why".to_string(),
+            "The gate does not know why".to_string(),
         ] {
             assert!(
                 warning.contains(&part),
@@ -2882,7 +2792,7 @@ mod tests {
             WorkNamespace::default(),
         ));
 
-        let said = gate.scan_dropped_at_the_limit(usize::MAX, Duration::MAX);
+        let said = gate.scan_dropped_at_the_limit(Duration::MAX);
         assert!(
             said.contains(&realm),
             "the gate itself names the realm whole: {} bytes",
@@ -2891,13 +2801,12 @@ mod tests {
         let kept = cut_at(&said, 512);
         for part in [
             "open work item list was unfinished after a whole admission attempt".to_string(),
-            format!("{} page(s)", usize::MAX),
-            format!("read in {} ms", Duration::MAX.as_millis()),
+            format!("Waited {} ms", Duration::MAX.as_millis()),
             format!(
-                "one admission attempt lasts {} ms",
+                "One admission attempt lasts {} ms",
                 RESUMED_RUN_ADMISSION_ATTEMPT_TIMEOUT.as_millis()
             ),
-            "no verdict was drawn from the pages read and nothing was written".to_string(),
+            "no verdict was drawn and nothing was written".to_string(),
             "realm '".to_string(),
         ] {
             assert!(
@@ -2937,11 +2846,11 @@ mod tests {
         for (which, text) in [
             (
                 "the warning about a scan dropped at the limit",
-                gate.scan_dropped_at_the_limit(1, Duration::from_secs(8)),
+                gate.scan_dropped_at_the_limit(Duration::from_secs(8)),
             ),
             (
                 "the warning about a scan dropped early",
-                gate.scan_dropped_early(1, Duration::from_secs(2)),
+                gate.scan_dropped_early(Duration::from_secs(2)),
             ),
             ("a failed read", reason_of("a failed read", fault)),
             (

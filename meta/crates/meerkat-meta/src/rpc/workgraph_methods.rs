@@ -61,7 +61,7 @@ use meerkat::{
     GoalStatusRequest, LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter,
     ReleaseWorkItemRequest, WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter,
     WorkGraphIdParams, WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId,
-    WorkNamespace, WorkOwnerKey, WorkStatus,
+    WorkNamespace, WorkOwnerKey,
 };
 use serde_json::Map;
 
@@ -1888,10 +1888,10 @@ async fn workgraph_write_answer(
         }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
-            if !matches!(
-                request.status,
-                WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
-            ) {
+            if meerkat::WorkGraphMachine::close_target(request.status)
+                .map_err(workgraph_error_to_rpc)?
+                .is_none()
+            {
                 return Err(invalid_params(
                     "status must be one of: completed, cancelled, failed",
                 ));

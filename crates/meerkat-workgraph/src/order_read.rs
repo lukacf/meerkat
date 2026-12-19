@@ -217,17 +217,22 @@ pub(crate) fn standing_at(
     subject: Option<&WorkItem>,
     now: DateTime<Utc>,
 ) -> WorkOrderStanding {
-    // The lifecycle machine classifies the order against the present, on
-    // raw facts: the store's time and, where a local holder holds one, the
-    // subject item as read. An item whose end cannot be classified is read
-    // as it stands.
-    let subject = subject.map(|item| {
-        (
-            item,
-            WorkGraphMachine::classify_terminality(item).unwrap_or(false),
-        )
-    });
-    crate::order_lifecycle::classify_standing(order, subject, now)
+    // A row in the independent order listing can explicitly carry no
+    // verdict. Preserve the refusal without withholding the other rows.
+    try_standing_at(order, subject, now).unwrap_or(WorkOrderStanding::NotClassified)
+}
+
+pub(crate) fn try_standing_at(
+    order: &WorkOrder,
+    subject: Option<&WorkItem>,
+    now: DateTime<Utc>,
+) -> Result<WorkOrderStanding, crate::WorkGraphError> {
+    let subject = subject
+        .map(|item| WorkGraphMachine::classify_terminality(item).map(|terminal| (item, terminal)))
+        .transpose()?;
+    Ok(crate::order_lifecycle::classify_standing(
+        order, subject, now,
+    ))
 }
 
 /// What a reader that did not make a request to take an offer back is told

@@ -4148,16 +4148,19 @@ impl WorkGraphService {
             return Err(not_held().into());
         }
         if let Some(order_id) = &parent.order_id {
-            let held_under = self
+            let held_under = match self
                 .store()
                 .get_order(&scope.realm_id, &scope.namespace, order_id)
                 .await?
-                .is_some_and(|order| {
+            {
+                Some(order) => {
                     order.holder() == Some(offerer)
                         && order.subject.item_id() == Some(&parent.item_id)
-                        && crate::order_read::standing_at(&order, Some(&item), now)
+                        && crate::order_read::try_standing_at(&order, Some(&item), now)?
                             == crate::WorkOrderStanding::Current
-                });
+                }
+                None => false,
+            };
             if !held_under {
                 return Err(not_held().into());
             }
@@ -4575,7 +4578,7 @@ impl WorkGraphService {
             Some(standing) => {
                 let handed_over = LifecycleInput::HandOver {
                     successor_offered_by_holder: standing.acceptor == order.offerer
-                        && crate::order_read::standing_at(&standing, Some(&item), now)
+                        && crate::order_read::try_standing_at(&standing, Some(&item), now)?
                             == crate::WorkOrderStanding::Current,
                 };
                 let ended = match order_lifecycle::apply(

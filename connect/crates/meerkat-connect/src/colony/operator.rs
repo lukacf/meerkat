@@ -648,29 +648,56 @@ pub(super) enum Local {
     Daily(super::daily::Action),
 }
 
-// Only complete, current member replies can offer a phrase to the
-// operator. Do not parse an endpoint, command or access decision here.
-fn find_hint(missing: &[UnconfiguredRead], member: &str, text: &str) -> Option<(usize, String)> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FindHint<'a> {
+    pub index: usize,
+    pub public_search: Option<&'a str>,
+}
+
+// Call only with verified member output. Resolve the scope against the host's
+// current list. The optional phrase is for display, never a request to search.
+pub(super) fn find_hint<'a>(
+    missing: &[UnconfiguredRead],
+    member: &str,
+    text: &'a str,
+) -> Option<FindHint<'a>> {
     // A blank Markdown paragraph between the two lines changes neither
     // the offered phrase nor the member's exact required scope.
-    let mut lines = text.lines().rev().filter(|line| !line.is_empty());
+    let mut lines = text
+        .lines()
+        .rev()
+        .filter(|line| !line.is_empty())
+        .peekable();
     let last = lines.next()?;
-    let phrase = lines.next()?.strip_prefix("Public search ")?;
-    if lines.any(|line| line.starts_with("Public search ") || line.starts_with("Please find "))
-        || phrase.trim() != phrase
-        || phrase.is_empty()
-        || phrase.len() > 256
-        || phrase.chars().any(char::is_control)
-    {
+    if !last.starts_with("Please find ") {
+        return None;
+    }
+    let public_search = lines
+        .next_if(|line| line.starts_with("Public search "))
+        .and_then(|line| line.strip_prefix("Public search "));
+    // A malformed, displaced or second suggestion must not fall back to a
+    // plain request. As in the finder, exclude invisible and bidi controls.
+    if lines.any(|line| {
+        let line = line.trim_start();
+        line.starts_with("Public search") || line.starts_with("Please find")
+    }) || public_search.is_some_and(|phrase| {
+        phrase.is_empty()
+            || phrase.len() > 256
+            || phrase.trim() != phrase
+            || phrase
+                .chars()
+                .any(|c| !matches!(c, '\'' | '"' | '\\') && c.escape_debug().count() != 1)
+    }) {
         return None;
     }
     let mut rows = missing.iter().enumerate().filter(|(_, row)| {
         row.identity.as_str() == member && meerkat_connect::portable::host::find_line(row) == last
     });
     let (index, _) = rows.next()?;
-    rows.next()
-        .is_none()
-        .then(|| (index + 1, phrase.to_owned()))
+    rows.next().is_none().then_some(FindHint {
+        index,
+        public_search,
+    })
 }
 
 pub(super) fn run_local<B: BufRead>(
@@ -694,12 +721,16 @@ pub(super) fn run_local<B: BufRead>(
         *hint = None;
         let (ticket, text) = turn?;
         if review.finder.is_some()
-            && let Some((number, phrase)) = find_hint(missing, member, &text)
+            && let Some(FindHint {
+                index,
+                public_search: Some(phrase),
+            }) = find_hint(missing, member, &text)
         {
+            let number = index + 1;
             println!(
                 "Member suggested a public lookup. Use /connect {number} to review it. Nothing has been sent."
             );
-            *hint = Some((number, phrase));
+            *hint = Some((number, phrase.to_owned()));
         }
         let index = review
             .publications
@@ -1553,7 +1584,10 @@ revise B
         let rows = std::slice::from_ref(&row);
         assert_eq!(
             find_hint(rows, MEMBER, &suggestion),
-            Some((1, "Calendar MCP".to_owned()))
+            Some(FindHint {
+                index: 0,
+                public_search: Some("Calendar MCP")
+            })
         );
         assert_eq!(
             find_hint(
@@ -1561,14 +1595,41 @@ revise B
                 MEMBER,
                 &format!("Public search Calendar MCP\n\n{end}\n\n")
             ),
-            Some((1, "Calendar MCP".to_owned()))
+            Some(FindHint {
+                index: 0,
+                public_search: Some("Calendar MCP")
+            })
         );
         assert_eq!(find_hint(rows, "editor:main", &suggestion), None);
         assert_eq!(
             find_hint(&[missing(), missing()], MEMBER, &suggestion),
             None
         );
+        assert_eq!(
+            find_hint(rows, MEMBER, &format!("I need a calendar.\n{end}")),
+            Some(FindHint {
+                index: 0,
+                public_search: None
+            })
+        );
+        let longest = "ö".repeat(128);
+        assert_eq!(
+            find_hint(rows, MEMBER, &format!("Public search {longest}\n{end}")),
+            Some(FindHint {
+                index: 0,
+                public_search: Some(&longest)
+            })
+        );
         for invalid in [
+            format!("{end}\n{end}"),
+            format!("{end}\n{suggestion}"),
+            format!("{end} "),
+            format!("Public search\n{end}"),
+            format!(" Public search private\n{end}"),
+            format!("Public search A\u{200b}B\n{end}"),
+            format!("Public search A\u{202e}B\n{end}"),
+            format!("Public search A\u{2066}B\n{end}"),
+            format!("Public search {longest}x\n{end}"),
             suggestion.replace("minutes", "accounts"),
             suggestion.replace("check-dates", "write"),
             format!("{suggestion}\n/quit"),

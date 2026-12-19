@@ -30,6 +30,7 @@ _ACTIONS = {
     "cancel": {"review_id"},
     "control": {"instance", "command"},
     "stop": {"instance"},
+    "stop_for_setup": {"instance"},
 }
 _COMMANDS = {
     "setup": {
@@ -382,9 +383,16 @@ class BrowserColony:
 
         # A previous launch can still be managed after this Guide changes.
         # No previous revision can enter setup or authorize another launch.
-        if action == "stop":
+        if action in ("stop", "stop_for_setup"):
             instance = data["instance"]
             launch = await self._running(store, digest, launches, instance)
+            if action == "stop_for_setup":
+                # Ordinary stop still works for historical deployments. Avoid
+                # stopping to add services to a team that cannot enter setup.
+                # The saved team must be checked again after the host drains.
+                if review:
+                    raise DraftConflict("Finish the existing setup review before adding services.")
+                await asyncio.to_thread(_select, store, identity, version, digest)
             # The host may need minutes to drain. The page polls for actual
             # completion and never treats this acknowledgement as a stop.
             self._stopping[launch] = asyncio.create_task(self._stop(store, digest, launch, instance))

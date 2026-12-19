@@ -29,6 +29,45 @@ function readScope(row, ids) {
     validGrants(row.active, ids);
 }
 
+const readFields = ["identity", "operation", "resource", "purpose"];
+// These are Connect scope IDs. Only the optional search phrase is free text.
+const readId = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,191}$/.test(value) &&
+  !value.split("/").some(part => ["", ".", ".."].includes(part));
+const visibleLine = value => text(value) && value.trim() === value &&
+  !/[\p{C}\p{Default_Ignorable_Code_Point}\p{Grapheme_Extend}]|[^\S ]/u.test(value);
+const readKey = row => JSON.stringify(readFields.map(field => row[field]));
+
+export function validReadHint(hint) {
+  if (!object(hint) || !readFields.every(field => Object.hasOwn(hint, field) && readId(hint[field])) ||
+      !Object.keys(hint).every(field => readFields.includes(field) || field === "public_search")) return false;
+  return !Object.hasOwn(hint, "public_search") ||
+    (visibleLine(hint.public_search) && new TextEncoder().encode(hint.public_search).length <= 256);
+}
+
+// Older hosts don't report missing reads. An inconsistent inventory disables
+// setup suggestions without taking away the calendar or configured grants.
+function checkedMissingReads({ missing_reads, reads }) {
+  if (missing_reads === undefined) return undefined;
+  if (!Array.isArray(missing_reads) || !Array.isArray(reads)) return null;
+  const seen = new Set(reads.map(readKey));
+  for (const row of missing_reads) {
+    if (!validReadHint(row) || Object.hasOwn(row, "public_search")) return null;
+    const key = readKey(row);
+    if (seen.has(key)) return null;
+    seen.add(key);
+  }
+  return missing_reads;
+}
+
+// Only a verified step can suggest a read for its own member. Keep model
+// text out of controls and carry it only as an optional, unsent Finder draft.
+function suggestedRead(hint, member, missing) {
+  if (!missing?.length || !validReadHint(hint) || hint.identity !== member) return;
+  const selected = missing.find(row => readFields.every(field => row[field] === hint[field]));
+  if (!selected) return;
+  return Object.hasOwn(hint, "public_search") ? { ...selected, public_search: hint.public_search } : selected;
+}
+
 function workflow([flow, definition]) {
   return text(flow) && text(definition?.definition_digest) && definition.all_steps_receive_parameters === true &&
     Array.isArray(definition.steps) && definition.steps.length && definition.steps.every(step =>
@@ -99,17 +138,19 @@ export function canViewResults(run) {
     run.steps.every(row => row.status === "completed" || row.status === "skipped");
 }
 
-export function checkedRunResults(value, run) {
+export function checkedRunResults(value, run, controls) {
   const invalid = new Error("The host did not return matching results for this run. Refresh to check its status.");
   if (!canViewResults(run) || value?.run_id !== run.run_id || value.flow !== run.flow ||
       !Array.isArray(value.outputs)) throw invalid;
   const expected = run.steps.filter(row => row.status === "completed");
   const outputs = new Map(value.outputs.map(row => [row?.step, row]));
   if (outputs.size !== expected.length || value.outputs.length !== expected.length) throw invalid;
+  const missing = controls && checkedMissingReads(controls);
   return { run_id: run.run_id, outputs: expected.map(({ step, member }) => {
     const output = outputs.get(step);
     if (output?.member !== member || typeof output.text !== "string") throw invalid;
-    return { step, member, text: output.text };
+    const missing_read = text(output.text) && suggestedRead(output.missing_read, member, missing);
+    return { step, member, text: output.text, ...(missing_read && { missing_read }) };
   }) };
 }
 
@@ -120,7 +161,7 @@ export function checkedControls(value) {
       !Array.isArray(value.schedules) || !value.schedules.every(schedule) || !buildHistory(value)) {
     throw new Error("The host returned incomplete colony information. Refresh to check again.");
   }
-  return { ...value, ...checkedRuns(value) };
+  return { ...value, ...checkedRuns(value), missing_reads: checkedMissingReads(value) };
 }
 
 // The host supplies a text rendering of the schedule for display. Compare

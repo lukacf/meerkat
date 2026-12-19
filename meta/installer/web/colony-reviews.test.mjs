@@ -64,7 +64,7 @@ test("daily activation parameters travel as original text, including duplicate k
 
 // Mount the production controls. The boundary here is the parent's typed
 // request function. No model, service, or scheduler runs in these tests.
-async function mount(t, respond, busy = false) {
+async function mount(t, respond, busy = false, onPrepareRead) {
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/" });
   const { window } = dom;
   const { document } = window;
@@ -84,7 +84,7 @@ async function mount(t, respond, busy = false) {
   const calls = [];
   const request = async command => { calls.push(command); return respond(command); };
   const render = (deploymentId, busy = false) => act(async () => root.render(
-    React.createElement(ColonyReviews, { request, deploymentId, teamSha256, busy })));
+    React.createElement(ColonyReviews, { request, deploymentId, teamSha256, busy, onPrepareRead })));
   await render("one", busy);
   const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
   async function click(label) {
@@ -596,6 +596,94 @@ const run = {
 const runs = { ...controls, runs: [run], runs_complete: true };
 const outputs = run.steps.map(({ step, member }, i) => ({ step, member, text: [html, feedback][i] }));
 const results = { run_id: run.run_id, flow: run.flow, outputs };
+
+const missing = { identity: read.identity, operation: "documents.read", resource: "minutes", purpose: "check-dates" };
+const hint = { ...missing, public_search: "Calendar <b>MCP</b>" };
+const withHint = missing_read => ({ ...results, outputs: [{ ...outputs[0], missing_read }, outputs[1]] });
+
+test("missing reads are distinct unconfigured scopes without model text, tools or grants", () => {
+  assert.equal(checkedControls(controls).missing_reads, undefined);
+  assert.deepEqual(checkedControls({ ...controls, missing_reads: [] }).missing_reads, []);
+  const configured = { identity: read.identity, operation: read.operation, resource: read.resource, purpose: read.purpose };
+  for (const missing_reads of [null, {}, [null], [hint], [configured], [missing, missing],
+    [{ ...missing, tool: "other" }], [{ ...missing, purpose: "" }], [{ ...missing, operation: 3 }],
+    [{ ...missing, resource: "a/../b" }], [{ ...missing, identity: "a\u202eb" }]]) {
+    const checked = checkedControls({ ...runs, missing_reads });
+    assert.equal(checked.missing_reads, null);
+    assert.deepEqual(checked.reads, [read]);
+    assert.deepEqual(checked.runs, [run]);
+  }
+});
+
+test("only a unique matching host scope and its own step producer can suggest a read", () => {
+  const other = { ...missing, identity: outputs[1].member };
+  const snapshot = checkedControls({ ...runs, missing_reads: [missing, other] });
+  for (const valid of [missing, hint, { ...missing, public_search: "ö".repeat(128) }]) {
+    assert.deepEqual(checkedRunResults(withHint(valid), run, snapshot).outputs, withHint(valid).outputs);
+  }
+  for (const invalid of [null, [], {}, other, { ...hint, operation: "other" }, { ...hint, purpose: "other" },
+    { ...hint, resource: "other" }, { ...hint, url: "https://other.example/" }, { ...hint, confirm: true },
+    ...[null, 3, [], {}, "", " padded", "a\nb", "ab\u200b", "a\u202eb", "a\u00a0b", "\ud800",
+      "ö".repeat(128) + "x"].map(public_search => ({ ...missing, public_search }))]) {
+    assert.deepEqual(checkedRunResults(withHint(invalid), run, snapshot).outputs, outputs);
+  }
+  for (const missing_reads of [undefined, [], [other], [missing, missing], [hint]]) {
+    assert.deepEqual(checkedRunResults(withHint(hint), run, { ...runs, missing_reads }).outputs, outputs);
+  }
+  const blank = withHint(hint);
+  blank.outputs[0].text = "";
+  assert.equal(checkedRunResults(blank, run, snapshot).outputs[0].missing_read, undefined);
+});
+
+test("setup buttons only open stop review and pass an unsent search draft solely from explicit results", async t => {
+  const selections = [];
+  let snapshot = { ...runs, missing_reads: [missing] };
+  const { calls, click, text, document, button, render } = await mount(t, command =>
+    command.action === "controls" ? snapshot : withHint(hint), false, scope => selections.push(scope));
+  const inventory = document.querySelector('[aria-label="Optional reads awaiting setup"]');
+  assert.match(inventory.textContent, /analyst:main.*documents.read on minutes.*check-dates/);
+  assert.match(inventory.textContent, /stopping the colony.*grant access separately.*stop review only/);
+  assert.equal(inventory.querySelectorAll("button").length, 1);
+  assert.ok(button("Review 10-minute grant") && !text().includes(hint.public_search));
+  assert.deepEqual(selections, []);
+  await click("Review stop for setup");
+  assert.deepEqual(selections, [missing]);
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  await click("View results");
+  const suggestion = document.querySelector('[aria-label="Suggested service read"]');
+  assert.equal(suggestion.querySelector("pre").textContent, hint.public_search);
+  assert.match(suggestion.textContent, /Untrusted model text.*Nothing has been sent/);
+  assert.ok(!document.querySelector("b,script,a,iframe"));
+  assert.deepEqual(selections, [missing]);
+  await render("one", true);
+  assert.ok(button("Review stop for setup").disabled && button("Review stop for suggested read").disabled);
+  await render("one");
+  await click("Review stop for suggested read");
+  assert.deepEqual(selections, [missing, hint]);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+  await click("Hide results");
+  assert.ok(!text().includes(hint.public_search) && !button("Review stop for suggested read"));
+  snapshot = { ...runs, missing_reads: [] };
+  await click("Refresh");
+  await click("View results");
+  assert.ok(text().includes(html) && !text().includes(hint.public_search));
+  assert.ok(!button("Review stop for setup") && !button("Review stop for suggested read"));
+});
+
+test("missing or malformed service inventory and absent setup callbacks leave normal controls available", async t => {
+  let snapshot = { ...runs, missing_reads: [missing] };
+  const { click, text, button } = await mount(t, command => command.action === "controls" ? snapshot : withHint(hint));
+  await click("View results");
+  assert.ok(text().includes(hint.public_search));
+  assert.ok(!button("Review stop for setup") && !button("Review stop for suggested read"));
+  for (snapshot of [{ ...runs, missing_reads: [hint] }, runs]) {
+    await click("Refresh");
+    await click("View results");
+    assert.ok(button("Review 10-minute grant") && text().includes(html));
+    assert.ok(!text().includes(hint.public_search));
+    assert.equal(text().includes("could not verify which optional reads"), !!snapshot.missing_reads);
+  }
+});
 
 test("missing or invalid run history stays visibly incomplete without losing existing controls", async t => {
   for (const change of [{ runs: undefined }, { runs: [run, run] }, { runs: [{ ...run, flow: "unreviewed" }] },

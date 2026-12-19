@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { endpointHost, matchesInputs, registryKeyword, scopeKey, suggestedRows } from "./colony-services.mjs";
 
@@ -168,10 +168,11 @@ function ReadSuggestion({ lead, values, rows, change }) {
   </section>;
 }
 
-function FinderForm({ models, providers, run, finderId, task, change, ...destination }) {
+function FinderForm({ models, providers, run, finderId, task, change, publicSearch, ...destination }) {
   const [model, setModel] = useState("");
   const [mode, setMode] = useState(task?.mode ?? "");
   const [need, setNeed] = useState("");
+  const requestField = useRef(null);
   const [previewed, setReview] = useState(null);
   const review = previewed?.review_id === finderId ? previewed : null;
   const [result, setResult] = useState(null);
@@ -209,7 +210,15 @@ function FinderForm({ models, providers, run, finderId, task, change, ...destina
   return <>
     <p>Describe the read in public terms. Keep team details, private names, account IDs and credentials out.
       Finder only suggests options. You review service access separately.</p>
-    <Field label="Public request" value={need} onChange={edit(setNeed)}
+    {!task && !need && publicSearch && <>
+      <p>Unverified member suggestion. Check for private details before sending.</p>
+      <pre><bdi>{publicSearch}</bdi></pre>
+      <Action onClick={() => {
+        edit(setNeed)(publicSearch);
+        requestField.current.focus();
+      }}>Copy to public request</Action>
+    </>}
+    <Field ref={requestField} label="Public request" value={need} onChange={edit(setNeed)}
       placeholder={mode === "draft" ? "Station ZRH, next 5 departures" : "Find a public train timetable for Switzerland"} maxLength={256} />
     {need && !valid && (size > 256 || !visible(need)) &&
       <p role="alert">Use one line of up to 256 UTF-8 bytes without hidden characters or surrounding spaces.</p>}
@@ -245,7 +254,7 @@ function FinderForm({ models, providers, run, finderId, task, change, ...destina
   </>;
 }
 
-export function ColonyFinder({ services, run, finderId, drafts, transfer, draft, listed, change }) {
+export function ColonyFinder({ services, run, finderId, drafts, transfer, draft, listed, change, requestedRead }) {
   const { finder_models: models, finder_providers: providers } = services;
   if (!Array.isArray(models) || !models.length || !providers ||
       !models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]))) return null;
@@ -254,8 +263,10 @@ export function ColonyFinder({ services, run, finderId, drafts, transfer, draft,
   // The planner owns a single-use request. Never reuse it with a changed
   // destination model or read scope, or after closing Finder.
   const key = JSON.stringify([models.map(id => [id, providers[id]]), services.required.map(scopeKey),
-    services.optional?.map(scopeKey), task, draft?.permission, draft?.registry?.keyword, !!draft?.finderLead]);
+    services.optional?.map(scopeKey), task, draft?.permission, draft?.registry?.keyword, !!draft?.finderLead,
+    requestedRead]);
   return <FinderPanel key={key} task={task} models={models} providers={providers} services={services}
+    publicSearch={requestedRead?.public_search}
     change={change} run={run} finderId={finderId} drafts={drafts} transfer={transfer} />;
 }
 

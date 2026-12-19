@@ -5,6 +5,7 @@ import {
 } from "./colony-services.mjs";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
+import { validReadHint } from "./colony-reviews.mjs";
 
 function Arguments({ rows = [], change }) {
   const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
@@ -170,7 +171,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, servic
   </>;
 }
 
-function Source({ scope, services, draft, replace, optional, ...actions }) {
+function Source({ scope, services, draft, replace, optional, selected, ...actions }) {
   const { kind, hosted } = draft;
   const change = patch => replace({ ...draft, confirmed: false, ...patch });
   const choose = source => {
@@ -182,7 +183,7 @@ function Source({ scope, services, draft, replace, optional, ...actions }) {
     } else replace({ source, kind: type });
   };
   return <section className="portable-workflows" aria-label={`${scope.member} · ${scope.resource}`}>
-    <h4>{scope.member} · {scope.resource}</h4>
+    <h4>{selected && <><mark>Selected read</mark>{" "}</>}{scope.member} · {scope.resource}</h4>
     <p>{scope.operation} · {scope.purpose}</p>
     <Field label="Source" value={draft.source} onChange={choose}>
       <option value="">{optional ? "Leave unconfigured" : "Choose a source…"}</option>
@@ -362,7 +363,19 @@ export function ColonyServices(props) {
   return <ServiceEditor key={props.services.addition?.epoch ?? "initial"} {...props} />;
 }
 
-function ServiceEditor({ services, request, busy, onReady }) {
+// The stopped host can allocate a different tool. Match the declared read
+// against the current missing slots before showing any member-provided text.
+function requestedScope(hint, optional, addition) {
+  if (!addition || addition.pending || addition.retry_sha256 || !validReadHint(hint)) return;
+  const matches = row => row.member === hint.identity && row.operation === hint.operation &&
+    row.resource === hint.resource && row.purpose === hint.purpose;
+  const declared = optional.filter(matches);
+  const missing = addition.missing.filter(matches);
+  if (declared.length === 1 && missing.length === 1 && [declared[0], missing[0]].every(row =>
+    !Object.hasOwn(row, "operator_reviewed") || row.operator_reviewed === true)) return missing[0];
+}
+
+function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
   const [drafts, setDrafts] = useState({});
   const [inventory, setInventory] = useState(null);
   const [prepared, setPrepared] = useState(null);
@@ -377,6 +390,7 @@ function ServiceEditor({ services, request, busy, onReady }) {
   const saved = savedSourceSummary(services);
   const valid = saved !== null && matchesOptionalReads(services);
   const addition = valid && services.addition;
+  const selected = authorized === true && !interrupted && requestedScope(requestedRead, services.optional, addition);
   const adding = !!(authorized && addition && (editing || addition.pending || addition.retry_sha256));
   const choices = adding ? { ...services, required: [], optional: addition.missing } : services;
   const { required, optional = [] } = choices;
@@ -429,6 +443,7 @@ function ServiceEditor({ services, request, busy, onReady }) {
   function source(scope, optional) {
     const key = scopeKey(scope);
     return <Source key={key} scope={scope} services={choices} optional={optional} finderId={finderId}
+      selected={scope === selected}
       draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
       discover={command => run(command, result => setInventory({ ...result, key }))}
       replace={draft => {
@@ -454,6 +469,7 @@ function ServiceEditor({ services, request, busy, onReady }) {
           Re-enter and approve the same choices to continue.</p>}
         {!interrupted && !addition?.retry_sha256 && (required.length > 0 || optional.length > 0) &&
           <ColonyFinder services={choices} run={run} finderId={finderId} drafts={drafts}
+            requestedRead={selected && services.allow_public === true ? requestedRead : undefined}
             transfer={(key, suggestion) => {
               setError("");
               setDrafts(current => ({ ...current,
@@ -492,6 +508,8 @@ function ServiceEditor({ services, request, busy, onReady }) {
           <p>After deployment, sign in to optional services as needed and review a separate grant for each read.</p>}
         {addition?.missing.length > 0 && <>
           {!saved && <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>}
+          {selected && <p><strong>Selected read</strong> · <bdi>{selected.member}</bdi> · <bdi>{selected.operation}</bdi>
+            {" on "}<bdi>{selected.resource}</bdi> for <bdi>{selected.purpose}</bdi></p>}
           <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
         </>}
         {services.servers.length > 0 && <>

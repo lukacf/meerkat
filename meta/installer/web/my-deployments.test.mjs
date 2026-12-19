@@ -351,3 +351,80 @@ test('a saved colony key without a deployment is removable only after explicit r
     assert.match(document.body.textContent, /No saved colony keys/);
   }, true);
 });
+
+test('a verified member suggestion crosses an explicit stop and restart review without sending a search', async () => {
+  const read = { role: 'service_connector', effect: 'read', review: 'operator',
+    operation: 'documents.read', resource: 'reference', purpose: 'research' };
+  const member = 'lead:main';
+  const blueprint = { project: { name: setup.name, slug: 'reading' }, target: 'linux',
+    topology: { mode: 'hub', entrypoint: member }, flows: [], connections: [],
+    agent_classes: [{ id: 'lead', instances: 1, tools: { read_only: true } }],
+    requirements: { [member]: { may_request: [read] } } };
+  const portable_team = JSON.stringify({ schema_version: 1, entrypoint: member,
+    definition_toml: '[mob]\nid = "reading"\n', roster: [{ identity: member }], edges: [],
+    requirements: { schema_version: 1, project: 'reading', needs: [], may_request: [{ ...read, member }] } }, null, 2) + '\n';
+  const portable_team_sha256 = createHash('sha256').update(portable_team).digest('hex');
+  const selection = { version: 7, sha256: portable_team_sha256 };
+  const base = `/api/guide/${setup.id}`, colony = base + '/colony';
+  const scope = { operation: read.operation, resource: read.resource, purpose: read.purpose };
+  const missing = { identity: member, ...scope };
+  const slot = { member, ...scope, tool: 'docs', server: 'connect-1' };
+  const public_search = 'Microsoft Learn documentation MCP connector';
+  const step = { member, step: 'lookup', receives_outputs_from: [] };
+  const when = '2026-12-18T12:00:00Z';
+  const run = { run_id: 'run-1', flow: 'brief', status: 'completed', created_at: when, completed_at: when,
+    steps: [{ ...step, status: 'completed' }] };
+  const commands = [];
+  await mounted(async (url, options) => {
+    if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+    if (url === base) return { id: setup.id, version: selection.version, status: 'ready', blueprint };
+    if (url === colony && !options.body) return { deployments: [selection] };
+    if (url === '/api/blueprint/validate') return { valid: true, local_team_browser: true, portable_team, portable_team_sha256 };
+    if (url.startsWith(colony + '/providers?')) return { ...selection, host_configured: true, providers: [] };
+    if (url.startsWith(colony + '?')) return url.endsWith('view=deployment')
+      ? { ...selection, status: 'running', instance: 'instance-1' } : { ...selection, status: 'stopped' };
+    if (url !== colony) return null;
+    const body = JSON.parse(options.body);
+    commands.push(body);
+    if (body.command?.action === 'controls') return {
+      reads: [], schedules: [], missing_reads: [missing], runs: [run], runs_complete: true,
+      workflows: { brief: { definition_digest: 'a'.repeat(64), all_steps_receive_parameters: true, steps: [step] } },
+    };
+    if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
+      outputs: [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
+        missing_read: { ...missing, public_search } }] };
+    if (body.action === 'stop_for_setup') return { ...selection, status: 'stopped' };
+    if (body.action === 'plan') return { ...selection, status: 'review', review_id: 'review',
+      team: portable_team, services: { authorized: true, ready: true, required: [], optional: [slot], servers: [],
+        allow_public: true, hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
+        addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false } } };
+    throw new Error('Unexpected command');
+  }, async ({ document, button, click, settle }) => {
+    await click('Open and manage');
+    await click('Manage colony');
+    await act(settle);
+    assert.ok(button('Review stop for setup'));
+    assert.doesNotMatch(document.body.textContent, /Microsoft Learn/);
+    await click('View results');
+    await click('Review stop for suggested read');
+    assert.match(document.activeElement.textContent, /documents.read.*reference.*lead:main/);
+    await click('Keep running');
+    assert.equal(commands.length, 2);
+    await click('Review stop for suggested read');
+    await click('Confirm stop');
+    assert.deepEqual(commands.at(-1), { ...selection, action: 'stop_for_setup', instance: 'instance-1' });
+    await click('Review restart');
+    await act(settle);
+    await click('Review team and services');
+    await click('Add optional services');
+    await click('Help me find a service');
+    const field = document.querySelector('[aria-label="Connect Finder"] input');
+    assert.equal(field.value, '');
+    await click('Copy to public request');
+    assert.equal(field.value, public_search);
+    assert.deepEqual(commands.map(body => body.command?.action ?? body.action), ['controls', 'run_results', 'stop_for_setup', 'plan']);
+    assert.ok(!JSON.stringify(commands).includes(public_search));
+    assert.deepEqual(Object.values(window.sessionStorage), ['z'.repeat(43)]);
+    assert.equal(window.localStorage.length, 0);
+  }, true);
+});

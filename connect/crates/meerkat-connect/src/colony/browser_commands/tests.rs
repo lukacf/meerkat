@@ -31,6 +31,9 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [
+            "missing_reads",
+            "missing_read",
+            "public_search",
             "idempotency_key",
             "duration_ms",
             "method",

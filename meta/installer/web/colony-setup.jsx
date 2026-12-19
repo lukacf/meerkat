@@ -84,7 +84,7 @@ function ModelAccess({ view, save, busy, onReview }) {
   </>;
 }
 
-function DeployReview({ plan, file, status, setup, busy, onDeploy }) {
+function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead }) {
   const [authorized, setAuthorized] = useState(false);
   const { required, optional, saved_sources } = status.services;
   const hasServices = required.length > 0 || optional?.length > 0 ||
@@ -94,7 +94,7 @@ function DeployReview({ plan, file, status, setup, busy, onDeploy }) {
     <ForgeWelcomeOrientation colony phase={ready ? "deploy" : "services"} />
     <PortableTeamReview plan={plan} validation={file} localSetup browser />
     {hasServices
-      ? <ColonyServices services={status.services} request={setup} busy={busy} onReady={setAuthorized} />
+      ? <ColonyServices requestedRead={requestedRead} services={status.services} request={setup} busy={busy} onReady={setAuthorized} />
       : <p>This team does not request any service reads.</p>}
     <section className="colony-decision" aria-label="Startup approval">
       <h3>Deploy on this computer</h3>
@@ -109,8 +109,12 @@ function DeployReview({ plan, file, status, setup, busy, onDeploy }) {
   </>;
 }
 
-function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop }) {
-  const [confirmStop, setConfirmStop] = useState(false);
+function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop, canPrepare }) {
+  const [stop, setStop] = useState(null);
+  const question = useRef(null);
+  useLayoutEffect(() => {
+    if (stop) question.current?.focus();
+  }, [stop]);
   return <>
     <ForgeWelcomeOrientation colony phase="console" />
     <section className="colony-decision">
@@ -122,17 +126,28 @@ function RunningColony({ instance, teamSha256, detail, control, busy, onConsole,
         Open in Meta Console
       </button>
     </section>
-    <ColonyReviews deploymentId={instance} teamSha256={teamSha256} request={control} busy={busy} />
+    <ColonyReviews deploymentId={instance} teamSha256={teamSha256} request={control} busy={busy || !!stop}
+      onPrepareRead={canPrepare ? read => setStop({ read }) : undefined} />
     <section className="colony-decision">
       <h3>Background operation</h3>
       <p>Closing this window leaves the colony running on this computer.</p>
-      {confirmStop ? <>
-        <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
-        <div className="portable-export-actions">
-          <button type="button" className="setup-action" disabled={busy} onClick={() => setConfirmStop(false)}>Keep running</button>
-          <button type="button" className="setup-action" disabled={busy} onClick={onStop}>Confirm stop</button>
+      {stop ? <>
+        <div ref={question} tabIndex={-1} role="group" aria-label="Review colony stop">
+          <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
+          {stop.read && <>
+            <p>Set up <strong>{stop.read.operation}</strong> on <strong>{stop.read.resource}</strong> for {stop.read.identity}
+              {" "}· Purpose {stop.read.purpose}</p>
+            <p>After stopping, review the team and choose Add optional services. The suggestion stays in this
+              window. Nothing is sent to Finder or granted by stopping.</p>
+            <p>Check for unfinished work before stopping. If you add a service, replace the old daily schedules
+              after deployment.</p>
+          </>}
         </div>
-      </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setConfirmStop(true)}>Stop colony</button>}
+        <div className="portable-export-actions">
+          <button type="button" className="setup-action" disabled={busy} onClick={() => setStop(null)}>Keep running</button>
+          <button type="button" className="setup-action" disabled={busy} onClick={() => onStop(stop.read)}>Confirm stop</button>
+        </div>
+      </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setStop({})}>Stop colony</button>}
     </section>
   </>;
 }
@@ -152,6 +167,9 @@ const messages = {
 export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, onRestart, onOpenLatest }) {
   const { file, ownsSelection } = review;
   const management = !plan;
+  // Keep only a local suggestion for this selected team. The host receives
+  // the ordinary stop request and must confirm every subsequent decision.
+  const [requestedRead, setRequestedRead] = useState(review.requestedRead);
   const [status, setStatus] = useState(null);
   const [providers, setProviders] = useState(null);
   const [operation, setOperation] = useState(null);
@@ -182,6 +200,8 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       if (!management && body?.action !== "cancel" && ["idle", "failed", "stopped", "unconfirmed"].includes(next.status))
         setProviders(checkColonyProviders(await send(null, true), version, file));
       else setProviders(null);
+      if (next.status === "running" || body?.action === "deploy" || next.setup_pending)
+        setRequestedRead(undefined);
       setStatus(next);
       if (body?.action === "setup") {
         if (next.status !== "review" || body.review_id !== next.review_id)
@@ -206,6 +226,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       if (!current() || failure.name === "AbortError") return;
       // A lost response is not a refusal. Only another observation can
       // restore controls. Never replay startup, stop or operator approval.
+      setRequestedRead(undefined);
       setStatus(null);
       setError(providerEdit && failure.status !== 403 ? "The host could not confirm the provider change. Check the saved settings and close any open startup review for this team before trying again."
         : failure.status >= 400 && failure.status < 500 ? failure.message
@@ -254,7 +275,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
     setError("");
     try {
       const checked = await reviewRestart(guideId, version, file.portable_team_sha256, controller.signal);
-      if (current() && !controller.signal.aborted) onRestart(checked);
+      if (current() && !controller.signal.aborted) onRestart({ ...checked, requestedRead });
     } catch (failure) {
       if (current() && failure.name !== "AbortError")
         setError("Forge could not verify this deployment against the saved team. Refresh the deployment records or open the latest setup.");
@@ -286,10 +307,14 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       {operation === "plan" && <p role="status">Preparing the host review…</p>}
       {operation === "deploy" && <p role="status">Sending your deployment approval…</p>}
       {reviewing ? <DeployReview key={reviewId} plan={plan} file={file} status={status}
-        busy={busy} setup={setup} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
+        busy={busy} setup={setup} requestedRead={requestedRead} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
         : status?.status === "running"
           ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
-            onConsole={openConsole} onStop={() => update({ action: "stop", instance })} />
+            onConsole={openConsole} canPrepare={!status.setup_pending && (!management || review.currentVersion === version)}
+            onStop={read => {
+              setRequestedRead(read);
+              update({ action: read ? "stop_for_setup" : "stop", instance });
+            }} />
           : status ? <>
             {status.status !== "idle" && <h3 role="status">{messages[status.status]}</h3>}
             {typeof status.detail === "string" && <p>{status.detail}</p>}

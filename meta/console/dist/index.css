@@ -1,4 +1,4 @@
-/* ../packages/console-components/src/styles/tokens.css */
+/* packages/console-components/src/styles/tokens.css */
 .cc-theme-scope {
   --_cc-font-display-default:
     "Inter Tight",
@@ -153,7 +153,7 @@
   --_cc-sidebar-pad-left: var(--cc-sidebar-pad-left, 12px);
 }
 
-/* ../packages/console-components/src/styles/themes.css */
+/* packages/console-components/src/styles/themes.css */
 .cc-theme-scope {
   color-scheme: dark;
 }
@@ -383,7 +383,7 @@
   }
 }
 
-/* ../packages/console-components/src/styles/conversation.css */
+/* packages/console-components/src/styles/conversation.css */
 .cc-conversation-transcript {
   display: grid;
   align-content: start;
@@ -3517,7 +3517,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   overflow-wrap: anywhere;
 }
 
-/* ../packages/console-components/src/styles/conversation-panel.css */
+/* packages/console-components/src/styles/conversation-panel.css */
 .cc-conversation-panel {
   min-width: 0;
   min-height: 0;
@@ -3546,7 +3546,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   box-shadow: 0 0 12px color-mix(in srgb, var(--_cc-member-accent) 60%, transparent);
 }
 
-/* ../packages/console-components/src/styles/workbench.css */
+/* packages/console-components/src/styles/workbench.css */
 .cc-workbench {
   position: relative;
   z-index: 1;
@@ -3634,7 +3634,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   height: 0;
 }
 
-/* ../packages/console-components/src/styles/dock.css */
+/* packages/console-components/src/styles/dock.css */
 .cc-dock {
   --_cc-content-width-default: 100%;
   --_cc-composer-width-default: 100%;
@@ -4045,7 +4045,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   background: var(--_cc-border-soft);
 }
 
-/* ../packages/console-components/src/styles/sidebar.css */
+/* packages/console-components/src/styles/sidebar.css */
 .cc-console-sidebar {
   display: grid;
   align-content: start;
@@ -4449,7 +4449,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   color: var(--_cc-foreground-strong);
 }
 
-/* ../packages/console-components/src/styles/activity.css */
+/* packages/console-components/src/styles/activity.css */
 .cc-activity-rail {
   height: 100%;
   min-width: 0;
@@ -4982,7 +4982,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   }
 }
 
-/* ../packages/console-components/src/styles/composer.css */
+/* packages/console-components/src/styles/composer.css */
 .cc-composer {
   width: 100%;
   min-width: 0;
@@ -5203,7 +5203,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   opacity: 0.8;
 }
 
-/* ../packages/console-components/src/styles/pending-stack.css */
+/* packages/console-components/src/styles/pending-stack.css */
 .cc-pending-stack {
   --bg: var(--_cc-surface-canvas);
   --bg-elev-1: var(--_cc-surface-card);
@@ -6115,7 +6115,7 @@ span.cc-conversation-turn-preview__file-icon::after {
   }
 }
 
-/* ../packages/console-components/src/styles/topology.css */
+/* packages/console-components/src/styles/topology.css */
 .topo {
   position: relative;
   display: flex;
@@ -7369,7 +7369,7 @@ button.topo-roletree__agent:focus-visible {
   }
 }
 
-/* ../packages/console-components/src/conversation/approvals.css */
+/* packages/console-components/src/conversation/approvals.css */
 .cc-approval {
   container-type: inline-size;
   container-name: cc-approval;
@@ -7835,7 +7835,7 @@ button.topo-roletree__agent:focus-visible {
   }
 }
 
-/* ../packages/console-components/src/styles/transport.css */
+/* packages/console-components/src/styles/transport.css */
 .cc-transport-status {
   display: flex;
   align-items: center;
@@ -7903,7 +7903,7 @@ button.topo-roletree__agent:focus-visible {
   }
 }
 
-/* ../packages/console-components/src/styles/viz.css */
+/* packages/console-components/src/styles/viz.css */
 .cc-viz-graph {
   --_viz-k: 1;
   position: relative;
@@ -9360,7 +9360,7 @@ td.cc-viz-list__connections {
   stroke-width: 2;
 }
 
-/* ../packages/console-components/src/styles/activity-charts.css */
+/* packages/console-components/src/styles/activity-charts.css */
 .cc-lanes {
   position: relative;
   width: 100%;
@@ -9711,7 +9711,7 @@ td.cc-viz-list__connections {
   stroke-width: 3;
 }
 
-/* ../packages/console-components/src/styles/panel-kit.css */
+/* packages/console-components/src/styles/panel-kit.css */
 .cc-theme-scope {
   --_cc-panel-fs-title: 15px;
   --_cc-panel-fs-body: var(--_cc-text-sm);
@@ -13905,9 +13905,9 @@ button.cc-heat__label:focus-visible {
   }
 }
 
-/* ../packages/console-components/src/styles/index.css */
+/* packages/console-components/src/styles/index.css */
 
-/* src/fonts/fonts.css */
+/* console/src/fonts/fonts.css */
 @font-face {
   font-family: "IBM Plex Mono";
   font-style: normal;
@@ -14331,7 +14331,7 @@ button.cc-heat__label:focus-visible {
     U+FFFD;
 }
 
-/* src/pending-stack.css */
+/* console/src/pending-stack.css */
 .stack.stack--console {
   container-type: inline-size;
   flex: none;
@@ -14997,7 +14997,7 @@ button.cc-heat__label:focus-visible {
   }
 }
 
-/* src/styles/base.css */
+/* console/src/styles/base.css */
 *,
 *::before,
 *::after {
@@ -15147,7 +15147,7 @@ svg[data-svg=fit],
   }
 }
 
-/* src/styles/topbar.css */
+/* console/src/styles/topbar.css */
 .meta-topbar {
   display: flex;
   align-items: stretch;
@@ -15741,7 +15741,7 @@ svg[data-svg=fit],
   font: 12px monospace;
 }
 
-/* src/styles/mcp-access.css */
+/* console/src/styles/mcp-access.css */
 .mcp-access {
   --mcp-inset: 22px;
   position: fixed;
@@ -16242,7 +16242,7 @@ svg[data-svg=fit],
   }
 }
 
-/* src/styles/shell.css */
+/* console/src/styles/shell.css */
 .meta-shell {
   display: flex;
   flex-direction: column;
@@ -16773,7 +16773,7 @@ svg[data-svg=fit],
   flex-wrap: wrap;
 }
 
-/* src/styles/sidebar.css */
+/* console/src/styles/sidebar.css */
 .sidebar__section.sidebar__section--nav {
   display: flex;
   flex-direction: column;
@@ -18237,7 +18237,7 @@ svg[data-svg=fit],
   min-height: 0;
 }
 
-/* src/styles/dock.css */
+/* console/src/styles/dock.css */
 .main .cc-dock-panel.is-solitary {
   background: var(--bg-elev-1);
   border: 1px solid var(--line);
@@ -18936,7 +18936,7 @@ svg[data-svg=fit],
   }
 }
 
-/* src/styles/signals.css */
+/* console/src/styles/signals.css */
 .cc-activity-rail__controls {
   display: none;
 }
@@ -19377,7 +19377,7 @@ button.signal__event:hover .signal__event-label {
   overflow-wrap: anywhere;
 }
 
-/* src/styles/chat.css */
+/* console/src/styles/chat.css */
 .cc-empty-state__mark {
   display: none;
 }
@@ -21271,7 +21271,7 @@ button.signal__event:hover .signal__event-label {
   }
 }
 
-/* src/styles/operator.css */
+/* console/src/styles/operator.css */
 .console-operator-panel {
   padding: 0;
   overflow: hidden;
@@ -21286,7 +21286,7 @@ button.signal__event:hover .signal__event-label {
   background: var(--_cc-surface-card);
 }
 
-/* src/styles/agent-details.css */
+/* console/src/styles/agent-details.css */
 .agent-details__head .cc-panel-head__title {
   font-size: var(--_cc-fs-entity);
   line-height: 1.25;
@@ -21561,7 +21561,7 @@ button.signal__event:hover .signal__event-label {
   margin-top: 4px;
 }
 
-/* src/styles/agent-connections.css */
+/* console/src/styles/agent-connections.css */
 .agent-connections {
   container: agent-connections / inline-size;
 }
@@ -21680,7 +21680,7 @@ button.agent-connections__peer:focus-visible {
   }
 }
 
-/* ../packages/console-components/src/styles/agenda.css */
+/* packages/console-components/src/styles/agenda.css */
 .cc-agenda {
   container-type: inline-size;
   container-name: cc-agenda;
@@ -21809,7 +21809,7 @@ button.agent-connections__peer:focus-visible {
   }
 }
 
-/* src/styles/schedules.css */
+/* console/src/styles/schedules.css */
 .schedules__frame {
   position: relative;
   display: flex;
@@ -22494,7 +22494,7 @@ button.agent-connections__peer:focus-visible {
   cursor: default;
 }
 
-/* src/styles/roster.css */
+/* console/src/styles/roster.css */
 .roster__measure {
   height: 0;
   flex: none;
@@ -22841,7 +22841,7 @@ button.agent-connections__peer:focus-visible {
   font-size: 9.5px;
 }
 
-/* src/styles/identity-changes.css */
+/* console/src/styles/identity-changes.css */
 .identity-form,
 .identity-form__inputs {
   display: flex;
@@ -23237,7 +23237,7 @@ button.agent-connections__peer:focus-visible {
   border-left: 2px solid var(--_cc-negative);
 }
 
-/* src/styles/routing.css */
+/* console/src/styles/routing.css */
 .routing__body {
   flex: 1 1 auto;
   display: flex;
@@ -23946,7 +23946,7 @@ button.agent-connections__peer:focus-visible {
   }
 }
 
-/* src/styles/logs.css */
+/* console/src/styles/logs.css */
 .logs__follow .cc-mark {
   margin-right: 2px;
 }
@@ -24463,7 +24463,7 @@ button.agent-connections__peer:focus-visible {
   box-shadow: inset 2px 0 0 var(--_cc-member-accent);
 }
 
-/* src/styles/today.css */
+/* console/src/styles/today.css */
 @container cc-pane (max-width: 470px) or (max-height: 620px) {
   .today .cc-glance-toggle {
     display: flex;
@@ -25095,7 +25095,7 @@ button.agent-connections__peer:focus-visible {
   }
 }
 
-/* src/styles/approvals.css */
+/* console/src/styles/approvals.css */
 .gating-inbox__content > .cc-notice {
   margin: 10px var(--_cc-panel-pad-x) 0;
 }
@@ -25415,7 +25415,7 @@ button.agent-connections__peer:focus-visible {
   }
 }
 
-/* src/styles/questions.css */
+/* console/src/styles/questions.css */
 .cc-question-set__hint {
   margin: 10px 0 0;
   font-size: var(--_cc-text-xs);
@@ -25710,7 +25710,7 @@ button.agent-connections__peer:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* src/styles/access.css */
+/* console/src/styles/access.css */
 .access-panel__state {
   margin-right: 6px;
 }
@@ -26474,7 +26474,7 @@ button.agent-connections__peer:focus-visible {
   color: var(--_cc-foreground-meta);
 }
 
-/* src/styles/memory.css */
+/* console/src/styles/memory.css */
 .memory-panel {
   font-variant-numeric: tabular-nums;
 }
@@ -28959,7 +28959,7 @@ button.memory-flow__hit:focus-visible {
   }
 }
 
-/* src/styles/workgraph.css */
+/* console/src/styles/workgraph.css */
 @container cc-panel (max-width: 599px) {
   .workgraph__filters:has(~ * .cc-drawer-layout.has-drawer) {
     display: none;
@@ -30739,7 +30739,7 @@ button.workgraph-drawer__link-title:focus-visible {
   padding: 5px;
 }
 
-/* src/styles/workgraph-map.css */
+/* console/src/styles/workgraph-map.css */
 .work-map {
   min-height: 0;
   flex: 1;
@@ -31870,7 +31870,7 @@ button.workgraph-drawer__link-title:focus-visible {
   }
 }
 
-/* src/styles/workgraph-cards.css */
+/* console/src/styles/workgraph-cards.css */
 .work-cards {
   --rail: clamp(264px, 30cqi, 364px);
   display: grid;
@@ -32478,7 +32478,7 @@ button.workgraph-drawer__link-title:focus-visible {
   }
 }
 
-/* src/styles/work-orders.css */
+/* console/src/styles/work-orders.css */
 .work-orders {
   position: relative;
   display: flex;
@@ -32696,7 +32696,7 @@ button.workgraph-drawer__link-title:focus-visible {
   max-width: 100%;
 }
 
-/* src/styles/health.css */
+/* console/src/styles/health.css */
 .health__body {
   padding-bottom: var(--_cc-sp-8);
   scroll-padding-top: 40px;
@@ -32776,9 +32776,9 @@ button.workgraph-drawer__link-title:focus-visible {
   gap: 4px;
 }
 
-/* src/styles/voice.css */
+/* console/src/styles/voice.css */
 
-/* src/styles/touch.css */
+/* console/src/styles/touch.css */
 @media (pointer: coarse) {
   .meta-shell {
     --_cc-panel-control-h: 34px;
@@ -32899,7 +32899,7 @@ button.workgraph-drawer__link-title:focus-visible {
   }
 }
 
-/* src/console-host.css */
+/* console/src/console-host.css */
 [data-testid=meerkat-console] {
   --bg: var(--_cc-surface-canvas);
   --bg-sunken: var(--_cc-surface-soft);
@@ -32996,7 +32996,7 @@ button.workgraph-drawer__link-title:focus-visible {
   flex-wrap: wrap;
 }
 
-/* src/panels/CoordinationTrends.css */
+/* console/src/panels/CoordinationTrends.css */
 .coordination-trends__agent {
   max-width: 100%;
 }
@@ -33047,7 +33047,7 @@ button.workgraph-drawer__link-title:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* src/panels/files/files.css */
+/* console/src/panels/files/files.css */
 .files-panel .files-body {
   padding: 12px var(--_cc-panel-pad-x) 24px;
   overflow-wrap: anywhere;
@@ -33235,7 +33235,7 @@ button.workgraph-drawer__link-title:focus-visible {
   }
 }
 
-/* src/panels/voice-bar.css */
+/* console/src/panels/voice-bar.css */
 .composer__voice {
   display: inline-flex;
   align-items: center;

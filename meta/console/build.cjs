@@ -25,6 +25,10 @@ const alias = {
 // Shared packages import clsx etc. — resolve from console/node_modules
 const nodePaths = [path.resolve(__dirname, "node_modules")];
 
+// Resolve module labels from Meta. The standalone WebRTC helper lives in
+// the sibling sdks/ directory. Paths two levels up now leave the checkout.
+const bundleRoot = path.resolve(__dirname, "..");
+
 const bundleSyntaxOptions = {
   jsx: "automatic",
   // Emit escaped strings so file-hygiene hooks cannot trim whitespace inside
@@ -72,7 +76,7 @@ async function main() {
   // Browser app bundle (IIFE) served by the gateway. Built first: its
   // version is what the gateway's page names, and the library is told it.
   await build({
-    absWorkingDir: __dirname,
+    absWorkingDir: bundleRoot,
     entryPoints: [browserSourcePath],
     outfile: appBundlePath,
     bundle: true,
@@ -119,7 +123,7 @@ async function main() {
   // it loaded, a page that mounts this library cannot, and both compare it
   // with the bundle the gateway says it serves (src/lib/console-bundle.ts).
   await build({
-    absWorkingDir: __dirname,
+    absWorkingDir: bundleRoot,
     entryPoints: [indexSourcePath],
     outfile: libraryBundlePath,
     bundle: true,

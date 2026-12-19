@@ -1318,25 +1318,41 @@ impl IdentityGate {
     /// agent is archived, an unarchive while it is not, a removal once the
     /// agent is gone. So a request that is asked again after a later change
     /// undid it moves no schedule.
-    async fn follow_schedules_again(&self, mob: &MobHandle, change: &IdentityChangeSpec) {
+    async fn follow_schedules_again(
+        &self,
+        mob: &MobHandle,
+        change: &IdentityChangeSpec,
+        requester: &ChangeRequester,
+        outcome: IdentityOutcome,
+    ) -> IdentityOutcome {
         let Some(schedules) = &self.schedules else {
-            return;
+            return outcome;
         };
         let (effect, name) = match change {
             IdentityChangeSpec::Archive(agent) => (ScheduleEffect::Paused, &agent.name),
             IdentityChangeSpec::Unarchive(agent) => (ScheduleEffect::Resumed, &agent.name),
             IdentityChangeSpec::Remove(agent) => (ScheduleEffect::Ended, &agent.name),
-            _ => return,
+            _ => return outcome,
         };
-        let stands = match (effect, self.agent(mob, name).await) {
-            (ScheduleEffect::Paused, Ok(Some(agent))) => agent.archived,
-            (ScheduleEffect::Resumed, Ok(Some(agent))) => !agent.archived,
-            (ScheduleEffect::Ended, Ok(None)) => true,
-            _ => false,
+        // A superseded change has nothing to follow. Failure to read
+        // the agent leaves the work outstanding and must remain visible
+        // on every retry, even though the identity change is committed.
+        let followed = match self.agent(mob, name).await {
+            Err(_) => SchedulesFollowed::new(effect, Vec::new(), true),
+            Ok(current) => {
+                let stands = match (effect, current) {
+                    (ScheduleEffect::Paused, Some(agent)) => agent.archived,
+                    (ScheduleEffect::Resumed, Some(agent)) => !agent.archived,
+                    (ScheduleEffect::Ended, None) => true,
+                    _ => false,
+                };
+                if !stands {
+                    return outcome;
+                }
+                schedules.follow(mob.mob_id().as_str(), name, effect).await
+            }
         };
-        if stands {
-            let _ = schedules.follow(mob.mob_id().as_str(), name, effect).await;
-        }
+        outcome.with_schedules(name, schedules_shown_to(&requester.recorded(), followed))
     }
 
     /// Drive the mob's owed seats again, beside the change that came by. An
@@ -2701,15 +2717,11 @@ impl IdentityGate {
             Err(refusal) => return Err(refusal),
         }
         match committed_outcome(mob, &call.operation_id).await {
-            // The outcome as Core's receipt holds it. What became of an
-            // update's instructions is part of the first answer only: a
-            // replay states none. The schedules that target the agent
-            // follow the change again, and the replay states none of them
-            // either.
-            Ok(Some(outcome)) => {
-                self.follow_schedules_again(mob, &call.change).await;
-                Ok(outcome)
-            }
+            // The identity outcome is Core's recorded fact. The schedule
+            // owner reports the work this attempt actually performed.
+            Ok(Some(outcome)) => Ok(self
+                .follow_schedules_again(mob, &call.change, requester, outcome)
+                .await),
             Ok(None) => Err(reused()),
             Err(error) => Err(unsettled(&call.operation_id, &error)),
         }

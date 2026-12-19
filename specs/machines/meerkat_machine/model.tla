@@ -237,6 +237,7 @@ op_lifecycle_action_status_valid(action, status) == (IF ((action = "Start") /\ (
 deferred_authority_has_identity(witness) == (Cardinality(witness) > 0)
 runtime_authority_reconcile_decision(observation_kind, state, agent_runtime_id, fence_token, runtime_generation, runtime_epoch_id, arg_current_run_id, arg_pre_run_phase, malformed_reclaim_safe) == (IF (observation_kind = "Unavailable") THEN "Backoff" ELSE (IF (observation_kind = "Unsupported") THEN "RepairBlocked" ELSE (IF (observation_kind = "Malformed") THEN (IF malformed_reclaim_safe THEN "Quarantine" ELSE "RepairBlocked") ELSE (IF (observation_kind = "Missing") THEN "NormalizeOrReplace" ELSE (IF ((state = Some("Idle")) /\ (agent_runtime_id = None) /\ (fence_token = None) /\ (runtime_generation = None) /\ (arg_current_run_id = None) /\ (arg_pre_run_phase = None)) THEN "Converged" ELSE "NormalizeOrReplace")))))
 agent_completion_told_reach(applied, carried) == (IF (applied >= carried) THEN applied ELSE carried)
+turn_cancellable(arg_phase) == ((arg_phase # "Ready") /\ (arg_phase # "Completed") /\ (arg_phase # "Failed") /\ (arg_phase # "Cancelled"))
 meerkat_session_llm_filter_allows_view_image(filter) == (IF (filter.tag = "All") THEN TRUE ELSE (IF ((filter.tag = "Allow") /\ (\E name \in meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))) THEN TRUE ELSE ((filter.tag = "Deny") /\ ~((\E name \in meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))))))
 meerkat_session_llm_filter_has_view_image_only(filter) == ((filter.tag = "Deny") /\ (Cardinality(meerkat_tool_visibility_filter_names(filter)) = 1) /\ (\E name \in meerkat_tool_visibility_filter_names(filter) : (name = "view_image")))
 meerkat_tool_visibility_names_are_catalog_backed(names, authority_catalog) == (\A name \in names : ((name \in DOMAIN authority_catalog) /\ deferred_authority_has_identity((IF "value" \in DOMAIN (IF (name \in DOMAIN authority_catalog) THEN Some((IF name \in DOMAIN authority_catalog THEN authority_catalog[name] ELSE "None")) ELSE None) THEN (IF (name \in DOMAIN authority_catalog) THEN Some((IF name \in DOMAIN authority_catalog THEN authority_catalog[name] ELSE "None")) ELSE None)["value"] ELSE None))))
@@ -7314,7 +7315,7 @@ CancelAfterBoundaryAlreadyPending(reason) ==
 CancelAfterBoundaryForRunRunning(run_id, reason) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = FALSE)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -7327,7 +7328,7 @@ CancelAfterBoundaryForRunRunning(run_id, reason) ==
 CancelAfterBoundaryForRunRetired(run_id, reason) ==
     /\ phase = "Retired"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = FALSE)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -7340,7 +7341,7 @@ CancelAfterBoundaryForRunRetired(run_id, reason) ==
 CancelAfterBoundaryForRunRunningAlreadyPending(run_id, reason) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = TRUE)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
@@ -7351,7 +7352,7 @@ CancelAfterBoundaryForRunRunningAlreadyPending(run_id, reason) ==
 CancelAfterBoundaryForRunRetiredAlreadyPending(run_id, reason) ==
     /\ phase = "Retired"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = TRUE)
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
@@ -14988,6 +14989,7 @@ EnterExtraction(run_id, arg_max_extraction_retries) ==
     /\ (current_run_id = Some(run_id))
     /\ (turn_phase = "DrainingBoundary")
     /\ (turn_no_action_reason = None)
+    /\ (cancel_after_boundary = FALSE)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ turn_phase' = "Extracting"
@@ -15114,7 +15116,7 @@ RetryRequested(run_id, retry_attempt) ==
 CancelNow(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ turn_phase' = "Cancelling"
@@ -15125,7 +15127,7 @@ CancelNow(run_id) ==
 RequestCancelAfterBoundary(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ cancel_after_boundary' = TRUE
@@ -45036,6 +45038,84 @@ RecordOperationLeftAtOwnerReloadStopped(operation_id) ==
     /\ UnchangedFrame_2525500016a12104
 
 
+ObserveBoundaryCancellation(run_id) ==
+    /\ phase = "Running"
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ cancel_after_boundary' = (IF cancel_after_boundary THEN TRUE ELSE ((current_run_id = Some(run_id)) /\ turn_cancellable(turn_phase) /\ (turn_phase # "Cancelling")))
+    /\ UnchangedFrame_17d4d963613b5839
+
+
+ObserveBoundaryCancellationInertInitializing(run_id) ==
+    /\ phase = "Initializing"
+    /\ phase' = "Initializing"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+ObserveBoundaryCancellationInertIdle(run_id) ==
+    /\ phase = "Idle"
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+ObserveBoundaryCancellationInertAttached(run_id) ==
+    /\ phase = "Attached"
+    /\ phase' = "Attached"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+ObserveBoundaryCancellationInertRetired(run_id) ==
+    /\ phase = "Retired"
+    /\ phase' = "Retired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+ObserveBoundaryCancellationInertStopped(run_id) ==
+    /\ phase = "Stopped"
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+ObserveBoundaryCancellationInertDestroyed(run_id) ==
+    /\ phase = "Destroyed"
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+PlanBoundaryCompletion(run_id) ==
+    /\ phase = "Running"
+    /\ (current_run_id = Some(run_id))
+    /\ (turn_phase = "DrainingBoundary")
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
+EnterExtractionCancelled(run_id, arg_max_extraction_retries) ==
+    /\ phase = "Running"
+    /\ (current_run_id = Some(run_id))
+    /\ (turn_phase = "DrainingBoundary")
+    /\ (turn_no_action_reason = None)
+    /\ (cancel_after_boundary = TRUE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ turn_phase' = "Cancelled"
+    /\ boundary_count' = (boundary_count + 1)
+    /\ cancel_after_boundary' = FALSE
+    /\ boundary_cancel_dispatch_pending' = FALSE
+    /\ turn_terminal_run_id' = Some(run_id)
+    /\ terminal_outcome' = Some("Cancelled")
+    /\ extraction_active' = FALSE
+    /\ turn_no_action_reason' = None
+    /\ UnchangedFrame_46e6a81c8bd86b5a
+
+
 Next ==
     \/ Initialize
     \/ (phase = "Idle") /\ \E arg_session_id \in SessionIdValues : \E candidate_id \in StringValues : \E candidate_run_id \in RunIdValues : \E class \in DurableTailRecoveryClassValues : \E observed_lifecycle \in DurableRecoveryObservedLifecycleValues : \E observed_current_run \in DurableRecoveryObservedRunValues : \E last_committed_sequence \in 0..2 : \E prior_commit \in DurableRecoveryPriorCommitValues : \E input_evidence \in DurableRecoveryInputEvidenceValues : \E ownership \in DurableRecoveryOwnershipValues : AuthorizeDurableTailRecoveryCommitIdle(arg_session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, ownership)
@@ -48315,6 +48395,15 @@ Next ==
     \/ (phase = "Running") /\ \E operation_id \in StringValues : RecordOperationLeftAtOwnerReloadRunning(operation_id)
     \/ (phase = "Retired") /\ \E operation_id \in StringValues : RecordOperationLeftAtOwnerReloadRetired(operation_id)
     \/ (phase = "Stopped") /\ \E operation_id \in StringValues : RecordOperationLeftAtOwnerReloadStopped(operation_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellation(run_id)
+    \/ (phase = "Initializing") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertInitializing(run_id)
+    \/ (phase = "Idle") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertIdle(run_id)
+    \/ (phase = "Attached") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertAttached(run_id)
+    \/ (phase = "Retired") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertRetired(run_id)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertStopped(run_id)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : ObserveBoundaryCancellationInertDestroyed(run_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : PlanBoundaryCompletion(run_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E arg_max_extraction_retries \in 0..2 : EnterExtractionCancelled(run_id, arg_max_extraction_retries)
     \/ TerminalStutter
 
 live_delegation_steer_records_are_authorized_and_single == ((DOMAIN live_delegation_steer_digest_by_continuation = DOMAIN live_delegation_steer_operation_by_continuation) /\ (DOMAIN live_delegation_steer_reconciliation_by_continuation = DOMAIN live_delegation_steer_operation_by_continuation) /\ (\A continuation_id \in DOMAIN live_delegation_steer_delivered_by_continuation : (continuation_id \in DOMAIN live_delegation_steer_operation_by_continuation)))

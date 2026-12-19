@@ -1862,11 +1862,7 @@ impl MeerkatMachine {
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                claim.current.is_none()
-                    && matches!(
-                        claim.phase,
-                        crate::RuntimeActorMaterializationClaimPhase::Vacant
-                    )
+                claim.is_vacant()
             };
             if !matches!(entry.attachment_slot, RuntimeLoopAttachmentSlot::Empty)
                 || entry.runtime_loop_teardown.is_some()

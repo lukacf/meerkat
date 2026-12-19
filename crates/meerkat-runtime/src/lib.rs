@@ -80,6 +80,7 @@ pub mod tokio {
 pub use ::tokio;
 
 pub mod accept;
+mod actor_materialization;
 pub mod alert_user;
 #[cfg(all(feature = "local-authorization", not(target_arch = "wasm32")))]
 pub mod approval_grants;
@@ -185,18 +186,9 @@ pub(crate) struct SessionRuntimeBindingsAuthority {
     pub(crate) epoch_id: meerkat_core::RuntimeEpochId,
     pub(crate) dsl_authority: Arc<std::sync::Mutex<meerkat_machine::dsl::MeerkatMachineAuthority>>,
     pub(crate) teardown_gate: Arc<handles::HandleTeardownGate>,
-    pub(crate) materialization_claim_id: Option<uuid::Uuid>,
+    pub(crate) actor_binding: ActorBinding,
     pub(crate) materialization_claim_state:
         Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
-    /// Compatibility capability for cloneable `prepare_bindings()` results.
-    /// It is minted only while the registration is unattached and does not
-    /// itself reserve the exact materialization claim. `begin_*` atomically
-    /// converts it into a one-shot claim if the window is still vacant.
-    pub(crate) legacy_actor_materialization_generation: Option<u64>,
-    pub(crate) release_materialization_claim_on_drop: bool,
-    /// Minted by an attached actor recovery lease, whose claim sits on an
-    /// entry with a serving attachment. Such bindings own no rollback.
-    pub(crate) attached_actor_recovery: bool,
     /// The runtime owner that minted these bindings, held weakly: a session
     /// entry keeps its canonical bindings, so a strong reference here would
     /// keep the owner alive through its own registry. Read only to bind a
@@ -205,120 +197,16 @@ pub(crate) struct SessionRuntimeBindingsAuthority {
     pub(crate) machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeActorMaterializationClaimPhase {
-    Vacant,
-    Prepared,
-    Staged,
-    ActorCreating,
-    ActorMaterializedPendingCommit,
-    RetainedActor,
-    Aborting,
-}
-
-pub(crate) struct RuntimeActorMaterializationClaimState {
-    pub(crate) current: Option<uuid::Uuid>,
-    pub(crate) phase: RuntimeActorMaterializationClaimPhase,
-    /// True only when this registry entry was inserted by a unique,
-    /// rollback-owning actor materialization that has not yet attached an
-    /// executor. A successor unique prepare inherits this exact rollback
-    /// authority; cloneable compatibility bindings and pre-existing committed
-    /// registrations never gain it.
-    pub(crate) rollback_registration_available: bool,
-    /// Monotonic incarnation of the cloneable compatibility binding window.
-    /// Executor attachment increments this under the same mutex as the claim
-    /// phase, permanently fencing bindings that escaped an older window.
-    pub(crate) legacy_capability_generation: u64,
-    pub(crate) changed: Arc<crate::tokio::sync::Notify>,
-}
-
-impl RuntimeActorMaterializationClaimState {
-    pub(crate) fn new(rollback_registration_available: bool) -> Self {
-        Self {
-            current: None,
-            phase: RuntimeActorMaterializationClaimPhase::Vacant,
-            rollback_registration_available,
-            legacy_capability_generation: 0,
-            changed: Arc::new(crate::tokio::sync::Notify::new()),
-        }
-    }
-
-    pub(crate) fn exact_claim_is(
-        &self,
-        claim_id: uuid::Uuid,
-        phases: &[RuntimeActorMaterializationClaimPhase],
-    ) -> bool {
-        self.current == Some(claim_id) && phases.contains(&self.phase)
-    }
-}
-
-impl Drop for SessionRuntimeBindingsAuthority {
-    fn drop(&mut self) {
-        if !self.release_materialization_claim_on_drop {
-            return;
-        }
-        let Some(claim_id) = self.materialization_claim_id else {
-            return;
-        };
-        let changed = {
-            let mut state = self
-                .materialization_claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.exact_claim_is(
-                claim_id,
-                &[
-                    RuntimeActorMaterializationClaimPhase::Prepared,
-                    RuntimeActorMaterializationClaimPhase::Staged,
-                ],
-            ) {
-                return;
-            }
-            state.current = None;
-            state.phase = RuntimeActorMaterializationClaimPhase::Vacant;
-            Arc::clone(&state.changed)
-        };
-        changed.notify_waiters();
-    }
-}
-
-// Constructor mirrors the opaque session-binding authority payload exactly;
-// keeping each carrier explicit prevents partial or reordered minting.
-#[allow(clippy::too_many_arguments)]
+use actor_materialization::{
+    ActorBinding, BuildRoute, RegistrationRead, RuntimeActorMaterializationClaimState,
+};
+use meerkat_machine_schema::catalog::dsl::actor_materialization::ClaimId as ActorClaimId;
 pub(crate) fn session_runtime_bindings_authority(
     session_id: meerkat_core::SessionId,
     epoch_id: meerkat_core::RuntimeEpochId,
     dsl_authority: Arc<std::sync::Mutex<meerkat_machine::dsl::MeerkatMachineAuthority>>,
     teardown_gate: Arc<handles::HandleTeardownGate>,
-    materialization_claim_id: Option<uuid::Uuid>,
-    materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
-    legacy_actor_materialization_generation: Option<u64>,
-    release_materialization_claim_on_drop: bool,
-    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
-) -> Arc<dyn Any + Send + Sync> {
-    Arc::new(SessionRuntimeBindingsAuthority {
-        session_id,
-        epoch_id,
-        dsl_authority,
-        teardown_gate,
-        materialization_claim_id,
-        materialization_claim_state,
-        legacy_actor_materialization_generation,
-        release_materialization_claim_on_drop,
-        attached_actor_recovery: false,
-        machine,
-    })
-}
-
-/// The binding authority of an attached actor recovery lease: its exact
-/// claim, no compatibility generation, nothing released on drop (the lease
-/// reverts the claim), and no rollback authority.
-pub(crate) fn attached_actor_recovery_bindings_authority(
-    session_id: meerkat_core::SessionId,
-    epoch_id: meerkat_core::RuntimeEpochId,
-    dsl_authority: Arc<std::sync::Mutex<meerkat_machine::dsl::MeerkatMachineAuthority>>,
-    teardown_gate: Arc<handles::HandleTeardownGate>,
-    materialization_claim_id: uuid::Uuid,
+    actor_binding: ActorBinding,
     materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
 ) -> Arc<dyn Any + Send + Sync> {
@@ -327,38 +215,10 @@ pub(crate) fn attached_actor_recovery_bindings_authority(
         epoch_id,
         dsl_authority,
         teardown_gate,
-        materialization_claim_id: Some(materialization_claim_id),
+        actor_binding,
         materialization_claim_state,
-        legacy_actor_materialization_generation: None,
-        release_materialization_claim_on_drop: false,
-        attached_actor_recovery: true,
         machine,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn local_session_runtime_bindings_authority(
-    session_id: meerkat_core::SessionId,
-    epoch_id: meerkat_core::RuntimeEpochId,
-    dsl_authority: Arc<std::sync::Mutex<meerkat_machine::dsl::MeerkatMachineAuthority>>,
-    teardown_gate: Arc<handles::HandleTeardownGate>,
-    materialization_claim_id: Option<uuid::Uuid>,
-    materialization_claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
-    legacy_actor_materialization_generation: Option<u64>,
-    release_materialization_claim_on_drop: bool,
-    machine: std::sync::Weak<meerkat_machine::MeerkatMachineShared>,
-) -> Arc<dyn Any + Send + Sync> {
-    session_runtime_bindings_authority(
-        session_id,
-        epoch_id,
-        dsl_authority,
-        teardown_gate,
-        materialization_claim_id,
-        materialization_claim_state,
-        legacy_actor_materialization_generation,
-        release_materialization_claim_on_drop,
-        machine,
-    )
 }
 
 pub fn session_runtime_bindings_have_machine_authority(
@@ -380,28 +240,20 @@ pub enum RuntimeActorMaterializationError {
 /// Exclusive actor-create permit for one exact prepared runtime binding.
 ///
 /// The persistent session service acquires this immediately before it starts
-/// building the live actor. Dropping an uncommitted permit restores the prior
-/// prepared/staged phase; committing it records that the actor exists but is
+/// building the live actor. Losing a permit returns the slot to its prior
+/// preparation or to compensation for a spent revival offer. Commit records
+/// that the actor exists but is
 /// still owned by the surrounding materialization transaction until executor
 /// attachment or an explicit retained-actor commit.
 pub struct RuntimeActorMaterializationPermit {
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<RuntimeActorMaterializationClaimState>>,
     session_id: meerkat_core::SessionId,
     epoch_id: meerkat_core::RuntimeEpochId,
     dsl_authority: Arc<std::sync::Mutex<meerkat_machine::dsl::MeerkatMachineAuthority>>,
     teardown_gate: Arc<handles::HandleTeardownGate>,
-    previous_phase: RuntimeActorMaterializationClaimPhase,
-    transactional: bool,
-    phase_policy: RuntimeActorMaterializationPhasePolicy,
     _mutation_guard: Option<crate::tokio::sync::OwnedMutexGuard<()>>,
     committed: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeActorMaterializationPhasePolicy {
-    RejectRetired,
-    RequireArchivedRevivalBoundary,
 }
 
 impl RuntimeActorMaterializationPermit {
@@ -410,37 +262,20 @@ impl RuntimeActorMaterializationPermit {
             .dsl_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        validate_materialization_registration_authority(
+        let read = read_materialization_registration(
             &self.session_id,
             &self.epoch_id,
             &self.teardown_gate,
             &generated_authority,
-            self.phase_policy,
         )?;
         let mut state = self
             .claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.exact_claim_is(
-            self.claim_id,
-            &[RuntimeActorMaterializationClaimPhase::ActorCreating],
-        ) {
+        if !state.created(self.claim_id, read) {
             return Err(RuntimeActorMaterializationError::RegistrationClosed);
         }
-        let changed = if self.transactional {
-            state.phase = RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit;
-            None
-        } else {
-            state.current = None;
-            state.phase = RuntimeActorMaterializationClaimPhase::RetainedActor;
-            state.rollback_registration_available = false;
-            Some(Arc::clone(&state.changed))
-        };
         self.committed = true;
-        drop(state);
-        if let Some(changed) = changed {
-            changed.notify_waiters();
-        }
         Ok(())
     }
 }
@@ -454,18 +289,7 @@ impl Drop for RuntimeActorMaterializationPermit {
             .claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.exact_claim_is(
-            self.claim_id,
-            &[RuntimeActorMaterializationClaimPhase::ActorCreating],
-        ) {
-            if self.transactional {
-                state.phase = self.previous_phase;
-            } else {
-                state.current = None;
-                state.phase = RuntimeActorMaterializationClaimPhase::Vacant;
-                Arc::clone(&state.changed).notify_waiters();
-            }
-        }
+        state.build_lost(self.claim_id);
     }
 }
 
@@ -489,44 +313,30 @@ fn validated_session_runtime_bindings_authority(
     Ok(authority)
 }
 
-fn validate_materialization_registration_authority(
+// Read the exact registration under its lock. The slot evaluates the
+// session and registration phases on both Begin and Created.
+fn read_materialization_registration(
     session_id: &meerkat_core::SessionId,
     epoch_id: &meerkat_core::RuntimeEpochId,
-    teardown_gate: &Arc<handles::HandleTeardownGate>,
+    teardown_gate: &handles::HandleTeardownGate,
     generated_authority: &meerkat_machine::dsl::MeerkatMachineAuthority,
-    phase_policy: RuntimeActorMaterializationPhasePolicy,
-) -> Result<(), RuntimeActorMaterializationError> {
+) -> Result<RegistrationRead, RuntimeActorMaterializationError> {
     let state = generated_authority.state();
     let expected_session_id = meerkat_machine::dsl::SessionId::from_domain(session_id);
     let expected_epoch_id = meerkat_machine::dsl::RuntimeEpochId::from_domain(epoch_id);
-    let runtime_phase =
-        meerkat_machine::dsl_authority::runtime_phase_from_authority(generated_authority);
     if !teardown_gate.is_open()
         || state.session_id.as_ref() != Some(&expected_session_id)
-        || state.registration_phase == meerkat_machine::dsl::RegistrationPhase::Draining
-        || matches!(
-            runtime_phase,
-            crate::runtime_state::RuntimeState::Stopped
-                | crate::runtime_state::RuntimeState::Destroyed
-        )
-        || match phase_policy {
-            RuntimeActorMaterializationPhasePolicy::RejectRetired => {
-                runtime_phase == crate::runtime_state::RuntimeState::Retired
-            }
-            RuntimeActorMaterializationPhasePolicy::RequireArchivedRevivalBoundary => !matches!(
-                runtime_phase,
-                crate::runtime_state::RuntimeState::Retired
-                    | crate::runtime_state::RuntimeState::Idle
-            ),
-        }
         || state
             .active_runtime_epoch_id
             .as_ref()
-            .is_some_and(|epoch_id| epoch_id != &expected_epoch_id)
+            .is_some_and(|id| id != &expected_epoch_id)
     {
         return Err(RuntimeActorMaterializationError::RegistrationClosed);
     }
-    Ok(())
+    Ok(RegistrationRead {
+        session: state.lifecycle_phase,
+        registration: state.registration_phase,
+    })
 }
 
 /// Begin exclusive construction of the live actor for an exact prepared
@@ -534,11 +344,7 @@ fn validate_materialization_registration_authority(
 pub fn begin_session_runtime_actor_materialization(
     bindings: &meerkat_core::SessionRuntimeBindings,
 ) -> Result<RuntimeActorMaterializationPermit, RuntimeActorMaterializationError> {
-    begin_session_runtime_actor_materialization_with_phase_policy(
-        bindings,
-        RuntimeActorMaterializationPhasePolicy::RejectRetired,
-        None,
-    )
+    begin_actor_build(bindings, BuildRoute::Ordinary, None)
 }
 
 /// Begin actor construction for the exact machine-authorized
@@ -555,9 +361,9 @@ pub async fn begin_session_runtime_actor_materialization_for_archived_resume(
     authorization.begin(bindings).await
 }
 
-fn begin_session_runtime_actor_materialization_with_phase_policy(
+fn begin_actor_build(
     bindings: &meerkat_core::SessionRuntimeBindings,
-    phase_policy: RuntimeActorMaterializationPhasePolicy,
+    route: BuildRoute,
     mutation_guard: Option<crate::tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<RuntimeActorMaterializationPermit, RuntimeActorMaterializationError> {
     let authority = validated_session_runtime_bindings_authority(bindings)?;
@@ -565,48 +371,18 @@ fn begin_session_runtime_actor_materialization_with_phase_policy(
         .dsl_authority
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    validate_materialization_registration_authority(
+    let read = read_materialization_registration(
         &authority.session_id,
         &authority.epoch_id,
         &authority.teardown_gate,
         &generated_authority,
-        phase_policy,
     )?;
-    let (claim_id, previous_phase, transactional) = {
-        let mut state = authority
-            .materialization_claim_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(claim_id) = authority.materialization_claim_id {
-            if !state.exact_claim_is(
-                claim_id,
-                &[
-                    RuntimeActorMaterializationClaimPhase::Prepared,
-                    RuntimeActorMaterializationClaimPhase::Staged,
-                ],
-            ) {
-                return Err(RuntimeActorMaterializationError::RegistrationClosed);
-            }
-            let previous = state.phase;
-            state.phase = RuntimeActorMaterializationClaimPhase::ActorCreating;
-            (claim_id, previous, true)
-        } else if authority.legacy_actor_materialization_generation
-            == Some(state.legacy_capability_generation)
-            && state.current.is_none()
-            && state.phase == RuntimeActorMaterializationClaimPhase::Vacant
-        {
-            let claim_id = uuid::Uuid::new_v4();
-            state.current = Some(claim_id);
-            state.phase = RuntimeActorMaterializationClaimPhase::ActorCreating;
-            (
-                claim_id,
-                RuntimeActorMaterializationClaimPhase::Vacant,
-                false,
-            )
-        } else {
-            return Err(RuntimeActorMaterializationError::RegistrationClosed);
-        }
-    };
+    let claim_id = authority
+        .materialization_claim_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .begin(authority.actor_binding, route, read)
+        .ok_or(RuntimeActorMaterializationError::RegistrationClosed)?;
     drop(generated_authority);
     Ok(RuntimeActorMaterializationPermit {
         claim_id,
@@ -615,9 +391,6 @@ fn begin_session_runtime_actor_materialization_with_phase_policy(
         epoch_id: authority.epoch_id.clone(),
         dsl_authority: Arc::clone(&authority.dsl_authority),
         teardown_gate: Arc::clone(&authority.teardown_gate),
-        previous_phase,
-        transactional,
-        phase_policy,
         _mutation_guard: mutation_guard,
         committed: false,
     })

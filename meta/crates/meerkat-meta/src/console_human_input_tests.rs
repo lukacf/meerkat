@@ -607,6 +607,15 @@ async fn console_human_is_canonical_once_and_generic_identity_work_stays_externa
     assert!(history.iter().any(|message| matches!(message,
         Message::BlockAssistant(answer) if answer.identity.interaction_id == Some(interaction))));
 
+    // A timeout arriving after admission cannot downgrade a delivered send.
+    assert!(matches!(
+        h.aggregator
+            .mark_interaction_delivery_failed(&accepted.input_frame_id)
+            .await,
+        Err(crate::console_aggregator::ConsoleSendError::State(_))
+    ));
+    h.wait_status(&accepted, ConsoleFrameStatus::Delivered)
+        .await;
     let calls = h.client.requests.lock().unwrap().len();
     let replay = h.send(request.clone()).await.unwrap();
     assert_eq!(replay.input_frame_id, accepted.input_frame_id);

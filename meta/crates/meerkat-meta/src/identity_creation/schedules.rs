@@ -93,10 +93,9 @@ impl ScheduleRef {
 /// for the agent, after an unarchive the agent's schedules that are active
 /// (one somebody resumed by name while the agent was archived included),
 /// after a removal the ended ones. A schedule somebody paused by name is
-/// on no list of an archive or an unarchive. The list is the schedules as
-/// they stand after the change, whichever asking brought each there: a
-/// change that is asked again after one that followed only a part answers
-/// as a whole one does.
+/// on no list of an archive or an unarchive. Each attempt reports what
+/// it observed. A retry of a removal sees only schedules that had yet
+/// to end when it started. No history is reconstructed from the receipt.
 ///
 /// The list is the host's and an administrator's: a schedule that targets
 /// an agent may be anybody's. Every other caller (an agent that asks for
@@ -174,8 +173,8 @@ pub trait AgentSchedules: Send + Sync {
     /// Have the schedules that target the agent `agent` of the mob
     /// `mob_id` follow `effect`, and answer the agent's schedules as they
     /// stand after it ([`SchedulesFollowed`]). Each step changes nothing
-    /// where it has nothing to do, so the call can be made again, and it
-    /// then answers the same. It wakes and builds nothing.
+    /// where it has nothing to do. Another call reports what it observed
+    /// on that attempt. It wakes and builds nothing.
     async fn follow(&self, mob_id: &str, agent: &str, effect: ScheduleEffect) -> SchedulesFollowed;
 
     /// What [`Self::follow`] would answer for `effect` now. Nothing is

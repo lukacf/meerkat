@@ -71,6 +71,7 @@ rust_library(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -125,6 +126,7 @@ rust_library(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -180,6 +182,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -263,6 +266,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -341,6 +345,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -425,6 +430,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -503,6 +509,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -583,6 +590,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -663,6 +671,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -741,6 +750,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -821,6 +831,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -899,6 +910,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -977,6 +989,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1055,6 +1068,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1133,6 +1147,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1211,6 +1226,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1287,6 +1303,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1365,6 +1382,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1443,6 +1461,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1521,6 +1540,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1599,6 +1619,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1677,6 +1698,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1755,6 +1777,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1833,6 +1856,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1911,6 +1935,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -1989,6 +2014,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2067,6 +2093,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2145,6 +2172,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2223,6 +2251,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2301,6 +2330,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2379,6 +2409,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",
@@ -2459,6 +2490,7 @@ rust_test(
     ],
     compile_data = [
         "Cargo.toml",
+        "src/agent/state.rs",
         "src/config_template.toml",
         "src/reasoning_effort/diagnostics_cases.json",
         "src/transcript_replay.rs",

@@ -8,7 +8,7 @@
 //! - Lifecycle: the wake door, `retire()`, `respawn()`, `reset()` and
 //!   `delete_identity()`, each through Core's verbs
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4280,6 +4280,11 @@ struct TurnOutcomes {
     /// incarnation's session runtime ledger) plus the dispatch's idempotency
     /// key, so a re-dispatch of one key names the original admission's ticket.
     by_delivery: HashMap<DeliveryKey, TurnTicket>,
+    /// Eviction indexes. Under the registry lock each ticket moves from
+    /// admission order to settlement order at most once. Even equal clock
+    /// readings preserve settlement order.
+    pending: BTreeMap<u64, TurnTicket>,
+    settled: VecDeque<TurnTicket>,
     admitted: u64,
 }
 
@@ -4294,24 +4299,30 @@ type DeliveryKey = (AgentRuntimeId, SessionId, String);
 struct TrackedTurn {
     identity: AgentIdentity,
     delivery_key: Option<DeliveryKey>,
-    /// Admission order: evicts the oldest pending turn when the cap is full
-    /// of pending turns.
-    admitted: u64,
     state: TrackedTurnState,
 }
 
 enum TrackedTurnState {
-    Pending,
+    Pending {
+        admission: u64,
+    },
     Settled {
-        at: Instant,
+        at: tokio::time::Instant,
         outcome: Result<TurnOutput, String>,
     },
+}
+
+impl TrackedTurn {
+    fn expired(&self) -> bool {
+        matches!(&self.state, TrackedTurnState::Settled { at, .. }
+            if at.elapsed() >= SETTLED_TURN_RETENTION)
+    }
 }
 
 impl TurnOutcomes {
     /// Record a newly admitted turn as pending under a freshly minted ticket.
     fn admit(&mut self, identity: &AgentIdentity, delivery_key: Option<DeliveryKey>) -> TurnTicket {
-        self.prune();
+        self.make_room_for_admission();
         let ticket = loop {
             let ticket = TurnTicket::mint();
             if !self.turns.contains_key(&ticket) {
@@ -4319,6 +4330,7 @@ impl TurnOutcomes {
             }
         };
         self.admitted += 1;
+        self.pending.insert(self.admitted, ticket);
         if let Some(key) = &delivery_key {
             // A later admission under the same key (the earlier one failed)
             // takes over the index; the earlier record stays readable under
@@ -4330,11 +4342,20 @@ impl TurnOutcomes {
             TrackedTurn {
                 identity: identity.clone(),
                 delivery_key,
-                admitted: self.admitted,
-                state: TrackedTurnState::Pending,
+                state: TrackedTurnState::Pending {
+                    admission: self.admitted,
+                },
             },
         );
         ticket
+    }
+
+    /// Reads enforce retention even in an idle registry. Only a genuine
+    /// admission can displace a live ticket (and wake its waiter).
+    fn readable(&self, identity: &AgentIdentity, ticket: TurnTicket) -> Option<&TrackedTurn> {
+        self.turns
+            .get(&ticket)
+            .filter(|turn| &turn.identity == identity && !turn.expired())
     }
 
     /// The ticket of the tracked admission a re-dispatch under `key` is
@@ -4343,19 +4364,17 @@ impl TurnOutcomes {
     /// key is its decision, so the retry is tracked as an admission of its own
     /// (and reads [`TurnOutput::NoOwnResult`] if it is deduplicated after all).
     fn reusable_delivery_ticket(
-        &mut self,
+        &self,
         identity: &AgentIdentity,
         key: &DeliveryKey,
     ) -> Option<TurnTicket> {
-        self.prune();
         let ticket = *self.by_delivery.get(key)?;
-        let turn = self.turns.get(&ticket)?;
-        let reusable = &turn.identity == identity
-            && matches!(
-                turn.state,
-                TrackedTurnState::Pending | TrackedTurnState::Settled { outcome: Ok(_), .. }
-            );
-        reusable.then_some(ticket)
+        let turn = self.readable(identity, ticket)?;
+        matches!(
+            turn.state,
+            TrackedTurnState::Pending { .. } | TrackedTurnState::Settled { outcome: Ok(_), .. }
+        )
+        .then_some(ticket)
     }
 
     /// Settle the pending record `ticket` names for `identity`. Called once,
@@ -4369,19 +4388,21 @@ impl TurnOutcomes {
     ) {
         if let Some(turn) = self.turns.get_mut(&ticket)
             && &turn.identity == identity
-            && matches!(turn.state, TrackedTurnState::Pending)
+            && let TrackedTurnState::Pending { admission } = turn.state
         {
+            self.pending.remove(&admission);
+            self.settled.push_back(ticket);
             turn.state = TrackedTurnState::Settled {
-                at: Instant::now(),
+                at: tokio::time::Instant::now(),
                 outcome,
             };
         }
     }
 
     fn outcome(&self, identity: &AgentIdentity, ticket: TurnTicket) -> TurnOutcome {
-        match self.turns.get(&ticket) {
-            Some(turn) if &turn.identity == identity => match &turn.state {
-                TrackedTurnState::Pending => TurnOutcome::Pending,
+        match self.readable(identity, ticket) {
+            Some(turn) => match &turn.state {
+                TrackedTurnState::Pending { .. } => TurnOutcome::Pending,
                 TrackedTurnState::Settled {
                     outcome: Ok(output),
                     ..
@@ -4413,42 +4434,23 @@ impl TurnOutcomes {
     /// long turn that just settled keeps its full retention). Only a cap full
     /// of pending turns evicts a pending one, the oldest admitted; its waiter
     /// then reads `Unknown`, never a wrong output.
-    fn prune(&mut self) {
-        let turns = &mut self.turns;
-        turns.retain(|_, turn| match turn.state {
-            TrackedTurnState::Pending => true,
-            TrackedTurnState::Settled { at, .. } => at.elapsed() < SETTLED_TURN_RETENTION,
-        });
-        let turns = &self.turns;
-        self.by_delivery
-            .retain(|_, ticket| turns.contains_key(ticket));
-        while self.turns.len() >= TRACKED_TURNS_CAP {
-            let settled_longest_ago = self
-                .turns
-                .iter()
-                .filter_map(|(ticket, turn)| match turn.state {
-                    TrackedTurnState::Settled { at, .. } => Some((at, *ticket)),
-                    TrackedTurnState::Pending => None,
-                })
-                .min_by_key(|(at, _)| *at)
-                .map(|(_, ticket)| ticket);
-            let evicted = settled_longest_ago.or_else(|| {
-                self.turns
-                    .iter()
-                    .min_by_key(|(_, turn)| turn.admitted)
-                    .map(|(ticket, _)| *ticket)
-            });
-            let Some(evicted) = evicted else {
-                break;
-            };
-            if settled_longest_ago.is_none() {
-                tracing::warn!(
-                    ticket = %evicted,
-                    cap = TRACKED_TURNS_CAP,
-                    "ticketed turns at capacity with every one still pending; the oldest is \
-                     forgotten and reads as unknown"
-                );
-            }
+    fn make_room_for_admission(&mut self) {
+        while let Some(&ticket) = self.settled.front()
+            && (self.turns.len() >= TRACKED_TURNS_CAP
+                || self.turns.get(&ticket).is_some_and(TrackedTurn::expired))
+        {
+            self.settled.pop_front();
+            self.remove(ticket);
+        }
+        if self.turns.len() >= TRACKED_TURNS_CAP
+            && let Some((_, evicted)) = self.pending.pop_first()
+        {
+            tracing::warn!(
+                ticket = %evicted,
+                cap = TRACKED_TURNS_CAP,
+                "ticketed turns at capacity with every one still pending; the oldest is \
+                 forgotten and reads as unknown"
+            );
             self.remove(evicted);
         }
     }
@@ -21465,6 +21467,76 @@ mod turn_ticket_tests {
     }
 
     #[test]
+    fn a_lookup_at_capacity_never_spends_an_admission() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("first");
+        let first = outcomes.admit(&owner, Some(key.clone()));
+        for _ in 1..TRACKED_TURNS_CAP {
+            outcomes.admit(&owner, None);
+        }
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(first));
+        assert_eq!(
+            outcomes.reusable_delivery_ticket(&owner, &delivery_key("missing")),
+            None
+        );
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Pending);
+        outcomes.settle(&owner, first, text("original"));
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(first));
+        assert!(matches!(
+            outcomes.outcome(&owner, first),
+            TurnOutcome::Completed { .. }
+        ));
+        outcomes.admit(&owner, None);
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tickets_expire_on_both_read_paths_without_displacing_a_retry() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("retry");
+        let failed = outcomes.admit(&owner, Some(key.clone()));
+        outcomes.settle(&owner, failed, Err("boom".to_string()));
+        let retry = outcomes.admit(&owner, Some(key.clone()));
+        let other_key = delivery_key("done");
+        let done = outcomes.admit(&owner, Some(other_key.clone()));
+        outcomes.settle(&owner, done, text("answer"));
+        tokio::time::advance(SETTLED_TURN_RETENTION - Duration::from_secs(1)).await;
+        assert_eq!(
+            outcomes.reusable_delivery_ticket(&owner, &other_key),
+            Some(done)
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(outcomes.outcome(&owner, failed), TurnOutcome::Unknown);
+        assert_eq!(outcomes.outcome(&owner, done), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &other_key), None);
+        outcomes.admit(&owner, None);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(retry));
+        assert_eq!(outcomes.outcome(&owner, retry), TurnOutcome::Pending);
+        assert_eq!(outcomes.turns.len(), 2);
+        assert_eq!(outcomes.by_delivery.len(), 1);
+    }
+
+    #[test]
+    fn a_late_settlement_cannot_reinsert_an_evicted_ticket() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("oldest");
+        let first = outcomes.admit(&owner, Some(key.clone()));
+        for _ in 1..TRACKED_TURNS_CAP {
+            outcomes.admit(&owner, None);
+        }
+        let fresh = outcomes.admit(&owner, Some(key.clone()));
+        outcomes.settle(&owner, first, text("late"));
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(fresh));
+        assert_eq!(outcomes.pending.len(), TRACKED_TURNS_CAP);
+        assert!(outcomes.settled.is_empty());
+    }
+
+    #[test]
     fn a_full_registry_forgets_settled_turns_before_pending_ones() {
         let mut outcomes = TurnOutcomes::default();
         let pending = outcomes.admit(&keeper(), None);
@@ -21486,8 +21558,8 @@ mod turn_ticket_tests {
         assert_eq!(forgotten, 1);
     }
 
-    #[test]
-    fn a_long_turn_that_just_settled_is_not_the_next_eviction() {
+    #[tokio::test(start_paused = true)]
+    async fn a_long_turn_that_just_settled_is_not_the_next_eviction() {
         let mut outcomes = TurnOutcomes::default();
         // Admitted first, settles last.
         let long = outcomes.admit(&keeper(), Some(delivery_key("long")));
@@ -21497,7 +21569,7 @@ mod turn_ticket_tests {
             outcomes.settle(&keeper(), ticket, Ok(TurnOutput::Empty));
             short.push(ticket);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // All settlements share one timestamp. Their order still matters.
         outcomes.settle(&keeper(), long, text("long answer"));
         // Fill to the cap, then one more admission evicts one record: the one
         // settled longest ago, not the one admitted first.

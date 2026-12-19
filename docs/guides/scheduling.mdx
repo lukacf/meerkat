@@ -993,6 +993,16 @@ from the store. An operation the other writer already made answers what it
 answers for that state: a pause of a schedule that writer paused answers
 the paused schedule, a delete of one it deleted the deleted schedule.
 
+When a host selects a schedule from a list, pass that selection to the
+service. For example, `service.selected_by_target(&schedule).delete().await`
+follows the observed target and labels through a rename. A change to the
+target or labels returns `ScheduleStoreError::Concurrency`. Read the list
+again and decide whether the schedule still belongs in the selection.
+
+If the decision also depends on the cadence or phase, use
+`service.as_observed(&schedule)` to require the same row on every attempt.
+Its `update_and_resume` method commits both changes together.
+
 An update is applied again in the same way, and its caller's precondition
 is kept. Each time, the update is applied to the schedule as it is then
 read, and an update that names a revision (`expected_revision`) is refused
@@ -1083,6 +1093,28 @@ no dispatch yet) is planned again under the new revision. A schedule that is
 due once and has fired plans nothing when it is revised.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
+
+## When an occurrence wakes the driver
+
+For an active schedule, a pending occurrence wakes the driver at its due
+time. A claimed occurrence wakes it at lease expiry if it has an expiry,
+including while dispatching or awaiting completion. Terminal occurrences
+contribute no wakeup. Resuming a schedule restores those same choices.
+
+The in-memory and SQLite stores derive these choices from the occurrence
+lifecycle. A wakeup asks the driver to check what is due. Only the lifecycle
+machine can grant a claim or decide how to handle a missed delivery.
+
+The store reads the next occurrence and the next refill together. If a
+refill replaces its deadline with a planned occurrence, the driver sees the
+deadline or the occurrence. An invalid timestamp makes that wake time
+unavailable. The host reports the failed read and retries. A batch scan
+can still process independent schedules and report the damaged row.
+
+The store orders each schedule’s history by due time in milliseconds,
+then revision and occurrence ordinal. It applies the page limit after
+checking the exact time bounds. The agent tool uses that same order for
+its cursor, including when a new revision has the same due time.
 
 ## Executor Lease And Crash Recovery
 

@@ -602,9 +602,16 @@ impl GeminiClient {
                                 };
                                 tool_call_by_id
                                     .insert(id.clone(), (name.clone(), provider_id.cloned()));
-                                // Parse RawValue to Value
-                                let args_value: Value = serde_json::from_str(args.get())
-                                    .unwrap_or_else(|_| serde_json::json!({}));
+                                // Use the same argument object as the original call.
+                                // A RawValue can hold JSON that Value cannot represent.
+                                let args_value =
+                                    meerkat_core::ToolCallArguments::from_raw_json(args)
+                                        .map_err(|_| LlmError::InvalidRequest {
+                                            message:
+                                                "cannot replay tool arguments as a JSON object"
+                                                    .into(),
+                                        })?
+                                        .into_value();
                                 let mut part = serde_json::json!({"functionCall": {"name": name, "args": args_value}});
                                 if let Some(provider_id) = provider_id {
                                     part["functionCall"]["id"] = serde_json::json!(provider_id);
@@ -9278,6 +9285,46 @@ mod tests {
         assert!(observed.contains("voice-only discussion") && observed.contains("UNMEASURED"));
         assert!(observed.contains("Not proof"));
         server.abort();
+    }
+
+    #[test]
+    fn replay_preserves_argument_objects_or_reports_an_invalid_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = GeminiClient::new("test-key".into());
+        let build = |text: &str| {
+            let args =
+                serde_json::value::RawValue::from_string(text.to_owned()).expect("valid raw JSON");
+            let messages = [
+                Message::User(UserMessage::text("lookup")),
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::ToolUse {
+                        id: "call-1".into(),
+                        name: "lookup".into(),
+                        args,
+                        meta: None,
+                    }],
+                    StopReason::ToolUse,
+                )),
+                Message::tool_results(vec![ToolResult::new("call-1".into(), "done".into(), false)]),
+            ];
+            let request = LlmRequest::new(
+                "gemini-2.5-flash",
+                client.project_replay_messages(&messages)?,
+            );
+            client.build_request_body(&request)
+        };
+        for text in ["{}", r#"{"limit":3,"data":[true,null]}"#] {
+            assert_eq!(
+                build(text)?["contents"][1]["parts"][0]["functionCall"]["args"],
+                serde_json::from_str::<Value>(text)?
+            );
+        }
+        // The large exponent is valid raw JSON but cannot be lowered
+        // to the request body's numeric representation.
+        for text in [r#"{"limit":1e1000}"#, "null", "[]"] {
+            assert!(matches!(build(text), Err(LlmError::InvalidRequest { .. })));
+        }
+        Ok(())
     }
 
     #[test]

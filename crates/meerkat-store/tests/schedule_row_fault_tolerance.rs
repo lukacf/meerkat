@@ -294,6 +294,50 @@ async fn claim_scan_skips_poisoned_occurrence_row_and_claims_healthy_neighbor() 
 }
 
 #[tokio::test]
+async fn a_displaced_occurrence_is_never_claimed_or_counted_as_a_complete_refill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = SqliteScheduleStore::open(&path).unwrap();
+    let schedule = commit_schedule(&store, "one").await;
+    let displaced = commit_due_occurrence(&store, &schedule).await;
+    let neighbor = commit_schedule(&store, "two").await;
+    let healthy = commit_due_occurrence(&store, &neighbor).await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE schedule_occurrences SET due_at_ms = due_at_ms - 1 WHERE occurrence_id = ?1",
+        [displaced.occurrence_id.to_string()],
+    )
+    .unwrap();
+    conn.execute("UPDATE schedule_schedules SET next_refill_at_ms = 9", [])
+        .unwrap();
+
+    let read = store.read_due_refill_candidates(2).await.unwrap();
+    assert_eq!(read.row_faults.len(), 1);
+    assert_eq!(
+        read.row_faults[0].occurrence_id,
+        Some(displaced.occurrence_id.to_string())
+    );
+    assert_eq!(read.candidates.len(), 1);
+    assert_eq!(
+        read.candidates[0].schedule.schedule_id,
+        neighbor.schedule_id
+    );
+
+    let result = claim_due(&store, claim_request()).await.unwrap();
+    assert_eq!(result.transitions.len(), 1);
+    assert_eq!(result.transitions[0].occurrence_id, healthy.occurrence_id);
+    assert_eq!(result.row_faults.len(), 1);
+    assert_eq!(
+        result.row_faults[0].occurrence_id,
+        Some(displaced.occurrence_id.to_string())
+    );
+    assert_eq!(
+        result.row_faults[0].kind,
+        ScheduleStoreRowFaultKind::Deserialization
+    );
+}
+
+#[tokio::test]
 async fn refill_cursor_advances_past_a_poisoned_schedule_row() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("schedules.sqlite3");
@@ -343,6 +387,78 @@ async fn refill_cursor_advances_past_a_poisoned_schedule_row() {
         second.candidates[0].schedule.schedule_id, healthy.schedule_id,
         "poisoned head row must not permanently hide later refill work"
     );
+}
+
+#[tokio::test]
+async fn an_invalid_refill_clock_cannot_supply_a_wake_or_hide_its_neighbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = SqliteScheduleStore::open(&path).unwrap();
+    let invalid = commit_schedule(&store, "bad-clock").await;
+    let healthy = commit_schedule(&store, "working-clock").await;
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE schedule_schedules SET next_refill_at_ms = ?1 WHERE schedule_id = ?2",
+        params![i64::MIN, invalid.schedule_id.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE schedule_schedules SET next_refill_at_ms = 9 WHERE schedule_id = ?1",
+        [healthy.schedule_id.to_string()],
+    )
+    .unwrap();
+
+    assert!(matches!(
+        store.next_action_time_utc().await,
+        Err(meerkat_schedule::ScheduleStoreError::Internal(_))
+    ));
+    let first = store.read_due_refill_candidates(1).await.unwrap();
+    assert!(first.candidates.is_empty());
+    assert_eq!(first.row_faults.len(), 1);
+    assert_eq!(
+        first.row_faults[0].schedule_id,
+        Some(invalid.schedule_id.to_string())
+    );
+    assert_eq!(
+        first.row_faults[0].kind,
+        ScheduleStoreRowFaultKind::Deserialization
+    );
+    let next = store.read_due_refill_candidates(1).await.unwrap();
+    assert!(next.row_faults.is_empty());
+    assert_eq!(next.candidates.len(), 1);
+    assert_eq!(next.candidates[0].schedule.schedule_id, healthy.schedule_id);
+    assert_eq!(next.candidates[0].refill_at_utc.timestamp_millis(), 9);
+}
+
+#[tokio::test]
+async fn the_wake_observation_requires_an_exact_instant_from_either_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = SqliteScheduleStore::open(&path).unwrap();
+    let schedule = commit_schedule(&store, "wake-heads").await;
+    let occurrence = commit_due_occurrence(&store, &schedule).await;
+    let due = occurrence.due_at_utc.timestamp_millis();
+    let conn = Connection::open(&path).unwrap();
+    for refill in [Some(due - 1), Some(due + 1), None] {
+        conn.execute(
+            "UPDATE schedule_schedules SET next_refill_at_ms = ?1",
+            [refill],
+        )
+        .unwrap();
+        let wake = store.next_action_time_utc().await.unwrap();
+        assert_eq!(
+            wake.next_action_at_utc.unwrap().timestamp_millis(),
+            refill.unwrap_or(due).min(due)
+        );
+    }
+    for value in [i64::MAX, i64::MIN] {
+        conn.execute("UPDATE schedule_occurrences SET due_at_ms = ?1", [value])
+            .unwrap();
+        assert!(matches!(
+            store.next_action_time_utc().await,
+            Err(meerkat_schedule::ScheduleStoreError::Internal(_))
+        ));
+    }
 }
 
 #[tokio::test]

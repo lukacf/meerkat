@@ -1,6 +1,6 @@
 //! Bounded metadata preflight for the v1 ZIP32 profile. This does not decompress
-//! or implement CRC. zip 9.0.4 performs those operations through its streaming
-//! reader, avoiding that version's allocating/deduplicating archive index.
+//! or implement CRC. The zip crate performs those operations through its streaming
+//! reader, avoiding its allocating/deduplicating archive index.
 
 use super::*;
 

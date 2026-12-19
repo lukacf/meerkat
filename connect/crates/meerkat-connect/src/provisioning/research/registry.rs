@@ -90,6 +90,18 @@ pub fn valid_keyword(query: &str) -> bool {
     query.len() >= 2 && term(query)
 }
 
+/// Model suggestions are a short ordered list. The operator still
+/// decides which term, if any, to submit to the public registry.
+#[cfg(feature = "colony-host")]
+pub fn valid_suggestions(terms: &[String]) -> bool {
+    (1..=3).contains(&terms.len())
+        && terms.iter().enumerate().all(|(i, term)| {
+            valid_keyword(term)
+                && !term.bytes().any(|b| b.is_ascii_uppercase())
+                && !terms[..i].contains(term)
+        })
+}
+
 fn term(s: &str) -> bool {
     (1..=80).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()

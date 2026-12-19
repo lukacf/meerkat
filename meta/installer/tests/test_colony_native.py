@@ -4,7 +4,7 @@ Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
-Microsoft Learn and sends two reviewed requests to the team model.
+Microsoft Learn and sends three reviewed requests to the team model.
 """
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -125,6 +125,24 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
     model = "claude-opus-5-5"
     need = "Search Microsoft Learn documentation for the exact query AzureFunctions"
     try:
+        # A member can request a connector without sharing the task's
+        # selectors. Discovery cannot submit a keyword or prepare a read.
+        request = {"mode": "suggest", "model": model,
+                   "need": "Microsoft Learn documentation read MCP connector"}
+        review = (await setup("finder_preview", **request))["finder"]
+        challenge = {"review_id": review["review_id"]}
+        assert review == {**challenge, **request, "provider": "anthropic"}
+        result = await setup("finder_query", **challenge, confirm="find")
+        assert set(result) == {"connector"}
+        connector = result["connector"]
+        assert set(connector) == {"provider", "source", "rationale", "keywords"}
+        assert {"microsoft-learn", "learn", "microsoft"}.intersection(connector["keywords"])
+        assert connector["source"].lower().startswith((
+            "https://learn.microsoft.com/", "https://github.com/microsoft/", "https://github.com/microsoftdocs/",
+        ))
+        await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
+        assert plan.services["registry_remaining"] == 8
+
         listed = await setup("discover", url=url, confirm="inspect learn.microsoft.com")
         selection = {"url": url, "need": need, "model": model}
         await _expect_rejection(setup("finder_select", **{**selection, "url": url + "/other"}))

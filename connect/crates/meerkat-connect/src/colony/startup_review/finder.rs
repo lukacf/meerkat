@@ -1,7 +1,7 @@
 //! A reviewed public question is distinct from approving a destination.
 //! The browser receives a short-lived handle. Only this planner retains
 //! the model, search choice and the exact operator-supplied description.
-use super::super::finder::{Answer, Finder, Search, Settings, check_host, model_id};
+use super::super::finder::{Answer, Discovery, Finder, Search, Settings, check_host, model_id};
 use super::{ContentDigest, Id, PortableTeam, Result, Review};
 use meerkat_connect::provisioning::http::{PublicInspection, PublicInventory};
 use meerkat_connect::provisioning::lead::ReadLead;
@@ -223,6 +223,14 @@ impl Question {
         // Recheck the host's selection. Only the approved fields enter a
         // fresh model context. A suggestion cannot alter the stored read.
         let answer = match self.task {
+            Task::Public {
+                mode: Mode::Suggest | Mode::Web,
+            } => Box::pin(finder.discover(&self.need))
+                .await
+                .map(|found| match found {
+                    Discovery::Read(lead) => suggestion(&lead),
+                    Discovery::Connector(service) => json!({"connector":service}),
+                }),
             Task::Public { mode } => {
                 Box::pin(finder.ask_public(self.need, matches!(mode, Mode::Keywords)))
                     .await

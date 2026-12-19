@@ -40,7 +40,7 @@ macro_rules! actor_materialization_dsl {
                 // the slot if it fails. No permit stores a return address.
                 phase ClaimPhase {
                     Vacant, Prepared, Staged, CreatingPrepared, CreatingStaged,
-                    CreatingDirect, Built, Retained, Aborting, Removed,
+                    CreatingDirect, Built, Retained, Aborting, Cleaning, Removed,
                 }
 
                 input ClaimInput {
@@ -73,7 +73,8 @@ macro_rules! actor_materialization_dsl {
                     RevivalOffered { id: ClaimId },
                     Build { id: ClaimId },
                     RevivalChecked { needs_reset: bool },
-                    Cleanup { rollback: bool },
+                    Cleanup { id: ClaimId, rollback: bool },
+                    CleanupPending { id: ClaimId, rollback: bool },
                     Wake,
                 }
 
@@ -95,12 +96,16 @@ macro_rules! actor_materialization_dsl {
                 disposition RevivalChecked => local seam SurfaceResultAlignment,
                 disposition Build => local seam OwnerRealizationPlusFeedback,
                 disposition Cleanup => local seam OwnerRealizationPlusFeedback,
+                disposition CleanupPending => local seam SurfaceResultAlignment,
                 disposition Wake => local seam OwnerRealizationOnly,
 
                 invariant exact_owner {
                     self.current.is_none() == (self.lifecycle_phase == Phase::Vacant
                         || self.lifecycle_phase == Phase::Retained
                         || self.lifecycle_phase == Phase::Removed)
+                }
+                invariant no_recovery_cleanup {
+                    self.lifecycle_phase != Phase::Cleaning || !self.recovery
                 }
                 invariant recovery_has_owner {
                     !self.recovery || (self.current.is_some() && !self.rollback)
@@ -197,7 +202,7 @@ macro_rules! actor_materialization_dsl {
                     emit Observe
                 }
                 transition ObserveBusy {
-                    per_phase [Staged, CreatingPrepared, CreatingStaged, CreatingDirect, Built, Retained, Aborting]
+                    per_phase [Staged, CreatingPrepared, CreatingStaged, CreatingDirect, Built, Retained, Aborting, Cleaning]
                     on input Bind { requested, attached, cleanup }
                     guard { attached || cleanup || requested.is_none() }
                     to Staged
@@ -355,26 +360,48 @@ macro_rules! actor_materialization_dsl {
                 }
                 transition Abort {
                     on input Abort { id }
-                    guard { self.current == Some(id) && !self.recovery }
+                    guard { self.current == Some(id) && !self.recovery
+                        && self.lifecycle_phase != Phase::Cleaning }
                     to Aborting
                     emit Wake
                 }
                 transition Closing {
                     on input Closing
-                    guard { self.current.is_some() }
+                    guard { self.current.is_some() && self.lifecycle_phase != Phase::Cleaning }
                     to Aborting
                 }
+
+                // Aborting revokes a builder. Only PlanCleanup asks the
+                // existing cleanup gate or unregister saga to realize the
+                // obligation. Losing a waiter leaves that same obligation
+                // open until receipt or removal, including across a retry.
                 transition PlanCleanup {
                     on input PlanCleanup { id }
                     guard { self.lifecycle_phase == Phase::Aborting && self.current == Some(id)
                         && !self.recovery }
-                    to Aborting
-                    emit Cleanup { rollback: self.rollback }
+                    to Cleaning
+                    emit Cleanup { id: id, rollback: self.rollback }
+                }
+                transition AbortingDuringCleanup {
+                    on input Abort { id }
+                    guard { self.lifecycle_phase == Phase::Cleaning && self.current == Some(id) }
+                    to Cleaning
+                }
+                transition ClosingDuringCleanup {
+                    on input Closing
+                    guard { self.lifecycle_phase == Phase::Cleaning }
+                    to Cleaning
+                }
+                transition JoinCleanup {
+                    on input PlanCleanup { id }
+                    guard { self.lifecycle_phase == Phase::Cleaning && self.current == Some(id) }
+                    to Cleaning
+                    emit CleanupPending { id: id, rollback: self.rollback }
                 }
                 transition CleanupFinished {
                     on input CleanupFinished { id }
-                    guard { self.lifecycle_phase == Phase::Aborting && self.current == Some(id)
-                        && !self.rollback && !self.recovery }
+                    guard { self.lifecycle_phase == Phase::Cleaning && self.current == Some(id)
+                        && !self.rollback }
                     update { self.current = None; self.revival = false; }
                     to Vacant
                     emit Wake

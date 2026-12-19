@@ -4980,7 +4980,7 @@ impl MeerkatMachine {
             if !state.abort(claim_id) {
                 return Ok(false);
             }
-            let Some(rollback) = state.rollback_required(claim_id) else {
+            let Some(plan) = state.plan_cleanup(claim_id) else {
                 return Ok(false);
             };
             if entry.composition_materialization_claim_id == Some(claim_id) {
@@ -4988,7 +4988,12 @@ impl MeerkatMachine {
                 entry.composition_materialization_claim_id = None;
             }
             (
-                rollback.then(|| self.registration_for_entry(session_id, entry)),
+                match plan {
+                    crate::actor_materialization::CleanupPlan::RollbackRegistration => {
+                        Some(self.registration_for_entry(session_id, entry))
+                    }
+                    crate::actor_materialization::CleanupPlan::ReleaseHandles => None,
+                },
                 (entry.provisional_materialization_claim_id == Some(claim_id))
                     .then_some(entry.post_stop_cleanup_attachment_id)
                     .flatten(),
@@ -5031,11 +5036,11 @@ impl MeerkatMachine {
                                 !Arc::ptr_eq(&entry.materialization_claim_state, state)
                             })
                             && {
-                                let mut state = entry
+                                entry
                                     .materialization_claim_state
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.rollback_required(claim_id) == Some(true)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .rollback_pending(claim_id)
                             }
                     })
                 };

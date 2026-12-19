@@ -30,6 +30,12 @@ pub(crate) enum RevivalStep {
     AlreadyIdle,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CleanupPlan {
+    RollbackRegistration,
+    ReleaseHandles,
+}
+
 /// What the binding carries to Begin. A direct binding can be cloned.
 /// Acquiring the slot still requires a successful generated transition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,12 +223,38 @@ impl RuntimeActorMaterializationClaimState {
 
     /// The registration rollback closes by removal. Otherwise the caller
     /// releases the claim after the provisional handles have been cleaned up.
-    pub(crate) fn rollback_required(&mut self, id: ClaimId) -> Option<bool> {
+    /// The physical cleanup gate and unregister saga both join an outstanding
+    /// request. The slot issues Cleanup once, then reports its existing plan.
+    pub(crate) fn plan_cleanup(&mut self, id: ClaimId) -> Option<CleanupPlan> {
         let step = self.owner.apply(ClaimInput::PlanCleanup { id }).ok()?;
-        let [ClaimEffect::Cleanup { rollback }] = step.effects() else {
-            return None;
-        };
-        Some(*rollback)
+        match step.effects() {
+            [
+                ClaimEffect::Cleanup {
+                    id: owner,
+                    rollback,
+                },
+            ]
+            | [
+                ClaimEffect::CleanupPending {
+                    id: owner,
+                    rollback,
+                },
+            ] if *owner == id => Some(if *rollback {
+                CleanupPlan::RollbackRegistration
+            } else {
+                CleanupPlan::ReleaseHandles
+            }),
+            _ => None,
+        }
+    }
+
+    /// The live caller released the mutation gate to acquire the lifecycle
+    /// lease. Check the existing instruction without authorizing new work.
+    #[cfg(any(test, feature = "live"))]
+    pub(crate) fn rollback_pending(&self, id: ClaimId) -> bool {
+        self.owner.fork().apply(ClaimInput::PlanCleanup { id }).is_ok_and(|step| {
+            matches!(step.effects(), [ClaimEffect::CleanupPending { id: owner, rollback: true }] if *owner == id)
+        })
     }
 
     pub(crate) fn cleanup_finished(&mut self, id: ClaimId) -> bool {
@@ -441,9 +473,16 @@ mod tests {
                 if let ClaimInput::Attach { expected } = event {
                     assert_eq!(slot.can_attach(*expected), result.is_ok());
                 }
-                let Ok(step) = result else {
-                    assert_eq!(before, after, "{event:?} changed a refused claim");
-                    continue;
+                let step = match result {
+                    Ok(step) => step,
+                    Err(
+                        ActorMaterializationTransitionError::GuardRejected { .. }
+                        | ActorMaterializationTransitionError::NoMatchingTransition { .. },
+                    ) => {
+                        assert_eq!(before, after, "{event:?} changed a refused claim");
+                        continue;
+                    }
+                    Err(error) => panic!("invalid slot on {event:?}: {error}"),
                 };
                 accepted.insert(event.variant());
                 assert_ne!(before.phase(), ClaimPhase::Removed);
@@ -523,7 +562,7 @@ mod tests {
                         assert_ne!(*session, MeerkatPhase::Retired);
                     }
                 }
-                if before.phase() == ClaimPhase::Aborting {
+                if matches!(before.phase(), ClaimPhase::Aborting | ClaimPhase::Cleaning) {
                     assert!(!matches!(
                         event,
                         ClaimInput::Created { .. }
@@ -531,6 +570,16 @@ mod tests {
                             | ClaimInput::Attach { .. }
                             | ClaimInput::Retain { .. }
                     ));
+                }
+                if before.phase() == ClaimPhase::Cleaning
+                    && matches!(
+                        event,
+                        ClaimInput::Abort { .. }
+                            | ClaimInput::Closing
+                            | ClaimInput::PlanCleanup { .. }
+                    )
+                {
+                    assert_eq!(before, after, "{event:?} reopened an outstanding cleanup");
                 }
                 if before.current.is_some() && after.current.is_none() {
                     assert_eq!(step.effects().last(), Some(&ClaimEffect::Wake));
@@ -591,14 +640,26 @@ mod tests {
                             assert_eq!(lost.state(), before);
                         }
                     }
-                    ClaimInput::PlanCleanup { .. } => {
+                    ClaimInput::PlanCleanup { id } => {
                         assert!(!before.recovery);
-                        assert_eq!(
-                            step.effects(),
-                            &[ClaimEffect::Cleanup {
-                                rollback: before.rollback
-                            }]
-                        );
+                        assert_eq!(after.phase(), ClaimPhase::Cleaning);
+                        let expected = match before.phase() {
+                            ClaimPhase::Aborting => ClaimEffect::Cleanup {
+                                id: *id,
+                                rollback: before.rollback,
+                            },
+                            ClaimPhase::Cleaning => ClaimEffect::CleanupPending {
+                                id: *id,
+                                rollback: before.rollback,
+                            },
+                            phase => panic!("cleanup issued from {phase:?}"),
+                        };
+                        assert_eq!(step.effects(), &[expected]);
+                    }
+                    ClaimInput::CleanupFinished { .. } => {
+                        assert_eq!(before.phase(), ClaimPhase::Cleaning);
+                        assert!(!before.rollback);
+                        assert_eq!(after.phase(), ClaimPhase::Vacant);
                     }
                     ClaimInput::Attach { .. } => {
                         assert_eq!(after.generation, before.generation + 1);
@@ -659,14 +720,50 @@ mod tests {
         assert!(!slot.stage(id));
         assert_eq!(slot.begin(binding, BuildRoute::Ordinary, IDLE), Some(id));
         assert!(slot.abort(id));
-        assert_eq!(slot.rollback_required(id), Some(true));
+        assert_eq!(
+            slot.plan_cleanup(id),
+            Some(CleanupPlan::RollbackRegistration)
+        );
         assert!(!slot.created(id, IDLE));
         slot.build_lost(id);
         assert!(!slot.cleanup_finished(id));
-        assert_eq!(slot.rollback_required(id), Some(true));
+        assert_eq!(
+            slot.plan_cleanup(id),
+            Some(CleanupPlan::RollbackRegistration)
+        );
+        assert!(slot.rollback_pending(id));
         slot.remove();
+        assert!(!slot.rollback_pending(id));
         assert!(slot.bind(Some(id), false, false).is_none());
         assert!(!slot.attach(None));
+    }
+
+    #[test]
+    fn cancellation_cannot_attest_cleanup_and_retry_joins_the_same_obligation() {
+        let id = ClaimId(uuid::Uuid::from_u128(1));
+        let other = ClaimId(uuid::Uuid::from_u128(2));
+        for inserted in [true, false] {
+            let mut slot = Slot::for_insertion(inserted.then_some(id)).unwrap();
+            slot.bind(Some(id), false, false).unwrap();
+            assert!(slot.abort(id));
+            assert!(!slot.cleanup_finished(id));
+            assert!(!slot.rollback_pending(id));
+            assert_eq!(slot.plan_cleanup(other), None);
+            let plan = slot.plan_cleanup(id).expect("the owner orders cleanup");
+            assert_eq!(slot.rollback_pending(id), inserted);
+            assert!(!slot.rollback_pending(other));
+            slot.closing();
+            assert!(slot.abort(id));
+            assert!(!slot.cleanup_finished(other));
+            assert_eq!(slot.plan_cleanup(id), Some(plan));
+            assert_eq!(slot.cleanup_finished(id), !inserted);
+            if inserted {
+                assert!(slot.rollback_pending(id));
+                slot.remove();
+            }
+            assert!(!slot.cleanup_finished(id));
+            assert_eq!(slot.plan_cleanup(id), None);
+        }
     }
 
     #[test]
@@ -711,6 +808,8 @@ mod tests {
             assert!(slot.is_aborting());
             assert!(!slot.offer_revival(id));
             assert_eq!(slot.begin(binding, BuildRoute::Revival, IDLE), None);
+            assert!(!slot.cleanup_finished(id));
+            assert_eq!(slot.plan_cleanup(id), Some(CleanupPlan::ReleaseHandles));
             assert!(slot.cleanup_finished(id));
         }
     }

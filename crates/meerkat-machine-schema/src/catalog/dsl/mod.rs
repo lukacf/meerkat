@@ -1451,6 +1451,33 @@ pub fn actor_materialization_schema_metadata() -> MachineSchemaMetadata {
         ],
         Vec::new(),
     )
+    .with_tlc_model(crate::MachineTlcModel {
+        ci: actor_slot_profile(),
+        deep: actor_slot_profile(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 10,
+            seq_limit: 1,
+            set_limit: 2,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    })
+}
+
+// A returning builder and a different claimant must both be in the model.
+// No claim ID would make almost every transition unreachable.
+fn actor_slot_profile() -> crate::MachineTlcProfile {
+    crate::MachineTlcProfile {
+        named_values: [(
+            crate::identity::NamedTypeId::from_trusted_catalog_literal("ClaimId"),
+            vec![
+                crate::TlcValue::String("red".into()),
+                crate::TlcValue::String("green".into()),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+    }
 }
 
 pub fn actor_materialization_production_schema() -> MachineSchema {

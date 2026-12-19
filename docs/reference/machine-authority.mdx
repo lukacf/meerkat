@@ -85,11 +85,12 @@ Three scoped authorities sit outside the canonical registry.
 actor slot. The catalog declaration in
 `crates/meerkat-machine-schema/src/catalog/dsl/actor_materialization.rs`
 expands privately in `meerkat-runtime::actor_materialization`. A builder
-returns its exact claim through `Created` or `BuildLost`. A cancelled
-reservation returns through cleanup of provisional handles or removal of
-the registration it inserted. An attached recovery borrows the slot and
-cannot roll back the registration. Attachment advances the generation that
-cloneable bindings present. Removing the registration ends the handoff.
+returns its exact claim through `Created` or `BuildLost`. Cancelling a
+reservation revokes its builder. The machine issues one cleanup instruction.
+A retry joins that pending instruction. Only a request for provisional handle
+cleanup can finish by receipt. A registration the claim inserted must be
+removed. Recovery borrows the slot and cannot roll back the registration.
+Attachment advances the generation that cloneable bindings present. Removing the registration ends the handoff.
 A restart recovers the session through `MeerkatMachine` and creates a new
 slot. The session, registration and executor lifecycle stay in
 `MeerkatMachine`.
@@ -100,6 +101,12 @@ session and registration phases. A lost revival builder can only clean
 up. After a successful build, the slot distinguishes an already idle
 session from one that still needs a reset. The session machine performs
 the reset and the slot never stores the session phase.
+
+The slot profile uses two distinct claim IDs at a bound of ten steps.
+The runtime test also drives the generated owner from its initial state
+over all session and registration phases, two claim IDs and generations
+zero through two. This includes failed transfers, cleanup retries and
+feedback from another claimant.
 
 The runtime checks production and catalog schema equality and explores
 the generated transitions to a fixed point with two claimants and two

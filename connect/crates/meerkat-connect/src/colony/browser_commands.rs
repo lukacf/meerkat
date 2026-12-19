@@ -10,7 +10,7 @@ mod runs;
 use super::{
     daily,
     http::{AccountAction, Accounts},
-    operator::{self, Read, Review},
+    operator::{self, GrantWindow, Read, Review},
     reload,
 };
 use meerkat::{
@@ -92,7 +92,14 @@ pub(super) struct Access {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
-    Grant {},
+    Grant {
+        #[serde(
+            default,
+            deserialize_with = "selected_window",
+            skip_serializing_if = "GrantWindow::is_default"
+        )]
+        grant_window: GrantWindow,
+    },
     Revoke {
         #[serde(deserialize_with = "selected_grant_id")]
         grant_id: ToolGrantId,
@@ -103,6 +110,15 @@ enum Operation {
     ReloadSlack {},
     Logout {},
     Account {},
+}
+
+fn selected_window<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<GrantWindow, D::Error> {
+    // Serde also accepts an externally tagged object for unit variants.
+    // Only the string shown in the host's controls is a selection.
+    let choice = String::deserialize(deserializer)?;
+    GrantWindow::deserialize(serde::de::value::StringDeserializer::new(choice))
 }
 
 fn canonical_grant_id(value: &str) -> Option<ToolGrantId> {
@@ -163,7 +179,7 @@ struct Plan<'a> {
 }
 
 enum Effect<'a> {
-    Grant(&'a Read),
+    Grant(&'a Read, GrantWindow),
     Revoke(&'a Read, ToolGrantId),
     Respawn(&'a Read, String),
     Account(&'a super::Id, AccountAction),
@@ -526,6 +542,7 @@ impl<'a> Host<'a> {
         Ok(json!({
             "missing_reads":self.review.missing.iter().map(missing_read_view).collect::<Vec<_>>(),
             "public_read_tools":receipts::tools(self.review).collect::<Vec<_>>(),
+            "grant_windows":GrantWindow::EXTENDED,
             "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
             "runs":runs, "runs_complete":runs_complete,
             "publications":self.review.publications, "builds":builds, "builds_complete":complete
@@ -586,7 +603,12 @@ impl<'a> Host<'a> {
             }
             _ => return Err(STALE),
         };
-        plan.details["deployment"] = json!(self.review.flows.binding);
+        bind_review(
+            &mut plan.details,
+            self.review,
+            request,
+            self.accounts.and_then(Accounts::slack_page),
+        );
         Ok(plan)
     }
 
@@ -598,12 +620,23 @@ impl<'a> Host<'a> {
         let mut account = None;
         let http = || row.mcp_server.as_ref().ok_or("This read has no account.");
         let (summary, effect) = match operation {
-            Operation::Grant {} => {
+            Operation::Grant { grant_window } => {
                 check_grants(operation, &view)?;
-                (
-                    "Grant this member ten minutes of access to the selected read.",
-                    Effect::Grant(row),
-                )
+                let summary = match grant_window {
+                    GrantWindow::TenMinutes => {
+                        "Grant this member ten minutes of access to the selected read."
+                    }
+                    GrantWindow::OneHour => {
+                        "Grant this member one hour of access to the selected read."
+                    }
+                    GrantWindow::EightHours => {
+                        "Grant this member eight hours of access to the selected read."
+                    }
+                    GrantWindow::TwentyFourHours => {
+                        "Grant this member 24 hours of access to the selected read."
+                    }
+                };
+                (summary, Effect::Grant(row, *grant_window))
             }
             Operation::Revoke { grant_id } => {
                 check_grants(operation, &view)?;
@@ -681,23 +714,14 @@ impl<'a> Host<'a> {
 
     async fn apply(&self, effect: Effect<'_>) -> Result<String> {
         let message = match effect {
-            Effect::Grant(row) => {
+            Effect::Grant(row, window) => {
                 let result = self
-                    .rpc("meta/tool_grants/grant", operator::grant_request(row))
+                    .rpc(
+                        "meta/tool_grants/grant",
+                        operator::grant_request_for(row, window),
+                    )
                     .await?;
-                if !operator::active_grant(row, &result["grant"]) {
-                    return Err(UNCONFIRMED);
-                }
-                match result["applies"].as_str() {
-                    Some("now") => "Granted for ten minutes. Ask again in a new turn.",
-                    Some("not_mounted") => {
-                        "Granted for ten minutes, but the member does not have this tool mounted."
-                    }
-                    Some("at_next_build") => {
-                        "Granted for ten minutes. Access takes effect on the next member build."
-                    }
-                    _ => return Err(UNCONFIRMED),
-                }
+                return grant_receipt(row, window, &result);
             }
             Effect::Revoke(row, id) => {
                 let result = self
@@ -772,6 +796,28 @@ impl<'a> Host<'a> {
     }
 }
 
+fn grant_receipt(row: &Read, window: GrantWindow, result: &Value) -> Result<String> {
+    let grant = &result["grant"];
+    let issued = grant["issued_at_ms"].as_u64().ok_or(UNCONFIRMED)?;
+    let expires = grant["expires_at_ms"].as_u64().ok_or(UNCONFIRMED)?;
+    if !operator::active_grant(row, grant) || expires.checked_sub(issued) != Some(window.millis()) {
+        return Err(UNCONFIRMED);
+    }
+    let duration = match window {
+        GrantWindow::TenMinutes => "ten minutes",
+        GrantWindow::OneHour => "one hour",
+        GrantWindow::EightHours => "eight hours",
+        GrantWindow::TwentyFourHours => "24 hours",
+    };
+    let message = match result["applies"].as_str() {
+        Some("now") => "Ask again in a new turn.",
+        Some("not_mounted") => "The member does not have this tool mounted.",
+        Some("at_next_build") => "Access takes effect on the next member build.",
+        _ => return Err(UNCONFIRMED),
+    };
+    Ok(format!("Granted for {duration}. {message}"))
+}
+
 fn access_details(operation: &Operation, view: Value) -> Value {
     let mut details = json!(operation);
     details["read"] = view;
@@ -784,7 +830,7 @@ fn check_grants(operation: &Operation, view: &Value) -> Result<()> {
     }
     let active = view["active"].as_array().ok_or(STALE)?;
     match operation {
-        Operation::Grant {} if view["gated"] == true && active.is_empty() => Ok(()),
+        Operation::Grant { .. } if view["gated"] == true && active.is_empty() => Ok(()),
         Operation::Respawn {} if view["gated"] == true && active.len() == 1 => Ok(()),
         Operation::Revoke { grant_id } => {
             let selected = grant_id.to_string();
@@ -808,6 +854,24 @@ fn check_revocation(row: &Read, id: &ToolGrantId, result: &Value) -> Result<()> 
         return Err(UNCONFIRMED);
     }
     Ok(())
+}
+
+// Bind these facts to the pending confirmation only. Neither the workflow
+// inputs nor the persisted schedule should carry destination read settings.
+fn bind_review(
+    details: &mut Value,
+    review: &Review,
+    request: &Request,
+    slack_page: Option<(&str, u64)>,
+) {
+    details["deployment"] = json!(review.flows.binding);
+    if let Request::RunOnce { flow, .. } | Request::Daily { flow, .. } = request
+        && let Some((member, limit)) = slack_page
+        && let Some(workflow) = review.flows.reviewed.get(flow)
+        && workflow.steps().iter().any(|step| step.member == member)
+    {
+        details["slack_page"] = json!({"member":member, "limit":limit});
+    }
 }
 
 struct Activation<'a> {

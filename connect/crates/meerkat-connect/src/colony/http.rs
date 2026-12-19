@@ -172,6 +172,20 @@ impl<'a> Accounts<'a> {
             .ok_or("Unknown HTTP route.")
     }
 
+    // Both startup and optional reads use the same validated destination.
+    // This describes the configured limit, never login or grant status.
+    pub(super) fn slack_page(&self) -> Option<(&str, u64)> {
+        let server = self.slack.get()?.profile.setup().server;
+        let binding = self.sources.http_reads().get(&server)?;
+        let limit = binding
+            .read
+            .public_arguments()
+            .as_map()
+            .get("limit")?
+            .as_u64()?;
+        Some((binding.member.as_str(), limit))
+    }
+
     pub(super) fn slack_prompt(&self, server: &Id) -> bool {
         let Some(app) = self.slack.get() else {
             return false;

@@ -1145,11 +1145,16 @@ need sign-in after service approval, before Deploy. For an OPTIONAL read,
 Deploy FIRST. Then under Service access choose Review sign-in and Sign in
 for the member's server before reviewing the separate grant.
 Deployment starts a local background host. Closing Forge leaves it running.
-When you explain a workflow using an optional service, always include this
-step between Deploy and Run once. Under Service access choose Review
-10-minute grant for the correct member and tool, inspect the scope and
-choose Grant access. Deploy alone leaves that read off. Scheduling does
-not renew a grant. A different phrase list needs a newly reviewed source.
+Before running a workflow that needs an optional service, check Service
+access for the correct member and tool. Deploy alone leaves that read off.
+Check any existing grant against the run time. For a new grant choose one
+sufficient window. For short tasks choose Review 10-minute grant. If the host
+offers Longer grants for unattended work, the operator can instead review
+1, 8 or 24 hours. Inspect scope and duration before confirming. Any turn by
+the member can use it from issuance until expiry or revocation. An active
+grant hides new choices. To replace one, wait for expiry or separately
+review and confirm revocation. Scheduling never grants or renews access.
+A different phrase list needs a new review.
 From My deployments the operator can manage that colony, review service
 requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message

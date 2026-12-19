@@ -259,6 +259,41 @@ async def _deploy(api):
             "generation": str(uuid4()), "private": "must not reach browser"}
 
 
+async def test_grant_windows_relay_only_the_selected_review_and_confirm_by_id(api):
+    host = await _deploy(api)
+    grant = {"action": "review", "operation": "grant", "identity": "editor:main", "tool": "release_calendar"}
+    windows = ["1h", "8h", "24h"]
+
+    async def relay(command, reply):
+        api.client.control.side_effect = [host, reply]
+        response = await api.post("control", instance=host["instance"], command=command)
+        assert response.json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, host["instance"])
+
+    await relay({"action": "controls"}, {"grant_windows": windows})
+    for window in [*windows, None]:
+        # Omitting the field preserves the host's ten-minute default.
+        selected = {"grant_window": window} if window else {}
+        review_id = str(uuid4())
+        await relay({**grant, **selected}, {"review_id": review_id, "details": {"operation": "grant", **selected}})
+        await relay({"action": "confirm", "review_id": review_id}, {"message": "Granted"})
+
+
+async def test_invalid_grant_windows_never_reach_the_host(api):
+    grant = {"action": "review", "operation": "grant", "identity": "editor:main", "tool": "release_calendar"}
+    invalid = [{**grant, "grant_window": value}
+               for value in (None, False, 1, ["1h"], {}, "", "10m", "2h", "1H", " 8h", "24h ")]
+    for command in ({**grant, "grant_id": str(uuid4())}, {**grant, "duration_ms": "3600000"},
+                    {**grant, "operation": "revoke", "grant_id": str(uuid4())},
+                    {**grant, "operation": "login"}, {**grant, "operation": "respawn"},
+                    {"action": "controls"}, {"action": "confirm", "review_id": str(uuid4())},
+                    {"action": "cancel", "review_id": str(uuid4())}):
+        invalid.append({**command, "grant_window": "1h"})
+    for command in invalid:
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    api.client.control.assert_not_called()
+
+
 async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
     host = await _deploy(api)
     api.store.save({**api.state, "status": "review", "proposal": api.state["blueprint"]}, 1)

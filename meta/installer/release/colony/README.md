@@ -139,6 +139,18 @@ inputs and the host’s values. Quote long IDs as strings to preserve them.
 Choose **Schedule daily run** to confirm. Every run uses the same inputs.
 Keep secrets out of them. Runs can overlap and incur model charges.
 
+For an optional read, open **Service access**. Choose **Review 10-minute
+grant** for a short task. If the host offers **Longer grants for unattended
+work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
+that covers the run. Check the member, read and duration before confirming.
+
+Access starts when the grant is issued. Any turn by that member can use
+the read during that time. A schedule never grants or renews access.
+Refresh and check the actual expiry against the next run. Stopping a
+colony or removing a schedule does not revoke a grant. An active direct
+grant hides new grant choices. To replace it, wait for expiry or use
+**Review revocation** and confirm before reviewing a new grant.
+
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows
 up to 12 recent runs that match the reviewed team and workflow, including

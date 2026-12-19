@@ -301,6 +301,28 @@ function slackAction(row) {
 
 export const accountOperations = ["account", "login", "logout", "set_slack", "reload_slack"];
 
+// An absent or unfamiliar offer keeps the original ten-minute command.
+// Never infer support for a longer grant from a review reply.
+const supportedWindows = ["1h", "8h", "24h"];
+export function grantWindows(controls) {
+  const windows = controls?.grant_windows;
+  return Array.isArray(windows) && windows.length === supportedWindows.length &&
+    supportedWindows.every((duration, index) => duration === windows[index]) ? windows : [];
+}
+
+function matchesAccessFields(details, command, controls) {
+  const extra = [];
+  if (command.operation === "revoke") extra.push("grant_id");
+  if (command.operation === "grant" && Object.hasOwn(command, "grant_window")) {
+    if (!grantWindows(controls).includes(command.grant_window) || details.grant_window !== command.grant_window)
+      return false;
+    extra.push("grant_window");
+  }
+  return exactFields(command, ["action", "operation", "identity", "tool", ...extra]) &&
+    exactFields(details, ["deployment", "operation", "read", ...extra]) &&
+    !Object.hasOwn(details.read, "grant_window");
+}
+
 function matchesAccess(details, command, controls) {
   const read = details.read;
   const candidates = controls?.reads?.filter(row => row.identity === command.identity && row.tool === command.tool);
@@ -317,8 +339,7 @@ function matchesAccess(details, command, controls) {
         (Object.hasOwn(selected, "account_phase") && selected.account_phase !== read.account_phase)) return false;
     // The full review is visible in Forge. A Slack action carries flags, never
     // client configuration, a secret value, or a URL for entering it.
-    if (slackAction(read) && (!Object.keys(details).every(key => ["deployment", "operation", "read"].includes(key)) ||
-        !Object.keys(read).every(key => slackReviewFields.has(key)))) return false;
+    if (slackAction(read) && !Object.keys(read).every(key => slackReviewFields.has(key))) return false;
     return slackFlags.every(key => selected[key] === read[key]) &&
       accessOperations(selected).includes(command.operation) && accessOperations(read).includes(command.operation);
   }
@@ -368,19 +389,29 @@ export function replacementAvailable(draft, controls) {
     sameWorkflow(controls.workflows[draft.flow], draft);
 }
 
+function matchesSlackPage(details) {
+  if (!Object.hasOwn(details, "slack_page")) return true;
+  const page = details.slack_page;
+  return object(page) && Object.keys(page).length === 2 &&
+    Number.isInteger(page.limit) && page.limit >= 1 && page.limit <= 100 &&
+    details.steps.some(step => step.member === page.member);
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
+      matchesAccessFields(details, command, controls) &&
       details.read.identity === command.identity && details.read.tool === command.tool &&
       (command.operation === "respawn" || matchesAccess(details, command, controls));
   }
+  if (Object.hasOwn(command, "grant_window") || Object.hasOwn(details, "grant_window")) return false;
   if (command.action === "run_once" || command.action === "daily") {
     if (command.action === "daily" && !matchesSchedule(details, command)) return false;
     const selected = controls?.workflows[command.flow];
     return details.operation === command.action && details.flow === command.flow &&
       details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&
-      workflow([command.flow, details]) && sameWorkflow(selected, details);
+      workflow([command.flow, details]) && sameWorkflow(selected, details) && matchesSlackPage(details);
   }
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }
@@ -393,7 +424,7 @@ export function checkedReview(value, command, controls) {
     throw new Error("The host could not prepare this run. Check the workflow and use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Nothing was confirmed.");
   }
   if (!text(value?.review_id) || !text(value.summary) || !text(value.details?.deployment) ||
-      !matchesSelection(value.details, command, controls)) {
+      !exactFields(value, ["review_id", "summary", "details"]) || !matchesSelection(value.details, command, controls)) {
     throw new Error("The host did not provide a complete review for this selection. Nothing was confirmed.");
   }
   return value;
@@ -460,6 +491,7 @@ export async function checkedBuildReview(value, selection, controls, teamSha256)
   const flow = controls.workflows[selection.flow];
   const invalid = new Error("The host review does not match this workflow build. Refresh before reviewing again.");
   if (!text(value?.summary) || !text(value.review_id) || details?.review_id !== value.review_id ||
+      [selection, value, details].some(row => Object.hasOwn(row, "grant_window")) ||
       details.operation !== "build.publish" || !sameScope(selection, details.request) ||
       !text(details.deployment) || !sha256(teamSha256) || details.team_sha256 !== teamSha256 ||
       !text(details.local_file) || !text(details.html) || !sha256(details.content_sha256) ||

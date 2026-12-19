@@ -311,10 +311,28 @@ async def _exercise_revocation(client, digest, instance, read, *, restart=None):
         return row["active"]
 
     assert await current() == []
-    grant = await command("review", operation="grant", **read)
+    assert (await command("controls"))["grant_windows"] == ["1h", "8h", "24h"]
+    longer = await command("review", operation="grant", grant_window="8h", **read)
+    assert longer["details"]["grant_window"] == "8h"
+    assert "message" in await command("cancel", review_id=longer["review_id"])
+    assert "error" in await command("confirm", review_id=longer["review_id"])
     assert await current() == []
-    assert "message" in await command("confirm", review_id=grant["review_id"])
+    choice = {"grant_window": "24h"} if restart else {}
+    grant = await command("review", operation="grant", **read, **choice)
+    if restart:
+        assert grant["details"]["grant_window"] == "24h"
+    else:
+        assert "grant_window" not in grant["details"]
+    assert await current() == []
+    before = datetime.now(UTC).timestamp()
+    receipt = await command("confirm", review_id=grant["review_id"])
+    after = datetime.now(UTC).timestamp()
+    assert ("24 hours" if restart else "ten minutes") in receipt["message"]
     active, = await current()
+    assert "error" in await command("review", operation="grant", grant_window="1h", **read)
+    assert await current() == [active]
+    seconds = 24 * 3600 if restart else 600
+    assert before - 1 <= active["expires_at_ms"] / 1000 - seconds <= after + 1
     if restart is not None:
         instance = await restart(instance)
         assert await current() == [active]

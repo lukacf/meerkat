@@ -86,6 +86,10 @@ def _command(action, command, origin):
         fields = fields | {"grant_id"}
         if not command.get("grant_id"):
             raise ValueError
+    if name == "review" and command.get("operation") == "grant" and "grant_window" in command:
+        if command["grant_window"] not in ("1h", "8h", "24h"):
+            raise ValueError
+        fields = fields | {"grant_window"}
     if name in ("daily", "run_once") and "params_json" in command:
         fields = fields | {"params_json"}
     if set(command) != fields | {"action"}:

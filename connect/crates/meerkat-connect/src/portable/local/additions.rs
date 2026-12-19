@@ -542,10 +542,10 @@ mod tests {
         assert!(Box::pin(open(1)).await.is_err());
         assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
         drop(runtime);
-        let review = |count| {
-            deployment(count)
-                .unwrap()
+        let review = async |count| {
+            deployment(count)?
                 .addition_review(root, &selected, || panic!("snapshot only"))
+                .await
         };
         let epoch = Box::pin(review(0)).await?.unwrap().epoch;
         let append = |count, epoch| {

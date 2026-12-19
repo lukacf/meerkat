@@ -28,7 +28,8 @@ jobs backend and frontend) that tested exactly the installer inputs at its
 commit: the trees of meta/installer, meta/console, meta/packages/console-core,
 meta/packages/console-components and meta/sdk/python, the workflow itself, the
 lockfiles, installer requirements and vendored wheels, the gateway source whose
-shutdown horizon an installer test pins, and a toolchain that fits the
+shutdown horizon an installer test pins, the shared Connect workbook encoder,
+and a toolchain that fits the
 workflow's declared versions. A pull request run never counts: it tests
 GitHub's merge of its head into the base (refs/pull/N/merge), not its head
 commit. If no dispatched run did, it refuses until the installer workflow is
@@ -151,7 +152,8 @@ EVIDENCE_TREES = tuple(META_DIR + path for path in (
 GUIDE_SDK_TREE = META_DIR + "sdk/python"
 # installer/tests/test_gateway_shutdown_horizon.py reads the shutdown horizon
 # the gateway source advertises, so the bound run must have tested it too.
-EVIDENCE_FILES = (INSTALLER_CI, *(META_DIR + path for path in (
+WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
+EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *(META_DIR + path for path in (
     "console/package-lock.json", "installer/web/package-lock.json", "crates/meerkat-meta/src/rpc_gateway.rs")))
 EVIDENCE_JOBS = ("backend", "frontend")
 TOOLCHAIN_FILE = "installer-toolchain.json"

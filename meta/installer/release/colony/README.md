@@ -151,6 +151,33 @@ provider keys separately for this team in a private local file. Model calls
 can incur charges and send prompts and tool results to a provider. Keep
 credentials out of chat, team exports, workflow inputs and excerpts.
 
+### Download a workflow result in Excel
+
+Under **View results**, choose **Review Excel download** for a completed
+step. Check the table against your original source before choosing
+**Download Excel workbook**. Forge creates `report.xlsx` locally from the
+member's reply. It makes no new call to a model or service. This action
+gives the member no file permissions.
+
+For separate columns and computed totals, ask the member to return a single
+JSON object like this one.
+
+```json
+{"headers":["Region","Units"],"rows":[["North",12],["West",18]],"sum_columns":["Units"]}
+```
+
+Use distinct column names, up to 26 columns and 1,000 data rows. Put IDs
+in quotes to keep leading zeros. Use plain decimals without exponents or
+negative zero. Numeric cells support up to 15 significant digits and six
+decimal places. Use only numeric columns for optional totals.
+Strings remain text even when they begin with `=`.
+
+If the reply contains commentary or does not match the table format, the
+preview offers literal text, one line per row in a **Source** column.
+Each cell can hold up to 4,096 UTF-16 code units. If the result is too large,
+copy the original or ask for a smaller report. This workbook preserves
+the member's output, which can omit messages or contain mistakes.
+
 ### Finding a service
 
 Choose **Help me find a service** for a missing read. Describe the public

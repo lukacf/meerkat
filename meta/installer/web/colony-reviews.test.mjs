@@ -1304,3 +1304,31 @@ test("an uncertain start consumes its review, requires a status refresh and cann
   assert.deepEqual(calls.map(command => command.action), ["controls", "run_once", "confirm", "controls", "run_once"]);
   assert.equal(offered, 2);
 });
+
+test("Excel preview stays local to opened results and closing results clears it", async t => {
+  const data = { headers: ["Item", "Qty"], rows: [["<b>123</b>", 2], ["=1+2", 3]], sum_columns: ["Qty"] };
+  const { click, calls, button, document } = await mount(t, command => command.action === "controls" ? runs :
+    { ...results, outputs: [{ ...outputs[0], text: JSON.stringify(data) }, outputs[1]] });
+  assert.ok(!button("Review Excel download"));
+  await click("View results");
+  assert.ok(!button("Download Excel workbook"));
+  await click("Review Excel download");
+  const panel = document.querySelector('[aria-label="Excel preview"]');
+  assert.deepEqual([...panel.querySelectorAll("td")].map(x => x.textContent), ["<b>123</b>", "2", "=1+2", "3", "", "5"]);
+  assert.ok(!panel.querySelector("b,script,a,iframe"));
+  let file;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () {
+    file = { name: this.download, url: this.href };
+  };
+  await click("Download Excel workbook");
+  assert.equal(file.name, "report.xlsx");
+  const blob = await (await fetch(file.url)).blob();
+  assert.equal(blob.type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  const bytes = new TextDecoder().decode(await blob.arrayBuffer());
+  assert.ok(bytes.startsWith("PK") && bytes.includes("<v>5</v>") && bytes.includes("=1+2"));
+  assert.ok(!bytes.includes("<f>"));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+  await click("Hide results");
+  await click("View results");
+  assert.ok(!button("Download Excel workbook"));
+});

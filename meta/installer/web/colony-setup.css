@@ -77,3 +77,11 @@
 .setup-shell.forge-stopped { align-items: center; justify-content: center; overflow: auto; }
 .forge-stopped section { width: min(26rem, calc(100vw - 3rem)); text-align: center; }
 .forge-stopped h1, .forge-stopped p { margin-top: 14px; }
+
+.workbook-preview { max-width: 100%; max-height: 24rem; overflow: auto; }
+.workbook-preview table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.workbook-preview :is(th, td) {
+  min-width: 6em; max-width: 36em; text-align: start; padding: 6px 10px;
+  border: 1px solid var(--ep-line, var(--line)); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.workbook-preview [data-numeric="true"] { text-align: end; font-variant-numeric: tabular-nums; }

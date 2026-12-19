@@ -219,9 +219,21 @@ impl RealmSqliteInventory {
         }
         match children(&mobs) {
             Ok(paths) => {
-                for path in paths {
-                    if path.extension().is_some_and(|ext| ext == "db") {
-                        self.database(path, true);
+                for path in &paths {
+                    match path.extension().and_then(|ext| ext.to_str()) {
+                        Some("db") => self.database(path.clone(), true),
+                        // A dynamic database has no fixed inventory slot. Its
+                        // companion may be the only remaining evidence of it.
+                        Some("db-wal" | "db-journal" | "db-shm") => {
+                            let database = path.with_extension("db");
+                            if paths.binary_search(&database).is_err() {
+                                self.errors.push((
+                                    database,
+                                    format!("orphaned sidecar {}", path.display()),
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2562,6 +2574,32 @@ mod tests {
         fs::remove_dir(realm.join("mobs/bad.db")).unwrap();
         // A failed enumeration releases every lock.
         RealmMaintenanceFence::acquire(realm, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn a_dynamic_database_cannot_disappear_behind_its_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(a.join("mobs")).unwrap();
+        fs::create_dir(&b).unwrap();
+        let database = a.join("mobs/weekly.report.db");
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let companion = sidecar(&database, suffix);
+            fs::write(&companion, b"detached").unwrap();
+            let inventory = enumerate_realm_sqlite_inventory(&a);
+            assert!(inventory.require_complete().is_err());
+            assert_eq!(inventory.errors[0].0, database);
+            assert!(RealmMaintenanceFence::acquire(&a, Duration::ZERO).is_err());
+            let split = compute_split_brain_report("r", &[a.clone(), b.clone()]);
+            assert!(!split.comparison_is_conclusive(), "{split:?}");
+            fs::remove_file(companion).unwrap();
+        }
+        // Companions of a present database do not create extra entries.
+        create_db(&database);
+        fs::write(sidecar(&database, "-wal"), b"content").unwrap();
+        fs::write(sidecar(&database, "-shm"), b"index").unwrap();
+        assert_eq!(enumerate_realm_sqlite_files(&a).unwrap(), [database]);
     }
 
     #[test]

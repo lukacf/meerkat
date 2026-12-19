@@ -3986,6 +3986,9 @@ runtime_internal_inputs!(
         // of the registration it replaces, an operation that the
         // registration in its place does not hold. No caller can ask for it.
         RecordOperationLeftAtOwnerReload,
+        // The turn driver delivers commands and receives the hook plan.
+        ObserveBoundaryCancellation,
+        PlanBoundaryCompletion,
     ]
 );
 

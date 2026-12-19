@@ -8418,6 +8418,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             // where it publishes the successor. The machine records it
             // (`op_left_at_owner_reload`).
             RecordOperationLeftAtOwnerReload { operation_id: String },
+            // Append internal inputs to keep published discriminants stable.
+            ObserveBoundaryCancellation { run_id: RunId },
+            PlanBoundaryCompletion { run_id: RunId },
         }
 
         surface_only [
@@ -9892,6 +9895,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 superseding_interaction_id: String,
                 superseding_provider_turn_ref: String,
             },
+            TurnBoundaryCompletionPlanned { run_id: RunId, run_hooks: bool },
+            TurnExtractionEntered { run_id: RunId },
         }
 
         // =====================================================================
@@ -10207,10 +10212,20 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The runtime's turn-start observation reads it from its own
         // transition, as it reads `LiveProviderTurnStarted`.
         disposition LiveHeldProviderTurnAbandoned => local seam OwnerRealizationOnly,
+        disposition TurnBoundaryCompletionPlanned => local seam SurfaceResultAlignment,
+        disposition TurnExtractionEntered => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
         // =====================================================================
+
+        // Shared by strict requests, dispatch and receipt of a queued request.
+        helper turn_cancellable(phase: TurnPhase) -> bool {
+            phase != TurnPhase::Ready
+            && phase != TurnPhase::Completed
+            && phase != TurnPhase::Failed
+            && phase != TurnPhase::Cancelled
+        }
 
         // How far the agent's requests have been told job ends: the larger of
         // what completed runs have taken (`applied`) and what a boundary has
@@ -17603,12 +17618,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input CancelAfterBoundaryForRun { run_id, reason }
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             guard "no_dispatch_outstanding" { self.boundary_cancel_dispatch_pending == false }
             update {
                 self.cancel_after_boundary = true;
@@ -17623,12 +17633,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input CancelAfterBoundaryForRun { run_id, reason }
             guard { self.lifecycle_phase == Phase::Retired }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             guard "no_dispatch_outstanding" { self.boundary_cancel_dispatch_pending == false }
             update {
                 self.cancel_after_boundary = true;
@@ -17643,12 +17648,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input CancelAfterBoundaryForRun { run_id, reason }
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             guard "dispatch_outstanding" { self.boundary_cancel_dispatch_pending == true }
             update {
                 self.cancel_after_boundary = true;
@@ -17660,12 +17660,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input CancelAfterBoundaryForRun { run_id, reason }
             guard { self.lifecycle_phase == Phase::Retired }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             guard "dispatch_outstanding" { self.boundary_cancel_dispatch_pending == true }
             update {
                 self.cancel_after_boundary = true;
@@ -26932,12 +26927,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
             guard "no_action_not_declared" { self.turn_no_action_reason == None }
+            guard "cancel_after_boundary_not_requested" { self.cancel_after_boundary == false }
             update {
                 self.turn_phase = TurnPhase::Extracting;
                 self.max_extraction_retries = max_extraction_retries;
                 self.extraction_active = true;
             }
             to Running
+            emit TurnExtractionEntered { run_id: run_id }
         }
 
         transition ExtractionStart {
@@ -27108,12 +27105,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input CancelNow { run_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             update {
                 self.turn_phase = TurnPhase::Cancelling;
                 self.turn_no_action_reason = None;
@@ -27125,12 +27117,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input RequestCancelAfterBoundary { run_id }
             guard { self.lifecycle_phase == Phase::Running }
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
-            guard "turn_cancellable" {
-                self.turn_phase != TurnPhase::Ready
-                && self.turn_phase != TurnPhase::Completed
-                && self.turn_phase != TurnPhase::Failed
-                && self.turn_phase != TurnPhase::Cancelled
-            }
+            guard "turn_cancellable" { turn_cancellable(self.turn_phase) }
             update {
                 self.cancel_after_boundary = true;
             }
@@ -48424,6 +48411,67 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_left_at_owner_reload.insert(operation_id);
             }
             to Idle
+        }
+
+        // A queued request may be overtaken by a new run, immediate
+        // cancellation, or termination. Consume it under the same lock as
+        // those transitions. A direct RequestCancelAfterBoundary stays strict.
+        transition ObserveBoundaryCancellation {
+            on input ObserveBoundaryCancellation { run_id }
+            guard { self.lifecycle_phase == Phase::Running }
+            update {
+                self.cancel_after_boundary = self.cancel_after_boundary
+                    || (self.current_run_id == Some(run_id)
+                        && turn_cancellable(self.turn_phase)
+                        && self.turn_phase != TurnPhase::Cancelling);
+            }
+            to Running
+        }
+
+        transition ObserveBoundaryCancellationInert {
+            per_phase [Initializing, Idle, Attached, Retired, Stopped, Destroyed]
+            on input ObserveBoundaryCancellation { run_id }
+            update {}
+            to Idle
+        }
+
+        // This authorizes only the pre-terminal work. A request can still
+        // arrive during a hook. BoundaryComplete alone chooses the end.
+        transition PlanBoundaryCompletion {
+            on input PlanBoundaryCompletion { run_id }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
+            update {}
+            to Running
+            emit TurnBoundaryCompletionPlanned {
+                run_id: run_id,
+                run_hooks: self.cancel_after_boundary == false,
+            }
+        }
+
+        // Structured answers cross the same boundary. A cancellation
+        // settles it before any extraction or success publication.
+        transition EnterExtractionCancelled {
+            on input EnterExtraction { run_id, max_extraction_retries }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_draining_boundary" { self.turn_phase == TurnPhase::DrainingBoundary }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
+            guard "cancel_after_boundary_requested" { self.cancel_after_boundary == true }
+            update {
+                self.boundary_count = self.boundary_count + 1;
+                self.cancel_after_boundary = false;
+                self.boundary_cancel_dispatch_pending = false;
+                self.turn_phase = TurnPhase::Cancelled;
+                self.extraction_active = false;
+                self.turn_terminal_run_id = Some(run_id);
+                self.terminal_outcome = Some(TurnTerminalOutcome::Cancelled);
+                self.turn_no_action_reason = None;
+            }
+            to Running
+            emit TurnBoundaryApplied { run_id: run_id, boundary_sequence: self.boundary_count }
+            emit TurnRunCancelled { run_id: run_id, reason: TurnCancellationReason::Observed }
         }
     }
         }

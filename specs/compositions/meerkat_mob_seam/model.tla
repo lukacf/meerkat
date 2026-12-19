@@ -2557,6 +2557,8 @@ meerkat__runtime_authority_reconcile_decision(observation_kind, state, agent_run
 
 meerkat__agent_completion_told_reach(applied, carried) == (IF (applied >= carried) THEN applied ELSE carried)
 
+meerkat__turn_cancellable(arg_phase) == ((arg_phase # "Ready") /\ (arg_phase # "Completed") /\ (arg_phase # "Failed") /\ (arg_phase # "Cancelled"))
+
 meerkat__meerkat_session_llm_filter_allows_view_image(filter) == (IF (filter.tag = "All") THEN TRUE ELSE (IF ((filter.tag = "Allow") /\ (\E name \in meerkat__meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))) THEN TRUE ELSE ((filter.tag = "Deny") /\ ~((\E name \in meerkat__meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))))))
 
 meerkat__meerkat_session_llm_filter_has_view_image_only(filter) == ((filter.tag = "Deny") /\ (Cardinality(meerkat__meerkat_tool_visibility_filter_names(filter)) = 1) /\ (\E name \in meerkat__meerkat_tool_visibility_filter_names(filter) : (name = "view_image")))
@@ -15928,7 +15930,7 @@ meerkat_CancelAfterBoundaryForRunRunning(arg_run_id, arg_reason) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ (meerkat_boundary_cancel_dispatch_pending = FALSE)
        /\ meerkat_phase' = "Running"
        /\ meerkat_cancel_after_boundary' = TRUE
@@ -15954,7 +15956,7 @@ meerkat_CancelAfterBoundaryForRunRetired(arg_run_id, arg_reason) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ (meerkat_boundary_cancel_dispatch_pending = FALSE)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_cancel_after_boundary' = TRUE
@@ -15980,7 +15982,7 @@ meerkat_CancelAfterBoundaryForRunRunningAlreadyPending(arg_run_id, arg_reason) =
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ (meerkat_boundary_cancel_dispatch_pending = TRUE)
        /\ meerkat_phase' = "Running"
        /\ meerkat_cancel_after_boundary' = TRUE
@@ -16004,7 +16006,7 @@ meerkat_CancelAfterBoundaryForRunRetiredAlreadyPending(arg_run_id, arg_reason) =
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ (meerkat_boundary_cancel_dispatch_pending = TRUE)
        /\ meerkat_phase' = "Retired"
        /\ meerkat_cancel_after_boundary' = TRUE
@@ -33331,6 +33333,7 @@ meerkat_EnterExtraction(arg_run_id, arg_max_extraction_retries) ==
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
        /\ (meerkat_turn_phase = "DrainingBoundary")
        /\ (meerkat_turn_no_action_reason = None)
+       /\ (meerkat_cancel_after_boundary = FALSE)
        /\ meerkat_phase' = "Running"
        /\ meerkat_turn_phase' = "Extracting"
        /\ meerkat_max_extraction_retries' = packet.payload.max_extraction_retries
@@ -33340,7 +33343,7 @@ meerkat_EnterExtraction(arg_run_id, arg_max_extraction_retries) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnExtractionEntered", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "EnterExtraction"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "EnterExtraction", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33576,7 +33579,7 @@ meerkat_CancelNow(arg_run_id) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ meerkat_phase' = "Running"
        /\ meerkat_turn_phase' = "Cancelling"
        /\ meerkat_turn_no_action_reason' = None
@@ -33599,7 +33602,7 @@ meerkat_RequestCancelAfterBoundary(arg_run_id) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_current_run_id = Some(packet.payload.run_id))
-       /\ ((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))
+       /\ meerkat__turn_cancellable(meerkat_turn_phase)
        /\ meerkat_phase' = "Running"
        /\ meerkat_cancel_after_boundary' = TRUE
        /\ UnchangedFrame_745193fd179bafa1
@@ -95517,6 +95520,193 @@ meerkat_RecordOperationLeftAtOwnerReloadStopped(arg_operation_id) ==
        /\ model_step_count' = model_step_count + 1
 
 
+meerkat_ObserveBoundaryCancellation(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ meerkat_phase' = "Running"
+       /\ meerkat_cancel_after_boundary' = (IF meerkat_cancel_after_boundary THEN TRUE ELSE ((meerkat_current_run_id = Some(packet.payload.run_id)) /\ meerkat__turn_cancellable(meerkat_turn_phase) /\ (meerkat_turn_phase # "Cancelling")))
+       /\ UnchangedFrame_745193fd179bafa1
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellation", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertInitializing(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Initializing"
+       /\ meerkat_phase' = "Initializing"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertInitializing", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Initializing"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertIdle(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Idle"
+       /\ meerkat_phase' = "Idle"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertIdle", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Idle"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertAttached(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Attached"
+       /\ meerkat_phase' = "Attached"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertAttached", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Attached"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertRetired(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Retired"
+       /\ meerkat_phase' = "Retired"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertRetired", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Retired"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertStopped(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Stopped"
+       /\ meerkat_phase' = "Stopped"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertStopped", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_ObserveBoundaryCancellationInertDestroyed(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "ObserveBoundaryCancellation"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Destroyed"
+       /\ meerkat_phase' = "Destroyed"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ObserveBoundaryCancellationInertDestroyed", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_PlanBoundaryCompletion(arg_run_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "PlanBoundaryCompletion"
+       /\ packet.payload.run_id = arg_run_id
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ (meerkat_current_run_id = Some(packet.payload.run_id))
+       /\ (meerkat_turn_phase = "DrainingBoundary")
+       /\ meerkat_phase' = "Running"
+       /\ UnchangedFrame_accd999e3b40f74f
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnBoundaryCompletionPlanned", payload |-> [run_hooks |-> (meerkat_cancel_after_boundary = FALSE), run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "PlanBoundaryCompletion"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PlanBoundaryCompletion", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
+meerkat_EnterExtractionCancelled(arg_run_id, arg_max_extraction_retries) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "meerkat"
+       /\ packet.variant = "EnterExtraction"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.max_extraction_retries = arg_max_extraction_retries
+       /\ ~HigherPriorityReady("meerkat_kernel")
+       /\ meerkat_phase = "Running"
+       /\ (meerkat_current_run_id = Some(packet.payload.run_id))
+       /\ (meerkat_turn_phase = "DrainingBoundary")
+       /\ (meerkat_turn_no_action_reason = None)
+       /\ (meerkat_cancel_after_boundary = TRUE)
+       /\ meerkat_phase' = "Running"
+       /\ meerkat_turn_phase' = "Cancelled"
+       /\ meerkat_boundary_count' = (meerkat_boundary_count + 1)
+       /\ meerkat_cancel_after_boundary' = FALSE
+       /\ meerkat_boundary_cancel_dispatch_pending' = FALSE
+       /\ meerkat_turn_terminal_run_id' = Some(packet.payload.run_id)
+       /\ meerkat_terminal_outcome' = Some("Cancelled")
+       /\ meerkat_extraction_active' = FALSE
+       /\ meerkat_turn_no_action_reason' = None
+       /\ UnchangedFrame_ee9c28672c04dac8
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnBoundaryApplied", payload |-> [boundary_sequence |-> (meerkat_boundary_count + 1), run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "EnterExtractionCancelled"], [machine |-> "meerkat", variant |-> "TurnRunCancelled", payload |-> [reason |-> "Observed", run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "EnterExtractionCancelled"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "EnterExtractionCancelled", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_a3e39ead332f410b
+       /\ model_step_count' = model_step_count + 1
+
+
 meerkat_live_delegation_steer_records_are_authorized_and_single == ((DOMAIN meerkat_live_delegation_steer_digest_by_continuation = DOMAIN meerkat_live_delegation_steer_operation_by_continuation) /\ (DOMAIN meerkat_live_delegation_steer_reconciliation_by_continuation = DOMAIN meerkat_live_delegation_steer_operation_by_continuation) /\ (\A continuation_id \in DOMAIN meerkat_live_delegation_steer_delivered_by_continuation : (continuation_id \in DOMAIN meerkat_live_delegation_steer_operation_by_continuation)))
 meerkat_live_media_health_budget_and_verdicts_are_consistent == ((\A budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session : ((IF "value" \in DOMAIN (IF (budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session) THEN Some((IF budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session THEN meerkat_live_media_fault_reopens_by_session[budget_session] ELSE 0)) ELSE None) THEN (IF (budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session) THEN Some((IF budget_session \in DOMAIN meerkat_live_media_fault_reopens_by_session THEN meerkat_live_media_fault_reopens_by_session[budget_session] ELSE 0)) ELSE None)["value"] ELSE None) <= 1)) /\ (\A verdict_channel \in DOMAIN meerkat_live_media_fault_reopen_recommended_by_channel : (IF (verdict_channel \in meerkat_live_media_health_judged_channels) THEN TRUE ELSE (verdict_channel \in DOMAIN meerkat_live_close_status_by_channel))) /\ (\A judged_channel \in meerkat_live_media_health_judged_channels : (judged_channel \in DOMAIN meerkat_live_media_health_requested_output_by_channel)) /\ (IF (meerkat_session_id # None) THEN TRUE ELSE ((meerkat_live_media_health_requested_output_by_channel = [x \in {} |-> None]) /\ (meerkat_live_media_health_judged_channels = {}) /\ (meerkat_live_media_fault_reopen_recommended_by_channel = [x \in {} |-> None]) /\ (meerkat_live_media_fault_reopens_by_session = [x \in {} |-> None]))))
 meerkat_fence_requires_bound_runtime == (IF (meerkat_active_fence_token = None) THEN TRUE ELSE (meerkat_active_runtime_id # None))
@@ -155352,6 +155542,8 @@ meerkat__entry_packet__runtime_authority_reconcile_decision(observation_kind, st
 
 meerkat__entry_packet__agent_completion_told_reach(applied, carried) == (IF (applied >= carried) THEN applied ELSE carried)
 
+meerkat__entry_packet__turn_cancellable(arg_phase) == ((arg_phase # "Ready") /\ (arg_phase # "Completed") /\ (arg_phase # "Failed") /\ (arg_phase # "Cancelled"))
+
 meerkat__entry_packet__meerkat_session_llm_filter_allows_view_image(filter) == (IF (filter.tag = "All") THEN TRUE ELSE (IF ((filter.tag = "Allow") /\ (\E name \in meerkat__entry_packet__meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))) THEN TRUE ELSE ((filter.tag = "Deny") /\ ~((\E name \in meerkat__entry_packet__meerkat_tool_visibility_filter_names(filter) : (name = "view_image"))))))
 
 meerkat__entry_packet__meerkat_session_llm_filter_has_view_image_only(filter) == ((filter.tag = "Deny") /\ (Cardinality(meerkat__entry_packet__meerkat_tool_visibility_filter_names(filter)) = 1) /\ (\E name \in meerkat__entry_packet__meerkat_tool_visibility_filter_names(filter) : (name = "view_image")))
@@ -155863,10 +156055,10 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "CancelAfterBoundary") /\ (meerkat_phase = "Running") /\ ((meerkat_pre_run_phase # Some("Retired"))) /\ ((meerkat_boundary_cancel_dispatch_pending = FALSE))
     \/ /\ (packet.variant = "CancelAfterBoundary") /\ (meerkat_phase = "Attached") /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
     \/ /\ (packet.variant = "CancelAfterBoundary") /\ (meerkat_phase = "Running") /\ ((meerkat_pre_run_phase # Some("Retired"))) /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
-    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((meerkat_boundary_cancel_dispatch_pending = FALSE))
-    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((meerkat_boundary_cancel_dispatch_pending = FALSE))
-    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
-    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
+    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase)) /\ ((meerkat_boundary_cancel_dispatch_pending = FALSE))
+    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase)) /\ ((meerkat_boundary_cancel_dispatch_pending = FALSE))
+    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase)) /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
+    \/ /\ (packet.variant = "CancelAfterBoundaryForRun") /\ (meerkat_phase = "Retired") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase)) /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE))
     \/ /\ (packet.variant = "AbortCancelAfterBoundaryDispatch") /\ (meerkat_phase = "Initializing") /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE)) /\ ((meerkat_boundary_cancel_dispatch_generation = packet.payload.dispatch_generation))
     \/ /\ (packet.variant = "AbortCancelAfterBoundaryDispatch") /\ (meerkat_phase = "Idle") /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE)) /\ ((meerkat_boundary_cancel_dispatch_generation = packet.payload.dispatch_generation))
     \/ /\ (packet.variant = "AbortCancelAfterBoundaryDispatch") /\ (meerkat_phase = "Attached") /\ ((meerkat_boundary_cancel_dispatch_pending = TRUE)) /\ ((meerkat_boundary_cancel_dispatch_generation = packet.payload.dispatch_generation))
@@ -156487,7 +156679,7 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "BoundaryContinue") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_cancel_after_boundary = TRUE))
     \/ /\ (packet.variant = "BoundaryComplete") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_cancel_after_boundary = FALSE))
     \/ /\ (packet.variant = "BoundaryComplete") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_cancel_after_boundary = TRUE))
-    \/ /\ (packet.variant = "EnterExtraction") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_turn_no_action_reason = None))
+    \/ /\ (packet.variant = "EnterExtraction") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_turn_no_action_reason = None)) /\ ((meerkat_cancel_after_boundary = FALSE))
     \/ /\ (packet.variant = "ExtractionStart") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "Extracting"))
     \/ /\ (packet.variant = "ExtractionValidationPassed") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "Extracting"))
     \/ /\ (packet.variant = "ExtractionValidationFailed") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "Extracting")) /\ ((meerkat_extraction_attempts < meerkat_max_extraction_retries))
@@ -156496,8 +156688,8 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "RecoverableFailure") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((IF (meerkat_turn_phase = "CallingLlm") THEN TRUE ELSE (IF (meerkat_turn_phase = "WaitingForOps") THEN TRUE ELSE (IF (meerkat_turn_phase = "DrainingBoundary") THEN TRUE ELSE (meerkat_turn_phase = "Extracting"))))) /\ ((packet.payload.retry_attempt > 0)) /\ (meerkat__entry_packet__llm_failure_kind_recoverable(packet.payload.failure_kind)) /\ ((packet.payload.retry_attempt <= packet.payload.max_retries))
     \/ /\ (packet.variant = "FatalFailure") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((packet.payload.terminal_failure_source # "Unknown")) /\ ((packet.payload.terminal_failure_source # "MaxTurnsReached"))
     \/ /\ (packet.variant = "RetryRequested") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "ErrorRecovery")) /\ ((packet.payload.retry_attempt = meerkat_llm_retry_attempt))
-    \/ /\ (packet.variant = "CancelNow") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled")))
-    \/ /\ (packet.variant = "RequestCancelAfterBoundary") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Ready") /\ (meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled")))
+    \/ /\ (packet.variant = "CancelNow") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase))
+    \/ /\ (packet.variant = "RequestCancelAfterBoundary") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (meerkat__entry_packet__turn_cancellable(meerkat_turn_phase))
     \/ /\ (packet.variant = "CancellationObserved") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "Cancelling"))
     \/ /\ (packet.variant = "AcknowledgeTerminal") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((IF (meerkat_turn_phase = "Completed") THEN TRUE ELSE (IF (meerkat_turn_phase = "Failed") THEN TRUE ELSE (meerkat_turn_phase = "Cancelled"))))
     \/ /\ (packet.variant = "TurnLimitReached") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ (((meerkat_turn_phase # "Completed") /\ (meerkat_turn_phase # "Failed") /\ (meerkat_turn_phase # "Cancelled"))) /\ ((packet.payload.turn_count >= packet.payload.max_turns))
@@ -158683,6 +158875,15 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "RecordOperationLeftAtOwnerReload") /\ (meerkat_phase = "Running") /\ ((IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
     \/ /\ (packet.variant = "RecordOperationLeftAtOwnerReload") /\ (meerkat_phase = "Retired") /\ ((IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
     \/ /\ (packet.variant = "RecordOperationLeftAtOwnerReload") /\ (meerkat_phase = "Stopped") /\ ((IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (packet.payload.operation_id \in DOMAIN meerkat_op_statuses) THEN Some((IF packet.payload.operation_id \in DOMAIN meerkat_op_statuses THEN meerkat_op_statuses[packet.payload.operation_id] ELSE "None")) ELSE None) = Some("Retiring")))))
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Running")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Initializing")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Idle")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Attached")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Retired")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Stopped")
+    \/ /\ (packet.variant = "ObserveBoundaryCancellation") /\ (meerkat_phase = "Destroyed")
+    \/ /\ (packet.variant = "PlanBoundaryCompletion") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary"))
+    \/ /\ (packet.variant = "EnterExtraction") /\ (meerkat_phase = "Running") /\ ((meerkat_current_run_id = Some(packet.payload.run_id))) /\ ((meerkat_turn_phase = "DrainingBoundary")) /\ ((meerkat_turn_no_action_reason = None)) /\ ((meerkat_cancel_after_boundary = TRUE))
 
 mob__entry_packet__mob_machine_host_binding_generation_tombstone(arg_host_id, arg_binding_generation) ==
     [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]
@@ -165392,6 +165593,15 @@ CoreNext ==
     \/ \E arg_operation_id \in StringValues : meerkat_RecordOperationLeftAtOwnerReloadRunning(arg_operation_id)
     \/ \E arg_operation_id \in StringValues : meerkat_RecordOperationLeftAtOwnerReloadRetired(arg_operation_id)
     \/ \E arg_operation_id \in StringValues : meerkat_RecordOperationLeftAtOwnerReloadStopped(arg_operation_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellation(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertInitializing(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertIdle(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertAttached(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertRetired(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertStopped(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_ObserveBoundaryCancellationInertDestroyed(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : meerkat_PlanBoundaryCompletion(arg_run_id)
+    \/ \E arg_run_id \in RunIdValues : \E arg_max_extraction_retries \in 0..2 : meerkat_EnterExtractionCancelled(arg_run_id, arg_max_extraction_retries)
     \/ \E arg_run_id \in RunIdValues : \E arg_status \in FlowRunStatusValues : mob_ClassifyFlowRunTerminalityTerminalRunning(arg_run_id, arg_status)
     \/ \E arg_run_id \in RunIdValues : \E arg_status \in FlowRunStatusValues : mob_ClassifyFlowRunTerminalityNonTerminalRunning(arg_run_id, arg_status)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_status \in StepRunStatusValues : mob_ClassifyFlowStepTerminalityTerminalRunning(arg_run_id, arg_step_id, arg_status)

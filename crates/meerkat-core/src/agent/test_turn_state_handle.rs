@@ -564,6 +564,15 @@ fn map_generated_effect(
         TurnExecutionEffect::RunCancelled {
             run_id: effect_run_id(&effect, "run_id", context)?,
         }
+    } else if effect.variant == effect_id("TurnBoundaryCompletionPlanned") {
+        TurnExecutionEffect::BoundaryCompletionPlanned {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+            run_hooks: effect_bool(&effect, "run_hooks", context)?,
+        }
+    } else if effect.variant == effect_id("TurnExtractionEntered") {
+        TurnExecutionEffect::ExtractionEntered {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+        }
     } else if effect.variant == effect_id("TurnCheckCompaction") {
         TurnExecutionEffect::CheckCompaction
     } else if effect.variant == effect_id("LlmFailureRecoveryClassified") {
@@ -936,6 +945,12 @@ impl TurnStateHandle for TestTurnStateHandle {
             ),
             TurnExecutionInput::CancelNow { run_id } => {
                 input("CancelNow", [("run_id", run_id_value(&run_id))])
+            }
+            TurnExecutionInput::ObserveBoundaryCancellation { run_id } => {
+                input("ObserveBoundaryCancellation", [("run_id", run_id_value(&run_id))])
+            }
+            TurnExecutionInput::PlanBoundaryCompletion { run_id } => {
+                input("PlanBoundaryCompletion", [("run_id", run_id_value(&run_id))])
             }
             TurnExecutionInput::CancelAfterBoundary { run_id } => {
                 input(

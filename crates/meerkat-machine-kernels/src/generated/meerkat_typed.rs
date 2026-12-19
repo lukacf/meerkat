@@ -20241,6 +20241,14 @@ pub mod inputs {
     pub struct RecordOperationLeftAtOwnerReload {
         pub operation_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveBoundaryCancellation {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PlanBoundaryCompletion {
+        pub run_id: RunId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20725,6 +20733,8 @@ pub enum Input {
     PeerSendStateObserved(inputs::PeerSendStateObserved),
     RecordRecoveryDiscardedCursorInput(inputs::RecordRecoveryDiscardedCursorInput),
     RecordOperationLeftAtOwnerReload(inputs::RecordOperationLeftAtOwnerReload),
+    ObserveBoundaryCancellation(inputs::ObserveBoundaryCancellation),
+    PlanBoundaryCompletion(inputs::PlanBoundaryCompletion),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21391,6 +21401,8 @@ impl Input {
             Self::RecordOperationLeftAtOwnerReload(_) => {
                 InputKind::RecordOperationLeftAtOwnerReload
             }
+            Self::ObserveBoundaryCancellation(_) => InputKind::ObserveBoundaryCancellation,
+            Self::PlanBoundaryCompletion(_) => InputKind::PlanBoundaryCompletion,
         }
     }
 }
@@ -21862,6 +21874,8 @@ pub enum InputKind {
     PeerSendStateObserved,
     RecordRecoveryDiscardedCursorInput,
     RecordOperationLeftAtOwnerReload,
+    ObserveBoundaryCancellation,
+    PlanBoundaryCompletion,
 }
 
 pub mod signals {
@@ -23743,6 +23757,15 @@ pub mod effects {
         pub superseding_interaction_id: String,
         pub superseding_provider_turn_ref: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct TurnBoundaryCompletionPlanned {
+        pub run_id: RunId,
+        pub run_hooks: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct TurnExtractionEntered {
+        pub run_id: RunId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24040,6 +24063,8 @@ pub enum Effect {
     InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
     CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
     LiveHeldProviderTurnAbandoned(effects::LiveHeldProviderTurnAbandoned),
+    TurnBoundaryCompletionPlanned(effects::TurnBoundaryCompletionPlanned),
+    TurnExtractionEntered(effects::TurnExtractionEntered),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24324,6 +24349,8 @@ pub enum EffectKind {
     InputAcknowledgeResolved,
     CompletionNoticeOwedClassified,
     LiveHeldProviderTurnAbandoned,
+    TurnBoundaryCompletionPlanned,
+    TurnExtractionEntered,
 }
 
 pub mod command_capabilities {
@@ -28077,6 +28104,15 @@ pub enum TransitionId {
     RecordOperationLeftAtOwnerReloadRunning,
     RecordOperationLeftAtOwnerReloadRetired,
     RecordOperationLeftAtOwnerReloadStopped,
+    ObserveBoundaryCancellation,
+    ObserveBoundaryCancellationInertInitializing,
+    ObserveBoundaryCancellationInertIdle,
+    ObserveBoundaryCancellationInertAttached,
+    ObserveBoundaryCancellationInertRetired,
+    ObserveBoundaryCancellationInertStopped,
+    ObserveBoundaryCancellationInertDestroyed,
+    PlanBoundaryCompletion,
+    EnterExtractionCancelled,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

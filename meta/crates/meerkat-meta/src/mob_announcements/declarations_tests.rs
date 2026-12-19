@@ -529,6 +529,13 @@ async fn a_template_pause_resume_and_cancel_cascade_to_its_children() {
             Some("paused")
         );
     }
+    // A distinct request at the latest revision, not an operation replay.
+    // The parent issued no cascade. No child revision or pause changes.
+    let again = template_change(service, "pause", "reviewers", 2).await;
+    assert_eq!(again["template"], paused["template"]);
+    assert_eq!(again["children"].as_array().unwrap().len(), children.len());
+    assert_eq!(again["children"], paused["children"]);
+
     host_announces(service, "deploy-2", &["deploy.done"]).await;
 
     let resumed = template_change(service, "resume", "reviewers", 2).await;

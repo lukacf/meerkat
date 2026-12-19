@@ -28,9 +28,10 @@ use crate::mob_announcements::declarations::{
 };
 use crate::mob_announcements::declarations::{PutRoleTemplate, RoleSelector, RoleTemplate};
 use crate::mob_announcements::native::{MemberProblem, MemberRoute, NativeUnavailable};
+use crate::mob_announcements::registration::{self, Retirement, Row as Registration};
 use crate::mob_announcements::sources::RosterFacts;
 use crate::mob_announcements::sources::{
-    AnnouncementSource, SourceChange, SourceConfig, SourceHealthStatus, SourceState,
+    AnnouncementSource, SourceChange, SourceConfig, SourceHealthStatus,
 };
 use crate::mob_announcements::store::{
     AnnouncementStore, AppliedDeclarations, DeclarationMark, MobRelease, RoleChildStatus,
@@ -1088,7 +1089,7 @@ impl AnnouncementService {
         &self,
         before: Option<&DeclarationMark>,
         base: DeclarationMark,
-        error: AnnouncementStoreError,
+        end: Retirement<'_>,
     ) -> Result<(), AnnouncementError> {
         let managed = before.is_some_and(|mark| mark.managed);
         if held_at(before, &base.digest) {
@@ -1096,12 +1097,9 @@ impl AnnouncementService {
                 .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                 .await;
         }
-        let state = match &error {
-            AnnouncementStoreError::SubscriptionEnded { .. } => "ended",
-            _ => "cancelled",
-        };
+        let state = end.state().as_str();
         let refusal = DeclarationRefusal {
-            kind: refusal_from(&AnnouncementError::Store(error)).kind,
+            kind: refusal_from(&AnnouncementError::Store(end.refusal())).kind,
             message: format!(
                 "{} {} is {state} and is never made live again: declare it under a new \
                  subscription_id to take effect now, or it is made again under this id once \
@@ -1175,7 +1173,7 @@ impl AnnouncementService {
                 .await;
             return self.mark_put(before, base, put, managed, after_put).await;
         };
-        if source.state != SourceState::Ended {
+        if Registration::Source(Some(&source)).is_live()? {
             if !managed {
                 // Made at runtime and live: never touched.
                 let operation = step_operation("create-source", &id, &digest, None)?;
@@ -1257,7 +1255,7 @@ impl AnnouncementService {
                 .mark_created(before, base, put, managed, after_put)
                 .await;
         };
-        if let Some(terminal) = found.terminal_refusal() {
+        if let Some(terminal) = registration::retirement(&found)? {
             return self.mark_terminal(before, base, terminal).await;
         }
         if !managed {
@@ -1334,7 +1332,7 @@ impl AnnouncementService {
                 .mark_created(before, base, put, managed, after_put)
                 .await;
         };
-        if template.state == SubscriptionState::Cancelled {
+        if !Registration::Template(Some(&template)).is_live()? {
             // Cancelled: held while its declaration is unchanged; declared
             // anew or changed, it starts again at its next revision.
             if held_at(before, &digest) {
@@ -1387,7 +1385,7 @@ impl AnnouncementService {
         let Some(source) = found else {
             return Ok(());
         };
-        if source.state == SourceState::Ended {
+        if !Registration::Source(Some(&source)).is_live()? {
             // An earlier end may have stopped before the reconcile of its
             // runner: the schedule follows the ended record now. A stop
             // here keeps the mark, which stays owed until a retry gets past
@@ -1496,7 +1494,7 @@ impl AnnouncementService {
         let Some(subscription) = self.subscription(&id).await? else {
             return Ok(());
         };
-        if !subscription.state.is_live() {
+        if !Registration::Member(Some(&subscription)).is_live()? {
             return Ok(());
         }
         let operation = step_operation(
@@ -1529,7 +1527,7 @@ impl AnnouncementService {
         let Some(template) = found else {
             return Ok(());
         };
-        if template.state == SubscriptionState::Cancelled {
+        if !Registration::Template(Some(&template)).is_live()? {
             return Ok(());
         }
         let operation = step_operation(

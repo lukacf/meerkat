@@ -270,6 +270,25 @@ subscription at the first announcement the template matches, so members
 spawned later are covered, and a member that loses the role stops
 capturing at once and still receives what it was owed.
 
+### Registration changes
+
+Subscriptions, role templates and sources use the same registration
+machine for lifecycle changes. Each store transaction begins at the
+record it read. A stale change cannot install a new revision. A repeated
+pause does no work. Resuming a template wakes only the children it paused.
+Changing a child’s selector and delivery settings together advances the
+revision once and moves the frontier only when the selector changes.
+
+Declaration reconciliation distinguishes a cancelled subscription from a
+subscription that ended when its member or mobs left. A missing end reason
+is a storage fault. The reconciler leaves the declaration available for a
+retry after repair.
+
+When a mob ends, a subscription that still names other mobs keeps its
+outstanding work. Losing its last mob ends the subscription. A template
+losing its host cancels its children. Starting a source again after it
+ended creates a fresh generation.
+
 ## Health and escalations
 
 A source or member that needs a person's attention raises an escalation. An

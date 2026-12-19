@@ -1202,20 +1202,19 @@ pub struct AnnouncementSource {
 impl AnnouncementSource {
     /// A new generation at `generation` and `revision`: active, from its
     /// start, with no cursor.
-    pub(crate) fn begin(
+    pub(super) fn begin(
         mob_id: MobId,
         source_id: SourceId,
-        generation: u64,
-        revision: u64,
+        decision: &super::registration::Decision,
         config: SourceConfig,
         now_ms: u64,
-    ) -> Self {
+    ) -> Result<Self> {
         let collection = CollectionPhase::at_start(config.start);
         let mut source = Self {
             mob_id,
             source_id,
-            generation,
-            revision,
+            generation: decision.generation,
+            revision: decision.revision,
             identity: config.identity,
             connection: config.connection,
             observation: config.observation,
@@ -1227,7 +1226,7 @@ impl AnnouncementSource {
             delivery: config.delivery,
             health_policy: config.health_policy,
             runner: config.runner,
-            state: SourceState::Active,
+            state: decision.source_state()?,
             collection,
             cursor: SourceCursor::default(),
             streams: SourceStreamCounts::default(),
@@ -1237,7 +1236,7 @@ impl AnnouncementSource {
             updated_at_ms: now_ms,
         };
         source.refresh_status();
-        source
+        Ok(source)
     }
 
     /// The declaration this generation keeps.

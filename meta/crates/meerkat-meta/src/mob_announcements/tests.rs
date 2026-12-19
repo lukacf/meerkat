@@ -23319,3 +23319,52 @@ async fn incompatible_receipts_cannot_admit_or_transfer_a_single_item() {
     super::host_store_tests::assert_restart_keeps_every_table(process, "incompatible receipts")
         .await;
 }
+
+#[tokio::test]
+async fn a_registration_read_failure_cannot_suppress_a_declaration_as_cancelled() {
+    use super::registration::{Row, retirement};
+    let (_directory, store) = temp_store();
+    let mut row = store
+        .put_subscription(
+            &op("make-one"),
+            put("s1", "agent:a", &["ios"], StartFrontier::Now),
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(retirement(&row).unwrap().is_none());
+    row.state = SubscriptionState::Paused;
+    assert!(row.state.is_live());
+    assert!(retirement(&row).unwrap().is_none());
+    row.state = SubscriptionState::Cancelled;
+    let cancelled = retirement(&row).unwrap().unwrap();
+    assert_eq!(cancelled.state(), SubscriptionState::Cancelled);
+    assert!(matches!(
+        cancelled.refusal(),
+        AnnouncementStoreError::SubscriptionCancelled
+    ));
+    row.state = SubscriptionState::Ended;
+    assert!(matches!(
+        retirement(&row),
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+    assert!(matches!(
+        row.terminal_refusal(),
+        Some(AnnouncementStoreError::Storage(_))
+    ));
+    assert!(Row::Member(Some(&row)).is_live().is_err());
+    row.ended = Some(SubscriptionEnd::MobsEnded);
+    let ended = retirement(&row).unwrap().unwrap();
+    assert_eq!(ended.state(), SubscriptionState::Ended);
+    assert!(matches!(
+        ended.refusal(),
+        AnnouncementStoreError::SubscriptionEnded {
+            end: SubscriptionEnd::MobsEnded
+        }
+    ));
+    row.state = SubscriptionState::Active;
+    assert!(retirement(&row).is_err());
+    row.ended = None;
+    row.revision = 0;
+    assert!(retirement(&row).is_err());
+}

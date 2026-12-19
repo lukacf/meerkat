@@ -45,6 +45,11 @@ const BRIDGES: &[Bridge] = &[
         machines: &["LifecycleAttemptMachine"],
         consumers: &[("step", 1)],
     },
+    Bridge {
+        path: "mob_announcements/registration/machine.rs",
+        machines: &["AnnouncementRegistrationMachine"],
+        consumers: &[("step", 1)],
+    },
 ];
 
 #[derive(Default)]

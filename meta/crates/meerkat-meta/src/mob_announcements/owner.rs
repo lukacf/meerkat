@@ -44,8 +44,8 @@ use super::types::{
     ChildMemberLimits, GapReason, LateOutcome, MAX_PAGE, Member, MemberRouteRecord, MobId,
     MobIncarnation, MobLineage, NativeReceipt, OperationId, PutSubscription, SealingPolicy,
     SourceId, SourceKey, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
-    SubscriptionEnd, SubscriptionId, SubscriptionState, SuccessorBatch, Topic, merge_gaps,
-    render_item, successor_batch_with_notice, wire_budget,
+    SubscriptionEnd, SubscriptionId, SuccessorBatch, Topic, merge_gaps, render_item,
+    successor_batch_with_notice, wire_budget,
 };
 
 #[path = "owner_declarations.rs"]
@@ -2568,10 +2568,7 @@ impl AnnouncementService {
             let ended = page.len() < MAX_PAGE;
             after = page.last().map(|subscription| subscription.id.clone());
             for subscription in page {
-                if !matches!(
-                    subscription.state,
-                    SubscriptionState::Active | SubscriptionState::Paused
-                ) {
+                if !subscription.state.is_live() {
                     continue;
                 }
                 let of_private_member =
@@ -3671,16 +3668,16 @@ impl AnnouncementService {
             .collect::<BTreeSet<_>>();
         let mut interest = Interest::None;
         for id in subscriptions {
-            match self
-                .inner
-                .store
-                .subscription(&id)
-                .await?
-                .map(|subscription| subscription.state)
-            {
-                Some(SubscriptionState::Active) => return Ok(Interest::Active),
-                Some(SubscriptionState::Paused) => interest = Interest::Paused,
-                Some(SubscriptionState::Cancelled | SubscriptionState::Ended) | None => {}
+            let Some(subscription) = self.inner.store.subscription(&id).await? else {
+                continue;
+            };
+            use super::registration::{
+                Interest as RegistrationInterest, interest as registration_interest,
+            };
+            match registration_interest(&subscription)? {
+                RegistrationInterest::Active => return Ok(Interest::Active),
+                RegistrationInterest::Paused => interest = Interest::Paused,
+                RegistrationInterest::Gone(_) => {}
             }
         }
         Ok(interest)

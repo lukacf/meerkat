@@ -14,7 +14,7 @@ _EXECUTION_MODE_CAPABILITIES: dict[str, str] = {
     "client_context": LIVE_EXECUTION_CLIENT_CONTEXT_V1,
 }
 
-# Public Live (``gpt-live-1.1``) client-context execution profile served by a
+# Public Live client-context execution profile served by a
 # gateway registered through ``runtime_options.openai_live``. Callers select
 # it through ``live/open { execution_identity: { version: "v1", profile_id } }``.
 OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID = "openai.gpt-live-1.client-context.v1"
@@ -143,8 +143,8 @@ class OpenAiLiveGatewayConfig:
 
     Serialized as ``runtime_options.openai_live`` by ``openai_live()`` or
     ``runtime_options.console_voice`` by ``console_voice()``. The gateway uses
-    this API-key binding and defaults to ``gpt-live-1.1``. Only the Console
-    builder's ``webrtc_camera=True`` selects ``gpt-live-1.2``. Requires a gateway
+    this API-key binding and defaults to ``gpt-live-1.1``. Each builder method
+    can select ``gpt-live-1.2`` with ``webrtc_camera=True``. Requires a gateway
     compiled with ``openai-live``. The stdio registration is mutually exclusive
     with the deprecated :class:`ExperimentalLiveGatewayConfig`.
     """
@@ -156,7 +156,9 @@ class OpenAiLiveGatewayConfig:
     session_instructions: str | None = None
     summary: OpenAiLiveSummaryConfig | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, webrtc_camera: bool = False) -> dict[str, Any]:
+        if not isinstance(webrtc_camera, bool):
+            raise TypeError("openai live webrtc_camera must be a boolean")
         values = {
             "principal": self.principal,
             "realm": self.realm,
@@ -181,6 +183,8 @@ class OpenAiLiveGatewayConfig:
             if not isinstance(self.summary, OpenAiLiveSummaryConfig):
                 raise TypeError("openai live summary must be an OpenAiLiveSummaryConfig")
             result["summary"] = self.summary.to_dict()
+        if webrtc_camera:
+            result["webrtc_camera"] = True
         return result
 
 

@@ -59,38 +59,34 @@ test("console voice reuses strict public binding validation", () => {
   );
 });
 
-test("WebRTC camera opt-in belongs only to the Console registration", () => {
-  const builder = Meta.builder().openaiLive(registration)
-    .consoleVoice({ ...registration, webrtcCamera: true });
-  const options = runtimeOptions(builder);
-  assert.ok("console_voice" in options && "openai_live" in options);
-  assert.ok(options.openai_live && typeof options.openai_live === "object");
-  assert.equal("webrtc_camera" in options.openai_live, false);
-  assert.deepEqual(options.console_voice, { ...options.openai_live, webrtc_camera: true });
+for (const route of ["openaiLive", "consoleVoice"] as const) {
+  test(`${route} opts in to WebRTC camera independently`, () => {
+    const builder = Meta.builder().openaiLive(registration).consoleVoice(registration);
+    const key = route === "openaiLive" ? "openai_live" : "console_voice";
+    const other = route === "openaiLive" ? "console_voice" : "openai_live";
+    assert.equal(builder[route]({ ...registration, webrtcCamera: true }), builder);
+    const options = runtimeOptions(builder);
+    assert.ok("console_voice" in options && "openai_live" in options);
+    const voice = options[other];
+    assert.ok(voice && typeof voice === "object");
+    assert.equal("webrtc_camera" in voice, false);
+    assert.deepEqual(options[key], { ...voice, webrtc_camera: true });
 
-  const disabled = runtimeOptions(builder.consoleVoice({ ...registration, webrtcCamera: false }));
-  assert.ok("console_voice" in disabled);
-  assert.deepEqual(disabled.console_voice, options.openai_live);
-  const reset = runtimeOptions(builder.consoleVoice({ ...registration, webrtcCamera: true })
-    .consoleVoice(registration));
-  assert.ok("console_voice" in reset);
-  assert.deepEqual(reset.console_voice, options.openai_live);
-});
+    const disabled = runtimeOptions(builder[route]({ ...registration, webrtcCamera: false }));
+    assert.ok("console_voice" in disabled && "openai_live" in disabled);
+    assert.deepEqual(disabled[key], voice);
+    builder[route]({ ...registration, webrtcCamera: true });
+    const reset = runtimeOptions(builder[route](registration));
+    assert.ok("console_voice" in reset && "openai_live" in reset);
+    assert.deepEqual(reset[key], voice);
+  });
 
-test("Console rejects nonboolean camera settings and stdio rejects the field", () => {
-  for (const webrtcCamera of [1, 0, null, "true", "false"]) {
-    assert.throws(
-      () => runtimeOptions(Meta.builder().consoleVoice(
-        Object.assign({}, registration, { webrtcCamera }) as never,
-      )),
-      /webrtcCamera must be a boolean/,
-    );
-  }
-  for (const webrtcCamera of [true, false]) {
-    const config = { ...registration, webrtcCamera };
-    assert.throws(
-      () => runtimeOptions(Meta.builder().openaiLive(config)),
-      /unknown field webrtcCamera/,
-    );
-  }
-});
+  test(`${route} rejects nonboolean camera settings`, () => {
+    for (const webrtcCamera of [1, 0, null, "true", "false"]) {
+      assert.throws(
+        () => runtimeOptions(Meta.builder()[route]({ ...registration, webrtcCamera } as never)),
+        /webrtcCamera must be a boolean/,
+      );
+    }
+  });
+}

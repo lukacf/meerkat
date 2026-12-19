@@ -222,7 +222,6 @@ import {
   type ActiveLiveChannelConnection,
   type ActiveLiveChannelHandle,
   type ExperimentalLiveChannelStatus,
-  consoleVoiceGatewayConfigToWire,
   experimentalLiveGatewayConfigToWire,
   openAiLiveGatewayConfigToWire,
   liveOpenExecutionIdentityParams,
@@ -2572,7 +2571,7 @@ export class MetaRuntime {
       );
     }
     if (this._config.consoleVoiceConfig != null) {
-      runtimeOptions.console_voice = consoleVoiceGatewayConfigToWire(
+      runtimeOptions.console_voice = openAiLiveGatewayConfigToWire(
         this._config.consoleVoiceConfig,
       );
     }

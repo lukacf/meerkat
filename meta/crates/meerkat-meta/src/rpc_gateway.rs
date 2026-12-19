@@ -193,7 +193,7 @@ struct GatewayRuntimeOptions {
     /// projection fail-closed. Mutually exclusive with `openai_live`.
     #[cfg(feature = "experimental-gpt-live")]
     experimental_live: Option<GatewayExperimentalLiveOption>,
-    /// Public OpenAI Live (`gpt-live-1.1`) registration. Independent from the
+    /// Public OpenAI Live registration. Independent from the
     /// ordinary WebSocket live option so opting in does not mount an HTTP
     /// route. The host names the principal, realm, configured OpenAI API-key
     /// binding, and voice; absence keeps capability projection fail-closed.
@@ -381,11 +381,9 @@ struct GatewayExperimentalLiveOption {
     execution_profiles: Vec<GatewayExperimentalLiveExecutionProfile>,
 }
 
-/// `runtime_options.openai_live`: the public Live (`gpt-live-1.1`) host
-/// registration. The execution identity is fixed by the gateway (provider
-/// OpenAI, model `gpt-live-1.1`, this configured binding); the host supplies
-/// only the principal, realm, binding, voice, and optional trusted session
-/// instructions. There is no factory identity, Gate0 qualification, or named
+/// `runtime_options.openai_live`: the public Live host registration.
+/// The gateway fixes the provider, binding and model at composition.
+/// Hosts can opt in to 1.2 for WebRTC camera input. The default is 1.1. There is no factory identity, Gate0 qualification, or named
 /// execution profile catalogue on this path.
 #[cfg(feature = "openai-live")]
 type GatewayOpenAiLiveOption = crate::public_live_config::PublicLiveRegistration;
@@ -10037,11 +10035,6 @@ comms = true
         let shared = parse_gateway_runtime_options(&json!({"runtime_options":with_live}), None)
             .expect("console voice beside the external live channel");
         assert!(shared.console_voice.expect("console voice").webrtc_camera);
-        for value in [true, false] {
-            let mut stdio = registration.clone();
-            stdio["webrtc_camera"] = json!(value);
-            assert!(parse_gateway_openai_live_option(&stdio).is_err());
-        }
         assert!(matches!(shared.live, GatewayLiveOption::Enabled { .. }));
         for (field, value) in [
             ("auth_config", Value::Null),
@@ -10059,6 +10052,29 @@ comms = true
                 "{field} must not bypass console voice composition"
             );
         }
+    }
+
+    #[cfg(feature = "openai-live")]
+    #[test]
+    fn gateway_openai_live_registration_selects_camera_model_only_on_host_opt_in() {
+        let mut registration = json!({
+            "principal":"voice@example.com", "realm":"voice",
+            "auth_binding":{"realm":"voice","binding":"openai"}, "voice":"marin"
+        });
+        let parse = |value: &Value| {
+            parse_gateway_runtime_options(&json!({"runtime_options":{"openai_live":value}}), None)
+        };
+        for (flag, model) in [(false, "gpt-live-1.1"), (true, "gpt-live-1.2")] {
+            registration["webrtc_camera"] = json!(flag);
+            let options = parse(&registration).expect("host-selected model");
+            assert_eq!(options.openai_live.expect("external").live_model(), model);
+            assert!(options.console_voice.is_none());
+        }
+        registration["webrtc_camera"] = json!("true");
+        assert!(parse(&registration).is_err());
+        registration["webrtc_camera"] = json!(true);
+        registration["model"] = json!("gpt-live-1.2");
+        assert!(parse(&registration).is_err());
     }
 
     #[cfg(feature = "openai-live")]
@@ -12166,9 +12182,6 @@ fn parse_gateway_live_auth_binding(
 
 #[cfg(feature = "openai-live")]
 fn parse_gateway_openai_live_option(value: &Value) -> Result<GatewayOpenAiLiveOption, String> {
-    if value.get("webrtc_camera").is_some() {
-        return Err("webrtc_camera belongs on runtime_options.console_voice".to_string());
-    }
     GatewayOpenAiLiveOption::parse(value)
         .map_err(|error| format!("runtime_options.openai_live: {error}"))
 }
@@ -25803,7 +25816,7 @@ external_addressable = true
                             config_source: live_ctx.experimental_live_config_source(),
                             binding_authority,
                             execution_identity: meerkat_core::SessionLlmIdentity {
-                                model: meerkat::GPT_LIVE_PUBLIC_MODEL.to_string(),
+                                model: public.live_model().to_owned(),
                                 provider: meerkat_core::Provider::OpenAI,
                                 self_hosted_server_id: None,
                                 provider_params: None,

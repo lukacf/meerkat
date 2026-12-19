@@ -1881,8 +1881,9 @@ waveforms for your microphone and the live model's audio.
 **Optional live camera.** Set `"webrtc_camera": true` inside the gateway's
 `console_voice` registration to use GPT Live 1.2. In TypeScript use
 `gateway.consoleVoice({ ...config, webrtcCamera: true })`. In Python use
-`gateway.console_voice(config, webrtc_camera=True)`. The separate
-`openai_live` registration does not accept this setting.
+`gateway.console_voice(config, webrtc_camera=True)`. For a headless application using its own WebRTC peer, supply the option
+on the separate `openai_live` registration instead. That registration does
+not create a Console voice call.
 
 Start voice, then choose **Share camera with GPT Live** and grant browser
 permission. The camera stays off until you choose to share. The browser sends

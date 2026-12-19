@@ -124,7 +124,9 @@ state. In standalone `meta_gateway`, supply top-level `console_voice`,
 Optionally set `console_voice.webrtc_camera` to `true`. This selects
 `gpt-live-1.2` and advertises a camera sender on Console calls. Omitting it
 or setting it to `false` retains the 1.1 voice flow. Only the host selects
-this capability. The separate `openai_live` registration rejects the option.
+this capability. For a headless WebRTC caller, use the same option on
+`runtime_options.openai_live` instead. Each registration selects the
+model for its own route. Neither grants access to a camera.
 
 The browser reserves a send-only H.264 transceiver before creating the
 offer, waits for ICE gathering, and checks the negotiated direction. A
@@ -458,6 +460,29 @@ transferring camera consent. Install a new peer and owner,
 answer/acknowledge/activate it under the same pinned request identity, and
 suppress old-peer loss callbacks during intentional replacement. Neither
 receipt invention nor repeatedly calling the old active-only SDK API is valid.
+
+### Headless video from an application device
+
+An application with its own WebRTC peer can select the public Live route
+with `Meta.builder().openai_live(config, webrtc_camera=True)` in Python or
+`builder.openaiLive({ ...config, webrtcCamera: true })` in TypeScript.
+Use the existing playback owner and `live_connect` handshake. Reserve a
+send-only H.264 transceiver alongside audio during offer preparation.
+Keep it idle until activation and explicit authorization for this call.
+The ordinary WebSocket channel does not accept a WebRTC track. Changing
+an existing voice session to this transport requires opening a new call.
+
+For a robot, keep capture in the process that owns its media connection.
+Pull only fresh frames from that connection. The host binds selection to
+the authenticated caller, the active channel, its generation and its lease.
+On replacement, source failure or lost authority, stop reading and discard
+pending input. Recheck the lease before handing a frame to the sender.
+Release the source on abort and do not resume sharing on a new channel
+without another authorization. Stopping one camera need not end audio.
+The provider may already have received earlier frames.
+
+See `meta/sdk/python/examples/headless_video` for a synthetic BGR feed.
+No camera address, video bytes or device credentials belong in tool calls.
 
 ### Existing strict wire contract to preserve
 
@@ -881,8 +906,9 @@ non-empty strings; `auth_binding.profile` and `session_instructions` are
 optional (omitted or `null`). `auth_binding.realm` must equal `realm`, the
 binding origin is always `Configured`, and unknown fields anywhere in the
 object are rejected. The gateway fixes the execution identity to provider
-OpenAI, model `gpt-live-1.1` (`meerkat::GPT_LIVE_PUBLIC_MODEL`), and that
-binding, then composes the public open authority. Like `experimental_live`, the registration is independent of
+OpenAI, the registered binding and the default model `gpt-live-1.1`
+(`meerkat::GPT_LIVE_PUBLIC_MODEL`) or `gpt-live-1.2` if the host sets
+`webrtc_camera: true`. It then composes the public open authority. Like `experimental_live`, the registration is independent of
 `runtime_options.live` and does not mount the HTTP `/live/ws` route.
 
 Capabilities advertise `live.execution_identity.v1` and

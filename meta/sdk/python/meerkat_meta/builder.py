@@ -119,8 +119,9 @@ class MetaBuilderConfig:
     # ``runtime_options.console_mcp`` (``console_mcp()``); ``None`` sends
     # nothing. After every earlier field too, for the same reason.
     console_mcp: bool | None = None
-    # Console-only opt-in. Omit the option on the wire for voice-only hosts.
+    # Each host registration opts in independently.
     console_voice_webrtc_camera: bool = False
+    openai_live_webrtc_camera: bool = False
 
 
 class MetaBuilder:
@@ -511,8 +512,13 @@ class MetaBuilder:
         self._config.member_auth_binding = binding
         return self
 
-    def openai_live(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
-        """Install the public OpenAI Live (``gpt-live-1.1``) host registration.
+    def openai_live(
+        self, config: OpenAiLiveGatewayConfig, *, webrtc_camera: bool = False
+    ) -> MetaBuilder:
+        """Install the public OpenAI Live stdio registration.
+
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 for a WebRTC peer
+        with optional video. Voice alone defaults to GPT Live 1.1.
 
         Serialized as ``runtime_options.openai_live``. Disabled by default and
         requires a gateway binary compiled with ``openai-live``. It exposes
@@ -521,8 +527,9 @@ class MetaBuilder:
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("openai_live requires OpenAiLiveGatewayConfig")
-        config.to_dict()
+        config.to_dict(webrtc_camera=webrtc_camera)
         self._config.openai_live_config = config
+        self._config.openai_live_webrtc_camera = webrtc_camera
         return self
 
     def console_voice(
@@ -537,9 +544,7 @@ class MetaBuilder:
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("console_voice requires OpenAiLiveGatewayConfig")
-        if not isinstance(webrtc_camera, bool):
-            raise TypeError("console_voice webrtc_camera must be a boolean")
-        config.to_dict()
+        config.to_dict(webrtc_camera=webrtc_camera)
         self._config.console_voice_config = config
         self._config.console_voice_webrtc_camera = webrtc_camera
         return self

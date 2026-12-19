@@ -11,8 +11,8 @@ pub struct PublicLiveRegistration {
     pub realm: RealmId,
     pub binding: AuthBindingRef,
     pub voice: String,
-    /// Offer a send-only camera track on the Console's GPT Live 1.2
-    /// connection. The caller must still start sharing in the browser.
+    /// Select GPT Live 1.2 for WebRTC camera input. The peer still
+    /// controls whether to offer video and when to start sharing.
     pub webrtc_camera: bool,
     pub session_instructions: Option<String>,
     /// Bounds and model for the concurrent context summary.
@@ -122,6 +122,16 @@ fn nonempty(value: &str, field: &str) -> Result<String, String> {
 }
 
 impl PublicLiveRegistration {
+    /// Select once at host composition. Opening a call cannot override this.
+    #[cfg(feature = "openai-live")]
+    pub(crate) fn live_model(&self) -> &'static str {
+        if self.webrtc_camera {
+            "gpt-live-1.2"
+        } else {
+            meerkat::GPT_LIVE_PUBLIC_MODEL
+        }
+    }
+
     /// Accept only a configured binding reference, never a browser-provided
     /// credential, model override, experimental profile, or provider.
     pub fn parse(value: &Value) -> Result<Self, String> {

@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   GPT Live 1.2 and offer camera sharing in Console voice calls. Sharing
   requires a separate user action. The default remains voice on 1.1.
   This option also works under `runtime_options.console_voice` in
-  `rpc_gateway`. The separate `openai_live` registration rejects it.
+  `rpc_gateway`. Hosts that supply their own WebRTC peer can select 1.2
+  with `runtime_options.openai_live.webrtc_camera` instead. The host
+  retains control of the source and its permissions.
 
 ### Breaking
 

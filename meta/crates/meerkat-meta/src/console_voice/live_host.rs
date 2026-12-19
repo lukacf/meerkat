@@ -285,12 +285,7 @@ impl ConsoleVoiceController {
                 binding_authority: binding.clone(),
                 execution_identity: SessionLlmIdentity {
                     provider: meerkat_core::Provider::OpenAI,
-                    model: if registration.webrtc_camera {
-                        "gpt-live-1.2"
-                    } else {
-                        meerkat::GPT_LIVE_PUBLIC_MODEL
-                    }
-                    .to_string(),
+                    model: registration.live_model().to_string(),
                     self_hosted_server_id: None,
                     provider_params: None,
                     auth_binding: Some(registration.binding.clone()),

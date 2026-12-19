@@ -31,12 +31,14 @@ def next_arms(source, operator):
     for line in body.split("\n\n", 1)[0].splitlines():
         match = re.fullmatch(
             r'    \\/ (?:\(phase = "\w+"(?: \\/ phase = "\w+")*\) /\\ )?'
-            r"(?:\\E \w+ \\in [\w.]+ : )*(\w+)(?:\(([^()]*)\))?",
+            r"(?:\\E \w+ \\in [\w.]+ : "
+            r'|\\E replacement_channel_id \\in \(StringValues \\cup \{""\}\) : )*'
+            r"(\w+)(?:\(([^()]*)\))?",
             line,
         )
         require(match and match[1] not in arms, f"unexpected {operator} arm {line}")
         arms[match[1]] = line
-    require(len(arms) == 3279, f"unexpected {operator} cardinality")
+    require(len(arms) == 3288, f"unexpected {operator} cardinality")
     return arms
 
 
@@ -285,7 +287,7 @@ def main():
                 f.write(module)
         check_module(tlapm, name, module, expected)
         print(f"TLAPS {version} proved all {expected} obligations in {name}.tla")
-    print("Staged run association across 14 projections of 3,279 Next arms")
+    print("Staged run association across 14 projections of 3,288 Next arms")
     print(
         "Guardless counterexample, 168 normalization and 84 append pair exclusions proved"
     )

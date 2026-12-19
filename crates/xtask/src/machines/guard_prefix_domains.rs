@@ -239,23 +239,25 @@ impl DomainResolver {
                 bool_values,
             });
         }
-        // The compiler's only admitted arithmetic-domain extension.
+        // Numeric samples and field-local string literals extend domains of their own kind.
         if let Some(body) = domain.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
             && let Some((left, right)) = body.split_once(" \\cup ")
         {
             let left = self.resolve_inner(left, visiting)?;
             let right = self.resolve_inner(right, visiting)?;
-            if [left.kind, right.kind]
-                .iter()
-                .all(|kind| matches!(kind, DomainKind::Empty | DomainKind::Number))
-            {
-                return Some(TotalDomain {
-                    kind: DomainKind::Number,
-                    nonempty: left.nonempty || right.nonempty,
-                    bool_values: 0,
-                });
-            }
-            return None;
+            let kind = match (left.kind, right.kind) {
+                (
+                    DomainKind::Empty | DomainKind::Number,
+                    DomainKind::Empty | DomainKind::Number,
+                ) => DomainKind::Number,
+                (DomainKind::Empty | DomainKind::String, DomainKind::String) => DomainKind::String,
+                _ => return None,
+            };
+            return Some(TotalDomain {
+                kind,
+                nonempty: left.nonempty || right.nonempty,
+                bool_values: 0,
+            });
         }
         if let Some((low, high)) = domain.split_once("..") {
             let (low, high) = (literal_number(low)?, literal_number(high)?);
@@ -322,6 +324,11 @@ mod tests {
                 .bool_values,
             1
         );
+        for domain in [r#"(Strings \cup {""})"#, r#"({} \cup {""})"#] {
+            let extended = resolver.resolve(domain).expect("string union");
+            assert_eq!(extended.kind, DomainKind::String);
+            assert!(extended.nonempty);
+        }
         assert!(!resolver.resolve("{}").expect("empty set").nonempty);
         assert!(!resolver.resolve("2..1").expect("empty range").nonempty);
         assert_eq!(
@@ -349,6 +356,9 @@ mod tests {
             "{0, TRUE}",
             "{\"a\", 0}",
             "(0..2 \\cup {TRUE})",
+            r#"(0..2 \cup {""})"#,
+            r#"({"a"} \cup {0})"#,
+            r#"(Partial \cup {""})"#,
             "{2147483648}",
             "0..2147483648",
             "{[ok |-> 0].missing}",

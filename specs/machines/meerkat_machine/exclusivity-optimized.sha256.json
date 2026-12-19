@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "7607dcfde38c30ae9a7673fc11ea4123164de502a2d52186f6d3b44d60d403f0",
+    "model_sha256": "b7515336fc79b372f5d5217b04cb6cf6a18761a57585df154075f124d749a214",
     "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "dc687cf706429d08204fc28ab9e282a2b90b459db7fa31143c90d35ab2c272cb",
-    "output_companion_sha256": "703ea042cc002bf282edc80d337c158ac4f305be902acd8e00f585a840c92008",
+    "incoming_companion_sha256": "1c3bdfd1334ce2e3280a428b2b91e6f48e3d87c97345040a1aca6dd1461bf8a0",
+    "output_companion_sha256": "9a3165b835f01c254488c99de035108c6b71589f838fc49c69bef84712967877",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -2890,10 +2890,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "7607dcfde38c30ae9a7673fc11ea4123164de502a2d52186f6d3b44d60d403f0",
+    "model_sha256": "b7515336fc79b372f5d5217b04cb6cf6a18761a57585df154075f124d749a214",
     "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "dc687cf706429d08204fc28ab9e282a2b90b459db7fa31143c90d35ab2c272cb",
-    "output_companion_sha256": "a6cf1c448e620bab13a8275e89661e80f63c5520726e38e1f487fd110514e182",
+    "incoming_companion_sha256": "1c3bdfd1334ce2e3280a428b2b91e6f48e3d87c97345040a1aca6dd1461bf8a0",
+    "output_companion_sha256": "d146abdd8c4ed1ad53a014cb98fae8813e1ea95718e746e30c9f0c22ee5b96b7",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -12017,7 +12017,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12029,7 +12029,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12041,7 +12041,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12053,7 +12053,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12065,7 +12065,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12077,7 +12077,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12089,7 +12089,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12101,7 +12101,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12113,7 +12113,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12125,7 +12125,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12137,7 +12137,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12149,7 +12149,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12161,7 +12161,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12173,7 +12173,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12185,7 +12185,7 @@
         "StringValues",
         "0..2",
         "0..2",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveContextAppendObservationValues"
       ],
@@ -12341,7 +12341,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],
@@ -12352,7 +12352,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],
@@ -12363,7 +12363,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],
@@ -12374,7 +12374,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],
@@ -12385,7 +12385,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],
@@ -12396,7 +12396,7 @@
         "GenerationValues",
         "OperationIdValues",
         "StringValues",
-        "StringValues",
+        "(StringValues \\cup {\"\"})",
         "0..2",
         "LiveDelegationResultDeliveryObservationValues"
       ],

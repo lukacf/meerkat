@@ -4050,7 +4050,10 @@ fn with_guard_binding_string_samples(
     schema: &MachineSchema,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut samples = named_samples.clone();
-    let literals = collect_guard_binding_string_literals(schema);
+    let mut literals = BTreeSet::new();
+    visit_guard_binding_string_literals(schema, |_, _, literal| {
+        literals.insert(literal.to_owned());
+    });
     if literals.is_empty() {
         samples.remove("String");
     } else {
@@ -4059,8 +4062,46 @@ fn with_guard_binding_string_samples(
     samples
 }
 
-fn collect_guard_binding_string_literals(schema: &MachineSchema) -> BTreeSet<String> {
-    let mut literals = BTreeSet::new();
+/// The native SessionId bridge keeps the shared StringValues pool fixed.
+/// Add a required literal to the corresponding input field instead. Every
+/// sibling of that input must quantify the same payload, even when its own
+/// guard does not mention the literal. Never replace a configured choice.
+fn bridge_input_string_domains(
+    schema: &MachineSchema,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    if !machine_uses_session_id_string_bridge(schema) {
+        return BTreeMap::new();
+    }
+    let mut inputs = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
+    visit_guard_binding_string_literals(schema, |transition, binding, literal| {
+        if let Some(input) = trigger_input_variant(transition) {
+            inputs
+                .entry(input.to_owned())
+                .or_default()
+                .entry(binding.to_owned())
+                .or_default()
+                .insert(tla_string(literal));
+        }
+    });
+    inputs
+        .into_iter()
+        .map(|(input, fields)| {
+            let domains = fields
+                .into_iter()
+                .map(|(field, samples)| {
+                    let values = samples.into_iter().collect::<Vec<_>>().join(", ");
+                    (field, format!("(StringValues \\cup {{{values}}})"))
+                })
+                .collect();
+            (input, domains)
+        })
+        .collect()
+}
+
+fn visit_guard_binding_string_literals(
+    schema: &MachineSchema,
+    mut visit: impl FnMut(&TransitionSchema, &str, &str),
+) {
     for transition in &schema.transitions {
         let string_bindings = transition_trigger_variant(schema, transition)
             .map(|variant| {
@@ -4083,16 +4124,19 @@ fn collect_guard_binding_string_literals(schema: &MachineSchema) -> BTreeSet<Str
             continue;
         }
         for guard in &transition.guards {
-            collect_binding_literal_comparisons(&guard.expr, &string_bindings, &mut literals);
+            collect_binding_literal_comparisons(
+                &guard.expr,
+                &string_bindings,
+                &mut |binding, literal| visit(transition, binding, literal),
+            );
         }
     }
-    literals
 }
 
 fn collect_binding_literal_comparisons(
     expr: &Expr,
     string_bindings: &BTreeSet<String>,
-    literals: &mut BTreeSet<String>,
+    visit: &mut impl FnMut(&str, &str),
 ) {
     match expr {
         // Only equality makes a guard unreachable without its literal. An
@@ -4104,21 +4148,21 @@ fn collect_binding_literal_comparisons(
                 | (Expr::String(literal), Expr::Binding(binding))
                     if string_bindings.contains(binding) =>
                 {
-                    literals.insert(literal.clone());
+                    visit(binding, literal);
                 }
                 _ => {}
             }
-            collect_binding_literal_comparisons(left, string_bindings, literals);
-            collect_binding_literal_comparisons(right, string_bindings, literals);
+            collect_binding_literal_comparisons(left, string_bindings, visit);
+            collect_binding_literal_comparisons(right, string_bindings, visit);
         }
         Expr::Neq(left, right) => {
-            collect_binding_literal_comparisons(left, string_bindings, literals);
-            collect_binding_literal_comparisons(right, string_bindings, literals);
+            collect_binding_literal_comparisons(left, string_bindings, visit);
+            collect_binding_literal_comparisons(right, string_bindings, visit);
         }
-        Expr::Not(inner) => collect_binding_literal_comparisons(inner, string_bindings, literals),
+        Expr::Not(inner) => collect_binding_literal_comparisons(inner, string_bindings, visit),
         Expr::And(items) | Expr::Or(items) => {
             for item in items {
-                collect_binding_literal_comparisons(item, string_bindings, literals);
+                collect_binding_literal_comparisons(item, string_bindings, visit);
             }
         }
         Expr::IfElse {
@@ -4127,7 +4171,7 @@ fn collect_binding_literal_comparisons(
             else_expr,
         } => {
             for item in [condition, then_expr, else_expr] {
-                collect_binding_literal_comparisons(item, string_bindings, literals);
+                collect_binding_literal_comparisons(item, string_bindings, visit);
             }
         }
         _ => {}
@@ -10405,6 +10449,7 @@ struct MachineTlaCompiler<'a> {
     /// Empty for checked-in/default models. Only the three-input admission
     /// API populates this after resolving the actual finite domain closure.
     guard_prefix_admitted: BTreeSet<String>,
+    bridge_string_domains: BTreeMap<String, BTreeMap<String, String>>,
     guard_binding_orders: BTreeMap<String, Vec<String>>,
     /// Private admission only: unused payloads with certified nonempty domains.
     guard_dead_bindings: BTreeMap<String, BTreeSet<String>>,
@@ -10434,6 +10479,7 @@ impl<'a> MachineTlaCompiler<'a> {
             field_env_override: None,
             unchanged_frames: UnchangedFrameInterner::default(),
             guard_prefix_admitted: BTreeSet::new(),
+            bridge_string_domains: bridge_input_string_domains(schema),
             guard_binding_orders: BTreeMap::new(),
             guard_dead_bindings: BTreeMap::new(),
             option_order_used: Rc::default(),
@@ -10451,6 +10497,8 @@ impl<'a> MachineTlaCompiler<'a> {
             helper_defs: Vec::new(),
             helper_counter: 0,
             helper_prefix: Some(helper_prefix.into()),
+            // Compositions have their own configured domains and binders.
+            bridge_string_domains: BTreeMap::new(),
             phase_symbol: None,
             field_env_override: None,
             unchanged_frames: UnchangedFrameInterner::default(),
@@ -13244,6 +13292,11 @@ impl<'a> MachineTlaCompiler<'a> {
                 meerkat_machine_schema::InputFieldDomainKind::CiValues(_)
                 | meerkat_machine_schema::InputFieldDomainKind::CiSamples(_),
             )) => input_samples_constant_name(input, binding),
+            None if *ty == TypeRef::String => input
+                .and_then(|variant| self.bridge_string_domains.get(variant))
+                .and_then(|fields| fields.get(binding))
+                .cloned()
+                .unwrap_or_else(|| self.binding_domain_for_type(ty)),
             None => self.binding_domain_for_type(ty),
         }
     }

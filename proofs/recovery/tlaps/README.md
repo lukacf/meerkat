@@ -29,8 +29,8 @@ tlapm --threads 8 --nofp "$(tlapm --where)/examples/cantor/Cantor1.tla"
 `staged_inputs_have_run_association`, initial map values, map helpers and
 writes directly from the pinned Meerkat `model.tla`. For each `Next` arm
 it requires exactly one assignment or an explicit frame for each of
-`input_phases` and `input_run_associations`. Of 3,279 disjuncts, 100 write
-one or both maps. The remaining 3,179 include `TerminalStutter`.
+`input_phases` and `input_run_associations`. Of 3,288 disjuncts, 100 write
+one or both maps. The remaining 3,188 include `TerminalStutter`.
 
 The projection keeps each map assignment intact, including both branches
 of conditional updates. It retains the staged-run guard on all five

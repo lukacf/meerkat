@@ -102,8 +102,25 @@ if the work requires one.
 **Rust hosts:** Update `WorkClaim` literals and exhaustive patterns for
 `claim_revision: Option<u64>`, the item revision when the claim began.
 Handle `WorkGraphEventKind::Unblocked` and `WorkGraphHostedToolContract::Unblock`
-in exhaustive matches. If you use the lifecycle schema or generated kernel,
-see the [additional variants](https://github.com/lukacf/meerkat/blob/3d059d51531975d218d619ca54cc06c4e27120be/CHANGELOG.md#L56-L59).
+in exhaustive matches. If you match the generated lifecycle variants, add
+`WorkGraphLifecycleInputVariant::Unblock` and
+`WorkGraphLifecycleEffectVariant::Unblocked`. Match by name and rebuild
+numeric lookup tables. Inserting the new variants shifts some discriminants
+by one. See the [affected enums and ranges](https://github.com/lukacf/meerkat/blob/v0.9.28/CHANGELOG.md#L76-L97).
+
+### Local Forge and portable teams
+
+Keep the entire private Forge home, including hidden directories. New local
+Guides store member signing identities there. Restart an older Guide under
+its original operating-system account with its original state directory.
+On Linux, preserve `XDG_STATE_HOME` or the default state directory under
+`HOME`. Setting `--home` alone cannot recover missing identities.
+
+If you built `meerkat-colony` from an earlier development checkout, rebuild
+from the [0.9.28 source](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+Earlier builds could stop after accepting a workflow. Check the run status
+before submitting it again. See [Hand off a Forge team](/guides/mobs#hand-off-a-forge-team)
+for installation options and destination access.
 
 ## Upgrading to 0.9.27
 

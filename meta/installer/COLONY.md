@@ -168,6 +168,34 @@ Each cell can hold up to 4,096 UTF-16 code units. If the result is too large,
 copy the original or ask for a smaller report. This workbook preserves
 the member's output, which can omit messages or contain mistakes.
 
+#### Check numbers against messages
+
+For one row per number, ask for the three columns **ID**, **Original** and
+**Value**, in that order. The writer should repeat the whole message in
+**Original** for each number. Open **Review Excel download**, paste the
+original messages into **Original messages** and select **Check pasted
+messages**. Put one message per line with a tab after the ID. The check
+runs locally and does not send the pasted text to the team.
+
+Forge skips IDs and reads ASCII digits with an optional adjacent sign
+and a decimal point between digits. It counts dates and ranges too.
+For example, `5-10` gives 5 and -10, and `1,000` gives 1 and 0. Use a
+different table layout for other conventions. A leading decimal point,
+Unicode minus sign or exponent prevents this check.
+
+For an automatic comparison, have the workflow pass a reader’s JSON
+extract directly to the writer. Keep the exact number strings in order.
+
+```json
+{"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
+```
+
+Agreement with the reader cannot establish that the reader copied every
+message. The pasted lines take precedence. If the rows differ, Forge
+holds the download. Select **Review rebuilt table** to see the rows
+calculated from the selected source. Check them before downloading.
+The saved run and the original reply stay unchanged.
+
 #### Compare a table with a public read
 
 For a public service that returns one record per line, ask the writer to

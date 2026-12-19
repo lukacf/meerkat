@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { downloadWorkbook, reviewWorkbook, workbookSourceText } from "./colony-workbook.mjs";
+import { NumberCheck, numberTable } from "./colony-number-check.jsx";
 
 const pageSize = 10;
 
@@ -50,20 +51,12 @@ function SourceComparison({ source, history, disabled }) {
   </section>;
 }
 
-export function WorkbookExport({ output, disabled, history }) {
+export function WorkbookExport({ output, disabled, history, inputs }) {
   const [preview, setPreview] = useState(null);
-  const [start, setStart] = useState(0);
-  const [failed, setFailed] = useState(false);
   const { text, member, step } = output;
   function review() {
     const report = reviewWorkbook(text);
-    setPreview({ text, report, source: history ? workbookSourceText(report) : null });
-    setStart(0);
-    setFailed(false);
-  }
-  function save() {
-    try { downloadWorkbook(preview.report); setFailed(false); }
-    catch { setFailed(true); }
+    setPreview({ text, report, inputs, source: history ? workbookSourceText(report) : null });
   }
   if (preview?.text !== text) return <button type="button" className="setup-action" disabled={disabled}
     onClick={review}>Review Excel download</button>;
@@ -73,20 +66,34 @@ export function WorkbookExport({ output, disabled, history }) {
     <p role="status">This result cannot fit safely in a workbook. Copy the original or request a smaller table.</p>
     {close}
   </div>;
-  const [headers, ...rows] = report.table;
-  const end = Math.min(start + pageSize, rows.length);
   return <section className="portable-workflows" aria-label="Excel preview">
     <h4>report.xlsx · {member} · {step}</h4>
     <p>Review the member’s reply against your source. This download stays in your browser.
       No services are called and no access is granted.</p>
+    {history && preview.source === null && report.structured && report.table[0].includes("Source") &&
+      <p>To compare with a public read, use one line of text per Source cell. If you include Heading,
+        repeat the same single line of text in every row.</p>}
+    {history && preview.source !== null && <SourceComparison source={preview.source} history={history} disabled={disabled} />}
+    {numberTable(report) ? <NumberCheck report={report} inputs={preview.inputs} disabled={disabled}>
+      {(selected, blocked, origin) => <WorkbookTable key={origin} report={selected} disabled={disabled || blocked} close={close} />}
+    </NumberCheck> : <WorkbookTable report={report} disabled={disabled} close={close} />}
+  </section>;
+}
+
+function WorkbookTable({ report, disabled, close }) {
+  const [start, setStart] = useState(0);
+  const [failed, setFailed] = useState(false);
+  function save() {
+    try { downloadWorkbook(report); setFailed(false); }
+    catch { setFailed(true); }
+  }
+  const [headers, ...rows] = report.table;
+  const end = Math.min(start + pageSize, rows.length);
+  return <>
     {report.structured ? <p>{report.rows} data rows · {headers.length} columns
       {report.totals.length > 0 && " · Final row contains calculated totals"}</p> :
       <p>Text only. Each line goes into the Source column. To get separate columns and numeric cells,
         ask the member for a JSON object like <code>{'{"headers":["Day","Count"],"rows":[["Mon",12]],"sum_columns":["Count"]}'}</code>.</p>}
-    {history && preview.source === null && report.structured && headers.includes("Source") &&
-      <p>To compare with a public read, use one line of text per Source cell. If you include Heading,
-        repeat the same single line of text in every row.</p>}
-    {history && preview.source !== null && <SourceComparison source={preview.source} history={history} disabled={disabled} />}
     <div className="workbook-preview" tabIndex={0}>
       <table>
         <thead><tr>{headers.map(name => <th key={name} scope="col"><bdi>{name}</bdi></th>)}</tr></thead>
@@ -106,5 +113,5 @@ export function WorkbookExport({ output, disabled, history }) {
       {close}
     </div>
     {failed && <p role="alert">The browser could not prepare this download.</p>}
-  </section>;
+  </>;
 }

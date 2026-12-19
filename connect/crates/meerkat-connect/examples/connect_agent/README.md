@@ -519,7 +519,9 @@ Add `--choose-node` to start without `--node`. This checks cancellation,
 relative path refusal, the named confirmation and reuse after canceling an
 offer. It then verifies the same live snapshot and spreadsheet.
 
-One request asks for the next four departures from Bern station in Excel.
+One request asks for the complete Bern departure board in Excel. The
+approved read specifies a limit of four. The service sometimes returns
+more departures. Every returned line must be present in the same order.
 The agent starts without either tool. It looks up a public transport service
 in the MCP Registry, chooses the operation from the inspected listing and
 requests access. Each reply must have request records for the chosen model

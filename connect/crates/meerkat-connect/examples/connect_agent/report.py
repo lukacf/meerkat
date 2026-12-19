@@ -243,8 +243,13 @@ def verify_departures(cells, digest):
     heading = cells.get("D2")
     if not isinstance(heading, str) or not re.fullmatch(r"Departures from Bern, [^\n]+:", heading):
         raise AssertionError("Missing the original Bern board heading")
+    # The live service can return more departures than its requested limit.
+    # The paired Core digest fixes the complete ordered result independently.
+    count = sum(key.startswith("C") and key != "C1" for key in cells)
+    if not 4 <= count <= 1000:
+        raise AssertionError("Expected at least four departures within the workbook limit")
     original = [heading]
-    for row in range(2, 6):
+    for row in range(2, count + 2):
         source = cells.get(f"C{row}")
         if not isinstance(source, str):
             raise AssertionError("Missing a source line")
@@ -257,17 +262,17 @@ def verify_departures(cells, digest):
     if cells != expected:
         columns = sorted({key[0] for key in cells.keys() | expected.keys()
                           if cells.get(key) != expected.get(key)})
-        raise AssertionError(f"Workbook differs from the four printed departures in columns {columns}")
+        raise AssertionError(f"Workbook differs from the printed departures in columns {columns}")
 
     def matches(lines):
         return hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest
 
     if not matches(original):
-        # These four rows are fixed by the reviewed read. Diagnose a reorder
-        # without logging service data or accepting an alternative digest.
-        if any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
+        # Bound this diagnostic to 24 permutations, regardless of response size.
+        if count == 4 and any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
             raise AssertionError("Workbook changed the order of the four departures")
         raise AssertionError("Workbook did not preserve the Core result byte for byte")
+    return count
 
 
 def verify(path, numbers, reply):

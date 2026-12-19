@@ -43,6 +43,31 @@ class DepartureSnapshot(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "changed the order"):
             verify_departures(self.cells, self.digest)
 
+    def test_extra_departures_require_the_complete_snapshot(self):
+        for row in (6, 7):
+            for col in "ABCD":
+                self.cells[f"{col}{row}"] = self.cells[f"{col}5"]
+        lines = [self.cells["D2"], *(self.cells[f"C{r}"] for r in range(2, 8))]
+        digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        self.assertEqual(verify_departures(self.cells, digest), 6)
+        with self.assertRaisesRegex(AssertionError, "byte for byte"):
+            verify_departures(self.cells, self.digest)
+        self.cells["B7"] = "Basel"
+        with self.assertRaisesRegex(AssertionError, "columns"):
+            verify_departures(self.cells, digest)
+        for col in "ABCD":
+            del self.cells[f"{col}7"]
+        with self.assertRaisesRegex(AssertionError, "byte for byte"):
+            verify_departures(self.cells, digest)
+
+    def test_too_few_departures_even_when_the_digest_matches(self):
+        for col in "ABCD":
+            del self.cells[f"{col}5"]
+        lines = [self.cells["D2"], *(self.cells[f"C{r}"] for r in range(2, 5))]
+        digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        with self.assertRaisesRegex(AssertionError, "at least four"):
+            verify_departures(self.cells, digest)
+
     def test_changed_suffix(self):
         self.cells["C3"] += "A"
         with self.assertRaisesRegex(AssertionError, "byte for byte"):

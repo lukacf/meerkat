@@ -8450,6 +8450,43 @@ fn readmit_role_child_in(
     Ok(Ok(()))
 }
 
+/// A previous-format link may be the only durable evidence of who
+/// installed the member. Preserve that evidence before replacing the
+/// refusal. A new proposal cannot acquire an existing member by failing.
+fn freeze_older_installation(db: &Connection, child: &RoleChild) -> Result<()> {
+    let previous = db
+        .prepare_cached(
+            "SELECT s.record, c.record FROM member_subscriptions s
+             LEFT JOIN announcement_role_children c
+               ON c.template_id = ?1 AND c.member = s.member AND c.subscription_id = s.id
+             WHERE s.id = ?2 AND s.member = ?3 AND json_type(s.record, '$.issued_by') IS NULL",
+        )
+        .map_err(storage)?
+        .query_row(
+            params![
+                child.template_id.as_str(),
+                child.subscription_id.as_str(),
+                child.member.key()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((record, link)) = previous else {
+        return Ok(());
+    };
+    let mut member: MemberRecord = decode(&record)?;
+    if member.subscription.member != child.member {
+        return Err(registration::inconsistent());
+    }
+    registration::interest(&member.subscription)?;
+    member.linked_to(child, || match link {
+        Some(link) => legacy_role_binding(&link),
+        None => Ok(registration::LegacyBinding::Independent),
+    })?;
+    write_subscription(db, &member)
+}
+
 /// Record what making or admitting `child` came to: applied, or pending
 /// with its refusal, counted once in the audit when the child first meets
 /// it.
@@ -8467,6 +8504,7 @@ fn record_made(
             now_ms,
         ),
         Err((refusal, audit)) => {
+            freeze_older_installation(db, child)?;
             let again = before.is_some_and(|before| {
                 before.status == RoleChildStatus::Pending
                     && before

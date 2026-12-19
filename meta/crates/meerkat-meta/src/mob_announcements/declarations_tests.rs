@@ -3549,6 +3549,48 @@ async fn role_issuance_survives_member_edits_and_reopening_an_older_store() {
                 read.children[0].1, expected,
                 "independent {independent}, older {older}"
             );
+            if older {
+                use super::super::declarations::DeclarationRefusal;
+                use super::super::store::{RoleExpansion, RoleExpansions, RoleMember};
+
+                // A failed attempt can change the pending reason. It cannot
+                // rewrite the installation that the old record witnessed.
+                let refused = RoleMember::Refused(DeclarationRefusal {
+                    kind: "member_offline".into(),
+                    message: "member is unavailable".into(),
+                });
+                let mut roles = RoleExpansions::default();
+                roles.templates.insert(
+                    template.clone(),
+                    RoleExpansion {
+                        revision: read.template.revision,
+                        members: BTreeMap::from([(member("agent:b"), refused)]),
+                    },
+                );
+                reopened
+                    .reconcile_role_children(&roles, &Default::default(), 99)
+                    .await
+                    .unwrap();
+                let after = reopened
+                    .role_template_children(&template)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (link, state) = &after.children[0];
+                assert_eq!(link.refusal.as_ref().unwrap().kind, "member_offline");
+                assert_eq!(*state, expected);
+                let migrated: String = db
+                    .query_row(
+                        "SELECT record FROM member_subscriptions WHERE id = ?1",
+                        [child.as_str()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&migrated).unwrap(),
+                    stored
+                );
+            }
         }
 
         // A present, unreadable receipt is not a pre-receipt row.

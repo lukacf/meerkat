@@ -174,6 +174,14 @@ impl<'a> Accounts<'a> {
             .ok_or("Unknown HTTP route.")
     }
 
+    // Use the exact saved route used for sign-in. Never expose the account
+    // subject or a path that may identify a private tenant to the browser.
+    pub(super) fn origin(&self, server: &Id) -> Result<String> {
+        Ok(url::Url::parse(self.target(server)?.server_url())?
+            .origin()
+            .ascii_serialization())
+    }
+
     // Both startup and optional reads use the same validated destination.
     // This describes the configured limit, never login or grant status.
     pub(super) fn slack_page(&self) -> Option<(&str, u64)> {
@@ -761,6 +769,8 @@ mod tests {
         let owner = open();
         assert!(owner.slack.get().is_none());
         let accounts = owner.for_reads(&sources);
+        assert_eq!(accounts.origin(&server).unwrap(), "https://mcp.slack.com");
+        assert!(accounts.origin(&Id::new("absent").unwrap()).is_err());
         assert!(!accounts.slack_prompt(&server));
         assert_eq!(accounts.can_set_slack(&server).await, Ok(false));
         assert!(

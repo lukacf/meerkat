@@ -357,6 +357,16 @@ export function matchesOptionalReads({ addition, required, optional, authorized,
 const savedFields = new Set(["member", "operation", "resource", "purpose", "tool", "operator_reviewed", "kind",
   "origin", "max_age_seconds", "public_result_kib", "public_search_count", "receipt_sha256", "raw_operation"]);
 
+export function validServiceOrigin(origin, kind) {
+  if (typeof origin !== "string") return false;
+  try {
+    const url = new URL(origin);
+    if (url.origin !== origin) return false;
+    const loopback = url.hostname === "[::1]" || /^127(?:\.\d+){3}$/.test(url.hostname);
+    return url.protocol === "https:" || (kind === "account" && url.protocol === "http:" && loopback);
+  } catch { return false; }
+}
+
 function validSavedSource(row) {
   if (!row || typeof row !== "object" || Array.isArray(row) ||
       !Object.keys(row).every(key => savedFields.has(key)) ||
@@ -371,15 +381,7 @@ function validSavedSource(row) {
       (Object.hasOwn(row, "public_search_count") && (row.kind !== "public" ||
         !Number.isInteger(row.public_search_count) || row.public_search_count < 1 || row.public_search_count > 8)) ||
       Object.hasOwn(row, "max_age_seconds") !== (row.kind === "report")) return false;
-  if (remote) {
-    if (typeof row.origin !== "string") return false;
-    try {
-      const url = new URL(row.origin);
-      if (url.origin !== row.origin) return false;
-      const loopback = url.hostname === "[::1]" || /^127(?:\.\d+){3}$/.test(url.hostname);
-      return url.protocol === "https:" || (row.kind === "account" && url.protocol === "http:" && loopback);
-    } catch { return false; }
-  }
+  if (remote) return validServiceOrigin(row.origin, row.kind);
   if (row.kind === "report") return !row.operator_reviewed && Number.isInteger(row.max_age_seconds) &&
     row.max_age_seconds >= 1 && row.max_age_seconds <= 604800;
   if (row.kind === "installed") return row.operator_reviewed && installedCall(row);

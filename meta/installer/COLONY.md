@@ -93,9 +93,10 @@ In Forge, use **My deployments** and **Manage colony** to review access
 or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
 A stopped host cannot run scheduled work.
 
-If the setup lists several deployments or an unknown status, choose
-**Open and manage** first. Check the revision and team fingerprint
-before choosing **Manage colony** for the colony you want.
+For several deployments, choose **Open and manage**. If Forge cannot
+verify any deployment, choose **Check deployment records**, then
+**Refresh deployment records**. Check the revision and team fingerprint
+before choosing **Manage colony** for the verified colony you want.
 
 For a single run, open **Manage colony** in Forge. Under **Run a workflow
 once**, choose the workflow and enter a message or a JSON object. Choose
@@ -144,8 +145,13 @@ Choose **Review 10-minute grant** for a short task. If the host offers **Longer 
 work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
-Access starts when the grant is issued. Any turn by that member can use
-the read during that time. A schedule never grants or renews access.
+The grant clock starts on approval. If the receipt says access takes
+effect on the next member build, wait until the member is idle, then
+choose **Review member rebuild** and **Rebuild member**. Check that the
+host confirms the rebuild. Any turn by that member can use the read
+while the grant is active and the tool is available.
+
+A schedule never grants or renews access.
 Refresh and check the actual expiry against the next run. Stopping a
 colony or removing a schedule does not revoke a grant. An active direct
 grant hides new grant choices. To replace it, wait for expiry or use
@@ -320,31 +326,35 @@ the MCP server under **Agents**. Check **OAuth & Permissions** again if you
 change the port. Slack's user scope can cover other public channels, while
 Connect binds this read to the selected channel.
 
-Enter the app and client IDs. Enter the workspace ID (for example `T123`)
-and your member ID (`U456` or `W456`) in separate fields. In your profile
-in that Slack workspace, choose **More → Copy member ID**. Check the combined
-account (`T123:U456`) in the review before approving it.
+Enter the app and client IDs. If you only know the `#channel` name, open
+Slack in your browser and select the public channel. Copy the address
+ending in `/client/T…/C…`. In Forge, choose **Use a Slack channel link**,
+paste the address, check both IDs and choose **Fill channel and workspace
+IDs**. An `/archives/C…` link supplies only the channel ID. The workspace
+ID is the `T…` part of the browser address. Forge reads the link locally.
+It cannot verify channel visibility or grant access.
 
-Choose a public channel ID and a message limit from 1 to 100. The
-destination supports one Slack read. It requests a single page and can miss
-older messages or replies in threads. Review what the member and its model
-will see, including the channel ID and any messages returned.
+In your Slack profile, choose **More → Copy member ID**. Enter the ID
+(`U456` or `W456`) and a message limit from 1 to 100. Each read requests
+one page and can miss older messages or thread replies. The member and
+its model can see the channel ID and returned messages.
 
-If you have a channel link, choose **Use a Slack channel link**. Check the
-IDs before copying them. Forge reads the link locally. An archive link
-supplies only the channel ID. Enter the workspace ID separately in that
-case. The link cannot confirm visibility or grant access.
+Keep **Protected browser window** selected. For initial setup, choose
+**Review service access**, check the account (`T123:U456`) and scope, then
+choose **Approve service setup**. For an addition to a stopped colony,
+use **Review additional services** and **Apply additional services**.
 
-For setup without a terminal, keep **Protected browser window** selected.
+- **Required startup read** — In the account controls, confirm the server
+  and choose **Set Slack secret**. Return to Forge, check the account,
+  choose **Sign in**, then **Deploy**.
+- **Optional read** — Choose **Deploy** first. Under **Service access**,
+  choose **Review Slack secret setup**, then **Set Slack secret**.
+  Return to Forge, choose **Review sign-in**, then **Sign in**. Review
+  and grant the member’s access separately.
 
-1. Approve the source. For optional reads, deploy before continuing.
-2. Choose **Set Slack secret** in the account controls and confirm the
-   server. The local host opens a separate window for two minutes. Verify
-   the app, client ID and account before entering the app's client secret.
-   Keep it out of Guide messages, service arguments and the team export.
-3. Return to Forge and check the account. Core stores the registered client
-   on this computer. Choose **Sign in** separately. For optional reads,
-   review and grant the member's access after sign-in.
+Enter the client secret only in the host’s separate two-minute window.
+Verify the app, client ID and account there first. Core stores the
+registered client on this computer.
 
 If the window closes or a response is lost, check the account before
 trying again. To change an installed secret, choose **Reload Slack secret**
@@ -483,6 +493,16 @@ again. Remove and replace any schedules for the earlier team revision.
 
 ### When a member needs a missing service
 
+If a member describes a missing service in plain text, open **View results**
+and expand **Missing a service?** under that step. Check the member’s
+configured reads first. **Show access for** takes you to the selected tool
+without stopping the colony or deciding a grant. After reviewing access
+you can copy the previous inputs into a new run and decide whether to run
+it. If the read is in the plan but needs a source, choose **Review stop
+for setup** under that step. Stay in this window through restart to keep
+the reference to the earlier run. Forge never selects a service based on
+words in the reply.
+
 Open **Manage colony** and check **Optional reads awaiting setup**. These
 are reads declared in the team plan that still lack a source. A completed
 workflow can also show a member’s suggestion under **View results**. Check
@@ -588,9 +608,19 @@ downloaded until you separately confirm inspection.
    check the member, software receipt, inputs and duration before granting
    access. Revoke access there to stop future calls by that member.
 
-If the host detects a changed Node executable or installed package, the
-read fails. Check the installation before retrying. A fresh review is
-required if you close the setup window before applying the update.
+The host rechecks the package and Node executable when you apply the
+update. If you close setup first, review the installation again.
+
+For a running colony, choose **Check installation** under **Service access**.
+The host checks the receipt, installed files, Node executable and fixed
+inputs without starting Node, calling the service or changing access.
+The result describes that moment. An actual call also checks the running
+Node version and the tool’s current schema.
+
+If verification fails, revoke any active grant before restoring the exact
+approved installation and runtime from a trusted backup. Check again
+before granting access. A new grant alone cannot repair changed files.
+A missing or damaged receipt can prevent the next startup.
 
 ### Starting a new run with earlier inputs
 
@@ -628,9 +658,22 @@ with two strings, `source` and `needed_read`. The request must end the
 recorded step identifies the member. The next step still receives the
 original JSON.
 
+If **Show service access** appears under a result, the member asked for
+a read that already has a source. Choose it to jump to that member’s
+**Service access** entry. Check the scope and current access there.
+You can review a grant while the colony runs. Following the link leaves
+access unchanged. An old result may refer to access that has since changed.
+
+After you close the results or review a grant, look for **After service
+access** under **Run a workflow once**. If the workflow still matches,
+choose **Copy inputs to new run** to load and edit the earlier inputs.
+Review the recipients before starting. An access decision never repeats
+a workflow. Private revisions have a separate review and cannot be copied.
+
 If the result describes missing access without a recognized request,
-open **Missing a service?** under the step that needs it. Enter the
-operation, resource and purpose. Choose **Review stop for new read**.
+open **Missing a service?** under the step that needs it. Check configured
+and planned reads first. For a new read, enter the operation, resource
+and purpose. Choose **Review stop for new read**.
 Check the member and any active work before stopping. Stay in the same
 window for **Review restart** and **Copy to new read**. You can edit
 the draft before the host checks it. Grant access separately after
@@ -707,6 +750,27 @@ For a private game build, use a workflow with a producer and an independent
 reviewer. Check the completed run, source and review before deciding whether
 to save the file privately. Chat alone cannot authorize a build. Forge
 does not run the HTML, playtest it or publish it online.
+
+To improve a game, ask the Guide to design a workflow that can revise a
+saved build from your feedback. The producer needs instructions to use
+`private_revision.source_html` and `private_revision.feedback`. The reviewer
+should check the changes. A workflow designed to select a game from a fresh
+analytics report may ignore a supplied build.
+
+1. Under **Private builds**, find the saved build and choose **Check delivery**.
+   Confirm the host reports an exact match.
+2. Choose **Revise build**, describe the changes in up to 4,096 UTF-8 bytes
+   and choose **Review revision**. Keep secrets out of the game and feedback.
+3. Review the entire source, feedback and recipients. **Run revision once**
+   sends both to every step of the original workflow. Model calls and tools
+   can incur charges. The host checks the completed run and exact private
+   file again before starting.
+4. Check **Recent workflow runs** for the new results. Saving the new game
+   requires another private save decision. Schedules stay unchanged.
+
+The local host reserves the top-level `private_revision` input for this
+action. To repeat the review, select the saved build again. You cannot
+copy these inputs into a regular run or daily schedule.
 
 ### Other launch options
 

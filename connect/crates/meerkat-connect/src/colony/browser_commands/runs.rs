@@ -67,10 +67,12 @@ fn summary(review: &Review, id: &RunId, run: &MobRun) -> Option<Value> {
         })
         .collect();
     // Never put workflow inputs, outputs, or raw failure details in controls.
-    Some(
-        json!({"run_id":run.run_id, "flow":run.flow_id, "status":status,
-        "created_at":run.created_at, "completed_at":run.completed_at, "steps":steps}),
-    )
+    let mut row = json!({"run_id":run.run_id, "flow":run.flow_id, "status":status,
+        "created_at":run.created_at, "completed_at":run.completed_at, "steps":steps});
+    if crate::operator::Workflows::reserved_inputs(&run.activation_params) {
+        row["copy_inputs"] = json!(false);
+    }
+    Some(row)
 }
 
 pub(super) fn recent(review: &Review, runs: Option<&mut [MobRun]>) -> (Vec<Value>, bool) {
@@ -255,6 +257,15 @@ fn outputs(
                 output["missing_read"] = scope;
             } else if let Some(scope) = operator::proposed_read(review, &step.member, &request) {
                 output["proposed_read"] = scope;
+            } else if let Some(index) =
+                operator::access_hint(&review.available, &step.member, &request)
+            {
+                let row = &review.available[index];
+                // The browser selects by member and tool, not by scope. Only
+                // link a row that also resolves uniquely in the live controls.
+                if super::selection(review, &step.member, row.name.as_str()).is_ok() {
+                    output["access_request"] = json!({"identity":row.identity,"tool":row.name});
+                }
             }
         }
         outputs.push(output);
@@ -373,11 +384,16 @@ mod tests {
             json!(null),
             json!([]),
             json!("private input"),
+            json!({"private_revision":{"source_html":"unverified"}}),
             json!({"x":"é".repeat(8189)}),
         ] {
             run.activation_params = params;
             assert!(selection.draft(&review, &run).is_none());
         }
+        run.activation_params = json!({"private_revision":{"source_html":"hidden-source"}});
+        let summary = summary(&review, &selection.run_id, &run).unwrap();
+        assert_eq!(summary["copy_inputs"], false);
+        assert!(!summary.to_string().contains("hidden-source"));
         run.activation_params = json!({"x":"é".repeat(8188)});
         assert_eq!(run.activation_params.to_string().len(), 16 * 1024);
         assert!(selection.draft(&review, &run).is_some());
@@ -520,6 +536,78 @@ mod tests {
         assert!(!active.to_string().contains("private"));
         run.flow_definition_digest = None;
         assert_eq!(recent(&review, Some(&mut [run])), (vec![], false));
+    }
+
+    #[test]
+    fn access_requests_only_link_one_configured_read_for_the_verified_member() {
+        let (mut review, id, mut record) = fixture();
+        let statuses = BTreeMap::from([
+            ("build".into(), StepRunStatus::Completed),
+            ("review".into(), StepRunStatus::Completed),
+        ]);
+        let row = || operator::Read {
+            identity: crate::Id::new("tester:main").unwrap(),
+            operation: crate::Id::new("documents.read").unwrap(),
+            resource: crate::Id::new("minutes").unwrap(),
+            purpose: crate::Id::new("check-dates").unwrap(),
+            name: "read_minutes".into(),
+            mcp_server: None,
+            public_arguments: Default::default(),
+        };
+        review.available.push(row());
+        let line = review.available[0].review_line();
+        let report = json!({"missing_sources":[{"source":"minutes","needed_read":line}]});
+        let mut results = |review: &Review, text: &str| {
+            // Both members returned the same text. The producer cannot
+            // suggest the tester's read, even with a matching ledger.
+            let producer = json!({"mk--producer_cmain":text});
+            let tester = json!({"mk--tester_cmain":text});
+            record["root_step_outputs"]["build"] = producer.clone();
+            record["step_ledger"][1]["output"] = producer;
+            record["root_step_outputs"]["review"] = tester.clone();
+            record["step_ledger"][2]["output"] = Value::Null;
+            assert!(outputs(review, &id, &record, &statuses).is_err());
+            record["step_ledger"][2]["output"] = tester;
+            let mut view = outputs(review, &id, &record, &statuses).unwrap();
+            assert!(view["outputs"][0].get("access_request").is_none());
+            let output = &mut view["outputs"][1];
+            assert_eq!(output["text"], text);
+            assert!(output.get("missing_read").is_none());
+            assert!(output.get("proposed_read").is_none());
+            output.get_mut("access_request").map(Value::take)
+        };
+        for text in [
+            line.clone(),
+            format!("I need the meeting date.\r\n{line}\r\n"),
+            report.to_string(),
+            format!("```json\n{report}\n```"),
+        ] {
+            assert_eq!(
+                results(&review, &text),
+                Some(json!({"identity":"tester:main","tool":"read_minutes"}))
+            );
+        }
+        for text in [
+            format!("{line} "),
+            format!("{line}\n{line}"),
+            line.replace("minutes", "notes"),
+            json!({"missing_sources":[{"source":line,"needed_read":""}]}).to_string(),
+            json!({"missing_sources":[{"source":"minutes","needed_read":line,"tool":"read_minutes"}]}).to_string(),
+        ] {
+            assert_eq!(results(&review, &text), None);
+        }
+        review.available.push(operator::Read {
+            name: "other_tool".into(),
+            ..row()
+        });
+        assert_eq!(results(&review, &line), None);
+        review.available[1] = operator::Read {
+            resource: crate::Id::new("notes").unwrap(),
+            ..row()
+        };
+        assert_eq!(results(&review, &line), None);
+        review.available.clear();
+        assert_eq!(results(&review, &line), None);
     }
 
     #[test]

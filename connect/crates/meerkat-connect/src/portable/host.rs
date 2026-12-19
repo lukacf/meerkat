@@ -376,7 +376,9 @@ impl PortableTeam {
                     instructions.push(
                         "These optional reads require operator review. Use a read only when its tool is available. \
                          If you need an unavailable read, ask the operator in your reply and explain why. \
-                         For a configured read, end with its exact review line. For a read needing setup, \
+                         For a configured read, end prose with its exact review line. In a JSON handoff \
+                         with missing_sources, put that exact line alone in needed_read and explain the gap \
+                         in source. For a read needing setup, \
                          include the operation, resource and purpose. A reply cannot file a request or grant access."
                             .into(),
                     );

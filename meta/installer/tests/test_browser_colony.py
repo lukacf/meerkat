@@ -421,6 +421,57 @@ async def test_run_inputs_only_reads_from_the_selected_running_instance(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_revise_build_relays_only_a_selection_and_feedback_for_separate_host_review(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "revise_build", "flow": "daily_arcade", "run_id": str(uuid4()), "step": "design",
+               "member": "designer:main", "resource": "prototype", "purpose": "playtest",
+               "content_sha256": "0abc" * 16, "feedback": " " + "é" * 2047 + "\n"}
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in command:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await control(incomplete)).status_code == 422
+        assert (await control({**command, field: []})).status_code == 422
+        assert (await control({**command, field: " "})).status_code == 422
+    for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "sha256:" + "a" * 64):
+        assert (await control({**command, "content_sha256": digest})).status_code == 422
+    for invalid in ({"run_id": "00000000-0000-0000-0000-000000000000"}, {"run_id": str(uuid4()).replace("-", "")},
+                    {"flow": "other/flow"}, {"step": "other/step"}, {"feedback": ""}, {"feedback": " \t\n"},
+                    {"feedback": command["feedback"] + "x"}, {"filename": "build.html"}, {"local_file": "/other"},
+                    {"html": "<html>"}, {"source_html": "<html>"}, {"params_json": "{}"}, {"params": {}},
+                    {"effective_params_json": "{}"}, {"private_revision": {}},
+                    {"access": "grant"}, {"grant": True}, {"review_id": str(uuid4())}, {"confirm": True}):
+        assert (await control({**command, **invalid})).status_code == 422
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+
+    revision = {key: value for key, value in command.items() if key not in ("action", "flow")}
+    revision["source_html"] = "<html>From the host</html>"
+    offer = {"review_id": str(uuid4()), "summary": "Run this workflow once.",
+             "details": {"operation": "revise_build", "flow": command["flow"],
+                         "effective_params_json": json.dumps({"private_revision": revision})}}
+    api.client.control.reset_mock()
+    api.client.control.side_effect = [host, offer]
+    assert (await control(command)).json() == offer
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+
+    confirm = {"action": "confirm", "review_id": offer["review_id"]}
+    assert (await control({**confirm, "feedback": "Changed"})).status_code == 422
+    receipt = {"message": "Run started."}
+    api.client.control.side_effect = [host, receipt]
+    assert (await control(confirm)).json() == receipt
+    api.client.control.assert_awaited_with(api.selection["sha256"], confirm, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_input_check_relays_only_the_reviewed_selection(api):
     host = await _deploy(api)
     api.client.control.reset_mock()
@@ -505,6 +556,10 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
         command = {**output, "action": name, "path": "/private"}
         assert (await api.post("control", instance=host["instance"], command=command)).status_code == 422
     read = {"action": "review", "identity": "editor:main", "tool": "release_calendar"}
+    check = {**read, "action": "check_installation"}
+    for extra in ({"path": "other"}, {"receipt_sha256": "a" * 64}, {"operation": "grant"},
+                  {"public_arguments": {}}, {"identity": 13}, {"tool": None}):
+        assert (await api.post("control", instance=host["instance"], command={**check, **extra})).status_code == 422
     revoke = {**read, "operation": "revoke", "grant_id": str(uuid4())}
     for invalid in ({**read, "operation": "revoke"}, {**revoke, "grant_id": ""},
                     {**revoke, "grant_id": 12}, {**revoke, "operation": "grant"},
@@ -516,7 +571,7 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
         assert (await api.post("control", instance=host["instance"], command={**once, **extra})).status_code == 422
     assert (await api.post("control", instance=str(uuid4()), command=once)).status_code == 409
     # Preserve the original JSON, including duplicates, for the host's strict parser.
-    for command in (history, fingerprints, revoke, {**read, "operation": "grant"}, once, {**once, "params_json": '{"text":"a","text":"b"}'},
+    for command in (history, fingerprints, check, revoke, {**read, "operation": "grant"}, once, {**once, "params_json": '{"text":"a","text":"b"}'},
                     {"action": "delivery", **output}, {"action": "publish", **output},
                     {"action": "run_status", "run_id": output["run_id"]},
                     {"action": "run_results", "run_id": output["run_id"]},

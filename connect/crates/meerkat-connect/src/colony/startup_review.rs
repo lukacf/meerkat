@@ -34,6 +34,12 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 use uuid::Uuid;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The host could not verify the installed package or Node. Check the approved files and review the service update again."
+)]
+pub(super) struct InstallationUnavailable;
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
@@ -1308,9 +1314,7 @@ impl Review {
             for server in prepared.destination.startup_servers() {
                 let binding = &prepared.destination.http_reads()[server];
                 let request = binding.read.request();
-                let origin = url::Url::parse(binding.read.identity().server_url())?
-                    .origin()
-                    .ascii_serialization();
+                let origin = accounts.origin(server)?;
                 let slack_prompt = accounts.slack_prompt(server);
                 let can_reload_slack = accounts.can_reload_slack(server).await.unwrap_or(false);
                 let can_set_slack = slack_prompt

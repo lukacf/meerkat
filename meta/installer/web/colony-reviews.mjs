@@ -1,5 +1,6 @@
 import { canonicalJson } from "./state.mjs";
-import { endpointHost, publicSearchError, suggestedRows } from "./colony-services.mjs";
+import { tokens } from "./colony-workbook.mjs";
+import { endpointHost, publicSearchError, suggestedRows, validServiceOrigin } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -39,10 +40,21 @@ function validInstalledRead(row) {
     text(read.receipt_sha256) && /^[a-f0-9]{64}$/.test(read.receipt_sha256) && object(read.public_arguments);
 }
 
+function accountTarget({ server, target, tool }) {
+  return readId(server) && exactFields(target, ["kind", "server", "tools"]) && target.kind === "mcp_server" &&
+    target.server === server && Array.isArray(target.tools) && target.tools.length === 1 && target.tools[0] === tool;
+}
+
+// Older hosts omit the origin. It can identify only a specific account route.
+function validReadOrigin(row) {
+  return !Object.hasOwn(row, "origin") || (accountTarget(row) && !Object.hasOwn(row, "public_read") &&
+    !Object.hasOwn(row, "installed_read") && validServiceOrigin(row.origin, "account"));
+}
+
 function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
-    !Object.hasOwn(row, "public_search") && validPublicRead(row) && validInstalledRead(row) &&
+    !Object.hasOwn(row, "public_search") && validPublicRead(row) && validInstalledRead(row) && validReadOrigin(row) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids) &&
     (row.account_phase === undefined || (text(row.server) && row.public_read == null &&
@@ -116,6 +128,8 @@ function checkedMissingReads({ missing_reads, reads }) {
 const exactFields = (row, fields) => object(row) && Object.keys(row).length === fields.length &&
   fields.every(field => Object.hasOwn(row, field));
 
+const validTool = tool => typeof tool === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(tool);
+
 // Required and optional tools both appear here. A missing or malformed
 // observation inventory must leave access reviews and schedules usable.
 function checkedPublicTools(tools) {
@@ -124,7 +138,7 @@ function checkedPublicTools(tools) {
   const seen = new Set();
   for (const row of tools) {
     if (!exactFields(row, ["identity", "tool", "result_kib"]) || !readId(row.identity) ||
-        typeof row.tool !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.tool) ||
+        !validTool(row.tool) ||
         ![16, 64].includes(row.result_kib)) return null;
     const key = JSON.stringify([row.identity, row.tool]);
     if (seen.has(key)) return null;
@@ -158,10 +172,40 @@ export function checkedPublicReads(value, identity, tools) {
   return value;
 }
 
+export function configuredRead(controls, identity, tool) {
+  if (!readId(identity) || !validTool(tool) || !Array.isArray(controls?.reads)) return;
+  const matches = controls.reads.filter(row => row?.identity === identity && row.tool === tool);
+  if (matches.length === 1 && readScope(matches[0])) return matches[0];
+}
+
+// False describes a failed verification. A missing or mismatched reply
+// says nothing about the installation.
+export function checkedInstallation(value, row) {
+  if (!row?.installed_read || !readId(row.identity) || !validTool(row.tool) || !readScope(row) ||
+      !exactFields(value, ["identity", "tool", "receipt_sha256", "verified"]) ||
+      value.identity !== row.identity || value.tool !== row.tool ||
+      value.receipt_sha256 !== row.installed_read.receipt_sha256 || typeof value.verified !== "boolean") return null;
+  return value.verified;
+}
+
+// A request can point to one configured read. Only the current controls
+// supply its scope, account state, grants and available actions.
+export function accessRequestRead(controls, member, hint) {
+  if (!exactFields(hint, ["identity", "tool"]) || hint.identity !== member) return;
+  return configuredRead(controls, member, hint.tool);
+}
+
 // Only a verified step can suggest a read for its own member. Keep model
 // text out of controls and carry it only as an optional, unsent Finder draft.
 function suggestedRead(output, member, missing, controls) {
-  if (!missing || !text(output.text)) return;
+  if (!text(output.text)) return;
+  if (Object.hasOwn(output, "access_request")) {
+    if (Object.hasOwn(output, "proposed_read") || Object.hasOwn(output, "missing_read")) return;
+    const row = accessRequestRead(controls, member, output.access_request);
+    if (row) return { access_request: { identity: member, tool: row.tool } };
+    return;
+  }
+  if (!missing) return;
   if (Object.hasOwn(output, "proposed_read")) {
     const hint = output.proposed_read;
     if (Object.hasOwn(output, "missing_read") || !proposalScope(hint) || hint.identity !== member) return;
@@ -230,6 +274,7 @@ function checkedRuns({ workflows, runs, runs_complete }) {
   if (!Array.isArray(runs) || new Set(runs.map(run => run?.run_id)).size !== runs.length) return unavailable;
   const rows = runs.filter(run => matchesWorkflow(run, workflows)).map(run => ({
     run_id: run.run_id, flow: run.flow, status: run.status,
+    ...(run.copy_inputs === false ? { copy_inputs: false } : {}),
     created_at: run.created_at, completed_at: run.completed_at,
     steps: run.steps.map(({ step, member, status }) => ({ step, member, status })),
   }));
@@ -344,7 +389,7 @@ export const accountPhases = {
 // means the operator approved a private file, a different source of the secret.
 const slackFlags = ["slack_prompt", "can_set_slack", "can_reload_slack"];
 const accountReviewFields = new Set([...readFields, ...slackFlags, "can_verify_inputs", "tool", "target", "server", "public_arguments",
-  "account_phase", "gated", "running_build", "complete", "active"]);
+  "origin", "account_phase", "gated", "running_build", "complete", "active"]);
 
 function slackAction(row) {
   if (!slackFlags.some(key => Object.hasOwn(row, key))) return undefined;
@@ -359,13 +404,10 @@ function slackAction(row) {
 // An account check needs the host's explicit offer for this one published
 // tool. Local account status alone never authorizes contacting the provider.
 function canVerifyInputs(row) {
-  const { server, tool, target, public_arguments: args } = row;
+  const { public_arguments: args } = row;
   return row.can_verify_inputs === true && row.account_phase === "authorized" &&
     (!Object.hasOwn(row, "running_build") || typeof row.running_build === "boolean") &&
-    readId(server) && !Object.hasOwn(row, "public_read") && slackAction(row) !== null &&
-    exactFields(target, ["kind", "server", "tools"]) && target.kind === "mcp_server" &&
-    target.server === server && Array.isArray(target.tools) && target.tools.length === 1 &&
-    target.tools[0] === tool &&
+    accountTarget(row) && !Object.hasOwn(row, "public_read") && slackAction(row) !== null &&
     (!Object.hasOwn(row, "public_arguments") || (object(args) && suggestedRows(args) !== null)) &&
     Object.keys(row).every(key => accountReviewFields.has(key));
 }
@@ -399,9 +441,10 @@ function matchesAccess(details, command, controls) {
   const candidates = controls?.reads?.filter(row => row.identity === command.identity && row.tool === command.tool);
   if (candidates?.length !== 1) return false;
   const [selected] = candidates;
-  const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target,
+  const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target, row.origin,
     row.public_arguments, row.public_read, row.installed_read]);
   if (!readScope(selected) || scope(selected) !== scope(read)) return false;
+  if (command.operation === "respawn") return true;
   // A local sign-in review can proceed even when the host cannot list grants.
   // Older hosts report the phase only in the review.
   if (accountOperations.includes(command.operation)) {
@@ -443,7 +486,7 @@ function validInputText(params) {
 // The destination must independently recheck the saved run on an explicit read.
 export function runSource(run, controls) {
   const workflow = controls.workflows[run.flow];
-  if (!canViewResults(run) || !matchesWorkflow(run, controls.workflows) ||
+  if (!canViewResults(run) || run.copy_inputs === false || !matchesWorkflow(run, controls.workflows) ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(run.run_id) ||
       !/^sha256:[a-f0-9]{64}$/.test(workflow.definition_digest)) return null;
   return { run_id: run.run_id, flow: run.flow, definition_digest: workflow.definition_digest,
@@ -510,7 +553,7 @@ function matchesSelection(details, command, controls) {
     return details.operation === command.operation && readScope(details.read) &&
       matchesAccessFields(details, command, controls) &&
       details.read.identity === command.identity && details.read.tool === command.tool &&
-      (command.operation === "respawn" || matchesAccess(details, command, controls));
+      matchesAccess(details, command, controls);
   }
   if (Object.hasOwn(command, "grant_window") || Object.hasOwn(details, "grant_window")) return false;
   if (command.action === "run_once" || command.action === "daily") {
@@ -538,6 +581,7 @@ export function checkedReview(value, command, controls) {
 }
 
 export function accessOperations(row) {
+  if (!validReadOrigin(row)) return [];
   const { server, complete, gated, active } = row;
   const operations = [];
   if (complete && gated && active.length === 0) operations.push("grant");
@@ -598,6 +642,55 @@ export function buildSelection(action, { member, resource, purpose, step, run_id
   return { action, member, resource, purpose, step, run_id };
 }
 
+async function sourceDigest(html) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(html));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const revisionFields = ["run_id", "step", "member", "resource", "purpose", "content_sha256"];
+
+export function revisionCommand(selection, feedback) {
+  if (!text(feedback) || new TextEncoder().encode(feedback).length > 4096 ||
+      !text(selection?.flow) || !revisionFields.every(key => text(selection[key])) ||
+      !sha256(selection.content_sha256)) return null;
+  return { ...buildSelection("revise_build", selection), flow: selection.flow,
+    content_sha256: selection.content_sha256, feedback };
+}
+
+// The destination retrieves the private file. No source text or arbitrary
+// workflow inputs can be supplied by this form, including on confirmation.
+export async function checkedRevisionReview(value, command, controls) {
+  const invalid = new Error("The host review does not match this revision. Nothing was confirmed.");
+  const details = value?.details;
+  const fields = ["operation", "flow", "definition_digest", "steps", "all_steps_receive_parameters",
+    "deployment", "record_sha256", "effective_params_json"];
+  if (details && Object.hasOwn(details, "slack_page")) fields.push("slack_page");
+  if (controls?.revise_build !== true || !exactFields(command, ["action", "flow", "feedback", ...revisionFields]) ||
+      command.action !== "revise_build" || !revisionCommand(command, command.feedback) ||
+      !controls.builds?.some(row => row.flow === command.flow && revisionFields.every(key => row[key] === command[key])) ||
+      !publicationOptions(controls).some(row => row.flow === command.flow && row.step === command.step && sameScope(row, command)) ||
+      !exactFields(value, ["review_id", "summary", "details"]) || !text(value.summary) || !text(value.review_id) ||
+      !exactFields(details, fields) || !text(details.deployment) || !sha256(details.record_sha256) ||
+      details.operation !== command.action ||
+      details.flow !== command.flow || !workflow([command.flow, details]) ||
+      !sameWorkflow(controls.workflows[command.flow], details) || !matchesSlackPage(details) ||
+      !details.steps.every(step => exactFields(step, ["step", "member", "receives_outputs_from"])) ||
+      !text(details.effective_params_json)) throw invalid;
+
+  let inputs;
+  try {
+    inputs = JSON.parse(details.effective_params_json);
+    // Reject duplicate fields, even when the last occurrence matches.
+    if (tokens(details.effective_params_json) !== JSON.stringify(inputs)) throw invalid;
+  } catch { throw invalid; }
+  const revision = inputs?.private_revision;
+  if (!exactFields(inputs, ["private_revision"]) ||
+      !exactFields(revision, ["source_html", "feedback", ...revisionFields]) ||
+      !revisionFields.every(key => revision[key] === command[key]) || revision.feedback !== command.feedback ||
+      !text(revision.source_html) || await sourceDigest(revision.source_html) !== command.content_sha256) throw invalid;
+  return value;
+}
+
 export async function checkedBuildReview(value, selection, controls, teamSha256) {
   const details = value?.details;
   const source = details?.workflow;
@@ -619,8 +712,6 @@ export async function checkedBuildReview(value, selection, controls, teamSha256)
       !reviewers.every(({ member, step }) => source.responses.some(reply =>
         reply?.member === member && reply.step === step && text(reply.output)))) throw invalid;
 
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(details.html));
-  if (Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") !==
-      details.content_sha256) throw invalid;
+  if (await sourceDigest(details.html) !== details.content_sha256) throw invalid;
   return value;
 }

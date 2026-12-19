@@ -85,7 +85,9 @@ unpack a fresh copy of the verified archive and install the shortcut again.
 For local Node MCPB packages, install a trusted Node.js runtime before
 installing the shortcut. The shortcut remembers the resolved executable
 path so the desktop can find it without the terminal's search path. If
-Node moves, install the shortcut again and reopen Forge. Existing package
+Node moves, choose **Quit Forge**, install the shortcut again and launch
+Forge from the updated shortcut. Closing only the browser leaves the old
+Forge process running with its original settings. Existing package
 approvals still require their reviewed runtime. Other sources work without
 Node.
 
@@ -141,9 +143,10 @@ to review pending and running workflows and saved schedules. Check individual
 agent activity in Meta Console. Choose **Keep running** to cancel or **Confirm
 stop** to stop the host. Scheduled work requires a running host.
 
-If the setup lists several deployments or an unknown status, choose
-**Open and manage** first. Check the revision and team fingerprint
-before choosing **Manage colony** for the colony you want.
+For several deployments, choose **Open and manage**. If Forge cannot
+verify any deployment, choose **Check deployment records**, then
+**Refresh deployment records**. Check the revision and team fingerprint
+before choosing **Manage colony** for the verified colony you want.
 
 Under **Daily schedules**, choose the workflow, local time and time zone.
 Enter a message, leave it blank, or choose **JSON object (advanced)**.
@@ -167,8 +170,13 @@ Choose **Review 10-minute grant** for a short task. If the host offers **Longer 
 work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
-Access starts when the grant is issued. Any turn by that member can use
-the read during that time. A schedule never grants or renews access.
+The grant clock starts on approval. If the receipt says access takes
+effect on the next member build, wait until the member is idle, then
+choose **Review member rebuild** and **Rebuild member**. Check that the
+host confirms the rebuild. Any turn by that member can use the read
+while the grant is active and the tool is available.
+
+A schedule never grants or renews access.
 Refresh and check the actual expiry against the next run. Stopping a
 colony or removing a schedule does not revoke a grant. An active direct
 grant hides new grant choices. To replace it, wait for expiry or use
@@ -335,14 +343,19 @@ case. The link cannot confirm visibility or grant access.
 
 For setup without a terminal, keep **Protected browser window** selected.
 
-1. Approve the source. For optional reads, deploy before continuing.
-2. Choose **Set Slack secret** in the account controls and confirm the
-   server. The local host opens a separate window for two minutes. Verify
-   the app, client ID and account before entering the app's client secret.
-   Keep it out of Guide messages, service arguments and the team export.
-3. Return to Forge and check the account. Core stores the registered client
-   on this computer. Choose **Sign in** separately. For optional reads,
-   review and grant the member's access after sign-in.
+Approve the source. When you choose **Set Slack secret**, the host opens
+a separate window for two minutes. Verify the server, app, client ID and
+account before entering the app’s client secret. Keep it out of Guide
+messages, service arguments and the team export. Core stores the registered
+client on this computer.
+
+- **Required startup read** — Choose **Set Slack secret** in the account
+  controls. Return to Forge, check the account, choose **Sign in**, then
+  **Deploy**.
+- **Optional read** — Choose **Deploy** first. Under **Service access**,
+  choose **Review Slack secret setup**, then **Set Slack secret**.
+  Return to Forge, choose **Review sign-in**, then **Sign in**. Review
+  and grant the member’s access separately.
 
 If the window closes or a response is lost, check the account before
 trying again. To change an installed secret, choose **Reload Slack secret**
@@ -425,20 +438,28 @@ Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name
 and review its setup from the beginning. The old project keeps its state.
-If you skipped an optional source, stop the current team, return to its
-saved plan and choose **Connect services or manage colony**,
-**Review team and services**,
-then **Add optional services**. Review the updated team before deploying
-again. Remove and replace any schedules for the earlier team revision.
 
 ### Adding a service after deployment
 
-Choose **Find a public server or package before stopping**. Enter a
+For a planned read without a source, open **Manage colony** and check
+**Optional reads awaiting setup**. To keep a reference to a completed run,
+open **View results** and expand **Missing a service?** under that member’s
+step instead. Check the configured reads first. **Show access for** opens
+the selected tool’s access controls without stopping the colony.
+
+To search while the colony runs, choose **Find a public server or package
+before stopping**. Enter a
 public product keyword and review it before searching. Each page sends
 that keyword to the public MCP Registry. One search returns both hosted
 servers and local packages. The running colony shares eight searches
 per 15 minutes. Keep one unverified result for the selected read through
 stop and restart review in the same window.
+
+Choose **Review stop for setup** beside that read. Using the general
+**Stop colony** control loses the selection. Check unfinished work and
+schedules before choosing **Confirm stop**. In the same window, choose
+**Review restart** if shown, then **Review team and services** and
+**Add optional services**. Look for **Selected read**.
 
 - For a server, choose **Keep for setup** and then **Use this address**
   in the read’s setup. Verify the publisher and endpoint independently.
@@ -458,9 +479,22 @@ proposed read**, confirm and stay in the same window. Review the restart
 and choose **Copy to new read**. A suggestion is an editable draft. Check
 it for private information before sending anything to Finder.
 
+If **Show service access** appears under a result, the member asked for
+a read that already has a source. Choose it to jump to that member’s
+**Service access** entry. Check the scope and current access there.
+You can review a grant while the colony runs. Following the link leaves
+access unchanged. An old result may refer to access that has since changed.
+
+After you close the results or review a grant, look for **After service
+access** under **Run a workflow once**. If the workflow still matches,
+choose **Copy inputs to new run** to load and edit the earlier inputs.
+Review the recipients before starting. An access decision never repeats
+a workflow. Private revisions have a separate review and cannot be copied.
+
 If the result describes missing access without a recognized request,
-open **Missing a service?** under the step that needs it. Enter the
-operation, resource and purpose. Choose **Review stop for new read**.
+open **Missing a service?** under the step that needs it. Check configured
+and planned reads first. For a new read, enter the operation, resource
+and purpose. Choose **Review stop for new read**.
 Check the member and any active work before stopping. Stay in the same
 window for **Review restart** and **Copy to new read**. You can edit
 the draft before the host checks it. Grant access separately after
@@ -533,9 +567,19 @@ downloaded until you separately confirm inspection.
    check the member, software receipt, inputs and duration before granting
    access. Revoke access there to stop future calls by that member.
 
-If the host detects a changed Node executable or installed package, the
-read fails. Check the installation before retrying. A fresh review is
-required if you close the setup window before applying the update.
+The host rechecks the package and Node executable when you apply the
+update. If you close setup first, review the installation again.
+
+For a running colony, choose **Check installation** under **Service access**.
+The host checks the receipt, installed files, Node executable and fixed
+inputs without starting Node, calling the service or changing access.
+The result describes that moment. An actual call also checks the running
+Node version and the tool’s current schema.
+
+If verification fails, revoke any active grant before restoring the exact
+approved installation and runtime from a trusted backup. Check again
+before granting access. A new grant alone cannot repair changed files.
+A missing or damaged receipt can prevent the next startup.
 
 ### Returning to your colony
 
@@ -577,6 +621,27 @@ For a private game build, use a workflow with a producer and an independent
 reviewer. Check the completed run, source and review before deciding whether
 to save the file privately. Chat alone cannot authorize a build. Forge
 does not run the HTML, playtest it or publish it online.
+
+To improve a game, ask the Guide to design a workflow that can revise a
+saved build from your feedback. The producer needs instructions to use
+`private_revision.source_html` and `private_revision.feedback`. The reviewer
+should check the changes. A workflow designed to select a game from a fresh
+analytics report may ignore a supplied build.
+
+1. Under **Private builds**, find the saved build and choose **Check delivery**.
+   Confirm the host reports an exact match.
+2. Choose **Revise build**, describe the changes in up to 4,096 UTF-8 bytes
+   and choose **Review revision**. Keep secrets out of the game and feedback.
+3. Review the entire source, feedback and recipients. **Run revision once**
+   sends both to every step of the original workflow. Model calls and tools
+   can incur charges. The host checks the completed run and exact private
+   file again before starting.
+4. Check **Recent workflow runs** for the new results. Saving the new game
+   requires another private save decision. Schedules stay unchanged.
+
+The local host reserves the top-level `private_revision` input for this
+action. To repeat the review, select the saved build again. You cannot
+copy these inputs into a regular run or daily schedule.
 
 ## Other launch options
 

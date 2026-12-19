@@ -14,6 +14,10 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub(super) fn record_digest(&self) -> &ContentDigest {
+        &self.record
+    }
+
     pub(super) fn member(&self) -> &str {
         &self.member
     }

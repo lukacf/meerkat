@@ -386,6 +386,30 @@ impl Review {
         Ok(result)
     }
 
+    // Reject drift between staging and confirmation before saving or
+    // appending a pin. Check only this proposal. An older optional read
+    // can be offline without preventing an unrelated service update.
+    async fn recheck_packages(root: &Path, proposal: &Proposal) -> Result<()> {
+        let document: Value = serde_json::from_slice(&proposal.bytes)?;
+        let source = document.get("source").unwrap_or(&document);
+        let Some(rows) = source.get("installed_reads") else {
+            return Ok(());
+        };
+        let pins = rows
+            .as_array()
+            .ok_or("Expected installed reads.")?
+            .iter()
+            .map(|row| serde_json::from_value::<ContentDigest>(row["receipt_sha256"].clone()))
+            .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
+        let store = crate::installed::Store::new(root);
+        if !tokio::task::spawn_blocking(move || pins.iter().all(|pin| store.review(pin).is_ok()))
+            .await?
+        {
+            return Err(InstallationUnavailable.into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn declare(
         &mut self,
         team: &PortableTeam,
@@ -401,6 +425,7 @@ impl Review {
             return Err("Confirm the exact definition epoch.".into());
         }
         let retry = addition.retrying();
+        Self::recheck_packages(root, &proposal).await?;
         addition.refresh = true;
         let project = team.definition.id.as_str();
         let (selected, prior_pins) = self.observed.as_ref().ok_or("No existing selection.")?;

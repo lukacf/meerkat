@@ -40,6 +40,10 @@ const UNCONFIRMED: &str =
 pub(super) enum Request {
     Controls {},
     Registry(Search),
+    CheckInstallation {
+        identity: String,
+        tool: String,
+    },
     RecentPublicReads {
         identity: String,
     },
@@ -55,6 +59,7 @@ pub(super) enum Request {
     RunInputs(runs::InputSelection),
     Delivery(publication::Selection),
     Publish(publication::Selection),
+    ReviseBuild(Box<publication::Revision>),
     Review(Access),
     RunOnce {
         flow: String,
@@ -238,6 +243,22 @@ impl Commands {
 
     pub(super) async fn execute(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
         match request {
+            Request::CheckInstallation { identity, tool } => {
+                host.check()?;
+                let options = host.inputs.options;
+                let state = options.state_dir.as_deref().ok_or(STALE)?;
+                let store = super::installed::Store::new(state);
+                let result = Box::pin(check_installation(
+                    host.review,
+                    &store,
+                    &options.project,
+                    &identity,
+                    &tool,
+                ))
+                .await?;
+                host.check()?;
+                Ok(result)
+            }
             Request::RecentPublicReads { identity } => {
                 host.check()?;
                 Box::pin(receipts::recent(host, &identity, false)).await
@@ -331,15 +352,58 @@ fn selection<'a>(review: &'a Review, identity: &str, tool: &str) -> Result<&'a R
     matches.next().is_none().then_some(row).ok_or(STALE)
 }
 
+// Select the receipt and fixed call solely from the running host. A failed
+// check leaves the row available for revocation even if the files disappeared.
+async fn check_installation(
+    review: &Review,
+    store: &super::installed::Store,
+    project: &str,
+    identity: &str,
+    tool: &str,
+) -> Result<Value> {
+    use meerkat_connect::{
+        embedded::{Id, ServiceAccess, SnapshotScope},
+        portable::destination::InstalledRead,
+    };
+
+    let row = selection(review, identity, tool)?;
+    let read: InstalledRead =
+        serde_json::from_value(review.installed_reads.get(tool).ok_or(STALE)?.clone())
+            .map_err(|_| STALE)?;
+    if read.tool != tool || row.mcp_server.is_some() || review.public_reads.contains_key(tool) {
+        return Err(STALE);
+    }
+    let scope = SnapshotScope {
+        project: Id::new(project).map_err(|_| STALE)?,
+        member: row.identity.clone(),
+        access: ServiceAccess {
+            operation: row.operation.clone(),
+            resource: row.resource.clone(),
+        },
+        purpose: row.purpose.clone(),
+        operator_reviewed: true,
+    };
+    let verified = store.verifies(&scope, &read).await;
+    Ok(
+        json!({"identity": identity, "tool": tool, "receipt_sha256": read.receipt_sha256,
+              "verified": verified}),
+    )
+}
+
 fn missing_read_view(row: &UnconfiguredRead) -> Value {
     json!({"identity":row.identity, "operation":row.operation,
         "resource":row.resource, "purpose":row.purpose})
 }
 
-fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
+fn read_view(review: &Review, row: &Read, list: &Value, accounts: Option<&Accounts<'_>>) -> Value {
     let mut view = operator::report(row);
     view["tool"] = json!(row.name);
     view["server"] = json!(row.mcp_server);
+    if let (Some(accounts), Some(server)) = (accounts, row.mcp_server.as_ref())
+        && let Ok(origin) = accounts.origin(server)
+    {
+        view["origin"] = json!(origin);
+    }
     if let Some(installed) = review.installed_reads.get(row.name.as_str()) {
         view["installed_read"] = installed.clone();
     }
@@ -561,7 +625,7 @@ impl<'a> Host<'a> {
                 }
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             };
-            let mut view = read_view(self.review, row, list);
+            let mut view = read_view(self.review, row, list, self.accounts);
             if let (Some(accounts), Some(server)) = (self.accounts, row.mcp_server.as_ref()) {
                 let _ = tokio::time::timeout_at(deadline, async {
                     slack_action(accounts, server, &mut view).await;
@@ -599,6 +663,7 @@ impl<'a> Host<'a> {
             "grant_windows":GrantWindow::EXTENDED,
             "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
             "runs":runs, "runs_complete":runs_complete, "workflow_activity":workflow_activity,
+            "revise_build":!self.review.publications.is_empty(),
             "publications":self.review.publications, "builds":builds, "builds_complete":complete
         }))
     }
@@ -609,6 +674,7 @@ impl<'a> Host<'a> {
                 let row = selection(self.review, &access.identity, &access.tool)?;
                 self.access(row, &access.operation).await?
             }
+            Request::ReviseBuild(revision) => Box::pin(revision.plan(self)).await?,
             Request::RunOnce { flow, params_json } => {
                 run_once_plan(self.review, flow, params_json)?
             }
@@ -670,7 +736,7 @@ impl<'a> Host<'a> {
         // Login and logout act only on the destination's account. An
         // unavailable grant list still blocks all member access changes.
         let list = self.grants(row).await.unwrap_or(Value::Null);
-        let mut view = read_view(self.review, row, &list);
+        let mut view = read_view(self.review, row, &list, self.accounts);
         let mut account = None;
         let http = || row.mcp_server.as_ref().ok_or("This read has no account.");
         let (summary, effect) = match operation {
@@ -941,8 +1007,11 @@ fn bind_review(
     slack_page: Option<(&str, u64)>,
 ) {
     details["deployment"] = json!(review.flows.binding);
-    if let Request::RunOnce { flow, .. } | Request::Daily { flow, .. } = request
-        && let Some((member, limit)) = slack_page
+    if matches!(
+        request,
+        Request::RunOnce { .. } | Request::Daily { .. } | Request::ReviseBuild(_)
+    ) && let Some((member, limit)) = slack_page
+        && let Some(flow) = details["flow"].as_str()
         && let Some(workflow) = review.flows.reviewed.get(flow)
         && workflow.steps().iter().any(|step| step.member == member)
     {

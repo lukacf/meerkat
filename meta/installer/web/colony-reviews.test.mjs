@@ -4,8 +4,9 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedPublicReads, checkedReview, checkedRunResults,
-  checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity, validProposedRead } from "./colony-reviews.mjs";
+import { accessOperations, checkedBuildReview, checkedControls, checkedInstallation, checkedPublicReads, checkedReview,
+  checkedRevisionReview, checkedRunResults, checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity,
+  validProposedRead } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -26,26 +27,116 @@ const controls = {
 const review = { review_id: "opaque-host-id", summary: "Review the requested access",
   details: { deployment: "digest", operation: "grant", read } };
 
+const installed = { member: read.identity, tool: read.tool, operation: read.operation, resource: read.resource,
+  purpose: read.purpose, receipt_sha256: "b".repeat(64), raw_operation: "get_events", public_arguments: { day: "Monday" } };
+const installedRow = { ...read, installed_read: installed };
+
 test("an installed grant shows the fixed call and cannot switch packages during review", async t => {
-  const installed = { member: read.identity, tool: read.tool, operation: read.operation, resource: read.resource,
-    purpose: read.purpose, receipt_sha256: "b".repeat(64), raw_operation: "get_events", public_arguments: { day: "Monday" } };
-  const selected = { ...read, installed_read: installed };
   const offer = candidate => ({ ...review, details: { ...review.details, read: candidate } });
-  const snapshot = { ...controls, reads: [selected] };
+  const snapshot = { ...controls, reads: [installedRow] };
   const command = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
   for (const change of [{ receipt_sha256: "e".repeat(64) }, { member: "other" },
     { raw_operation: "other" }, { public_arguments: { day: "Friday" } }]) {
-    assert.throws(() => checkedReview(offer({ ...selected, installed_read: { ...installed, ...change } }),
+    assert.throws(() => checkedReview(offer({ ...installedRow, installed_read: { ...installed, ...change } }),
       command, snapshot));
   }
   assert.throws(() => checkedReview(offer(read), command, snapshot));
   const { click, text, button, calls } = await mount(t, request =>
-    request.action === "controls" ? snapshot : offer(selected));
+    request.action === "controls" ? snapshot : offer(installedRow));
   assert.match(text(), /Installed package.*get_events.*Monday/s);
   await click("Review 10-minute grant");
   assert.ok(button("Grant access"));
   assert.ok(text().includes(installed.receipt_sha256));
   assert.deepEqual(calls.map(row => row.action), ["controls", "review"]);
+});
+
+const checkInstallation = { action: "check_installation", identity: read.identity, tool: read.tool };
+const installationReply = { identity: read.identity, tool: read.tool, receipt_sha256: installed.receipt_sha256, verified: true };
+const checkLabel = "Check installation";
+
+test("installation results must identify the exact installed read and carry only a boolean verdict", () => {
+  assert.equal(checkedInstallation(installationReply, installedRow), true);
+  assert.equal(checkedInstallation({ ...installationReply, verified: false }, installedRow), false);
+  assert.equal(checkedInstallation(installationReply, read), null);
+  for (const reply of [null, [], {}, { identity: read.identity, tool: read.tool, verified: true },
+    ...[{ identity: "editor:main" }, { tool: "other" }, { receipt_sha256: "a".repeat(64) },
+      { verified: 1 }, { verified: "false" }, { verified: null }, { message: "unexpected" }]
+      .map(change => ({ ...installationReply, ...change }))]) {
+    assert.equal(checkedInstallation(reply, installedRow), null);
+  }
+});
+
+test("only a unique installed read offers an installation check, independent of its grant", async t => {
+  let reads = [read];
+  const { calls, click, button } = await mount(t, () => ({ ...controls, reads }));
+  assert.ok(!button(checkLabel));
+  for (reads of [[installedRow, read], [{ ...installedRow, tool: "bad name", installed_read: { ...installed, tool: "bad name" } }]]) {
+    await click("Refresh");
+    assert.ok(!button(checkLabel) && button("Review 10-minute grant"));
+  }
+  reads = [installedRow];
+  await click("Refresh");
+  assert.ok(button(checkLabel) && button("Review 10-minute grant"));
+  assert.ok(calls.every(command => command.action === "controls"));
+});
+
+test("checking an installed read sends only the selection and preserves open results, drafts and grants", async t => {
+  const other = { ...read, identity: "editor:main" };
+  const snapshot = { ...runs, reads: [other, { ...installedRow, active: [grant] }] };
+  const { calls, click, button, edit, document, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "run_results") return results;
+    return installationReply;
+  }, false, () => assert.fail("Unexpected stop review"));
+  await edit(onceForm + " textarea", "Keep my draft");
+  await click("View results");
+  const row = button(checkLabel).closest("li");
+  assert.ok(row.textContent.includes(installed.receipt_sha256));
+  assert.match(row.textContent, /without running the package or changing access/);
+  await click(checkLabel);
+  assert.match(row.querySelector('[role="status"]').textContent, /matched at the time of this check.*does not grant access/s);
+  assert.equal(document.querySelector(onceForm + " textarea").value, "Keep my draft");
+  assert.ok(button("Hide results") && text().includes(html));
+  assert.ok(button("Review revocation") && !document.querySelector('[aria-label="Host review"]'));
+  await click("Refresh");
+  assert.doesNotMatch(text(), /matched at the time of this check/);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id },
+    checkInstallation, { action: "controls" }]);
+});
+
+test("a negative installation check differs from an unavailable check and neither prevents revocation", async t => {
+  const snapshot = { ...controls, reads: [{ ...installedRow, active: [grant] }] };
+  let reply = { ...installationReply, verified: false };
+  const { calls, click, button, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  await click(checkLabel);
+  const row = button(checkLabel).closest("li");
+  assert.match(row.querySelector('[role="alert"]').textContent, /could not verify this installation.*revoke existing grants/s);
+  assert.equal(button("Review revocation").disabled, false);
+  for (reply of [{ ...installationReply, receipt_sha256: "c".repeat(64) },
+    { ...installationReply, message: "private-canary" }, new Error("private-canary")]) {
+    await click(checkLabel);
+    assert.match(row.querySelector('[role="alert"]').textContent, /Installation check unavailable/);
+    assert.doesNotMatch(text(), /private-canary|could not verify this installation|matched at the time of this check/);
+    assert.equal(button("Review revocation").disabled, false);
+  }
+  assert.deepEqual(calls, [{ action: "controls" }, ...Array(4).fill(checkInstallation)]);
+});
+
+test("an installation check cannot overlap another action or carry its result into a new deployment", async t => {
+  let finish;
+  const { calls, render, button, text } = await mount(t, command => command.action === "controls"
+    ? { ...controls, reads: [installedRow] } : new Promise(resolve => { finish = resolve; }));
+  const check = button(checkLabel);
+  await act(async () => { check.click(); check.click(); });
+  assert.ok(check.disabled && button("Refresh").disabled && button("Review 10-minute grant").disabled);
+  await render("two");
+  await act(async () => finish(installationReply));
+  assert.doesNotMatch(text(), /matched at the time of this check/);
+  assert.deepEqual(calls, [{ action: "controls" }, checkInstallation, { action: "controls" }]);
 });
 
 test("each distinct direct grant supports revocation but only one grant permits a member rebuild", () => {
@@ -87,7 +178,7 @@ test("daily activation parameters travel as original text, including duplicate k
 
 // Mount the production controls. The boundary here is the parent's typed
 // request function. No model, service, or scheduler runs in these tests.
-async function mount(t, respond, busy = false, onPrepareRead) {
+async function mount(t, respond, busy = false, onPrepareRead, priorRun) {
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/" });
   const { window } = dom;
   const { document } = window;
@@ -106,8 +197,13 @@ async function mount(t, respond, busy = false, onPrepareRead) {
   });
   const calls = [];
   const request = async command => { calls.push(command); return respond(command); };
+  function Harness({ deploymentId, busy }) {
+    const [returnRun, setReturnRun] = React.useState(priorRun);
+    return React.createElement(ColonyReviews, { request, deploymentId, teamSha256, busy, onPrepareRead,
+      returnRun, clearReturnRun: () => setReturnRun(null) });
+  }
   const render = (deploymentId, busy = false) => act(async () => root.render(
-    React.createElement(ColonyReviews, { request, deploymentId, teamSha256, busy, onPrepareRead })));
+    React.createElement(Harness, { deploymentId, busy })));
   await render("one", busy);
   const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
   async function click(label) {
@@ -115,8 +211,8 @@ async function mount(t, respond, busy = false, onPrepareRead) {
     assert.ok(element && !element.disabled, label);
     await act(async () => element.click());
     // Web Crypto hashes the received HTML on a separate worker.
-    if (label === "Review private save") {
-      for (let i = 0; i < 100 && element.disabled && !button("Reject build"); i++) {
+    if (label === "Review private save" || label === "Review revision") {
+      for (let i = 0; i < 100 && element.disabled && !document.querySelector('[aria-label="Host review"]'); i++) {
         await act(async () => new Promise(resolve => setTimeout(resolve, 5)));
       }
     }
@@ -906,6 +1002,61 @@ const signedIn = { ...accountRead, complete: true, gated: true, running_build: t
 const inputCommand = { action: "review", operation: "verify_inputs", identity: read.identity, tool: read.tool };
 const inputOffer = row => ({ ...review, details: { ...review.details, operation: "verify_inputs", read: row } });
 
+test("only an account route can identify its service, using the same origins as startup", () => {
+  const origin = "https://calendar.example";
+  for (const value of [origin, "https://calendar.example:444", "http://127.0.0.2:9000", "http://[::1]"]) {
+    const row = { ...signedIn, origin: value };
+    const snapshot = checkedControls({ ...controls, reads: [row] });
+    assert.deepEqual(accessOperations(row), accessOperations(signedIn));
+    assert.ok(checkedReview(inputOffer(row), inputCommand, snapshot));
+  }
+  for (const row of [
+    ...[undefined, null, [origin], "", "http://calendar.example", "http://localhost", "http://127.0.0.1.example",
+      "https://user@calendar.example", origin + "/", origin + "/mcp", origin + "?id=1", origin + "#fragment"]
+      .map(value => ({ ...signedIn, origin: value })),
+    { ...read, origin }, { ...installedRow, origin }, { ...read, public_read: {}, origin },
+    { ...accountRead, origin, public_read: {} }, { ...accountRead, origin, target: read.target },
+    { ...accountRead, origin, server: "other" }, { ...accountRead, origin, tool: "other" },
+  ]) {
+    assert.deepEqual(accessOperations(row), []);
+    assert.throws(() => checkedControls({ ...controls, reads: [row] }), /incomplete/);
+    assert.throws(() => checkedReview(inputOffer(row), inputCommand, { ...controls, reads: [row] }));
+  }
+});
+
+test("a fresh access review must preserve the selected origin, including its absence on older hosts", () => {
+  const origin = "https://events.example";
+  for (const operation of ["login", "grant", "verify_inputs", "respawn", "revoke"]) {
+    const extra = operation === "revoke" ? { grant_id: grant.grant_id } : {};
+    const command = { ...inputCommand, operation, ...extra };
+    const legacy = operation === "login" ? { ...accountRead, account_phase: "authorization_required" }
+      : ["respawn", "revoke"].includes(operation) ? { ...signedIn, active: [grant] } : signedIn;
+    const current = { ...legacy, origin };
+    const check = (selected, fresh) => checkedReview({
+      ...review, details: { ...review.details, operation, read: fresh, ...extra },
+    }, command, { ...controls, reads: [selected] });
+    assert.ok(check(current, current));
+    assert.ok(check(legacy, legacy));
+    assert.throws(() => check(legacy, current), /Nothing was confirmed/);
+    assert.throws(() => check(current, legacy), /Nothing was confirmed/);
+    assert.throws(() => check(current, { ...current, origin: "https://other.example" }), /Nothing was confirmed/);
+  }
+});
+
+test("service access and sign-in review show the host origin without sending it as a command", async t => {
+  const row = { ...accountRead, account_phase: "authorization_required", origin: "https://calendar.example" };
+  const { calls, click, button, document } = await mount(t, command => command.action === "controls"
+    ? { ...controls, reads: [row] }
+    : { ...review, details: { ...review.details, operation: "login", read: row } });
+  assert.match(document.querySelector('[aria-label^="Service access for "]').textContent,
+    /Service origin · https:\/\/calendar\.example/);
+  await click("Review sign-in");
+  assert.match(document.querySelector('[aria-label="Host review"]').textContent,
+    /Service origin · https:\/\/calendar\.example/);
+  assert.ok(button("Sign in"));
+  assert.deepEqual(calls, [{ action: "controls" }, { ...inputCommand, operation: "login" }]);
+});
+
 test("checking saved inputs requires an explicit review and submits only the host ID on confirmation", async t => {
   let row = signedIn;
   const { calls, click, button, document, text } = await mount(t, command => {
@@ -1248,6 +1399,186 @@ test("the build review binds the selection, producer, independent responses, tea
   ]) await assert.rejects(check({ ...details, workflow: { ...details.workflow, ...change } }), /does not match/);
 });
 
+const revisionControls = { ...buildControls, revise_build: true };
+const revisionFeedback = '  Change the title to "Saturday".\n' + feedback + " ☀  ";
+const revisionSource = { ...selection, content_sha256: build.content_sha256, feedback: revisionFeedback };
+const revisionRequest = { action: "revise_build", flow: build.flow, ...revisionSource };
+const revisionField = '[aria-label="Private builds"] textarea[aria-label="Revision feedback"]';
+function revisionOffer(source = {}, details = {}) {
+  return { review_id: "revision-id", summary: "Run this workflow once with the private HTML and your feedback.",
+    details: { operation: "revise_build", deployment: offer.details.deployment, flow: build.flow,
+      ...controls.workflows.briefing, record_sha256: offer.details.workflow.record_sha256,
+      effective_params_json: JSON.stringify({ private_revision: { ...revisionSource, source_html: html, ...source } }),
+      ...details } };
+}
+
+test("a private revision binds the exact saved HTML, listed source, feedback and workflow recipients", async () => {
+  const check = (value, snapshot = revisionControls) => checkedRevisionReview(value, revisionRequest, snapshot);
+  const valid = revisionOffer();
+  assert.deepEqual(await check(valid), valid);
+  const missingDigest = revisionOffer();
+  delete missingDigest.details.record_sha256;
+  await assert.rejects(check(missingDigest));
+  for (const record_sha256 of [null, "a".repeat(63), "B".repeat(64), "g".repeat(64), "0".repeat(65)]) {
+    await assert.rejects(check(revisionOffer({}, { record_sha256 })));
+  }
+  for (const change of [
+    { source_html: html + "\n" }, { content_sha256: "0".repeat(64) }, { feedback: revisionFeedback.trim() },
+    { run_id: "9054f089-a234-4bf2-8ca7-5a188b6ffb91" }, { step: "edit" }, { member: "editor:main" },
+    { resource: "weekly" }, { purpose: "archive" }, { extra: true },
+  ]) await assert.rejects(check(revisionOffer(change)));
+  const [first, second] = valid.details.steps;
+  const raw = valid.details.effective_params_json;
+  for (const change of [
+    { operation: "run_once" }, { flow: "other" }, { definition_digest: "other" }, { all_steps_receive_parameters: false },
+    { steps: [first, { ...second, member: "other" }] }, { steps: [first, { ...second, receives_outputs_from: [] }] },
+    { slack_page: { member: "other", limit: 2 } }, { params_json: raw },
+    { effective_params_json: "{" }, { effective_params_json: '{"extra":true,' + raw.slice(1) },
+    { effective_params_json: raw.replace('"feedback":', '"feedback":"different","feedback":') },
+  ]) await assert.rejects(check(revisionOffer({}, change)));
+  for (const snapshot of [buildControls, { ...revisionControls, builds: [] },
+    { ...revisionControls, builds: [{ ...build, content_sha256: "0".repeat(64) }] }]) {
+    await assert.rejects(check(valid, snapshot));
+  }
+});
+
+test("only listed builds with explicit revision support offer feedback and enforce the UTF-8 limit", async t => {
+  let snapshot = buildControls;
+  const { calls, click, edit, button } = await mount(t, () => snapshot);
+  assert.ok(!button("Revise build"));
+  for (snapshot of [{ ...buildControls, revise_build: "true" }, { ...revisionControls, builds: [] }]) {
+    await click("Refresh");
+    await edit('[aria-label="Private builds"] input', build.run_id);
+    assert.ok(button("Review private save") && !button("Revise build"));
+  }
+  snapshot = revisionControls;
+  await click("Refresh");
+  await click("Revise build");
+  const limit = "☀".repeat(1365) + "!";
+  for (const value of ["", "  \n ", limit + "!"]) {
+    await edit(revisionField, value);
+    assert.ok(button("Review revision").disabled);
+  }
+  await edit(revisionField, limit);
+  assert.equal(button("Review revision").disabled, false);
+  await click("Discard feedback");
+  assert.ok(!button("Review revision"));
+  assert.ok(calls.every(command => command.action === "controls"));
+});
+
+test("saving privately preserves unsent feedback only for the same listed build and deployment", async t => {
+  let snapshot = revisionControls;
+  const { calls, click, edit, button, document, render } = await mount(t, command => {
+    if (command.action === "controls") return structuredClone(snapshot);
+    if (command.action === "publish") return offer;
+    return { message: "Delivered locally." };
+  });
+  async function save(next) {
+    const start = calls.length;
+    await click("Revise build");
+    await edit(revisionField, revisionFeedback);
+    await click("Review private save");
+    snapshot = next;
+    await click("Save privately");
+    assert.deepEqual(calls.slice(start), [{ action: "publish", ...selection },
+      { action: "confirm", review_id: "held" }, { action: "controls" }]);
+  }
+  await save(revisionControls);
+  assert.equal(document.querySelector(revisionField).value, revisionFeedback);
+  assert.equal(button("Review revision").disabled, false);
+  await render("other-deployment");
+  assert.ok(button("Revise build") && !document.querySelector(revisionField));
+
+  for (const patch of [
+    { builds: [] },
+    { builds: [{ ...build, content_sha256: "e".repeat(64) }] },
+    { builds: [{ ...build, completed_at: "2027-01-01T09:16:00Z" }] },
+    { builds: [{ ...build, run_id: "9054f089-a234-4bf2-8ca7-5a188b6ffb91" }] },
+    { builds: [{ ...build, purpose: "archive" }], publications: [{ ...scope, purpose: "archive" }] },
+    { workflows: { briefing: { ...controls.workflows.briefing, definition_digest: "e".repeat(64) } } },
+  ]) {
+    await save({ ...revisionControls, ...patch });
+    assert.ok(!document.querySelector(revisionField));
+    snapshot = revisionControls;
+    await click("Refresh");
+    assert.ok(button("Revise build") && !document.querySelector(revisionField));
+  }
+});
+
+test("a private revision displays inert source and feedback and starts once only after confirmation", async t => {
+  const { calls, click, edit, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return revisionControls;
+    if (command.action === "revise_build") return revisionOffer({}, { slack_page: { member: read.identity, limit: 17 } });
+    return { message: "Revision started." };
+  });
+  await edit(onceForm + " textarea", "Independent draft");
+  await click("Revise build");
+  await edit(revisionField, revisionFeedback);
+  await click("Review revision");
+  assert.deepEqual(calls, [{ action: "controls" }, revisionRequest]);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  const blocks = [...panel.querySelectorAll("pre")].map(node => node.textContent);
+  assert.ok(blocks.includes(html) && blocks.includes(revisionFeedback));
+  assert.ok(!panel.querySelector("script,iframe,a,b"));
+  assert.ok(panel.textContent.includes(build.run_id) && panel.textContent.includes(build.content_sha256));
+  assert.ok([...panel.querySelectorAll("code")].some(node => node.textContent === offer.details.workflow.record_sha256));
+  assert.match(panel.textContent, /private_revision.*ignore the source or require fresh data/s);
+  assert.match(panel.textContent, /Every step receives the complete private HTML source and your feedback/);
+  assert.match(panel.textContent, /collect · analyst:main.*edit · editor:main · Receives collect/s);
+  assert.match(panel.textContent, /17 recent messages/);
+  assert.ok(!button("Save privately"));
+  const confirm = button("Run revision once");
+  await act(async () => { confirm.click(); confirm.click(); });
+  assert.deepEqual(calls.slice(2), [{ action: "confirm", review_id: "revision-id" }, { action: "controls" }]);
+  assert.match(text(), /Revision started/);
+  assert.equal(document.querySelector(onceForm + " textarea").value, "Independent draft");
+  assert.ok(!button("Run revision once") && !text().includes(html));
+});
+
+test("an altered revision cannot be confirmed and cancellation sends only the reviewed ID", async t => {
+  let response;
+  const { calls, click, edit, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return revisionControls;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return response;
+  });
+  await click("Revise build");
+  await edit(revisionField, revisionFeedback);
+  for (response of [revisionOffer({ source_html: html + "private-canary" }),
+    revisionOffer({ feedback: "private-canary" }), { error: "private-canary" }]) {
+    await click("Review revision");
+    assert.match(text(), /Nothing was confirmed/);
+    assert.doesNotMatch(text(), /private-canary/);
+    assert.ok(!button("Run revision once"));
+    assert.equal(document.querySelector(revisionField).value, revisionFeedback);
+  }
+  response = revisionOffer();
+  await click("Review revision");
+  await click("Cancel");
+  assert.deepEqual(calls.slice(1), [revisionRequest, revisionRequest, revisionRequest, revisionRequest,
+    { action: "cancel", review_id: "revision-id" }, { action: "controls" }]);
+  assert.equal(document.querySelector(revisionField).value, revisionFeedback);
+});
+
+test("an uncertain revision consumes its review and refresh never starts another run", async t => {
+  const { calls, click, edit, button, text } = await mount(t, command => {
+    if (command.action === "controls") return revisionControls;
+    if (command.action === "revise_build") return revisionOffer();
+    throw new Error("private-canary");
+  });
+  await click("Revise build");
+  await edit(revisionField, revisionFeedback);
+  await click("Review revision");
+  await click("Run revision once");
+  assert.match(text(), /Refresh and check Recent workflow runs for briefing.*do not start another run/);
+  assert.doesNotMatch(text(), /private-canary/);
+  assert.ok(!button("Run revision once") && !button("Revise build"));
+  await click("Refresh");
+  assert.ok(button("Revise build") && !button("Run revision once"));
+  assert.deepEqual(calls, [{ action: "controls" }, revisionRequest,
+    { action: "confirm", review_id: "revision-id" }, { action: "controls" }]);
+});
+
 test("delivery checks do not approve a build and private save only sends a reviewed ID", async t => {
   const { calls, click, document, text } = await mount(t, command => {
     if (command.action === "controls") return buildControls;
@@ -1315,6 +1646,97 @@ const withHint = missing_read => ({ ...results, outputs: [{ ...outputs[0], missi
 const withProposal = (proposed_read, extra) => ({ ...results,
   outputs: [{ ...outputs[0], proposed_read, ...extra }, outputs[1]] });
 
+const accessRequest = { identity: read.identity, tool: read.tool };
+const withAccess = (access_request, extra) => ({ ...results,
+  outputs: [{ ...outputs[0], access_request, ...extra }, outputs[1]] });
+
+test("a service access suggestion requires exactly one configured tool for the verified step member", () => {
+  const other = { ...read, identity: outputs[1].member };
+  const request = withAccess(accessRequest);
+  for (const missing_reads of [undefined, [], null, [missing]]) {
+    const snapshot = checkedControls({ ...runs, reads: [other, read], missing_reads });
+    assert.deepEqual(checkedRunResults(request, run, snapshot).outputs, request.outputs);
+  }
+  for (const reads of [null, [], [other], [{ ...read, tool: "other" }], [{ ...read, active: null }],
+    [read, { ...read, resource: "other" }]]) {
+    assert.deepEqual(checkedRunResults(request, run, { ...runs, reads }).outputs, outputs);
+  }
+  assert.deepEqual(checkedRunResults(request, run).outputs, outputs);
+  const snapshot = checkedControls({ ...runs, reads: [other, read], missing_reads: [missing] });
+  for (const invalid of [null, [], {}, read.tool, { identity: read.identity }, { tool: read.tool },
+    { ...accessRequest, identity: other.identity }, { ...accessRequest, tool: [read.tool] },
+    { ...accessRequest, tool: "Calendar" }, { ...accessRequest, grant: true }, { ...accessRequest, public_search: "docs" }]) {
+    assert.deepEqual(checkedRunResults(withAccess(invalid), run, snapshot).outputs, outputs);
+  }
+  for (const tool of ["bad tool", "bad/tool", "x".repeat(65)]) {
+    const reply = withAccess({ ...accessRequest, tool });
+    assert.deepEqual(checkedRunResults(reply, run, { ...runs, reads: [{ ...read, tool }] }).outputs, outputs);
+  }
+  assert.equal(checkedRunResults(withAccess(accessRequest, { text: "  " }), run, snapshot).outputs[0].access_request, undefined);
+  assert.throws(() => checkedRunResults(withAccess(accessRequest, { member: other.identity }), run, snapshot), /matching results/);
+});
+
+test("conflicting access and setup hints leave only the original workflow output", () => {
+  const snapshot = checkedControls({ ...runs, missing_reads: [missing] });
+  const proposal = { ...hint, resource: "other" };
+  for (const conflict of [{ missing_read: hint }, { proposed_read: proposal }, { missing_read: null }, { proposed_read: null }]) {
+    for (const access of [accessRequest, null]) {
+      assert.deepEqual(checkedRunResults(withAccess(access, conflict), run, snapshot).outputs, outputs);
+    }
+  }
+});
+
+test("Show service access focuses only the matching row without deciding access or stopping the colony", async t => {
+  const otherMember = { ...read, identity: outputs[1].member };
+  const otherTool = { ...read, tool: "other", resource: "tomorrow" };
+  let snapshot = { ...runs, reads: [otherMember, otherTool, { ...read, active: [grant] }], missing_reads: [] };
+  const { calls, click, document, button, render, text } = await mount(t, command =>
+    command.action === "controls" ? snapshot : withAccess(accessRequest), false, () => assert.fail("Unexpected stop review"));
+  const show = "Show service access";
+  const suggestion = () => document.querySelector('[aria-label="Suggested service access"]');
+  const rows = () => document.querySelectorAll('[aria-label="Service access"] > ul > li');
+  await click("View results");
+  assert.match(suggestion().textContent, /Untrusted member suggestion.*Configured read/s);
+  for (const field of [read.identity, read.tool, read.operation, read.resource, read.purpose])
+    assert.ok(suggestion().textContent.includes(field));
+  assert.match(suggestion().textContent, /does not establish current access.*Showing access makes no changes/s);
+  assert.doesNotMatch(suggestion().textContent, /active direct grant|access granted|access denied|review stop/i);
+  assert.equal(suggestion().querySelectorAll("button").length, 1);
+  assert.ok(suggestion().contains(button(show)));
+  assert.equal(text().split("Missing a service?").length - 1, 1);
+  assert.match(button("Review stop for new read").closest("details").textContent, /editor:main/);
+  await render("one", true);
+  assert.ok(button(show).disabled);
+  await render("one");
+  await click(show);
+  assert.equal(document.activeElement === rows()[2], true);
+  assert.ok(document.activeElement.textContent.includes(grant.grant_id));
+  assert.ok(button("Hide results") && !document.querySelector('[aria-label="Host review"]'));
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+
+  snapshot = { ...runs, reads: [read, otherTool] };
+  await click("Refresh");
+  assert.ok(!suggestion());
+  await click("View results");
+  await click(show);
+  assert.equal(document.activeElement === rows()[0], true);
+  assert.match(document.activeElement.textContent, /No active direct grant/);
+  snapshot = { ...runs, reads: [otherMember, otherTool] };
+  await click("Refresh");
+  await click("View results");
+  assert.ok(!button(show) && !suggestion() && text().includes(html));
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results", "controls", "run_results", "controls", "run_results"]);
+});
+
+test("configured access remains reachable without service setup or a missing-read inventory", async t => {
+  const { calls, click, document } = await mount(t, command =>
+    command.action === "controls" ? runs : withAccess(accessRequest));
+  await click("View results");
+  await click("Show service access");
+  assert.equal(document.activeElement === document.querySelector('[aria-label="Service access"] li'), true);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+});
+
 test("wire proposals and local handoffs share the new read grammar but only a handoff has a marker", () => {
   const snapshot = checkedControls({ ...runs, missing_reads: [] });
   for (const scope of [missing, hint, { ...missing, operation: "x".repeat(187) + ".read",
@@ -1355,6 +1777,58 @@ test("conflicting, ambiguous and unverified proposals leave the step text intact
     assert.deepEqual(checkedRunResults(both, run, existing).outputs, outputs);
   }
   assert.equal(checkedRunResults(withProposal(hint, { text: "" }), run, snapshot).outputs[0].proposed_read, undefined);
+});
+
+test("a plain reply lets the operator revisit the step member’s existing reads without interpreting the text", async t => {
+  const saved = { ...accountRead, origin: "https://calendar.example", account_phase: "authorization_required" };
+  const unrelated = { ...read, identity: "other:main", tool: "elsewhere" };
+  const duplicate = { ...read, tool: "duplicated" };
+  let snapshot = { ...inputControls, reads: [unrelated, duplicate, saved, duplicate] };
+  const prose = { ...results, outputs: [{ ...outputs[0], text: "Use elsewhere for other:main" }, outputs[1]] };
+  const { click, document, button, calls, render } = await mount(t, command =>
+    command.action === "controls" ? snapshot : prose);
+  await click("View results");
+  const show = "Show access for calendar";
+  const panel = button(show).closest("details");
+  assert.ok(!panel.open && !button("Show access for duplicated") && !button("Show access for elsewhere"));
+  assert.match(panel.textContent, /Check this member’s services.*analyst:main.*https:\/\/calendar.example/s);
+  assert.ok(!button("Review stop for new read"));
+  await act(async () => panel.querySelector("summary").click());
+  await render("one", true);
+  assert.ok(button(show).disabled);
+  await render("one");
+  await click(show);
+  assert.ok(document.activeElement.textContent.includes(saved.origin));
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results"]);
+  await click("Hide results");
+  assert.match(document.querySelector(onceForm).textContent, /After service access/);
+  snapshot = { ...runs, reads: [unrelated] };
+  await click("Refresh");
+  await click("View results");
+  assert.ok(!button(show) && !button("Show access for elsewhere"));
+});
+
+test("a planned read chosen from a plain step carries only that member’s scope and the host run reference", async t => {
+  const selections = [];
+  const unrelated = { ...missing, identity: "other:main", resource: "unrelated" };
+  const second = { ...missing, purpose: "follow-up" };
+  const snapshot = { ...inputControls, missing_reads: [unrelated, missing, second] };
+  const { click, button, render, calls } = await mount(t, command =>
+    command.action === "controls" ? snapshot : results, false, (...args) => selections.push(args));
+  await click("View results");
+  const panel = button("Review stop for new read").closest("details");
+  await act(async () => panel.querySelector("summary").click());
+  const choices = [...panel.querySelectorAll("button")].filter(row => row.textContent === "Review stop for setup");
+  assert.equal(choices.length, 2);
+  assert.doesNotMatch(panel.textContent, /unrelated/);
+  assert.match(choices[1].closest("li").textContent, /documents.read on minutes.*follow-up/);
+  await render("one", true);
+  assert.ok(choices.every(row => row.disabled));
+  await render("one");
+  assert.deepEqual(selections, []);
+  await act(async () => choices[1].click());
+  assert.deepEqual(selections, [[second, runSource(run, snapshot)]]);
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results"]);
 });
 
 test("manual reads stay with the observed step and cannot duplicate a configured or planned read", async t => {
@@ -1717,6 +2191,112 @@ test("a completed run can supply inputs only for its current definition, recipie
     assert.equal(runSource({ ...run, status }, inputControls), null);
 });
 
+test("after granting access the original run can supply a draft only through an explicit host check", async t => {
+  let snapshot = inputControls;
+  const { calls, click, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "run_results") return withAccess(accessRequest);
+    if (command.action === "review") return review;
+    if (command.action === "confirm") {
+      // The original run has moved out of recent history by the time access is granted.
+      snapshot = { ...inputControls, reads: [{ ...read, active: [grant] }], runs: [], runs_complete: false };
+      return { message: "Access granted by the host." };
+    }
+    if (command.action === "run_inputs") return { ...inputSelection, params_json: oldRunInputs };
+    throw new Error("Unexpected run");
+  });
+  const form = () => document.querySelector(onceForm);
+  await click("View results");
+  await click("Show service access");
+  assert.doesNotMatch(form().textContent, /After service access|Copy inputs to new run/);
+  assert.ok(button("Hide results") && !button("Dismiss previous run"));
+  await click("Review 10-minute grant");
+  await click("Grant access");
+  assert.match(form().textContent, /After service access.*briefing/s);
+  assert.ok(form().textContent.includes(run.run_id) && form().contains(button("Copy inputs to new run")));
+  assert.ok(!text().includes(html) && button("Review revocation"));
+  assert.equal(form().querySelector("textarea").value, "");
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id },
+    { action: "review", operation: "grant", ...accessRequest }, { action: "confirm", review_id: review.review_id },
+    { action: "controls" }]);
+  await click("Copy inputs to new run");
+  assert.deepEqual(calls.slice(5), [{ action: "run_inputs", ...inputSelection }]);
+  assert.equal(form().querySelector("select").value, run.flow);
+  assert.equal(form().querySelector("textarea").value, oldRunInputs);
+  assert.ok(button("Review one-time run") && !button("Run once") && !button("Dismiss previous run"));
+});
+
+test("the access reminder needs a deliberate jump and clears on dismissal or deployment change", async t => {
+  const { calls, click, button, render, text } = await mount(t, command =>
+    command.action === "controls" ? inputControls : withAccess(accessRequest));
+  await click("View results");
+  await click("Refresh");
+  assert.ok(!button("Dismiss previous run"));
+  for (const action of ["dismiss", "switch"]) {
+    await click("View results");
+    await click("Show service access");
+    assert.doesNotMatch(text(), /After service access/);
+    await click("Refresh");
+    assert.match(text(), /After service access/);
+    assert.ok(button("Copy inputs to new run"));
+    if (action === "dismiss") {
+      const before = calls.length;
+      await click("Dismiss previous run");
+      assert.equal(calls.length, before);
+      await click("Refresh");
+    } else await render("two");
+    assert.doesNotMatch(text(), /After service access/);
+    assert.ok(!button("Copy inputs to new run") && !button("Dismiss previous run"));
+  }
+  assert.ok(calls.every(command => ["controls", "run_results"].includes(command.action)));
+});
+
+for (const copy_inputs of [true, false]) {
+  test(`following access replaces an earlier setup reminder even when copy_inputs is ${copy_inputs}`, async t => {
+    const prior = { ...runSource(run, inputControls), run_id: "00000000-0000-4000-8000-000000000000" };
+    const snapshot = { ...inputControls, runs: [{ ...run, copy_inputs }] };
+    const { calls, click, button, document } = await mount(t, command =>
+      command.action === "controls" ? snapshot : withAccess(accessRequest), false, undefined, prior);
+    const form = () => document.querySelector(onceForm).textContent;
+    assert.ok(form().includes(prior.run_id));
+    await click("View results");
+    await click("Show service access");
+    await click("Hide results");
+    if (copy_inputs) {
+      assert.ok(form().includes(run.run_id));
+      await click("Dismiss previous run");
+    }
+    assert.ok(!form().includes(prior.run_id));
+    assert.ok(!button("Dismiss previous run") && !button("Copy inputs to new run"));
+    assert.deepEqual(calls.map(row => row.action), ["controls", "run_results"]);
+  });
+}
+
+test("a changed workflow blocks copying the original run after service access", async t => {
+  let snapshot = inputControls;
+  const { calls, click, button, document } = await mount(t, command =>
+    command.action === "controls" ? snapshot : withAccess(accessRequest));
+  await click("View results");
+  await click("Show service access");
+  snapshot = { ...inputControls, workflows: { briefing: { ...sourceWorkflow, definition_digest: "sha256:" + "b".repeat(64) } } };
+  await click("Refresh");
+  assert.match(document.querySelector(onceForm).textContent, /workflow changed/i);
+  assert.ok(!button("Copy inputs to new run"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_results", "controls"]);
+});
+
+test("a run that forbids input copying still links to access without leaving a reminder", async t => {
+  const snapshot = { ...inputControls, runs: [{ ...run, copy_inputs: false }] };
+  const { calls, click, button, text } = await mount(t, command =>
+    command.action === "controls" ? snapshot : withAccess(accessRequest));
+  await click("View results");
+  await click("Show service access");
+  await click("Refresh");
+  assert.doesNotMatch(text(), /After service access/);
+  assert.ok(!button("Dismiss previous run") && !button("Copy inputs to new run"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_results", "controls"]);
+});
+
 test("copying a message after service setup keeps it editable as plain text until a new review", async t => {
   const message = "  Read \"launch\" 📨\nMake a table.  ";
   const params_json = JSON.stringify({ text: message });
@@ -1772,6 +2352,19 @@ test("preparing a replacement schedule restores its plain message without schedu
   assert.equal(document.querySelector(dailyForm + " textarea").value, "Weekly summary");
   assert.equal(document.querySelector(onceForm + " textarea").value, "");
   assert.deepEqual(calls.map(c => c.action), ["controls", "unschedule", "confirm", "controls"]);
+});
+
+test("private revisions cannot be copied into an ordinary run", async t => {
+  const { calls, click, text, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...inputControls,
+      runs: inputControls.runs.map(row => ({ ...row, copy_inputs: false })) };
+    if (command.action === "run_results") return results;
+    throw new Error("Unexpected request");
+  });
+  await click("View results");
+  assert.match(text(), /choose a saved build under Private builds/);
+  assert.ok(!button("Copy inputs to new run"));
+  assert.deepEqual(calls.map(c => c.action), ["controls", "run_results"]);
 });
 
 test("a fresh reviewed run uses exact editable JSON from the selected run, never schedule inputs", async t => {
@@ -1853,6 +2446,33 @@ test("one-time run binds every input, step, recipient and dependency to this wor
     assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, command, controls),
       /Nothing was confirmed/);
   }
+});
+
+test("a grant lasting past the next run does not hide a missing sign-in", async t => {
+  const schedule = { id: "saved", flow: "briefing", phase: "active", current: true,
+    next_due_at_utc: "2027-02-05T07:45:00+00:00" };
+  const origin = "https://mcp.slack.com";
+  const pending = { ...accountRead, origin, complete: true, gated: true, active: [secondGrant],
+    account_phase: "authorization_required" };
+  let snapshot = { ...runs, schedules: [schedule], reads: [
+    { ...pending, slack_prompt: true, can_set_slack: true }, { ...accountRead, identity: "other:main" }] };
+  const { document, button, click, calls } = await mount(t, () => snapshot);
+  const notices = () => [onceForm, dailyForm].map(form => document.querySelector(form).textContent);
+  for (const panel of notices()) {
+    assert.match(panel, /analyst:main · calendar · https:\/\/mcp\.slack\.com · Sign-in required · Review Slack secret setup/);
+    assert.doesNotMatch(panel, /other:main|no active direct grant|All listed direct grants expire/i);
+  }
+  assert.equal(button("Review one-time run").disabled, false);
+  snapshot = { ...snapshot, reads: [{ ...pending, account_phase: "reauth_required" }] };
+  await click("Refresh");
+  for (const panel of notices()) assert.match(panel, /Sign in again · Review sign-in/);
+  snapshot = { ...snapshot, schedules: [], reads: [{ ...pending, account_phase: undefined }] };
+  await click("Refresh");
+  for (const panel of notices()) assert.match(panel, /Sign-in status unavailable · Review account status/);
+  snapshot = { ...snapshot, reads: [{ ...signedIn, origin, active: [secondGrant] }] };
+  await click("Refresh");
+  for (const panel of notices()) assert.doesNotMatch(panel, /check Service access|Review sign-in/);
+  assert.ok(calls.every(call => call.action === "controls"));
 });
 
 test("optional read reminders follow workflow membership and refreshed host grants without blocking a run", async t => {
@@ -2073,6 +2693,18 @@ test("Slack secret reload needs the saved client in both host observations and s
   assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: offer.review_id }, { action: "controls" }]);
 });
 
+test("Excel preview labels one numeric row and column in the singular", async t => {
+  const table = { headers: ["Number"], rows: [[741]] };
+  const { click, document } = await mount(t, command => command.action === "controls" ? runs :
+    { ...results, outputs: [{ ...outputs[0], text: JSON.stringify(table) }, outputs[1]] });
+  await click("View results");
+  await click("Review Excel download");
+  const panel = document.querySelector('[aria-label="Excel preview"]');
+  assert.match(panel.textContent, /1 data row · 1 column(?!s)/);
+  assert.match(panel.textContent, /Row 1 of 1/);
+  assert.equal(panel.querySelector("td[data-numeric=true]").textContent, "741");
+});
+
 test("Excel preview stays local to opened results and closing results clears it", async t => {
   const data = { headers: ["Item", "Qty"], rows: [["<b>123</b>", 2], ["=1+2", 3]], sum_columns: ["Qty"] };
   const { click, calls, button, document } = await mount(t, command => command.action === "controls" ? runs :
@@ -2082,6 +2714,7 @@ test("Excel preview stays local to opened results and closing results clears it"
   assert.ok(!button("Download Excel workbook"));
   await click("Review Excel download");
   const panel = document.querySelector('[aria-label="Excel preview"]');
+  assert.match(panel.textContent, /2 data rows · 2 columns/);
   assert.deepEqual([...panel.querySelectorAll("td")].map(x => x.textContent), ["<b>123</b>", "2", "=1+2", "3", "", "5"]);
   assert.ok(!panel.querySelector("b,script,a,iframe"));
   let file;

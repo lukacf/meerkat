@@ -161,3 +161,55 @@ def test_actual_service_preserves_later_no_change_question_or_operational_turn(g
     assert state["changes"] == [] and state["readiness"] == before["readiness"]
     assert state["question"] == context_question(), "An operational update does not answer or discard the retained decision"
     assert state["status"] == before["status"] and state["version"] == before["version"] + 1
+
+
+ASK_FIRST = "Ask who uses the plan before suggesting the team."
+
+
+def interview(context):
+    return {**first_publication(context), "ask_first_quote": ASK_FIRST,
+            "message": "Let's establish who will use the collection plan first."}
+
+
+@pytest.mark.parametrize("action", ["answer", "chat"])
+def test_interview_before_proposal_saves_a_question_until_the_next_answer(guide_client, action):
+    client, agent, service = guide_client
+    agent.reply = lambda context, _: {"guide": interview(context), "proposal": None}
+    state = answer(client, start(client), action=action, text=f"{JOB} {ASK_FIRST}")
+    saved = service.store.get(state["id"])
+    assert saved["status"] == "question" and saved["question"] == context_question()
+    assert saved["brief"]["facts"]["outcome"]["status"] == "confirmed"
+    assert saved["blueprint"] is None and saved["proposal"] is None
+    assert not saved["changes"]
+    assert client.post(f"/api/guide/{state['id']}/apply", json={"version": state["version"]}).status_code == 422
+
+    # The original instruction cannot silently defer the next draft.
+    response = respond(client, state, action="answer", text="One coordinator")
+    assert response.status_code == 422 and "current user message" in response.text
+    agent.reply = lambda context, _: {"guide": first_publication(context), "proposal": None}
+    response = respond(client, state, action="answer", text="One coordinator")
+    assert response.status_code == 422 and "purpose-specific first draft" in response.text
+    assert service.store.get(state["id"]) == saved
+
+
+def test_interview_request_cannot_come_from_a_generated_choice_label():
+    context = initial_context()
+    current = context["current_user_message"]
+    current.update(text=f"{ASK_FIRST}; {JOB}", selected=["one"])
+    context["answers"] = [{"message_id": current["id"], "text": JOB}]
+    with pytest.raises(ValueError, match="current user message"):
+        validate_guide_publication(interview(context), context, None)
+
+
+@pytest.mark.parametrize("case", ["saved", "manual", "candidate", "no_question", "changed"])
+def test_ask_first_is_limited_to_discovery_before_any_proposal(case):
+    context = initial_context(action="chat", saved=case == "saved")
+    context["current_user_message"]["text"] += f" {ASK_FIRST}"
+    context["manual_plan_submitted"] = case == "manual"
+    publication = interview(context)
+    if case == "no_question":
+        publication["question"] = None
+    if case == "changed":
+        publication["design_changed"] = True
+    with pytest.raises(ValueError, match="ask_first_quote|not ready|changed plan"):
+        validate_guide_publication(publication, context, {} if case == "candidate" else None)

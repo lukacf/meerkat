@@ -73,6 +73,15 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert "cannot satisfy a required startup read or a write" in browser_prompt
     assert "Never supply a trusted digest" in browser_prompt
     assert "operator's file and network access" in browser_prompt
+    slack = browser_prompt.split("Keep the Slack setup steps", 1)[1].split("For other services", 1)[0]
+    assert "/client/T…/C…" in slack and "Use a Slack channel link" in slack
+    assert slack.index("Review service access") < slack.index("Approve service setup")
+    assert slack.index("Review additional services") < slack.index("Apply additional services")
+    optional = slack.split('For an OPTIONAL read, "Deploy" first.', 1)[1]
+    assert optional.index("Review Slack secret setup") < optional.index("Set Slack secret") < optional.index("Review sign-in")
+    assert "private_revision.source_html" in browser_prompt and "private_revision.feedback" in browser_prompt
+    assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
+    assert "Show service access" in browser_prompt and "Show service access" not in terminal_prompt
     assert "Missing a service?" in browser_prompt
     assert "Find a public server or package before stopping" in browser_prompt
     assert "replace any outdated schedules separately" in browser_prompt

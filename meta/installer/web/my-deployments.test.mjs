@@ -351,10 +351,11 @@ test('a saved colony key without a deployment is removable only after explicit r
   }, true);
 });
 
-for (const { title, manual, lookup = false, keepPackage = false } of [
+for (const { title, manual, planned, lookup = false, keepPackage = false } of [
   { title: 'a member suggestion crosses stop and restart without sending a search' },
   { title: 'a member suggestion crosses stop and restart with a separately chosen registry address', lookup: true },
   { title: 'a member suggestion carries an unverified package through refresh and stop without any download', lookup: true, keepPackage: true },
+  { title: 'a planned read from plain output keeps its registry choice and run through restart', planned: true, lookup: true },
   { title: 'a manual read from a JSON result crosses stop and restart with the same run', manual: true },
 ]) test(title, async () => {
   const listing = { name: 'com.example.maps/maps', version: '1.0', endpoint: 'https://maps.example.com/mcp' };
@@ -377,7 +378,7 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
   const scope = { operation: read.operation, resource: read.resource, purpose: read.purpose };
   const missing = { identity: member, ...scope };
   const draft = { operation: 'issues.read', resource: 'tickets', purpose: 'fact-check' };
-  const stopReview = manual ? 'Review stop for new read' : 'Review stop for suggested read';
+  const stopReview = manual ? 'Review stop for new read' : planned ? 'Review stop for setup' : 'Review stop for suggested read';
   const slot = { member, ...scope, tool: 'docs', server: 'connect-1' };
   const public_search = 'Microsoft Learn documentation MCP connector';
   const step = { member, step: 'lookup', receives_outputs_from: [] };
@@ -407,7 +408,7 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
     };
     if (body.command?.action === 'registry') return { registry_remaining: 7, listings: [listing], packages: [release] };
     if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
-      outputs: manual ? [{ member, step: step.step, text: JSON.stringify({ missing_sources: [
+      outputs: manual || planned ? [{ member, step: step.step, text: JSON.stringify({ missing_sources: [
         { source: 'private-canary', needed_read: 'Use other.read for another:main' }] }) }]
         : [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
         missing_read: { ...missing, public_search } }] };
@@ -428,11 +429,14 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
     assert.ok(button('Review stop for setup'));
     assert.doesNotMatch(document.body.textContent, /Microsoft Learn/);
     await click('View results');
-    if (manual) {
+    if (manual || planned) {
       const summary = [...document.querySelectorAll('summary')].find(node => node.textContent === 'Missing a service?');
       assert.ok(summary && button('Copy result') && button('Review Excel download'));
       await act(async () => summary.click());
-      const fields = [...summary.parentElement.querySelectorAll('input')];
+      if (planned) assert.ok(summary.parentElement.contains(button(stopReview)));
+    }
+    if (manual) {
+      const fields = [...button(stopReview).closest('fieldset').querySelectorAll('input')];
       assert.deepEqual(fields.map(field => field.value), ['', '', '']);
       await act(async () => {
         fields.forEach((field, i) => {
@@ -451,7 +455,8 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
     await click('Keep running');
     assert.equal(commands.length, 2);
     if (lookup) {
-      const field = document.querySelector('[aria-label="Suggested service read"] .colony-running-registry input');
+      const field = document.querySelector(planned ? 'details[open] .colony-running-registry input'
+        : '[aria-label="Suggested service read"] .colony-running-registry input');
       await act(async () => {
         Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(field, 'maps');
         field.dispatchEvent(new window.Event('input', { bubbles: true }));
@@ -463,6 +468,11 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
       await click('Refresh');
       assert.ok(!document.body.textContent.includes(keptUrl));
       await click('View results');
+      if (planned) {
+        const panel = button(stopReview).closest('details');
+        await act(async () => panel.querySelector('summary').click());
+        assert.ok(panel.textContent.includes(keptUrl));
+      }
       assert.ok(document.body.textContent.includes(keptUrl));
     }
     await click(stopReview);
@@ -489,7 +499,7 @@ for (const { title, manual, lookup = false, keepPackage = false } of [
     await click('Help me find a service');
     const field = document.querySelector('[aria-label="Connect Finder"] input');
     assert.equal(field.value, '');
-    if (manual) assert.ok(!button('Copy to public request'));
+    if (manual || planned) assert.ok(!button('Copy to public request'));
     else {
       await click('Copy to public request');
       assert.equal(field.value, public_search);

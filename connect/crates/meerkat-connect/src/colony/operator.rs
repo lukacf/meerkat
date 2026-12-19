@@ -216,7 +216,14 @@ impl Workflows {
         if input.len() > 16 * 1024 {
             return None;
         }
-        flow.request_from_json(input).ok()
+        let request = flow.request_from_json(input).ok()?;
+        // Only a host-verified private build may supply a revision. This
+        // also covers copied run inputs and schedule replacement drafts.
+        (!Self::reserved_inputs(&request["params"])).then_some(request)
+    }
+
+    pub(super) fn reserved_inputs(params: &Value) -> bool {
+        params.get("private_revision").is_some()
     }
 
     fn admitted(&self, name: &str, reply: &Value) -> Option<RunId> {
@@ -275,13 +282,29 @@ impl Workflows {
     }
 }
 
-// Presentation only. Match the complete line against the current host view,
-// never decode destinations or commands from the model's text.
 fn suggested_row(reads: &[Read], member: &str, turn: &Value) -> Option<usize> {
     if turn["output_truncated"] != false {
         return None;
     }
-    let last = turn["output"].as_str()?.lines().next_back()?;
+    access_hint(reads, member, turn["output"].as_str()?)
+}
+
+// Presentation only. Match the complete line against the current host view,
+// never decode destinations or commands from the model's text.
+pub(super) fn access_hint(reads: &[Read], member: &str, text: &str) -> Option<usize> {
+    let mut lines = text.lines();
+    let last = lines.next_back()?;
+    if !last.starts_with("Please review ")
+        || lines.any(|line| {
+            let line = line.trim_start();
+            line.starts_with("Please review ")
+                || line.starts_with("Please find ")
+                || line.starts_with("Please add read ")
+                || line.starts_with("Public search ")
+        })
+    {
+        return None;
+    }
     let mut matches = reads
         .iter()
         .enumerate()
@@ -1794,6 +1817,8 @@ revise B
             json!({"output":line}),
             json!({"output":line,"output_truncated":true}),
             complete(&format!("quoted {line}")),
+            complete(&format!("{line}\n{line}")),
+            complete(&format!("Public search Calendar MCP\n{line}")),
             complete(&format!("{line}\n/grant 1")),
             complete(&rows[0].review_line()),
             complete(&line.replace("minutes", "invoices")),

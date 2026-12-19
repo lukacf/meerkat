@@ -4,9 +4,9 @@ import { publicResultLimit, validRegistryLead, validRegistryPackage } from "./co
 import { RegistryPackage } from "./colony-package.jsx";
 import { ReadNames, Registry } from "./colony-services.jsx";
 import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
-import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
-  checkedPublicReads, checkedReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
-  readConflict, replacementAvailable, replacementDraft, runOnceReview, validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
+import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
+  checkedInstallation, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
+  readConflict, replacementAvailable, replacementDraft, revisionCommand, runOnceReview, validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -19,7 +19,7 @@ const decisions = {
   account: "Check account", login: "Sign in", logout: "Sign out",
   verify_inputs: "Check service inputs",
   set_slack: "Set Slack secret", reload_slack: "Reload Slack secret",
-  run_once: "Run once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
+  run_once: "Run once", revise_build: "Run revision once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
 
 function GrantDetails({ grant }) {
@@ -46,15 +46,32 @@ function InstalledReadNotice({ read }) {
   </div>;
 }
 
-function ReadAccess({ row, disabled, review, windows }) {
+function InstallationCheck({ row, disabled, perform, verified }) {
+  return <div>
+    <p>The host checks the approved installation without running the package or changing access.</p>
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => perform({ action: "check_installation", identity: row.identity, tool: row.tool }, row)}>
+      Check installation
+    </button>
+    {verified === true && <p role="status">The approved files, runtime and fixed arguments matched at the time of this check.
+      This check does not grant access or test the tool or service.</p>}
+    {verified === false && <p role="alert">The host could not verify this installation.
+      Check or restore the approved installation and runtime. You can still revoke existing grants.</p>}
+    {verified === null && <p role="alert">Installation check unavailable. Try again.</p>}
+  </div>;
+}
+
+function ReadAccess({ row, disabled, review, windows, rowRef, canCheck, verified }) {
   const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
   const operations = accessOperations(row);
-  return <li>
+  return <li ref={rowRef} tabIndex={-1} aria-label={`Service access for ${identity} · ${tool}`}>
     <strong>{identity}</strong> · {operation} on {resource}
     <p>Purpose · {purpose}</p>
     <p>Tool · <code>{tool}</code>{server && <> · Server <code>{server}</code></>}</p>
+    {row.origin && <p>Service origin · <code>{row.origin}</code></p>}
     {row.public_read && <p>{publicResultLimit(row.public_read)}</p>}
     <InstalledReadNotice read={row.installed_read} />
+    {canCheck && <InstallationCheck row={row} disabled={disabled} perform={review} verified={verified} />}
     <PublicSearchDetails read={row.public_read} />
     <details>
       <summary>Exact read scope</summary>
@@ -195,17 +212,39 @@ function WorkflowRecipients({ steps }) {
   </>;
 }
 
+// A grant can still be live after an account signs out. Show both
+// observations independently, without making assumptions about the run.
+function AccountReminders({ reads }) {
+  const pending = reads.filter(row => row.server && row.account_phase !== "authorized");
+  if (!pending.length) return null;
+  return <div>
+    <strong>If this workflow needs these services, check Service access</strong>
+    <ul>{pending.map(row => {
+      const operations = accessOperations(row);
+      const next = operations.includes("set_slack") ? "set_slack"
+        : row.account_phase && operations.includes("login") ? "login" : "account";
+      return <li key={JSON.stringify([row.identity, row.tool])}>
+        {row.identity} · <code>{row.tool}</code>{row.origin && <> · <code>{row.origin}</code></>}
+        {" · "}{accountPhases[row.account_phase] ?? "Sign-in status unavailable"}
+        {" · "}{operations.includes(next) ? actions[next] : "Refresh to check again"}
+      </li>;
+    })}</ul>
+  </div>;
+}
+
 function WorkflowAccessNotice({ steps, reads, daily }) {
   if (!reads) return <p>Refresh to check optional service access for this workflow.</p>;
   const members = new Set(steps.map(step => step.member));
   const relevant = reads.filter(row => members.has(row.identity));
   if (!relevant.length) return null;
-  if (daily) return <p>Scheduling does not renew service grants. Check access for each member before the run.</p>;
   const inactive = relevant.filter(row => accessOperations(row).includes("grant"));
-  if (!inactive.length) return null;
-  return <p>The host reports no active direct grant for {inactive.map(row =>
-    row.identity + " · " + row.tool).join(", ")}. If this run needs one, check sign-in where required and
-    choose <strong>Review 10-minute grant</strong> under Service access first.</p>;
+  return <>
+    <AccountReminders reads={relevant} />
+    {daily ? <p>Scheduling does not renew service grants. Check access for each member before the run.</p>
+      : inactive.length > 0 && <p>The host reports no active direct grant for {inactive.map(row =>
+        row.identity + " · " + row.tool).join(", ")}. If this run needs one, check sign-in where required and
+        choose <strong>Review 10-minute grant</strong> under Service access first.</p>}
+  </>;
 }
 
 function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, replacement, setReplacement, copied, setCopied }) {
@@ -280,8 +319,9 @@ function ScheduledReads({ row, workflows, reads }) {
   const relevant = reads?.filter(read => members.has(read.identity));
   if (!relevant) return <p>Refresh to check optional reads for this schedule.</p>;
   if (!relevant.length) return null;
+  const accounts = <AccountReminders reads={relevant} />;
   const due = nextRunAt(row);
-  if (!due) return <p>Next run time unavailable. Check optional reads under Service access.</p>;
+  if (!due) return <>{accounts}<p>Next run time unavailable. Check optional reads under Service access.</p></>;
   const next = Date.parse(due);
   const warnings = relevant.flatMap(({ identity, tool, complete, gated, active }) => {
     const key = JSON.stringify([identity, tool]);
@@ -294,8 +334,9 @@ function ScheduledReads({ row, workflows, reads }) {
     return [<li key={key}>{label} · All listed direct grants expire by the next run.
       Latest expiry · <time dateTime={expiry}>{expiry}</time></li>];
   });
-  if (!warnings.length) return null;
+  if (!warnings.length) return accounts;
   return <div>
+    {accounts}
     <strong>Check optional reads before the next run</strong>
     <ul>{warnings}</ul>
     <p>If the workflow needs these tools, review Service access close to run time.
@@ -317,12 +358,41 @@ function ScheduleList({ schedules, workflows, reads, disabled, review }) {
   </li>)}</ul>;
 }
 
+function MemberServices({ identity, origin, controls, disabled, onPrepareRead, showAccess }) {
+  // No machine-readable request. Offer only the host's own unambiguous
+  // choices for this step, without matching words in the model's reply.
+  const rows = controls.reads?.filter(row => row.identity === identity &&
+    configuredRead(controls, identity, row.tool) === row) ?? [];
+  const canAdd = !!onPrepareRead && !!controls.missing_reads;
+  if (!rows.length && !canAdd) return null;
+  const planned = canAdd ? controls.missing_reads.filter(scope => scope.identity === identity) : [];
+  return <details>
+    <summary>{canAdd ? "Missing a service?" : "Check this member’s services"}</summary>
+    {rows.length > 0 && <>
+      <p>Already configured for <strong><bdi>{identity}</bdi></strong>. Check access without stopping the colony.</p>
+      <ul>{rows.map(row => <li key={row.tool}>
+        <bdi>{row.operation}</bdi> on <bdi>{row.resource}</bdi> for <bdi>{row.purpose}</bdi>
+        {row.origin && <> · <code>{row.origin}</code></>}
+        <div><button type="button" className="setup-action" disabled={disabled}
+          onClick={() => showAccess(row)}>Show access for {row.tool}</button></div>
+      </li>)}</ul>
+    </>}
+    {planned.length > 0 && <>
+      <p>Optional reads awaiting setup for <strong><bdi>{identity}</bdi></strong></p>
+      <SetupNotice canPrepare />
+      <ul>{planned.map(scope => <li key={JSON.stringify(scope)}>
+        <ReadSetup origin={origin} scope={scope} disabled={disabled} onPrepareRead={onPrepareRead} />
+      </li>)}</ul>
+    </>}
+    {canAdd && <ManualRead identity={identity} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead} />}
+  </details>;
+}
+
 function ManualRead({ identity, controls, disabled, onPrepareRead }) {
   const [names, setNames] = useState({ operation: "", resource: "", purpose: "" });
   const draft = { manual: true, identity, ...names };
   const conflict = readConflict(draft, controls.reads, controls.missing_reads);
-  return <details>
-    <summary>Missing a service?</summary>
+  return <>
     <p>Add a new optional read for <strong><bdi>{identity}</bdi></strong> on this computer.
       The host must check the scope after stopping.</p>
     <fieldset disabled={disabled}>
@@ -332,10 +402,11 @@ function ManualRead({ identity, controls, disabled, onPrepareRead }) {
       <button type="button" className="setup-action" disabled={disabled || !!conflict || !validManualRead(draft)}
         onClick={() => onPrepareRead(draft)}>Review stop for new read</button>
     </fieldset>
-  </details>;
+  </>;
 }
 
-function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls }) {
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess }) {
+  const access = accessRequestRead(controls, output.member, output.access_request);
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
@@ -343,6 +414,15 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, co
       <CopyableText text={output.text} label="Copy result" />
       <WorkbookExport output={output} disabled={disabled} history={history} inputs={inputs} />
     </> : <p>No text returned for this step.</p>}
+    {access && <section aria-label="Suggested service access">
+      <h4>Untrusted member suggestion · Configured read</h4>
+      <p><strong><bdi>{access.identity}</bdi></strong> · <code>{access.tool}</code> · <bdi>{access.operation}</bdi>
+        {" on "}<bdi>{access.resource}</bdi> for <bdi>{access.purpose}</bdi></p>
+      <p>This suggestion does not establish current access. Check the host’s service details before deciding.
+        Showing access makes no changes.</p>
+      <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => showAccess(access)}>Show service access</button>
+    </section>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
       <ReadSetup origin={[runId, output.step]} scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
@@ -353,8 +433,9 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, co
         The host must check the proposed scope.</p>
       <ReadSetup origin={[runId, output.step]} scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
     </section>}
-    {onPrepareRead && controls.missing_reads && !output.proposed_read && !output.missing_read &&
-      <ManualRead identity={output.member} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead} />}
+    {!output.access_request && !output.proposed_read && !output.missing_read &&
+      <MemberServices identity={output.member} origin={[runId, output.step]} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead}
+        showAccess={showAccess} />}
   </div>;
 }
 
@@ -362,7 +443,7 @@ function RunTime({ value }) {
   return <time dateTime={value}>{new Date(value).toLocaleString(undefined, { timeZoneName: "short" })}</time>;
 }
 
-function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead, copy }) {
+function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead, copy, showAccess }) {
   const [query, setQuery] = useState("");
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
@@ -395,13 +476,14 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
+      {open && run.copy_inputs === false && <p>To revise a game again, choose a saved build under Private builds.</p>}
       {source && copy && <button type="button" className="setup-action" disabled={disabled}
         onClick={() => copy(source)}>Copy inputs to new run</button>}
       {open && results.outputs.map(output => {
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
         return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} history={history} disabled={disabled} controls={controls}
+          inputs={inputs} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
           onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;
@@ -472,6 +554,40 @@ function BuildLookup({ choices, disabled, perform }) {
   </details>;
 }
 
+function RevisionNotice() {
+  return <>
+    <p>Every step receives the complete private HTML source and your feedback.
+      This runs the workflow once and can incur model costs. Saving a new build requires separate approval.</p>
+    <p>The workflow needs instructions to use <code>private_revision</code>.
+      Otherwise it may ignore the source or require fresh data.</p>
+  </>;
+}
+
+function RevisionForm({ build, disabled, perform }) {
+  const [feedback, setFeedback] = useState(null);
+  const field = useRef(null);
+  const open = feedback !== null;
+  useEffect(() => { if (open) field.current?.focus(); }, [open]);
+  if (!open) return <button type="button" className="setup-action" disabled={disabled}
+    onClick={() => setFeedback("")}>Revise build</button>;
+  const command = revisionCommand(build, feedback);
+  const discardRevision = () => setFeedback(null);
+  return <>
+    <p>Save this build privately first. The host will check the file and show you the source before you decide.</p>
+    <RevisionNotice />
+    <label className="deployment-use-field">Revision feedback
+      <textarea aria-label="Revision feedback" ref={field} rows={4} autoComplete="off" spellCheck={false}
+        disabled={disabled} value={feedback} onChange={event => setFeedback(event.target.value)} />
+    </label>
+    <p role={feedback && !command ? "alert" : undefined}>Describe your changes in up to 4096 UTF-8 bytes. Keep secrets out.</p>
+    <div className="portable-export-actions">
+      <button type="button" className="setup-action" disabled={disabled} onClick={discardRevision}>Discard feedback</button>
+      <button type="button" className="setup-action" disabled={disabled || !command}
+        onClick={() => perform(command, { discardRevision })}>Review revision</button>
+    </div>
+  </>;
+}
+
 function PrivateBuilds({ controls, disabled, perform }) {
   if (!controls.publications?.length) return null;
   const choices = publicationOptions(controls);
@@ -481,12 +597,18 @@ function PrivateBuilds({ controls, disabled, perform }) {
       Saving creates a private local file. Each build needs your approval.</p>
     {!controls.builds_complete && <p role="alert">Some builds could not be listed.
       {choices.length > 0 && " You can look up a specific run below."}</p>}
-    {controls.builds.length ? <ul>{controls.builds.map(row => <li key={JSON.stringify(buildSelection("publish", row))}>
+    {controls.builds.length ? <ul>{controls.builds.map(row => <li key={JSON.stringify([
+      buildSelection("publish", row), row.flow, row.completed_at, row.content_sha256,
+      controls.workflows[row.flow].definition_digest,
+    ])}>
       <strong>{row.resource}</strong> for {row.purpose} · {row.member}
       <p>{row.flow} · {row.step} · <time dateTime={row.completed_at}>{row.completed_at}</time></p>
       <p>Run ID · <code>{row.run_id}</code></p>
       <details><summary>Build SHA-256</summary><code>{row.content_sha256}</code></details>
       <BuildActions selection={row} disabled={disabled} perform={perform} />
+      {controls.revise_build === true && choices.some(choice => choice.flow === row.flow && choice.step === row.step &&
+        choice.member === row.member && choice.resource === row.resource && choice.purpose === row.purpose) &&
+        <RevisionForm build={row} disabled={disabled} perform={perform} />}
     </li>)}</ul> : <p>No eligible builds listed.</p>}
     {choices.length > 0 && <BuildLookup key={JSON.stringify(choices)} choices={choices}
       disabled={disabled} perform={perform} />}
@@ -516,6 +638,26 @@ function BuildReview({ details }) {
   </>;
 }
 
+function RevisionInputs({ details }) {
+  const { effective_params_json, ...metadata } = details;
+  const { private_revision: revision } = JSON.parse(effective_params_json);
+  return <>
+    <RevisionNotice />
+    <p><strong>{revision.member}</strong> · {revision.resource} for {revision.purpose}</p>
+    <p>{revision.step} · Run ID <code>{revision.run_id}</code></p>
+    <p>Build SHA-256 · <code>{revision.content_sha256}</code></p>
+    <p>Record SHA-256 · <code>{details.record_sha256}</code></p>
+    <h4>Revision feedback</h4>
+    <pre tabIndex={0}>{revision.feedback}</pre>
+    <h4>Complete HTML source</h4>
+    <pre tabIndex={0}>{revision.source_html}</pre>
+    <details>
+      <summary>Host verification details</summary>
+      <pre tabIndex={0}>{JSON.stringify(metadata, null, 2)}</pre>
+    </details>
+  </>;
+}
+
 function WorkflowInputs({ details, messageText }) {
   const { params_json: original, effective_params_json: effective } = details;
   if (original !== effective) return <>
@@ -538,7 +680,8 @@ function slackSecretReview(pending) {
 function Decision({ pending, disabled, decide, replacement }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
-  const workflow = pending.operation === "run_once" || pending.operation === "daily";
+  const revision = pending.operation === "revise_build";
+  const workflow = revision || pending.operation === "run_once" || pending.operation === "daily";
   const slackPage = workflow && pending.details.slack_page;
   const phase = accountOperations.includes(pending.operation) && pending.details.read.account_phase;
   const redundant = pending.operation === "login" && phase === "authorized" ? "Already signed in"
@@ -559,6 +702,7 @@ function Decision({ pending, disabled, decide, replacement }) {
         {" on "}{pending.details.read.resource} for {pending.details.read.purpose}</p>
       <p>Tool · <code>{pending.details.read.tool}</code>
         {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
+      {pending.details.read.origin && <p>Service origin · <code>{pending.details.read.origin}</code></p>}
       {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
       <InstalledReadNotice read={pending.details.read.installed_read} />
       <PublicSearchDetails read={pending.details.read.public_read} />
@@ -587,10 +731,11 @@ function Decision({ pending, disabled, decide, replacement }) {
         of up to {slackPage.limit} recent {slackPage.limit === 1 ? "message" : "messages"}.
         Older messages and thread replies may be missing.
         {pending.operation === "daily" && " A daily run can miss messages or repeat ones from an earlier run."}</p>}
-      <WorkflowInputs details={pending.details} messageText={pending.messageText} />
+      {revision ? <RevisionInputs details={pending.details} />
+        : <WorkflowInputs details={pending.details} messageText={pending.messageText} />}
     </> : pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
     {!redundant && <p>This review expires after five minutes.</p>}
-    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open={!workflow}>
+    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : !revision && <details open={!workflow}>
       <summary>{pending.operation === "daily" ? "Full schedule from the host" : "Full host review"}</summary>
       <pre tabIndex={0}>{pending.operation === "daily" ? pending.details.spec_json : JSON.stringify(pending.details, null, 2)}</pre>
     </details>}
@@ -635,11 +780,17 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   const [replacement, setReplacement] = useState(null);
   const [found, setFound] = useState(null);
   const [results, setResults] = useState(null);
+  // An access review closes the results, including runs found by ID. Keep
+  // only the workflow reference. Copying still requires a fresh host read.
+  const [accessRun, setAccessRun] = useState(null);
+  const original = accessRun ?? previous;
   const [observation, setObservation] = useState(null);
+  const [installation, setInstallation] = useState(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const panel = useRef(null);
+  const accessRows = useRef(new Map());
   const feedback = useRef(null);
   useEffect(() => { if (error || !replacement?.id) feedback.current?.focus(); }, [message, error, replacement?.id]);
   const started = useRef(false);
@@ -664,7 +815,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     // A comparison is scoped to the open preview. Preserve its run (including
     // a run found by ID) and return only the validated receipt projection.
     const comparing = action === "public_read_fingerprints";
-    if (!comparing && action !== "registry") {
+    const checkingInstallation = action === "check_installation";
+    if (!comparing && !checkingInstallation && action !== "registry") {
       if (!["controls", "run_results", "run_status"].includes(action)) setKept(new Map());
       if (action === "run_results") {
         setKept(current => new Map([...current].filter(([, row]) => !row.runId || row.runId === command.run_id)));
@@ -672,9 +824,17 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       setResults(null);
     }
     setObservation(null);
+    setInstallation(null);
     setError("");
     setMessage("");
     try {
+      if (checkingInstallation) {
+        if (!selection?.installed_read || configuredRead(controls, command.identity, command.tool) !== selection) return;
+        setProgress("Checking the installation with the host…");
+        const reply = await request(command);
+        if (panel.current) setInstallation({ row: selection, verified: checkedInstallation(reply, selection) });
+        return;
+      }
       if (action === "registry") {
         setProgress("Searching the public MCP Registry…");
         const reply = await request(command);
@@ -736,11 +896,16 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       if (decision) {
         if (action === "confirm" && pending.operation === "run_once") {
           setCopied(null);
+          setAccessRun(null);
           clearReturnRun?.();
         }
         // Consume the review before submitting it, even if the reply is lost.
         setPending(null);
-        if (action === "confirm") setControls(null);
+        // A private save can precede a revision. Keep the disabled forms
+        // mounted through the refresh. Their deployment and build keys
+        // discard feedback if the source changes or disappears.
+        if (action === "confirm" && pending.operation === "revise_build") pending.discardRevision();
+        else if (action === "confirm" && pending.operation !== "publish") setControls(null);
         if (action === "confirm" && slackSecretReview(pending) && pending.details.read.slack_prompt)
           setProgress("Complete Slack secret entry in the host’s separate browser window. Waiting for the host…");
         else if (action === "confirm" && pending.operation === "login")
@@ -770,12 +935,14 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           throw new Error("The deployment changed. Refresh before reviewing this schedule again.");
         }
         const review = action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
+          : action === "revise_build" ? await checkedRevisionReview(offer, command, controls)
           : checkedReview(offer, command, controls);
         // Only decode text that this form encoded and the host echoed exactly.
         // Advanced JSON stays verbatim, including integers outside JS precision.
         const messageText = (action === "run_once" || action === "daily") && selection.format === "text"
           ? JSON.parse(review.details.params_json).text : undefined;
         setPending({ ...review, operation: command.operation ?? action, messageText,
+          discardRevision: action === "revise_build" ? selection.discardRevision : undefined,
           draft: action === "unschedule" ? replacementDraft(review.details, controls) : null });
         return;
       }
@@ -795,6 +962,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       if (!registryCount(next.registry_remaining)) setKept(new Map());
       setControls(next);
     } catch (failure) {
+      if (checkingInstallation) {
+        if (panel.current) setInstallation({ row: selection, verified: null });
+        return;
+      }
       if (action === "registry") {
         setKept(new Map());
         setControls(current => current && { ...current, registry_remaining: undefined });
@@ -810,7 +981,13 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setError("Could not verify the previous inputs for this workflow. Check the run or enter new inputs.");
         return;
       }
-      const detail = failure?.code === "read_timeout"
+      if (action === "revise_build") {
+        setError("The host could not verify this revision. Check that the listed build is saved privately and refresh before trying again. Nothing was confirmed.");
+        return;
+      }
+      const detail = pending?.operation === "revise_build"
+        ? "The host could not confirm the revision status."
+        : failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
       if (decision || action === "controls") {
         setKept(new Map());
@@ -830,7 +1007,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       } else if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
-      } else if (action === "confirm" && pending.operation === "run_once") {
+      } else if (action === "confirm" && (pending.operation === "run_once" || pending.operation === "revise_build")) {
         setError(`${detail} Refresh and check Recent workflow runs for ${pending.details.flow}. The history may be incomplete or include scheduled runs. If duplicate work matters, do not start another run until you can verify what happened.`);
       } else {
         setError(decision ? detail + " Refresh to check the current state before trying again." : detail);
@@ -842,7 +1019,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   }
 
   useEffect(() => {
-    if (busy) setObservation(null);
+    if (busy) {
+      setObservation(null);
+      setInstallation(null);
+    }
     if (busy || started.current) return;
     started.current = true;
     perform({ action: "controls" });
@@ -864,27 +1044,42 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
         <h3>Run a workflow once</h3>
         <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
-        {previous && !copied && <div>
-          <h4>After service setup · {previous.flow}</h4>
-          <p>The original run <code>{previous.run_id}</code> has ended. Check the member’s access before starting a new run.</p>
-          {sameRunWorkflow(previous, controls)
+        {original && !copied && !results && <div>
+          <h4>{accessRun ? "After service access" : "After service setup"} · {original.flow}</h4>
+          <p>The original run <code>{original.run_id}</code> has ended. Check the member’s access before starting a new run.</p>
+          {sameRunWorkflow(original, controls)
             ? <button type="button" className="setup-action" disabled={editingDisabled}
-                onClick={() => copy(previous)}>Copy inputs to new run</button>
+                onClick={() => copy(original)}>Copy inputs to new run</button>
             : <p>The workflow changed. Enter new inputs and review the recipients.</p>}
           <button type="button" className="setup-action" disabled={editingDisabled}
-            onClick={clearReturnRun}>Dismiss previous run</button>
+            onClick={() => accessRun ? setAccessRun(null) : clearReturnRun?.()}>Dismiss previous run</button>
         </div>}
         <WorkflowForm key={workflowKey(workflows)} flows={workflows} copied={copied} setCopied={setCopied}
           workflows={controls.workflows} reads={controls.reads} disabled={editingDisabled} review={perform} />
       </section>}
       <RecentRuns controls={controls} disabled={editingDisabled} copy={copied ? null : copy} perform={perform} onPrepareRead={onPrepareRead}
         found={found} clear={() => { setFound(null); hideResults(); }}
-        results={results} hide={hideResults} />
+        results={results} hide={hideResults} showAccess={(row, source) => {
+          const entry = accessRows.current.get(row);
+          if (entry) {
+            // A new access review supersedes the setup reminder, even
+            // when this run does not permit its inputs to be copied.
+            clearReturnRun?.();
+            setAccessRun(source);
+            entry.focus();
+          }
+        }} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
         {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>
           <p>Review access for each member. Signing in to a service and granting a read are separate decisions.</p>
-          <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
+          <ul>{controls.reads.map((row, index) => <ReadAccess key={JSON.stringify([row.identity, row.tool, index])}
+            rowRef={node => {
+              if (node) accessRows.current.set(row, node);
+              else accessRows.current.delete(row);
+            }}
+            canCheck={!!row.installed_read && configuredRead(controls, row.identity, row.tool) === row}
+            verified={installation?.row === row ? installation.verified : undefined}
             row={row} windows={grantWindows(controls)} disabled={editingDisabled} review={perform} />)}</ul>
         </> : <p>No optional reads configured.</p>}
         {controls.public_read_tools === null &&

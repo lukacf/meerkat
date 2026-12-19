@@ -358,7 +358,11 @@ impl Question {
                         "The directory results changed. Review the public question again.".into(),
                     );
                 }
-                Box::pin(finder.recommend_package(&self.need, &packages)).await
+                // Only static operator messages cross this boundary. Neither
+                // model output nor provider diagnostics become error text.
+                return Ok(Box::pin(finder.recommend_package(&self.need, &packages))
+                    .await
+                    .unwrap_or_else(|reason| json!({"finder_error": reason})));
             }
             Task::Public {
                 mode: Mode::Suggest | Mode::Web,

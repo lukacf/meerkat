@@ -15,7 +15,7 @@ use super::{
 use meerkat::{
     CalendarFieldSpec, CreateScheduleRequest, Schedule, ScheduleId, ScheduleRevision, TriggerSpec,
 };
-use meerkat_connect::portable::workflow::ReviewedWorkflow;
+use meerkat_connect::{embedded::UnconfiguredRead, portable::workflow::ReviewedWorkflow};
 use meerkat_core::ToolGrantId;
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,11 @@ fn selection<'a>(review: &'a Review, identity: &str, tool: &str) -> Result<&'a R
     matches.next().is_none().then_some(row).ok_or(STALE)
 }
 
+fn missing_read_view(row: &UnconfiguredRead) -> Value {
+    json!({"identity":row.identity, "operation":row.operation,
+        "resource":row.resource, "purpose":row.purpose})
+}
+
 fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
     let mut view = operator::report(row);
     view["tool"] = json!(row.name);
@@ -405,6 +410,7 @@ impl<'a> Host<'a> {
         let (builds, complete) = publication::recent(self, history);
         self.check()?;
         Ok(json!({
+            "missing_reads":self.review.missing.iter().map(missing_read_view).collect::<Vec<_>>(),
             "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
             "runs":runs, "runs_complete":runs_complete,
             "publications":self.review.publications, "builds":builds, "builds_complete":complete

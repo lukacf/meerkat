@@ -1,6 +1,6 @@
 //! Observations for the destination operator. A future calendar occurrence
 //! says nothing about the outcome of a workflow that already started.
-use super::{Host, Result};
+use super::{Host, Result, missing_read_view, operator};
 use crate::{operator::Review, release_run};
 use meerkat_mob::{MobRun, MobRunStatus, RunId, StepId, StepRunStatus};
 use serde_json::{Value, json};
@@ -127,7 +127,15 @@ fn outputs(
         remaining = remaining
             .checked_sub(text.len())
             .ok_or("These results are too large to display in Forge.")?;
-        outputs.push(json!({"step":step.step,"member":step.member,"text":text}));
+        let mut output = json!({"step":step.step,"member":step.member,"text":text});
+        if let Some(hint) = operator::find_hint(&review.missing, &step.member, text) {
+            let mut scope = missing_read_view(&review.missing[hint.index]);
+            if let Some(phrase) = hint.public_search {
+                scope["public_search"] = json!(phrase);
+            }
+            output["missing_read"] = scope;
+        }
+        outputs.push(output);
     }
     Ok(json!({"run_id":id,"flow":name,"outputs":outputs}))
 }
@@ -232,6 +240,51 @@ mod tests {
         assert!(!active.to_string().contains("private"));
         run.flow_definition_digest = None;
         assert_eq!(recent(&review, Some(&mut [run])), (vec![], false));
+    }
+
+    #[test]
+    fn only_verified_member_results_can_point_to_a_current_missing_read() {
+        let (mut review, id, mut record) = fixture();
+        let statuses = BTreeMap::from([
+            ("build".into(), StepRunStatus::Completed),
+            ("review".into(), StepRunStatus::Completed),
+        ]);
+        let row = super::super::UnconfiguredRead {
+            identity: crate::Id::new("tester:main").unwrap(),
+            operation: crate::Id::new("documents.read").unwrap(),
+            resource: crate::Id::new("minutes").unwrap(),
+            purpose: crate::Id::new("check-dates").unwrap(),
+        };
+        let scope = json!({"identity":"tester:main", "operation":"documents.read",
+            "resource":"minutes", "purpose":"check-dates"});
+        assert_eq!(missing_read_view(&row), scope);
+        let end = meerkat_connect::portable::host::find_line(&row);
+        let mut suggested = scope.clone();
+        suggested["public_search"] = json!("Calendar MCP");
+        review.missing.push(row.clone());
+        for (text, expected) in [
+            (end.clone(), scope),
+            (format!("Public search Calendar MCP\n\n{end}"), suggested),
+        ] {
+            // The producer copied the tester's line. Only the tester may
+            // suggest this scope, even when both outputs match their ledgers.
+            let producer = json!({"mk--producer_cmain":text});
+            let tester = json!({"mk--tester_cmain":text});
+            record["root_step_outputs"]["build"] = producer.clone();
+            record["step_ledger"][1]["output"] = producer;
+            record["root_step_outputs"]["review"] = tester.clone();
+            assert!(outputs(&review, &id, &record, &statuses).is_err());
+            record["step_ledger"][2]["output"] = tester;
+            let view = outputs(&review, &id, &record, &statuses).unwrap();
+            assert!(view["outputs"][0].get("missing_read").is_none());
+            assert_eq!(view["outputs"][1]["text"], text);
+            assert_eq!(view["outputs"][1]["missing_read"], expected);
+        }
+        for missing in [vec![row.clone(), row], vec![]] {
+            review.missing = missing;
+            let view = outputs(&review, &id, &record, &statuses).unwrap();
+            assert!(view["outputs"][1].get("missing_read").is_none());
+        }
     }
 
     #[test]

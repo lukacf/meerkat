@@ -70,8 +70,8 @@ async function mount(t, initial = services) {
     return reply;
   };
   const onReady = value => ready.push(value);
-  const render = value => act(async () => root.render(React.createElement(ColonyServices,
-    { services: value, request, busy: false, onReady })));
+  const render = (value, requestedRead) => act(async () => root.render(React.createElement(ColonyServices,
+    { services: value, request, busy: false, onReady, requestedRead })));
   await render(initial);
   const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
   const click = async (label, response) => {
@@ -495,6 +495,90 @@ async function openFinder(ui, mode) {
   await ui.edit("Finder model", finderModel);
   await ui.edit("Research method", mode);
 }
+
+const stoppedFinder = { ...finderServices, ...stopped,
+  addition: { ...stopped.addition, missing: [skipped, { ...later, tool: "new_traffic" }] } };
+const selectedRead = { identity: later.member, operation: later.operation, resource: later.resource, purpose: later.purpose };
+const memberHint = { ...selectedRead, public_search: "Traffic around <b>Zurich</b>" };
+const copySearch = "Copy to public request";
+
+test("a selected missing read survives host tool renaming and offers an unsent, editable Finder request", async t => {
+  const { render, click, edit, button, document, calls, ready } = await mount(t);
+  await render(stoppedFinder, memberHint);
+  assert.equal(button("Add optional services").previousElementSibling.textContent,
+    "Selected read · writer:main · map.read on traffic for update");
+  assert.equal(ready.at(-1), true);
+  assert.ok(!document.body.textContent.includes(memberHint.public_search));
+  await click("Add optional services");
+  assert.equal(ready.at(-1), false);
+  assert.equal(document.querySelectorAll("mark").length, 1);
+  assert.equal(document.querySelector("mark").closest("section").ariaLabel, "writer:main · traffic");
+  assert.ok(button("Review additional services").disabled);
+  assert.ok(!document.body.textContent.includes(memberHint.public_search));
+  await click("Help me find a service");
+  const form = document.querySelector('[aria-label="Connect Finder"]');
+  assert.equal(form.querySelector("pre").textContent, memberHint.public_search);
+  assert.ok(!form.querySelector("b"));
+  assert.ok([...form.querySelectorAll("input, select")].every(input => !input.value));
+  await edit("Public request", "Keep this draft");
+  assert.ok(!button(copySearch));
+  await edit("Public request", "");
+  await edit("Finder model", finderModel);
+  await edit("Research method", "keywords");
+  await click(copySearch);
+  assert.ok(document.activeElement === form.querySelector("input"));
+  assert.deepEqual([...form.querySelectorAll("input, select")].map(field => field.value),
+    [memberHint.public_search, finderModel, "keywords"]);
+  assert.ok(!button(copySearch));
+  assert.ok(button("Review additional services").disabled);
+  assert.deepEqual(calls, []);
+  await edit("Public request", needText);
+  await click("Review Finder request", finderReview("keywords"));
+  assert.deepEqual(calls, [{ action: "finder_preview", need: needText, model: finderModel, mode: "keywords" }]);
+  assert.ok(button("Send to model"));
+  await render(stoppedFinder, selectedRead);
+  assert.ok(!button("Send to model"));
+  assert.ok(document.querySelector("mark"));
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.equal(calls.length, 1);
+  await render({ ...stoppedFinder, allow_public: false }, memberHint);
+  if (button("Help me find a service")) await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.ok(!document.body.textContent.includes(memberHint.public_search));
+});
+
+test("Finder ignores malformed, stale, ambiguous and non-optional member requests", async t => {
+  const { render, click, button, document, calls } = await mount(t, stoppedFinder);
+  await click("Add optional services");
+  await click("Help me find a service");
+  const invalid = [null, [], { ...memberHint, tool: later.tool }, { ...memberHint, resource: scope.resource },
+    ...Object.keys(selectedRead).map(key => ({ ...memberHint, [key]: "different" })),
+    ...[null, {}, "", " padded ", "line\nbreak", "hide\u202e", "hide\u034f", "é".repeat(129)]
+      .map(public_search => ({ ...selectedRead, public_search }))];
+  for (const hint of invalid) {
+    await render(stoppedFinder, hint);
+    assert.ok(button("Close Finder"));
+    assert.ok(!button(copySearch));
+    assert.ok(!document.querySelector("mark"));
+  }
+  const { addition } = stoppedFinder;
+  for (const override of [
+    { optional: [skipped, later, { ...later, tool: "duplicate" }] },
+    { addition: { ...addition, missing: [skipped] } },
+    { addition: { ...addition, missing: [{ ...later, operator_reviewed: false }] } },
+    { addition: { ...addition, pending: true } },
+    { addition: { ...addition, retry_sha256: update.destination_sha256 } },
+    { interrupted: true },
+    { authorized: false, addition: null },
+  ]) {
+    await render({ ...stoppedFinder, ...override }, memberHint);
+    if (button("Help me find a service")) await click("Help me find a service");
+    assert.ok(!button(copySearch));
+    assert.doesNotMatch(document.body.textContent, /Selected read|Traffic around/);
+  }
+  assert.deepEqual(calls, []);
+});
 
 test("Finder is optional, starts empty and discloses only operator-selected public data", async t => {
   const ui = await mount(t);

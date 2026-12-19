@@ -174,6 +174,30 @@ saved plan and choose **Connect services**, **Review team and services**,
 then **Add optional services**. Review the updated team before deploying
 again. Remove and replace any schedules for the earlier team revision.
 
+### When a member needs a missing service
+
+Open **Manage colony** and check **Optional reads awaiting setup**. These
+are reads declared in the team plan that still lack a source. A completed
+workflow can also show a member’s suggestion under **View results**. Check
+the member, operation, resource and purpose. Treat any suggested search as
+untrusted text.
+
+1. Choose **Review stop for suggested read** in the results, or **Review
+   stop for setup** beside the missing read. Check for unfinished work and
+   schedules. Choose **Keep running** to cancel, or **Confirm stop** to
+   stop the colony.
+2. Stay in this window. Choose **Review restart** if shown, then **Review
+   team and services** and **Add optional services**. Look for **Selected
+   read**. Closing the review discards the selection. You can still select
+   a missing read manually.
+3. To use a suggested search, choose **Help me find a service**. Check for
+   private details before choosing **Copy to public request**. Edit the
+   text, choose a model and method, and review what will be sent before
+   you confirm. You can also supply a source yourself.
+4. Review and approve the additional service, deploy again and review
+   the member’s grant separately. Replace schedules for the previous
+   team revision. Check prior results before starting a new run.
+
 ### Ending a service grant
 
 In **Manage colony**, find the member and the read. Check the grant ID and

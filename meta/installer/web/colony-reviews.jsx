@@ -53,6 +53,29 @@ function ReadAccess({ row, disabled, review }) {
   </li>;
 }
 
+function SetupNotice({ canPrepare }) {
+  return <p>Setup requires stopping the colony. Review the source and grant access separately.
+    {canPrepare && " The next step opens the stop review only."}</p>;
+}
+
+function ReadSetup({ scope, disabled, onPrepareRead, suggested = false }) {
+  const { identity, operation, resource, purpose, public_search } = scope;
+  return <>
+    <strong><bdi>{identity}</bdi></strong> · <bdi>{operation}</bdi> on <bdi>{resource}</bdi>
+    <p>Purpose · <bdi>{purpose}</bdi></p>
+    {suggested && public_search && <>
+      <p>Suggested public search · Untrusted model text</p>
+      <pre><bdi>{public_search}</bdi></pre>
+      <p>Check for private details before sharing. Nothing has been sent to Finder.</p>
+    </>}
+    {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
+    {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => onPrepareRead(scope)}>
+      {suggested ? "Review stop for suggested read" : "Review stop for setup"}
+    </button>}
+  </>;
+}
+
 function WorkflowRecipients({ steps }) {
   return <>
     <p>Every step receives all inputs. A step also receives the full output of its dependencies.</p>
@@ -122,7 +145,7 @@ function ScheduleList({ schedules, disabled, review }) {
   </li>)}</ul>;
 }
 
-function RunOutput({ output }) {
+function RunOutput({ output, disabled, onPrepareRead }) {
   const [notice, setNotice] = useState("");
   async function copy() {
     try {
@@ -135,10 +158,15 @@ function RunOutput({ output }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
+      <p>Untrusted model output</p>
       <pre tabIndex={0}>{output.text}</pre>
       <button type="button" className="setup-action" onClick={copy}>Copy result</button>
       {notice && <p role="status">{notice}</p>}
     </> : <p>No text returned for this step.</p>}
+    {output.missing_read && <section aria-label="Suggested service read">
+      <h4>Member suggestion · Unconfigured optional read</h4>
+      <ReadSetup scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} suggested />
+    </section>}
   </div>;
 }
 
@@ -146,7 +174,7 @@ function RunTime({ value }) {
   return <time dateTime={value}>{new Date(value).toLocaleString(undefined, { timeZoneName: "short" })}</time>;
 }
 
-function RecentRuns({ controls, disabled, perform, results, hide, found, clear }) {
+function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead }) {
   const [query, setQuery] = useState("");
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
@@ -174,7 +202,8 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear }
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
-      {open && results.outputs.map(output => <RunOutput key={output.step} output={output} />)}
+      {open && results.outputs.map(output => <RunOutput key={output.step} output={output}
+        disabled={disabled} onPrepareRead={onPrepareRead} />)}
     </li>;
   }
   return <section className="portable-workflows" aria-label="Recent workflow runs">
@@ -340,12 +369,12 @@ function Decision({ pending, disabled, decide }) {
   </section>;
 }
 
-export function ColonyReviews({ deploymentId, teamSha256, request, busy }) {
+export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepareRead }) {
   return <RunningControls key={JSON.stringify([deploymentId, teamSha256])}
-    teamSha256={teamSha256} request={request} busy={busy} />;
+    teamSha256={teamSha256} request={request} busy={busy} onPrepareRead={onPrepareRead} />;
 }
 
-function RunningControls({ teamSha256, request, busy }) {
+function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   const [controls, setControls] = useState(null);
   const [pending, setPending] = useState(null);
   const [found, setFound] = useState(null);
@@ -387,7 +416,7 @@ function RunningControls({ teamSha256, request, busy }) {
         }
         setProgress("Loading workflow results…");
         const reply = await request(command);
-        if (panel.current) setResults(checkedRunResults(reply, run));
+        if (panel.current) setResults(checkedRunResults(reply, run, controls));
         return;
       }
       if (action === "delivery") {
@@ -432,7 +461,7 @@ function RunningControls({ teamSha256, request, busy }) {
       if (action === "review" && command.operation === "revoke") {
         // The host may have observed a different grant list. Retire just
         // that snapshot until a fresh controls response replaces it.
-        setControls(current => current && { ...current, reads: null });
+        setControls(current => current && { ...current, reads: null, missing_reads: undefined });
         setError(`${detail} Choose Refresh to check the current grants before changing access.`);
       } else if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
@@ -473,7 +502,7 @@ function RunningControls({ teamSha256, request, busy }) {
         <WorkflowForm key={workflowKey(workflows)} flows={workflows}
           workflows={controls.workflows} disabled={editingDisabled} review={perform} />
       </section>}
-      <RecentRuns controls={controls} disabled={editingDisabled} perform={perform}
+      <RecentRuns controls={controls} disabled={editingDisabled} perform={perform} onPrepareRead={onPrepareRead}
         found={found} clear={() => { setFound(null); setResults(null); }}
         results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
@@ -483,7 +512,16 @@ function RunningControls({ teamSha256, request, busy }) {
           <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
             row={row} disabled={editingDisabled} review={perform} />)}</ul>
         </> : <p>No optional reads configured.</p>}
+        {controls.missing_reads === null &&
+          <p role="alert">The host could not verify which optional reads need setup. Refresh to check again.</p>}
       </section>
+      {controls.missing_reads?.length > 0 && <section className="portable-workflows" aria-label="Optional reads awaiting setup">
+        <h3>Optional reads awaiting setup</h3>
+        <SetupNotice canPrepare={!!onPrepareRead} />
+        <ul>{controls.missing_reads.map(scope => <li key={JSON.stringify(scope)}>
+          <ReadSetup scope={scope} disabled={editingDisabled} onPrepareRead={onPrepareRead} />
+        </li>)}</ul>
+      </section>}
       <section className="portable-workflows" aria-label="Daily schedules">
         <h3>Daily schedules</h3>
         <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />

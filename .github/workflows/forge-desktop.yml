@@ -1,0 +1,48 @@
+name: Forge desktop
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/forge-desktop.yml'
+      - 'meta/installer/launchkit/colony_shortcut.py'
+      - 'meta/installer/launchkit/colony_browser_session.py'
+      - 'meta/installer/launchkit/local_team.py'
+      - 'meta/installer/tests/colony_desktop_live.py'
+      - 'meta/installer/web/colony-session.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-desktop-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  open-macos:
+    name: Open and reopen Forge with macOS Launch Services
+    runs-on: macos-15
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: meta
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - name: Build the local Forge web application
+        run: |
+          python -m venv "$RUNNER_TEMP/forge-env"
+          "$RUNNER_TEMP/forge-env/bin/python" -I -m pip install ./sdk/python -e ./installer
+          npm --prefix console ci --ignore-scripts
+          npm --prefix installer/web ci
+          npm --prefix installer/web run build
+      - name: Verify two browser admissions on one local server
+        run: |
+          "$RUNNER_TEMP/forge-env/bin/python" -I -B installer/tests/colony_desktop_live.py

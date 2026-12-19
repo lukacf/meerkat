@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import platform
 import plistlib
 import shlex
 import stat
@@ -73,9 +74,16 @@ def _mac(command):
     info = plistlib.dumps({"CFBundleIdentifier": "ai.rkat.Forge", "CFBundleExecutable": "forge",
                             "CFBundleName": "Meerkat Forge", "CFBundlePackageType": "APPL",
                             "LSUIElement": True})
-    # Let the app exit after dispatch so opening it again invokes the
-    # launcher's private request to reopen an existing Forge window.
-    script = "/usr/bin/nohup " + shlex.join(command) + " </dev/null >/dev/null 2>&1 &\n"
+    # Launch Services may clean up the app's process group at exit.
+    # Wait for an independent session before exiting the app so another
+    # click can reopen the same host. Keep launcher arguments out of code.
+    dispatch = [sys.executable, "-I", "-B", "-S", "-c",
+                "import subprocess, sys\nsubprocess.Popen(sys.argv[1:], start_new_session=True)"]
+    # A script-only .app can open via Rosetta. A universal Python must
+    # load the same native wheels as the interpreter that installed them.
+    if platform.machine() == "arm64":
+        dispatch = ["/usr/bin/arch", "-arm64", *dispatch]
+    script = "exec " + shlex.join([*dispatch, *command]) + " </dev/null >/dev/null 2>&1\n"
     if app.exists() or app.is_symlink():
         for directory in (app, app / "Contents", app / "Contents/MacOS"):
             if not directory.exists():

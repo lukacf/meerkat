@@ -54,7 +54,12 @@ colony host and Connect CLI, and installs **Meerkat Forge** in the Linux
 applications menu or in `~/Applications` on macOS. Keep the checkout,
 its Python environment and the private Forge home in place. The shortcut
 checks the original Git revision and native programs each time it starts
-Forge. Install it again after changing the checkout.
+Forge. Install it again after changing the checkout or moving Git.
+
+Set your desktop to open local HTML files in your browser. On Linux, Forge
+uses `xdg-open` or, when it is missing, `gio open`. If the file opens in
+an editor, close it without sharing or saving it, change the default
+application for HTML files and reopen Forge.
 
 Open **Meerkat Forge**. It opens a private browser tab. If you close the tab,
 open **Meerkat Forge** again to reconnect to the running instance for that

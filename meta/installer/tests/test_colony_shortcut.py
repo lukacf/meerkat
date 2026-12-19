@@ -33,9 +33,11 @@ def test_click_launches_exact_arguments_without_a_terminal(installation, tmp_pat
     script = tmp_path / "launch probe.py"
     script.write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
+        'if sys.argv[2] == "darwin": assert os.getsid(0) == os.getpid()\n'
         'Path(sys.argv[1]).write_text(json.dumps([os.environ["META_FORGE_HOME"], '
-        'os.environ["XDG_CONFIG_HOME"], sys.argv[2:]]))\n')
-    command = [sys.executable, "-I", "-B", "-S", str(script), str(record), "serve", "--colony", "--home", str(home)]
+        'os.environ["XDG_CONFIG_HOME"], sys.argv[3:]]))\n')
+    command = [sys.executable, "-I", "-B", "-S", str(script), str(record), system,
+               "serve", "--colony", "--home", str(home)]
     path = install_shortcut(installation, command, home)
     assert install_shortcut(installation, command, home) == path
     if system == "linux":
@@ -79,3 +81,14 @@ def test_shortcut_cannot_replace_an_unrelated_application(installation, tmp_path
 def test_refuse_desktop_file_control_characters(installation, tmp_path):
     with pytest.raises(ValueError):
         install_shortcut(installation, [sys.executable, "launch.py"], tmp_path / "bad\nExec=another")
+
+
+def test_mac_launch_preserves_apple_silicon_wheel_architecture(installation, tmp_path, monkeypatch):
+    import platform
+    import shlex
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    path = install_shortcut(installation, [sys.executable, "launch.py"], tmp_path)
+    script = (path / "Contents/MacOS/forge").read_text()
+    assert shlex.split(script, comments=True)[:4] == ["exec", "/usr/bin/arch", "-arm64", sys.executable]

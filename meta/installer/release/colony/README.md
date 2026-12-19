@@ -84,6 +84,11 @@ unpack a fresh copy of the verified archive and install the shortcut again.
 
 ## Create and deploy a colony
 
+Set your desktop to open local HTML files in your browser. On Linux, Forge
+uses `xdg-open` or, when it is missing, `gio open`. If the file opens in
+an editor, close it without sharing or saving it, change the default
+application for HTML files and reopen Forge.
+
 Open **Meerkat Forge** to start a private browser session. Open the
 shortcut again to reconnect to the running Forge for the same home.
 A bookmark of the local address does not grant access to colony controls.

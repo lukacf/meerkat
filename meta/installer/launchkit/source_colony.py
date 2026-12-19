@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -32,7 +33,7 @@ TARGETS = {
 }
 
 
-def checkout():
+def checkout(git_program="git"):
     if ((FORGE / "standalone-manifest.json").exists() or not (ROOT / "scripts/repo-cargo").is_file()
             or os.environ.get("META_FORGE_APPLICATION_HOST_FACTORY")):
         raise ValueError("Use --colony in a clean Meerkat Git checkout without a packaged or custom "
@@ -47,7 +48,7 @@ def checkout():
     # attribute local edits to the committed gateway.
     env = child_environment(os.environ, inherit_provider=False)
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, env=env, text=True).strip()
+        return subprocess.check_output([git_program, *args], cwd=ROOT, env=env, text=True).strip()
 
     commit = git("rev-parse", "--verify", "HEAD")
     if git("status", "--porcelain", "--untracked-files=normal", "--", "crates", "meta/crates",
@@ -129,9 +130,9 @@ def retain(source, directory):
     return selected
 
 
-def prepare(guide_host=None, *, installed_build=None):
+def prepare(guide_host=None, *, installed_build=None, installed_git=None):
     route = guide_inputs(guide_host)
-    commit = checkout()
+    commit = checkout(installed_git) if installed_git else checkout()
     directory = saved_state_root(FORGE / ".studio") / "colony-tools"
     if installed_build is None:
         print("Building the Guide, colony host and Connect CLI from this checkout…", flush=True)
@@ -165,6 +166,7 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--terminal", action="store_true")
     parser.add_argument("--install-shortcut", action="store_true")
+    parser.add_argument("--installed-git", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--installed-build", nargs=4, help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, default=8787)
     add_guide_host(parser)
@@ -174,6 +176,8 @@ def main():
     search.add_argument("--web-search", action="store_true")
     search.add_argument("--exa-search", action="store_true")
     args = parser.parse_args()
+    if args.installed_git is not None and (not args.installed_build or not args.installed_git.is_absolute()):
+        parser.error("Install the Forge shortcut again to select Git.")
     if args.colony_config is not None and (not args.colony_config.is_absolute() or not args.colony_config.is_file()):
         parser.error("Choose an existing local model configuration for the colony.")
     if not 1 <= args.port <= 65535:
@@ -199,9 +203,16 @@ def main():
         if browser and not (args.prepare_only or args.install_shortcut) and reopen_colony_browser(home):
             print("Opened the existing Forge for this home with its original settings.")
             return
-        guide, operator, connect = prepare(args.guide_host, installed_build=args.installed_build)
+        guide, operator, connect = prepare(args.guide_host, installed_build=args.installed_build,
+                                           installed_git=args.installed_git)
         if args.install_shortcut:
-            command = [sys.executable, "-B", "-I", "-m", "launchkit.source_colony", "--installed-build",
+            # A desktop PATH may omit Homebrew or the user's Git installation.
+            # Keep only this executable, never the shell's search path.
+            git = shutil.which("git")
+            if not git:
+                raise ValueError("Install Git before preparing the Forge shortcut.")
+            command = [sys.executable, "-B", "-I", "-m", "launchkit.source_colony",
+                       "--installed-git", os.path.abspath(git), "--installed-build",
                        guide.meta_source, guide.gateway.sha256, operator.sha256, connect.sha256]
             path = install_shortcut(args, command, home)
             print(f"Open Meerkat Forge from your applications. Installed {path}")

@@ -313,3 +313,25 @@ async def test_browser_server_exits_on_quit_or_failed_desktop_launch(tmp_path, m
     assert not hasattr(server.app.state, "colony_browser") and not hasattr(server.app.state, "browser_colony")
     assert not browser.reopen_colony_browser(tmp_path)
     browser._directory(tmp_path).rmdir()
+
+
+@pytest.mark.parametrize("first, expected", [(None, True), (1, False)])
+async def test_gio_opens_only_when_the_linux_desktop_lacks_xdg_open(tmp_path, monkeypatch, first, expected):
+    monkeypatch.setattr(browser.sys, "platform", "linux")
+    path = tmp_path / "launch page.html"
+    calls = []
+
+    async def spawn(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1 and first is None:
+            raise FileNotFoundError
+
+        async def wait():
+            return first or 0
+
+        return SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert await browser._open_file(path) is expected
+    assert calls[0] == ("/usr/bin/xdg-open", path.as_uri())
+    assert calls[1:] == ([("/usr/bin/gio", "open", path.as_uri())] if expected else [])

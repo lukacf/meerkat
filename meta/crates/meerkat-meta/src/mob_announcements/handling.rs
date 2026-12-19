@@ -237,6 +237,7 @@ pub struct HandlingDecision {
 }
 
 /// Facts read in the settlement transaction for one delivered item.
+#[non_exhaustive]
 pub enum ItemEvidence {
     NoLongerOwed,
     NotRetained,
@@ -246,7 +247,10 @@ pub enum ItemEvidence {
     },
 }
 
+/// The only permitted movement for this item. A store that cannot
+/// realize the decision must roll back the settlement transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ItemDisposition {
     Leave,
     RecordGap,

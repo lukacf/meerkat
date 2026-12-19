@@ -22,7 +22,10 @@ pub(super) async fn list(host: &Host<'_>) -> Option<Vec<MobRun>> {
 
 fn summary(review: &Review, run: &MobRun) -> Option<Value> {
     let flow = review.flows.reviewed.get(run.flow_id.as_str())?;
-    let record = release_run::projection(run).ok()?;
+    // A dependent step can receive its input before Core commits the
+    // producer's completion. Use Core's status projection for the list.
+    // Keep the stricter output checks in the separate results request.
+    let record = serde_json::to_value(run.public_status_value().ok()?).ok()?;
     let status = flow.status(&run.run_id, &record)?;
     let snapshot = run.step_status_snapshot().ok()?;
     let steps: Vec<_> = flow
@@ -153,6 +156,22 @@ mod tests {
         assert!(!view.to_string().contains("private"));
         assert_eq!(recent(&review, None), (vec![], false));
         assert_eq!(recent(&review, Some(&mut [])), (vec![], true));
+        // In-flight outputs are neither an error in the run list nor
+        // permission to show partial results.
+        run.status = MobRunStatus::Running;
+        run.completed_at = None;
+        for status in run.flow_state.step_status.values_mut() {
+            *status = Some(flow_run::StepRunStatus::Dispatched);
+        }
+        run.root_step_outputs.insert(
+            "build".into(),
+            json!({"mk--producer_cmain":"private work in progress"}),
+        );
+        assert!(release_run::projection(&run).is_err());
+        let active = summary(&review, &run).unwrap();
+        assert_eq!(active["status"], "running");
+        assert_eq!(active["steps"][1]["status"], "dispatched");
+        assert!(!active.to_string().contains("private"));
         run.flow_definition_digest = None;
         assert_eq!(recent(&review, Some(&mut [run])), (vec![], false));
     }

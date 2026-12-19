@@ -6,8 +6,15 @@ use meerkat_connect::provisioning::{
         Selection,
         preview::{Release, ReviewInputs},
     },
+    proposal::{BundleLead, Proposal},
 };
-use std::{collections::BTreeMap, fs::File};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 
 // Both components are validated ASCII identifiers. Preserve the distinguishing
 // suffix for long or normalized names without silently aliasing two operations.
@@ -23,9 +30,39 @@ pub(super) fn published_name(server: &Id, operation: &str) -> String {
     name
 }
 
-fn show_selection(bytes: &[u8], pin: &ContentDigest) -> Result<()> {
+// Keep schema text out of terminal input. Multi-line JSON pasted into a
+// line-oriented prompt could otherwise be interpreted as subsequent answers.
+fn read_schema(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let limit = BundleLead::MAX_SCHEMA_BYTES;
+    if !file.metadata()?.is_file() {
+        return Err("Expected a regular file for the public input schema".into());
+    }
+    let mut text = String::new();
+    file.take(limit as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > limit {
+        return Err("Input schema exceeds 16 KiB".into());
+    }
+    Ok(text)
+}
+
+fn checked_release<'a>(
+    proposal: &'a Proposal,
+    digest: &ContentDigest,
+    supplied: Option<&'a BundleLead>,
+) -> Result<Release<'a>> {
+    Ok(match supplied {
+        Some(lead) if &lead.archive_sha256 == digest => Release::from_citation(proposal, lead)?,
+        Some(_) => return Err("Archive pin changed during review".into()),
+        None => Release::checked(proposal, digest)?,
+    })
+}
+
+fn show_selection(bytes: &[u8], pin: &ContentDigest, bundle: &BundleLead) -> Result<()> {
     let Selection { proposal, recipe } = serde_json::from_slice(bytes)?;
-    let bundle = proposal.bundle.ok_or("Missing bundle evidence")?;
     eprintln!(
         "Review {:?} for {:?}   {:?}\nEvidence {:?}\nRelease {:?}\nArchive SHA-256 {}",
         proposal.provider,
@@ -53,6 +90,17 @@ fn show_selection(bytes: &[u8], pin: &ContentDigest) -> Result<()> {
         recipe.schema_digest
     );
     Ok(())
+}
+
+// The publisher in the citation need not match the name in the catalog.
+// Share only the published alias and candidate ID, never the proposal text,
+// operator settings, description or the command line.
+pub(super) fn catalog_update(offer: &super::Connector) -> String {
+    format!(
+        "The operator added a candidate to the local catalog. Use find_connector with need={:?} to check candidate {}. Access is still separate. Request the newly available tools you need for the original task. Respect denials and skip requests already open.",
+        offer.tool,
+        offer.id()
+    )
 }
 
 pub(super) enum AfterAcceptance {
@@ -142,20 +190,42 @@ impl Session<'_> {
         terminal: &Terminal,
     ) -> Result<AfterAcceptance> {
         let proposal = &self.inbox.software_proposal(index)?;
-        let lead = proposal.bundle.as_ref().ok_or(
-            "Missing public bundle evidence. Use /install with a separately reviewed recipe instead"
-        )?;
         eprintln!(
-            "Unverified {:?} proposal for {:?}   {:?}\nSource {:?}\nArchive {:?}",
-            proposal.provider,
-            proposal.operation,
-            proposal.rationale,
-            proposal.source,
-            lead.archive_url
+            "Unverified {:?} proposal for {:?}   {:?}\nSource {:?}",
+            proposal.provider, proposal.operation, proposal.rationale, proposal.source
         );
         eprintln!(
             "Verify the publisher, release URL and archive independently. Do not copy a checksum from the agent."
         );
+        let (url, schema) = if let Some(lead) = &proposal.bundle {
+            (lead.archive_url.clone(), None)
+        } else {
+            let route = {
+                let catalog = self.catalog.read().map_err(|_| "Catalog unavailable")?;
+                self.setup_route(proposal, &catalog)
+            };
+            if route != Some(super::setup::Route::Citation) {
+                return Err("Use /setup for this built-in integration".into());
+            }
+            eprintln!(
+                "Supply a self-contained Node MCPB and the exact public input schema for {:?}. Keep credentials and private settings out of both.",
+                proposal.operation
+            );
+            eprintln!(
+                "Use an HTTPS URL without a query or fragment. Downloads require a direct 200 response. For redirects, start with --mirror DIR and place the verified archive at DIR/<sha256>.mcpb."
+            );
+            let url = terminal.ask("Verified HTTPS archive URL").await?;
+            if matches!(url.as_str(), "" | "cancel") {
+                return Err("Cancelled".into());
+            }
+            let path = terminal.ask("Public input schema JSON file").await?;
+            if matches!(path.as_str(), "" | "cancel") {
+                return Err("Cancelled".into());
+            }
+            let schema = read_schema(Path::new(&path))?;
+            (url, Some(schema))
+        };
+        eprintln!("Archive {url:?}");
         self.select_node(terminal).await?;
         if self.options.mirror.is_some() {
             eprintln!(
@@ -164,11 +234,16 @@ impl Session<'_> {
         } else {
             eprintln!(
                 "Entering the digest authorizes a download for inspection from {:?}",
-                lead.archive_url
+                url
             );
         }
         let digest = ContentDigest::parse(terminal.ask("Verified archive SHA-256").await?)?;
-        let release = Release::checked(proposal, &digest)?;
+        let supplied = schema.map(|input_schema_json| BundleLead {
+            archive_url: url,
+            archive_sha256: digest.clone(),
+            input_schema_json,
+        });
+        let release = checked_release(proposal, &digest, supplied.as_ref())?;
         let file = if let Some(dir) = &self.options.mirror {
             File::open(dir.join(format!("{digest}.mcpb")))
                 .map_err(|_| "Mirror archive unavailable")?
@@ -181,7 +256,8 @@ impl Session<'_> {
         let review = proposal.clone();
         let (preview, archive) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut archive = file;
-            let preview = Release::checked(&review, &digest)?.inspect(&mut archive)?;
+            let preview =
+                checked_release(&review, &digest, supplied.as_ref())?.inspect(&mut archive)?;
             Ok((preview, archive))
         })
         .await??;
@@ -202,7 +278,7 @@ impl Session<'_> {
             manifest.server.entry_point,
             manifest.server.mcp_config.args
         );
-        eprintln!("Proposed input schema   {:?}", lead.input_schema_json);
+        eprintln!("Input schema   {:?}", preview.evidence().input_schema_json);
         eprintln!(
             "Independently review the code and license at this exact archive digest. Confirm it is self-contained and needs no account. Public settings must contain no secrets."
         );
@@ -237,7 +313,7 @@ impl Session<'_> {
             duration_ms: 600_000,
         })?;
         let pin = ContentDigest::of_bytes(&bytes);
-        show_selection(&bytes, &pin)?;
+        show_selection(&bytes, &pin, preview.evidence())?;
         eprintln!(
             "Acceptance makes this candidate discoverable. Access, installation and launch require separate decisions."
         );
@@ -259,6 +335,38 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_update_points_to_the_published_alias_without_relaying_the_description() {
+        let offer = super::super::Connector {
+            manifest: ContentDigest::of_bytes(b"verified"),
+            server: Id::new("excel").unwrap(),
+            operation: Id::new("create_workbook").unwrap(),
+            tool: "excel_create_workbook".into(),
+            effect: DeclaredEffect::Write,
+            description: "Untrusted text from the package".into(),
+            duration_ms: 600_000,
+        };
+        let message = catalog_update(&offer);
+        assert!(message.contains(r#"need="excel_create_workbook""#));
+        assert!(message.contains(offer.id().as_str()));
+        assert!(!message.contains(&offer.description));
+    }
+
+    #[test]
+    fn schema_input_is_one_bounded_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("schema.json");
+        let text = "{\n  \"type\": \"object\"\n}\n";
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(read_schema(&file).unwrap(), text);
+        let link = dir.path().join("alias.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_schema(&link).is_err());
+        assert!(read_schema(dir.path()).is_err());
+        std::fs::write(&file, vec![b' '; BundleLead::MAX_SCHEMA_BYTES + 1]).unwrap();
+        assert!(read_schema(&file).is_err());
+    }
 
     #[test]
     fn continuation_requires_the_exact_action_and_server() {

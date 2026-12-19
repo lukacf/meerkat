@@ -11,7 +11,7 @@ pub(super) enum Route {
     Bundle,
     Profile(&'static str),
     Public,
-    Hosted,
+    Citation,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ impl Choice {
                     Route::Bundle => "Local software bundle",
                     Route::Profile(endpoint) => endpoint,
                     Route::Public => "Public read without sign-in",
-                    Route::Hosted => "Hosted read (choose sign-in method)",
+                    Route::Citation => "Hosted read or independently verified Node MCPB",
                 };
                 let scope = if let Some(draft) = &proposal.public_read {
                     format!(
@@ -89,7 +89,7 @@ fn route(
     Some(if proposal.public_read.is_some() {
         Route::Public
     } else {
-        Route::Hosted
+        Route::Citation
     })
 }
 
@@ -267,17 +267,17 @@ impl Session<'_> {
             Suggestion(i, Route::Public, _) => {
                 self.add_http(*i, remote::Mode::Public, terminal).await?
             }
-            Suggestion(i, Route::Hosted, _) => {
-                let mode = match terminal
-                    .ask("Type public for no account or account for sign-in")
+            Suggestion(i, Route::Citation, _) => {
+                match terminal
+                    .ask("Type public for no account, account for sign-in, or bundle for a local Node MCPB")
                     .await?
                     .as_str()
                 {
-                    "public" => remote::Mode::Public,
-                    "account" => remote::Mode::Account,
+                    "public" => self.add_http(*i, remote::Mode::Public, terminal).await?,
+                    "account" => self.add_http(*i, remote::Mode::Account, terminal).await?,
+                    "bundle" => self.prepare(*i, terminal).await?,
                     _ => return Err("Cancelled".into()),
-                };
-                self.add_http(*i, mode, terminal).await?
+                }
             }
         };
         Ok(Some(action))
@@ -416,7 +416,7 @@ mod tests {
         );
         assert_eq!(choose(&lead, false, true), None);
         lead.source = "https://example.org/docs".into();
-        assert_eq!(choose(&lead, false, false), Some(Route::Hosted));
+        assert_eq!(choose(&lead, false, false), Some(Route::Citation));
         lead.public_read = Some(
             serde_json::from_value(serde_json::json!({
                 "resource":"docs","purpose":"research","arguments":{"query":"example"}

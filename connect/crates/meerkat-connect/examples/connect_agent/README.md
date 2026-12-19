@@ -767,14 +767,27 @@ the published SHA-256 and the exact input schema of one operation. A
 complete proposal has a **/prepare** action. You can review and use it in
 the current session without writing a recipe file.
 
+If the agent found the operation and cited its publisher but couldn't
+verify all three release details, select the suggestion in `/setup` and
+choose `bundle`. You can also use `/prepare N` directly. Supply the
+independently verified HTTPS archive URL and the path to a regular UTF-8
+JSON file containing that operation’s exact public MCP `inputSchema`
+(up to 16 KiB). Keep credentials and private data out of the schema.
+Do not guess the schema or infer it from example arguments. Cancel if
+you cannot verify it. Connect keeps the original suggestion unchanged.
+
+Rust hosts can use the same [software review API](../../PROVISIONING.md).
+
 1. Check the release URL and publisher independently. Review the code,
    its license, dependencies, permissions and maintenance status. Verify
-   that this exact archive needs no connected account. Type `/prepare N`
-   using the suggestion number. Enter a SHA-256 you verified independently.
+   that this exact archive needs no connected account. Start `/prepare N`
+   or use the setup menu above. Enter a SHA-256 you verified independently.
    Never use the model as the source of the pin.
 2. Entering that digest authorizes one inspection. With `--mirror DIR`,
    Connect opens `DIR/<archive-sha256>.mcpb` with no network fallback.
-   Otherwise it downloads the matching archive directly over HTTPS.
+   Otherwise the URL must return the archive directly over HTTPS with
+   status 200. Connect rejects redirects, query strings and fragments.
+   Use a verified mirror for release assets that redirect.
    Connect checks the archive and inspects the Node manifest without
    extracting or running code. The publisher and license in the bundle
    are claims. Enter the verified publisher ID and license yourself.
@@ -786,8 +799,8 @@ the current session without writing a recipe file.
    That check cannot prove what the code will do when executed.
 4. Type the displayed `accept NAME` to make the candidate discoverable.
    Enter alone cancels. On your last proposal, `accept NAME and continue`
-   sends a model turn asking the agent to find and request the newly
-   available tools. For example, accept Slack first, then type
+   sends the published tool name and candidate ID to the agent so it
+   can find the offer and request access. For example, accept Slack first, then type
    `accept excel and continue`. This can incur charges and use existing
    tools. You can also wait and send the next prompt yourself.
 5. Use `/review N` with the **candidate** number for each open request.
@@ -795,6 +808,20 @@ the current session without writing a recipe file.
    as in the workbook exercise. The operator checks the archive digest
    again at installation. The original proposal supplies no access.
    Use `--continue-after-approval` to resume the task after the last launch.
+
+To exercise this path with a live model and a local test writer, set
+`CONNECT_FIXTURE_NODE` to a trusted Node 22.2+ executable. From this example
+directory, run the following command with the path to your Connect binary.
+
+```sh
+python3 live_citation.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+The test supplies a fixture citation, checks cancellation and drives the
+software and access reviews for the generated local archive. It verifies
+the workbook against the original request. Add `--mismatch` to verify
+that a different live schema prevents attachment. Each run makes paid
+model calls. No public release is downloaded.
 
 ### Offer a reviewed package between turns
 

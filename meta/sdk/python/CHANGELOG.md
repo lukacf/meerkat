@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.28
+
 ### Added
 
 - POSIX hosts can opt into `PersistentTransport(..., start_new_session=True)`

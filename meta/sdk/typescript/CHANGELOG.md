@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.28
+
 ### Added
 
 - Use `MobHandle.workgraphUnblock` to reopen a manually blocked item

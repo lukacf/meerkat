@@ -139,6 +139,15 @@ saved plan and choose **Connect services**, **Review team and services**,
 then **Add optional services**. Review the updated team before deploying
 again. Remove and replace any schedules for the earlier team revision.
 
+### Ending a service grant
+
+In **Manage colony**, find the member and the read. Check the grant ID and
+expiry, then choose **Review revocation** beside the grant you want to end.
+Verify the ID again before choosing **Revoke access**. If the list changes
+during review, refresh and check the grants again. Other grants can still
+give the member access to this service. Revoking a grant keeps the account
+signed in.
+
 ### Returning to your colony
 
 **Quit Forge** closes the setup application. A running colony continues

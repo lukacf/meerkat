@@ -12,8 +12,14 @@ const decisions = {
   run_once: "Run once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
 
+function GrantDetails({ grant }) {
+  const expiry = new Date(grant.expires_at_ms).toISOString();
+  return <>Active direct grant · <code>{grant.grant_id}</code> · Expires <time dateTime={expiry}>{expiry}</time></>;
+}
+
 function ReadAccess({ row, disabled, review }) {
   const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
+  const operations = accessOperations(row);
   return <li>
     <strong>{identity}</strong> · {operation} on {resource}
     <p>Purpose · {purpose}</p>
@@ -26,17 +32,19 @@ function ReadAccess({ row, disabled, review }) {
     {!complete ? <p role="alert">The grant list is incomplete. Refresh before changing access.</p>
       : !gated ? <p>The host could not verify the access gate.</p>
       : !active.length && <p>No active direct grant.</p>}
-    {active.length > 1 && <p>Several grants match. This view cannot select a single grant to revoke.</p>}
-    {active.map(grant => {
-      const expires = Number.isSafeInteger(grant.expires_at_ms) ? new Date(grant.expires_at_ms) : null;
-      return <p key={grant.grant_id}>Active grant · <code>{grant.grant_id}</code>
-        {expires && Number.isFinite(expires.getTime()) && <> · Expires <time dateTime={expires.toISOString()}>
-          {expires.toLocaleString()}</time></>}</p>;
-    })}
+    {active.map(grant => <div key={grant.grant_id}>
+      <p><GrantDetails grant={grant} /></p>
+      {operations.includes("revoke") &&
+        <button type="button" className="setup-action" disabled={disabled}
+          aria-label={`Review revocation of grant ${grant.grant_id} for ${identity} · ${tool}`}
+          onClick={() => review({ action: "review", operation: "revoke", identity, tool, grant_id: grant.grant_id })}>
+          {actions.revoke}
+        </button>}
+    </div>)}
     {server && active.length === 1 && gated && complete &&
       <p>If access takes effect on the next build, wait until the member is idle before rebuilding.</p>}
     <div className="portable-export-actions">
-      {accessOperations(row).map(action => <button key={action} type="button" className="setup-action"
+      {operations.filter(action => action !== "revoke").map(action => <button key={action} type="button" className="setup-action"
         disabled={disabled} onClick={() => review({ action: "review", operation: action, identity, tool })}>
         {actions[action]}</button>)}
     </div>
@@ -304,6 +312,10 @@ function Decision({ pending, disabled, decide }) {
       <p>Tool · <code>{pending.details.read.tool}</code>
         {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
     </>}
+    {pending.operation === "revoke" && <>
+      <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>
+      <p>This revokes only the selected grant. Other grants may still allow this read.</p>
+    </>}
     {pending.details.flow && <p><strong>{pending.details.flow}</strong>
       {pending.details.time && <> · {pending.details.time} ({pending.details.timezone})</>}</p>}
     {workflow ? <>
@@ -319,6 +331,7 @@ function Decision({ pending, disabled, decide }) {
       <button type="button" className="setup-action" disabled={disabled}
         onClick={() => decide("cancel")}>{pending.operation === "publish" ? "Reject build" : "Cancel"}</button>
       <button type="button" className="setup-action primary" disabled={disabled}
+        aria-label={pending.operation === "revoke" ? `Revoke access for grant ${pending.details.grant_id}` : undefined}
         onClick={() => decide("confirm")}>{decisions[pending.operation]}</button>
     </div>
   </section>;
@@ -413,7 +426,12 @@ function RunningControls({ teamSha256, request, busy }) {
       const detail = failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
       if (decision || action === "controls") setControls(null);
-      if (action === "confirm" && pending.operation === "publish") {
+      if (action === "review" && command.operation === "revoke") {
+        // The host may have observed a different grant list. Retire just
+        // that snapshot until a fresh controls response replaces it.
+        setControls(current => current && { ...current, reads: null });
+        setError(`${detail} Choose Refresh to check the current grants before changing access.`);
+      } else if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
       } else if (action === "confirm" && pending.operation === "run_once") {
@@ -457,7 +475,7 @@ function RunningControls({ teamSha256, request, busy }) {
         results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
-        {controls.reads.length ? <>
+        {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>
           <p>Review access for each member. Signing in to a service and granting a read are separate decisions.</p>
           <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
             row={row} disabled={editingDisabled} review={perform} />)}</ul>

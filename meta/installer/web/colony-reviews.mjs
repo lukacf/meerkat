@@ -5,11 +5,26 @@ import { canonicalJson } from "./state.mjs";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const text = value => typeof value === "string" && value.trim() !== "";
 
-function readScope(row) {
+// Core emits canonical ToolGrantId values (minted v4 or approved v5).
+// Compare deadlines exactly. Only the host decides whether a grant is active.
+const grantId = /^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function validGrants(active, ids = new Set()) {
+  if (!Array.isArray(active)) return false;
+  for (const grant of active) {
+    if (!text(grant?.grant_id) || !grantId.test(grant.grant_id) || ids.has(grant.grant_id) ||
+        !Number.isSafeInteger(grant.expires_at_ms) || grant.expires_at_ms < 0 ||
+        !Number.isFinite(new Date(grant.expires_at_ms).getTime())) return false;
+    ids.add(grant.grant_id);
+  }
+  return true;
+}
+
+function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
-    Array.isArray(row.active) && row.active.every(grant => text(grant?.grant_id));
+    validGrants(row.active, ids);
 }
 
 function workflow([flow, definition]) {
@@ -97,7 +112,8 @@ export function checkedRunResults(value, run) {
 }
 
 export function checkedControls(value) {
-  if (!Array.isArray(value?.reads) || !value.reads.every(readScope) ||
+  const grantIds = new Set();
+  if (!Array.isArray(value?.reads) || !value.reads.every(row => readScope(row, grantIds)) ||
       !object(value.workflows) || !Object.entries(value.workflows).every(workflow) ||
       !Array.isArray(value.schedules) || !value.schedules.every(schedule) || !buildHistory(value)) {
     throw new Error("The host returned incomplete colony information. Refresh to check again.");
@@ -135,11 +151,26 @@ function matchesSchedule(details, command) {
   }
 }
 
+function matchesRevocation(details, command, controls) {
+  const read = details.read;
+  const candidates = controls?.reads?.filter(row => row.identity === command.identity && row.tool === command.tool);
+  if (candidates?.length !== 1 || !read.complete || details.grant_id !== command.grant_id) return false;
+  const [selected] = candidates;
+  if (!readScope(selected) || !selected.complete || selected.active.length !== read.active.length) return false;
+  const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target,
+    row.public_arguments, row.public_read]);
+  if (scope(selected) !== scope(read)) return false;
+  const deadlines = new Map(selected.active.map(grant => [grant.grant_id, grant.expires_at_ms]));
+  return deadlines.has(command.grant_id) &&
+    read.active.every(grant => deadlines.get(grant.grant_id) === grant.expires_at_ms);
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
-      details.read.identity === command.identity && details.read.tool === command.tool;
+      details.read.identity === command.identity && details.read.tool === command.tool &&
+      (command.operation !== "revoke" || matchesRevocation(details, command, controls));
   }
   if (command.action === "run_once" || command.action === "daily") {
     if (command.action === "daily" && !matchesSchedule(details, command)) return false;
@@ -173,8 +204,8 @@ export function checkedReview(value, command, controls) {
 export function accessOperations({ server, complete, gated, active }) {
   const operations = [];
   if (complete && gated && active.length === 0) operations.push("grant");
-  if (complete && active.length === 1) {
-    if (server && gated) operations.push("respawn");
+  if (complete && active.length && validGrants(active)) {
+    if (server && gated && active.length === 1) operations.push("respawn");
     operations.push("revoke");
   }
   if (server) operations.push("account", "login", "logout");

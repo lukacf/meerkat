@@ -68,6 +68,66 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     }
 }
 
+const FIRST: &str = "e73692cf-7570-4307-8687-d9be8a888940";
+const SECOND: &str = "103dd5df-8554-5bdd-8b0e-e86024157047";
+
+fn revoke(id: &str) -> Operation {
+    Operation::Revoke {
+        grant_id: ToolGrantId::parse(id).unwrap(),
+    }
+}
+
+#[test]
+fn only_revoke_requires_an_exact_core_grant_id() {
+    let mut request =
+        json!({"action":"review","operation":"revoke","identity":"research:main","tool":"minutes"});
+    assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+    for id in [
+        Value::Null,
+        json!(1),
+        json!(""),
+        json!("unknown"),
+        json!(FIRST.to_uppercase()),
+        json!("00000000-0000-0000-0000-000000000000"),
+    ] {
+        request["grant_id"] = id;
+        assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+    }
+    for id in [FIRST, SECOND] {
+        request["grant_id"] = json!(id);
+        let Request::Review(access) = serde_json::from_value(request.clone()).unwrap() else {
+            panic!("expected review")
+        };
+        assert_eq!(
+            json!(access.operation),
+            json!({"operation":"revoke","grant_id":id})
+        );
+    }
+    let mut extra = request.clone();
+    extra["target"] = json!({});
+    assert!(serde_json::from_value::<Request>(extra).is_err());
+    for operation in ["grant", "respawn", "login", "logout", "account"] {
+        request["operation"] = json!(operation);
+        for id in [json!(FIRST), Value::Null] {
+            request["grant_id"] = id;
+            assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+        }
+        request.as_object_mut().unwrap().remove("grant_id");
+        let Request::Review(access) = serde_json::from_value(request.clone()).unwrap() else {
+            panic!("expected review")
+        };
+        assert_eq!(json!(access.operation), json!({"operation":operation}));
+    }
+}
+
+fn direct_grant(row: &Read, id: &str) -> Value {
+    json!({
+        "subject":{"kind":"identity","identity":row.identity},
+        "status":"active","grant_id":id,"expires_at_ms":1000,
+        "target":row.target(),"reason":"must not cross the operator channel"
+    })
+}
+
 #[test]
 fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
     let mut review = Review {
@@ -80,53 +140,116 @@ fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
     let gate = json!({"gated":{"mcp_servers":["documents"]}});
     let mut list = json!({"gate":{"running":gate,"next_build":gate},"grants":[]});
     let view = |list: &Value| read_view(&review, row, list);
-    assert_eq!(check_grants(Operation::Grant, &view(&list)), Ok(None));
+    assert!(check_grants(&Operation::Grant {}, &view(&list)).is_ok());
+    assert!(check_grants(&revoke(FIRST), &view(&list)).is_err());
     list["unreadable"] = json!([{"grant_id":"unreadable"}]);
-    assert!(check_grants(Operation::Grant, &view(&list)).is_err());
+    assert!(check_grants(&Operation::Grant {}, &view(&list)).is_err());
     list["unreadable"] = json!([]);
-    let grant = json!({
-        "subject":{"kind":"identity","identity":"research:main"},
-        "status":"active","grant_id":"live","expires_at_ms":1000,
-        "target":row.target(),"reason":"must not cross the operator channel"
-    });
-    let mut unrelated = grant.clone();
-    unrelated["subject"]["identity"] = json!("editor:main");
+    let grant = direct_grant(row, FIRST);
+    let unrelated = direct_grant(&review.available[1], SECOND);
     list["grants"] = json!([grant, unrelated]);
     let active = view(&list);
     assert_eq!(
         active["active"],
-        json!([{"grant_id":"live","expires_at_ms":1000}])
+        json!([{"grant_id":FIRST,"expires_at_ms":1000}])
     );
-    assert!(check_grants(Operation::Grant, &active).is_err());
-    assert_eq!(
-        check_grants(Operation::Revoke, &active),
-        Ok(Some("live".into()))
-    );
-    assert!(check_grants(Operation::Respawn, &active).is_ok());
+    assert!(check_grants(&Operation::Grant {}, &active).is_err());
+    assert!(check_grants(&revoke(FIRST), &active).is_ok());
+    assert!(check_grants(&revoke(SECOND), &active).is_err());
+    assert!(check_grants(&Operation::Respawn {}, &active).is_ok());
     list["gate"]["running"] = json!({"gated":{"tools":["minutes"]}});
-    assert!(check_grants(Operation::Respawn, &view(&list)).is_err());
-    list["grants"] = json!([grant, grant]);
-    assert!(check_grants(Operation::Revoke, &view(&list)).is_err());
+    assert!(check_grants(&Operation::Respawn {}, &view(&list)).is_err());
+    assert!(check_grants(&revoke(FIRST), &view(&list)).is_ok());
     review.available.push(read("research:main"));
     assert!(selection(&review, "research:main", "minutes").is_err());
 }
 
 #[test]
+fn revocation_selects_one_of_several_live_grants_and_refuses_ambiguous_lists() {
+    let review = Review::default();
+    let row = read("research:main");
+    let gate = json!({"gated":{"mcp_servers":["documents"]}});
+    let mut list = json!({"gate":{"next_build":gate},
+        "grants":[direct_grant(&row,FIRST),direct_grant(&row,SECOND)]});
+    list["grants"][1]["expires_at_ms"] = json!(2000);
+    let view = |list: &Value| read_view(&review, &row, list);
+    let both = view(&list);
+    assert!(check_grants(&Operation::Grant {}, &both).is_err());
+    assert!(check_grants(&Operation::Respawn {}, &both).is_err());
+    for id in [FIRST, SECOND] {
+        let operation = revoke(id);
+        assert!(check_grants(&operation, &both).is_ok());
+        let details = access_details(&operation, both.clone());
+        assert_eq!(details["grant_id"], id);
+        assert_eq!(
+            details["read"]["active"],
+            json!([
+                {"grant_id":FIRST,"expires_at_ms":1000},{"grant_id":SECOND,"expires_at_ms":2000}
+            ])
+        );
+    }
+    for (path, value) in [
+        ("/grants/0/grant_id", json!(SECOND)),
+        ("/grants/0/grant_id", json!("")),
+        ("/grants/0/grant_id", json!("bad")),
+        ("/grants/0/expires_at_ms", Value::Null),
+        ("/grants/0/expires_at_ms", json!(u64::MAX)),
+        ("/grants/1/status", json!("expired")),
+        ("/grants/1/status", json!("revoked")),
+        ("/grants/1/subject/kind", json!("session")),
+        ("/grants/1/target/tools", json!(["minutes", "agenda"])),
+    ] {
+        let mut changed = list.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        let projected = view(&changed);
+        assert!(check_grants(&revoke(SECOND), &projected).is_err(), "{path}");
+        if path.starts_with("/grants/0/") {
+            assert_eq!(projected["complete"], false);
+            assert_eq!(projected["active"], json!([]));
+        }
+    }
+    list["unreadable"] = json!([{"grant_id":"other"}]);
+    assert!(check_grants(&revoke(SECOND), &view(&list)).is_err());
+}
+
+#[test]
+fn revocation_needs_the_exact_changed_receipt() {
+    let row = read("research:main");
+    let id = ToolGrantId::parse(SECOND).unwrap();
+    let mut result = json!({"changed":true, "grant":direct_grant(&row,SECOND)});
+    result["grant"]["status"] = json!("revoked");
+    assert!(check_revocation(&row, &id, &result).is_ok());
+    for (path, value) in [
+        ("/changed", json!(false)),
+        ("/grant/grant_id", json!(FIRST)),
+        ("/grant/status", json!("expired")),
+        ("/grant/subject/identity", json!("editor:main")),
+        ("/grant/target/tools", json!(["other"])),
+    ] {
+        let mut changed = result.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert_eq!(check_revocation(&row, &id, &changed), Err(UNCONFIRMED));
+    }
+}
+
+#[test]
 fn approvals_are_single_use_and_bound_to_the_reviewed_receipt() {
     let row = read("research:main");
+    let review = Review::default();
+    let list = json!({"grants":[direct_grant(&row, FIRST),direct_grant(&row, SECOND)]});
     let plan = |id: &str| Plan {
         summary: "Revoke",
-        details: json!({"read":{"active":[{"grant_id":id}]}}),
+        details: access_details(&revoke(id), read_view(&review, &row, &list)),
         account: None,
-        effect: Effect::Revoke(&row, id.to_string()),
+        effect: Effect::Revoke(&row, ToolGrantId::parse(id).unwrap()),
     };
     let offer = |commands: &mut Commands| {
-        let request = Request::Review {
-            operation: Operation::Revoke,
+        let request = Request::Review(Access {
+            operation: revoke(FIRST),
             identity: "research:main".into(),
             tool: "minutes".into(),
-        };
-        serde_json::from_value::<Uuid>(commands.offer(request, plan("first"))["review_id"].clone())
+        });
+        serde_json::from_value::<Uuid>(commands.offer(request, plan(FIRST))["review_id"].clone())
             .unwrap()
     };
     let mut commands = Commands::default();
@@ -135,10 +258,20 @@ fn approvals_are_single_use_and_bound_to_the_reviewed_receipt() {
         commands
             .take(first)
             .unwrap()
-            .validate(plan("second"))
+            .validate(plan(SECOND))
             .is_err()
     );
     assert!(commands.take(first).is_err());
+    let changed = offer(&mut commands);
+    let mut replacement = plan(FIRST);
+    replacement.details["read"]["active"][1]["expires_at_ms"] = json!(2000);
+    assert!(
+        commands
+            .take(changed)
+            .unwrap()
+            .validate(replacement)
+            .is_err()
+    );
     let replaced = offer(&mut commands);
     let current = offer(&mut commands);
     assert_ne!(replaced, current);
@@ -148,13 +281,12 @@ fn approvals_are_single_use_and_bound_to_the_reviewed_receipt() {
     commands.pending.as_mut().unwrap().offered -= Duration::from_secs(301);
     assert!(commands.take(current).is_err());
     let current = offer(&mut commands);
-    assert!(
-        commands
-            .take(current)
-            .unwrap()
-            .validate(plan("first"))
-            .is_ok()
-    );
+    let effect = commands
+        .take(current)
+        .unwrap()
+        .validate(plan(FIRST))
+        .unwrap();
+    assert!(matches!(effect, Effect::Revoke(_, id) if id.to_string() == FIRST));
     assert!(commands.take(current).is_err());
 }
 

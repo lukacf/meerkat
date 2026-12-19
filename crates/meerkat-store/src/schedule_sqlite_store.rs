@@ -3970,10 +3970,8 @@ mod tests {
         let rendered = pending_plan.join("\n");
         assert!(
             pending_plan.iter().any(|detail| {
-                detail.contains(
-                    "SEARCH schedule_occurrences USING INDEX \
-                     schedule_occurrences_refill_pending_idx",
-                )
+                detail.contains("SEARCH o USING INDEX schedule_occurrences_refill_pending_idx")
+                    && detail.contains("(schedule_id=? AND schedule_revision=?)")
             }),
             "pending snapshot must not scan schedule history:\n{rendered}"
         );

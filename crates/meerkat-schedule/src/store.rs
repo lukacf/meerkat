@@ -2730,19 +2730,23 @@ mod one_occurrence_per_due_time_tests {
         for _ in 0..2 {
             let created =
                 Schedule::apply(None, crate::ScheduleLifecycleInput::Create(hourly(now))).unwrap();
-            let schedule = created.schedule().clone();
-            store
+            let inserted = store
                 .commit_schedule_write(created.into_authorized_write())
                 .await
                 .unwrap();
+            let schedule = inserted.successor();
             for (i, hours) in (0..9).zip((1..=9).rev()) {
-                let plan = Occurrence::planned_write_from_schedule(
-                    &schedule,
-                    OccurrenceOrdinal(i),
-                    now + Duration::hours(hours),
-                )
-                .unwrap();
-                store.commit_occurrence_write(plan).await.unwrap();
+                let due = now + Duration::hours(hours);
+                let plan =
+                    Occurrence::planned_write_from_schedule(schedule, OccurrenceOrdinal(i), due)
+                        .unwrap();
+                let committed = store.commit_occurrence_write(plan).await.unwrap();
+                assert_eq!(committed.successor().schedule_id, schedule.schedule_id);
+                assert_eq!(
+                    committed.successor().occurrence_ordinal,
+                    OccurrenceOrdinal(i)
+                );
+                assert_eq!(committed.successor().due_at_utc, due);
             }
         }
         let all = store

@@ -4849,7 +4849,11 @@ mod tests {
             (&dispatching, dispatching.lease_expires_at_utc),
             (&completed, None),
         ] {
-            assert_eq!(row.is_terminal(), row.classify_terminality().unwrap());
+            assert_eq!(
+                row.is_terminal(),
+                row.classify_terminality()
+                    .expect("a valid lifecycle checkpoint")
+            );
             assert_eq!(row.next_action_at_utc(), next);
             assert_eq!(row.phase.action_clock().is_none(), row.is_terminal());
         }
@@ -4860,7 +4864,10 @@ mod tests {
         assert!(drifted.is_terminal());
 
         for phase in OccurrencePhase::declared() {
-            assert_eq!(serde_json::to_value(phase).unwrap(), phase.storage_label());
+            assert_eq!(
+                serde_json::to_value(phase).expect("a stored occurrence phase"),
+                phase.storage_label()
+            );
             assert_eq!(
                 occurrence_phase_from_dsl(crate::types::occurrence_phase_to_machine(phase)),
                 phase

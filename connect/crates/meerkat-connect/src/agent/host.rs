@@ -18,7 +18,6 @@ use std::{
     io::{self, IsTerminal},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, RwLock},
 };
 mod accounts;
@@ -43,7 +42,7 @@ pub(crate) struct Options {
     /// Model identifier resolved by the normal Meerkat factory.
     #[arg(long)]
     model: String,
-    /// Absolute path of a trusted Node executable (22.2 or newer).
+    /// Trusted Node 22.2+ executable. Interactive setup can ask for its absolute path later.
     #[arg(long)]
     node: Option<PathBuf>,
     /// Reviewed HTTP read and its independent SHA-256. Repeat for more offers.
@@ -147,7 +146,7 @@ fn offers(entries: &[Candidate], extra: Option<&Candidate>) -> Result<Catalog> {
 }
 
 struct Session<'a> {
-    options: &'a Options,
+    options: Options,
     root: &'a Path,
     grants: Grants,
     accounts: Accounts,
@@ -172,7 +171,7 @@ fn text_digest(
 }
 
 impl<'a> Session<'a> {
-    async fn start(options: &'a Options, root: &'a Path) -> Result<Self> {
+    async fn start(options: Options, root: &'a Path) -> Result<Self> {
         let config = config(&options.config)?;
         let grants = Grants::open(root, &config).await?;
         let search = if options.exa_search {
@@ -219,7 +218,7 @@ impl<'a> Session<'a> {
             candidates.push(Candidate::reviewed_recipe(
                 Path::new(&pair[0]),
                 pair[1].clone(),
-                options,
+                &options,
             )?);
         }
         let uid = std::os::unix::fs::MetadataExt::uid(&root.metadata()?);
@@ -262,11 +261,9 @@ impl<'a> Session<'a> {
         })?
         .with_proposals(inbox.clone());
         let writer = workbook::setup()?;
-        let tools = if options.node.is_some() {
-            tools.with_local_setup(writer.clone())?
-        } else {
-            tools
-        };
+        // Discovery needs only the built-in metadata. A local runtime is
+        // chosen separately by the operator before offering software.
+        let tools = tools.with_local_setup(writer.clone())?;
         let tools = if let Some(executor) = &search {
             tools.with_public_search(executor.clone())
         } else {
@@ -357,9 +354,7 @@ impl<'a> Session<'a> {
                 proposal.source
             );
             if self.writer.matches_proposal(proposal) {
-                if self.options.node.is_none() {
-                    eprintln!("Start with --node to use the built-in Excel writer.");
-                } else if available {
+                if available {
                     eprintln!(
                         "Local setup available. Use /workbook to choose the destination and review the built-in Excel writer."
                     );
@@ -395,8 +390,6 @@ impl<'a> Session<'a> {
             } else if proposal.bundle.is_some() {
                 if available {
                     eprintln!("Use /prepare {} to inspect the proposed bundle.", i + 1);
-                } else {
-                    eprintln!("Start with --node to use local packages.");
                 }
             } else if let Some(draft) = &proposal.public_read {
                 eprintln!(
@@ -460,10 +453,8 @@ impl<'a> Session<'a> {
         terminal: &Terminal,
         command: &str,
     ) -> Result<prepare::AfterAcceptance> {
+        self.select_node(terminal).await?;
         let candidate = if command == "/workbook" {
-            if self.options.node.is_none() {
-                return Err("Start with --node to use the built-in Excel writer".into());
-            }
             let directory = terminal
                 .ask("Private directory for a new report.xlsx")
                 .await?;
@@ -471,7 +462,7 @@ impl<'a> Session<'a> {
         } else {
             let file = terminal.ask("Reviewed recipe path").await?;
             let pin = terminal.ask("Approved recipe SHA-256").await?;
-            Candidate::reviewed_recipe(Path::new(&file), pin, self.options)?
+            Candidate::reviewed_recipe(Path::new(&file), pin, &self.options)?
         };
         let next = offers(&self.candidates, Some(&candidate))?;
         candidate.describe()?;
@@ -504,10 +495,11 @@ impl<'a> Session<'a> {
         let file = terminal.ask("Reviewed recipe path").await?;
         let pin = terminal.ask("Approved recipe SHA-256").await?;
         let software = Software::review(Path::new(&file), &pin, proposal)?;
+        self.select_node(terminal).await?;
         let mut candidate = Candidate::local(software, pin);
         let next = offers(&self.candidates, Some(&candidate))?;
         if let Candidate::Local(local) = &mut candidate {
-            local.stage(terminal, self.root, self.options).await?;
+            local.stage(terminal, self.root, &self.options).await?;
         }
         self.publish(candidate, next)?;
         eprintln!("Software staged. Ask the agent to discover it again and request access.");
@@ -573,7 +565,7 @@ impl<'a> Session<'a> {
         };
         let after_attachment = match candidate {
             Candidate::Local(local) => {
-                if let Err(err) = local.stage(terminal, self.root, self.options).await {
+                if let Err(err) = local.stage(terminal, self.root, &self.options).await {
                     eprintln!(
                         "Installation stopped. No decision made. {:?}",
                         err.to_string()
@@ -598,12 +590,17 @@ impl<'a> Session<'a> {
                     eprintln!("Launch cancelled. No decision made.");
                     return Ok(());
                 };
-                let output = Command::new(node).env_clear().arg("--version").output()?;
-                let version = std::str::from_utf8(&output.stdout)?.trim();
-                if !output.status.success() {
-                    return Err("Could not verify the Node version".into());
-                }
-                installation.staged().plan().check_node_version(version)?;
+                let version = tokio::select! {
+                    biased;
+                    _ = terminal.interrupted() => return Err("Terminal interrupted".into()),
+                    result = setup::launch_version(node, installation) => result,
+                };
+                let Ok(version) = version else {
+                    eprintln!(
+                        "Could not verify {node:?} against this package's runtime requirements. No grant decision made. Retry /review or deny the request. To select a different executable, start a new session."
+                    );
+                    return Ok(());
+                };
                 let verify = installation.clone();
                 if tokio::task::spawn_blocking(move || verify.staged().recheck())
                     .await?
@@ -618,7 +615,7 @@ impl<'a> Session<'a> {
                     entry.before_launch()?;
                 }
                 self.grants.decide(&held, true).await?;
-                installation.attach(session,&held,version).await
+                installation.attach(session,&held,&version).await
                     .map_err(|err| format!("Connector attachment failed for {name}. Check the reviewed tool and schema before retrying. {err}"))?;
                 action
             }
@@ -875,17 +872,14 @@ pub(crate) async fn run(mut options: Options) -> Result<()> {
         return Err("Run meerkat-connect agent from a trusted local terminal".into());
     }
     if let Some(node) = &mut options.node {
-        if !node.is_absolute() || !node.is_file() {
-            return Err("Supply an absolute path to a trusted Node executable".into());
-        }
-        *node = node.canonicalize()?;
+        *node = setup::node_executable(node)?;
     }
     let state = tempfile::Builder::new()
         .prefix("connect-agent-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let terminal = Terminal::new();
-    let mut session = Box::pin(Session::start(&options, state.path())).await?;
+    let mut session = Box::pin(Session::start(options, state.path())).await?;
     let outcome = Box::pin(session.interact(&terminal)).await;
     let closed = session.close().await;
     drop(session);

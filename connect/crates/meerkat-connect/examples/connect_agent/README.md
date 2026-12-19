@@ -21,8 +21,8 @@ combines available suggestions and registry entries, with fresh numbers
 for this prompt only. A listing or citation can be wrong. Check the publisher,
 operation and destination independently.
 
-- For the built-in Excel writer, supply a private output directory. Local
-  software needs a trusted Node.js executable supplied with `--node`.
+- For the built-in Excel writer, select a trusted Node.js 22.2+ executable
+  when prompted and supply a private output directory.
 - For Slack channel history, review the app registration and the account
   and channel scope. A registry listing alone cannot start a Slack sign-in.
 - For a hosted read without a known profile, select `public` or `account`
@@ -42,6 +42,24 @@ with `--continue-after-approval`. With that flag use the plain command.
 Each continuation sends a model turn, can use available tools and may incur
 charges. A premature or mistyped suffix cancels that attachment. Installation
 or sign-in already completed during review can remain in place.
+
+## Choose Node.js during a task
+
+You can start with an empty catalog and discover the Excel writer without
+a runtime path. When you first choose local software through `/setup`,
+`/workbook`, `/offer`, `/prepare N` or `/install N`, enter the absolute path
+of a Node.js installation you trust. Verify the resolved path before typing
+`use node`. Press Enter to cancel. Never use a path from the model or a
+service. Keep paths out of chat.
+
+The choice lasts for this session, even if you cancel the package offer.
+It runs no software and grants no access. Connect checks the Node version
+only after you confirm launch. If that check fails, the request stays open.
+You can retry or deny it with `/review` and keep using other tools. To switch
+executables, start a new session.
+
+You can still set `--node` at startup. Supply it then for `--workbook-output`,
+`--recipe`, `--installed`, `--library` or `--keep-installed`.
 
 ## Check a real model
 
@@ -167,7 +185,7 @@ match a single candidate. On a miss, Connect can suggest individual
 terms from the query that matched local metadata. A suggested term
 contains no candidate ID and grants no access.
 When no candidate matches, `find_connector` can also show what the host
-can set up. With `--node` this includes a built-in Excel writer. With
+can set up. This includes the built-in Excel writer. With
 `--slack-app` it includes the registered channel history operation.
 The agent can submit a proposal with the supplied public HTTPS citation
 and operation. The operator still chooses settings and reviews access.
@@ -497,6 +515,10 @@ python3 -B "$sample/live_departures.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
+Add `--choose-node` to start without `--node`. This checks cancellation,
+relative path refusal, the named confirmation and reuse after canceling an
+offer. It then verifies the same live snapshot and spreadsheet.
+
 One request asks for the next four departures from Bern station in Excel.
 The agent starts without either tool. It looks up a public transport service
 in the MCP Registry, chooses the operation from the inspected listing and
@@ -658,8 +680,8 @@ never switches a service to public access.
 ### Add a hosted read during the conversation
 
 For an account-backed HTTP service, start on a trusted desktop with a browser. This path
-works without Node or a recipe. Add `--node` at startup if the agent might
-also need local software, such as the workbook writer.
+works without Node or a recipe. If the task later needs local software,
+you can select Node during setup.
 
 ```sh
 ./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
@@ -767,7 +789,7 @@ the current session without writing a recipe file.
 ### Offer a reviewed package between turns
 
 If you have an independently reviewed recipe for a missing tool, use
-`/offer` in an agent started with `--node`. Supply the recipe path,
+`/offer`. Select Node if prompted, then supply the recipe path,
 its independent SHA-256 and the named confirmation. For example,
 `offer excel` adds an inactive candidate and waits. Use
 `offer excel and continue` to let the same agent discover the new offer

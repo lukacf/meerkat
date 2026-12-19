@@ -2,6 +2,7 @@
 //! preparation handlers can publish an offer. Grant review stays separate.
 use super::{Catalog, LocalSetup, Result, Session, Terminal, prepare, remote, slack};
 use meerkat_connect::provisioning::{Id, proposal::Proposal, research::registry::Listing};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -67,19 +68,18 @@ fn route(
     proposal: &Proposal,
     catalog: &Catalog,
     writer: &LocalSetup,
-    node: bool,
     web_search: bool,
     occupied: impl FnOnce(&Id, &str) -> bool,
 ) -> Option<Route> {
     if writer.matches_proposal(proposal) {
-        return (node && writer.available(catalog)).then_some(Route::Workbook);
+        return writer.available(catalog).then_some(Route::Workbook);
     }
     if slack::suggestion(proposal) {
         let setup = meerkat_connect::provisioning::slack::research_lead();
         return (!web_search && setup.available(catalog)).then_some(Route::Slack);
     }
     if proposal.bundle.is_some() {
-        return node.then_some(Route::Bundle);
+        return Some(Route::Bundle);
     }
     if let Some(profile) = remote::profile(proposal) {
         let server = Id::new(profile.name()).ok()?;
@@ -111,13 +111,97 @@ pub(super) fn public_listing(item: &Listing) -> bool {
     item.endpoint != slack::ENDPOINT
 }
 
+pub(super) fn node_executable(path: &Path) -> Result<PathBuf> {
+    use nix::unistd::{AccessFlags, access};
+    let invalid = "Supply an absolute path to a trusted Node executable";
+    if !path.is_absolute() {
+        return Err(invalid.into());
+    }
+    let resolved = path.canonicalize().map_err(|_| invalid)?;
+    if !resolved.is_file()
+        || resolved
+            .to_str()
+            .is_none_or(|name| name.chars().any(char::is_control))
+        || access(&resolved, AccessFlags::X_OK).is_err()
+    {
+        return Err(invalid.into());
+    }
+    Ok(resolved)
+}
+
+// Staging resolves paths again. Check what the MCP transport will actually
+// start against the operator's choice before probing it or approving access.
+fn check_launch(
+    node: &Path,
+    transport: &meerkat_core::mcp_config::McpTransportConfig,
+) -> Result<()> {
+    use meerkat_core::mcp_config::McpTransportConfig;
+    if !matches!(transport, McpTransportConfig::Stdio(config) if Some(config.command.as_str()) == node.to_str())
+        || node_executable(node)? != node
+    {
+        return Err("The selected Node path changed. No grant decision made.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn launch_version(
+    node: &Path,
+    installation: &super::Installation,
+) -> Result<String> {
+    use std::{process::Stdio, time::Duration};
+    let staged = installation.staged();
+    check_launch(node, &staged.server().transport)?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(node)
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let version = std::str::from_utf8(&output.stdout)?.trim();
+    if !output.status.success() {
+        return Err("Could not verify the Node version".into());
+    }
+    staged.plan().check_node_version(version)?;
+    check_launch(node, &staged.server().transport)?;
+    Ok(version.to_owned())
+}
+
 impl Session<'_> {
+    // Only the terminal operator can choose this runtime. Staged packages
+    // and their launch plans keep the same choice until the session ends.
+    pub(super) async fn select_node(&mut self, terminal: &Terminal) -> Result<()> {
+        if self.options.node.is_some() {
+            return Ok(());
+        }
+        eprintln!(
+            "Local software requires Node.js 22.2 or newer. Choose a trusted installation yourself. Never use a path suggested by a model or service."
+        );
+        let answer = terminal
+            .ask("Trusted Node executable (absolute path) or cancel")
+            .await?;
+        if matches!(answer.as_str(), "" | "cancel") {
+            return Err("Cancelled".into());
+        }
+        let node = node_executable(Path::new(&answer))?;
+        eprintln!(
+            "Use {node:?} for local packages in this session. Launch requires separate confirmation and runs software as your OS user."
+        );
+        terminal.confirm("use node").await?;
+        self.options.node = Some(node);
+        eprintln!("Node selected for this session.");
+        Ok(())
+    }
+
     pub(super) fn setup_route(&self, proposal: &Proposal, catalog: &Catalog) -> Option<Route> {
         route(
             proposal,
             catalog,
             &self.writer,
-            self.options.node.is_some(),
             self.options.web_search,
             |server, tool| {
                 self.candidates.iter().any(|entry| {
@@ -261,7 +345,34 @@ mod tests {
     }
 
     #[test]
-    fn local_setup_needs_node_and_a_free_name() {
+    fn selecting_node_resolves_links_without_running_the_executable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("node with spaces");
+        let alias = dir.path().join("node");
+        assert!(node_executable(Path::new("node")).is_err());
+        assert!(node_executable(dir.path()).is_err());
+        symlink(&executable, &alias).unwrap();
+        assert!(node_executable(&alias).is_err());
+        std::fs::write(&executable, b"#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(node_executable(&alias).is_err());
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let node = node_executable(&alias).unwrap();
+        assert_eq!(node, executable.canonicalize().unwrap());
+        let transport =
+            serde_json::from_value(serde_json::json!({"command":node,"args":[]})).unwrap();
+        assert!(check_launch(&node, &transport).is_ok());
+        let other = std::env::current_exe().unwrap();
+        assert!(check_launch(&other, &transport).is_err());
+        std::fs::remove_file(&executable).unwrap();
+        symlink(other, &executable).unwrap();
+        assert!(check_launch(&node, &transport).is_err());
+        assert!(!executable.with_extension("ran").exists());
+    }
+
+    #[test]
+    fn local_setup_requires_a_free_name_before_runtime_selection() {
         let writer = workbook::setup().unwrap();
         let mut lead = proposal(&writer);
         let other = Connector {
@@ -275,17 +386,14 @@ mod tests {
         };
         let taken = Catalog::new(vec![other]).unwrap();
         let empty = Catalog::default();
-        let choose = |p: &Proposal, catalog: &Catalog, node| {
-            route(p, catalog, &writer, node, false, |_, _| false)
-        };
-        assert_eq!(choose(&lead, &empty, true), Some(Route::Workbook));
-        assert_eq!(choose(&lead, &empty, false), None);
-        assert_eq!(choose(&lead, &taken, true), None);
+        let choose =
+            |p: &Proposal, catalog: &Catalog| route(p, catalog, &writer, false, |_, _| false);
+        assert_eq!(choose(&lead, &empty), Some(Route::Workbook));
+        assert_eq!(choose(&lead, &taken), None);
         lead.bundle = Some(serde_json::from_value(serde_json::json!({
             "archive_url":"https://example.org/lead.mcpb", "archive_sha256": "a".repeat(64), "input_schema_json":"{}"
         })).unwrap());
-        assert_eq!(choose(&lead, &empty, true), Some(Route::Bundle));
-        assert_eq!(choose(&lead, &empty, false), None);
+        assert_eq!(choose(&lead, &empty), Some(Route::Bundle));
     }
 
     #[test]
@@ -294,7 +402,7 @@ mod tests {
         let empty = Catalog::default();
         let mut lead = proposal(&meerkat_connect::provisioning::slack::research_lead());
         lead.provider = "other".into();
-        let choose = |p: &Proposal, web, taken| route(p, &empty, &writer, false, web, |_, _| taken);
+        let choose = |p: &Proposal, web, taken| route(p, &empty, &writer, web, |_, _| taken);
         assert_eq!(choose(&lead, true, false), None);
         let slack = choose(&lead, false, false).unwrap();
         assert_eq!(slack, Route::Slack);

@@ -241,6 +241,12 @@ offers it, type `connect NAME and continue` with the displayed server name
 to resume the task. This sends a model turn that can use available tools
 and incur charges. Type `/quit` to exit.
 
+If a task later needs the Excel writer, choose it from `/setup` or type
+`/workbook`. When prompted, supply the absolute path of your own trusted
+Node.js 22.2+ executable, verify the resolved path and type `use node`.
+This sets the runtime for this session. Review the destination, installation
+and launch separately.
+
 The [agent walkthrough](../../connect/crates/meerkat-connect/examples/connect_agent/README.md)
 covers hosted services, local packages and the Excel writer. A successful
 public read says nothing about access to a private account.

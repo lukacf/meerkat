@@ -11,7 +11,7 @@ pub(super) enum Candidate {
 impl Candidate {
     pub(super) fn reviewed_recipe(path: &Path, pin: String, options: &Options) -> Result<Self> {
         if options.node.is_none() {
-            return Err("Start with --node to use local packages".into());
+            return Err("Missing trusted Node executable".into());
         }
         let software = Software::preapproved(path, &pin)?;
         software.validate_source(options.mirror.as_deref())?;
@@ -173,7 +173,7 @@ impl Local {
         let node = options
             .node
             .as_deref()
-            .ok_or("Start with --node to use local packages")?;
+            .ok_or("Missing trusted Node executable")?;
         let directory = self
             .private_mirror
             .as_ref()

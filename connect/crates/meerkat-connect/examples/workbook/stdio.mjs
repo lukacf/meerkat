@@ -36,6 +36,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     let value;
     try {
       if (params?.name === tool.name && args && typeof args === "object" && !Array.isArray(args)) {
+        if (invoke.checkSource && !invoke.checkSource(args)) {
+          reply(id, { result: { isError: true, content: [{ type: "text",
+            text: "No file written. Copy the original text exactly into Source in order, including all spaces and blank lines. If using Heading, repeat the first line there on every row. Retry with the same snapshot."
+          }] } });
+          continue;
+        }
         value = invoke(args);
       }
     } catch {

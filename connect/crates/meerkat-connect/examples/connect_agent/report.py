@@ -13,7 +13,8 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
-BUILTIN_ARCHIVE = "b8b8ce3a95569844e072919f92bb352ed11b8ca9d773807ea4f2719cafd32a33"
+BUILTIN_ARCHIVE = "e2b9b467420fab65a5dd3aabae8a0a78fe703a2c4faa01446764fb91b5156746"
+CHECKED_ARCHIVE = "2c6045e43b65b6b5fb08fc709d5f320db33d8578c47a1481ff258c5b592d9f29"
 DIRECTORY = b"Private directory for a new report.xlsx > "
 RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
 CONFIRM_NODE = b"Type use node > "
@@ -84,6 +85,7 @@ class Report:
         self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
         self.output = folder / "output/report.xlsx"
         self.builtin = builtin
+        self.source = None
         if builtin:
             self.output.parent.mkdir(parents=True, mode=0o700)
             self.archive = BUILTIN_ARCHIVE
@@ -103,6 +105,12 @@ class Report:
                 ". Put one number per row and include a final row summing Views. "
                 "Use the writer's built-in totals.")
 
+    def require_source(self, digest):
+        if not self.builtin or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("Expected a public text receipt for the built-in writer")
+        self.source = digest
+        self.archive = CHECKED_ARCHIVE
+
     def offer(self, send, *, wrong_pin=False):
         if self.builtin:
             if self.pending_node is not None:
@@ -113,7 +121,18 @@ class Report:
                 prompt = send("/workbook", (DIRECTORY, RUNTIME))
                 if not prompt.endswith(DIRECTORY.decode()):
                     raise AssertionError("Unexpected second runtime review")
+            if self.source:
+                confirmation = "verify " + self.source
+                send("/verify", f"Type {confirmation} > ".encode())
+                if wrong_pin:
+                    other = "0" * 64 if self.source != "0" * 64 else "1" * 64
+                    if "Cancelled" not in send("verify " + other) or self.output.exists():
+                        raise AssertionError("Accepted a different public text digest")
+                    return
+                send(confirmation, DIRECTORY)
             review = send(str(self.output.parent), b"Type offer excel > ")
+            if self.source and f'"source_sha256": "{self.source}"' not in review:
+                raise AssertionError("Missing the selected public source pin")
             if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
                 raise AssertionError("Unexpected built-in writer or output")
             return
@@ -132,7 +151,7 @@ class Report:
         verify(self.output, self.numbers, reply)
 
     def install_and_write(self, send, *, single_request):
-        if not self.builtin:
+        if not self.builtin or self.source:
             self.offer(send, wrong_pin=True)
         self.offer(send)
         send("cancel")

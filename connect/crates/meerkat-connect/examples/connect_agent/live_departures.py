@@ -137,6 +137,7 @@ def exercise(binary, config, model, root, *, choose_node=False):
             outputs.append(exchange(*fields))
             return outputs[-1]
 
+        writer.require_source(digest)
         writer.install_and_write(track, single_request=True)
         if len(re.findall(r'^Connector "rail_departures" ', "\n".join(outputs), re.M)) != 1:
             raise AssertionError("Expected a single snapshot across both grants")

@@ -38,13 +38,17 @@ impl Candidate {
 
     /// Only trusted terminal input supplies the directory. The writer
     /// rechecks the directory and refuses to replace a file at delivery.
-    pub(super) fn workbook(output: &Path, root: &Path) -> Result<Self> {
+    pub(super) fn workbook(
+        output: &Path,
+        root: &Path,
+        source: Option<&ContentDigest>,
+    ) -> Result<Self> {
         let mirror = tempfile::Builder::new()
             .prefix("workbook-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(root)?;
         let directory = mirror.path().canonicalize()?;
-        let (recipe, archive) = workbook::package(output, &directory)?;
+        let (recipe, archive) = workbook::package_with_source(output, &directory, source)?;
         let bytes = toolkit_package::canonical_json(&recipe)?;
         let pin = ContentDigest::of_bytes(&bytes);
         let bundle = ReviewedBundle::from_recipe(&bytes, &pin)?;
@@ -253,7 +257,7 @@ mod tests {
             .tempdir()
             .unwrap();
         let output_path = output.path().canonicalize().unwrap();
-        let candidate = Candidate::workbook(&output_path, root.path()).unwrap();
+        let candidate = Candidate::workbook(&output_path, root.path(), None).unwrap();
         let name = "excel_save_workbook";
         assert!(!candidate.matches_attached(name, &[]));
         assert!(!candidate.matches_attached(name, &["other".into()]));

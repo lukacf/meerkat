@@ -2388,3 +2388,57 @@ test("ambiguous Slack account controls withhold setup and sign-in but preserve s
   await click("Sign out", {});
   assert.deepEqual(calls, [{ action: "account", command: "logout", server: "existing", confirm: "existing" }]);
 });
+
+test("a new Slack app manifest contains only the reviewed callback, one user scope and a fixed name", async t => {
+  const { document, edit, click, button, calls, ready } = await mount(t);
+  const writes = [];
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true,
+    value: { writeText: async text => writes.push(text) } });
+  t.after(() => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else delete navigator.clipboard;
+  });
+  await edit("Source", "slack");
+  const setup = [...document.querySelectorAll("details")].find(node =>
+    node.querySelector("summary")?.textContent === "Set up a new internal Slack app");
+  assert.ok(setup && !setup.open);
+  await act(async () => setup.querySelector("summary").click());
+  assert.ok(setup.open);
+  const label = "Copy Slack app manifest";
+  assert.ok(!button(label));
+  await edit("Slack app ID", "A123");
+  await edit("Slack client ID", "123.456");
+  await edit("Workspace ID and user ID", "T123:U456");
+  await edit("Public Slack channel ID", "C123");
+  await edit("Slack client secret setup", "file");
+  await edit("Absolute path to the client secret file", "/private/location");
+  await edit("Registered callback port", "3118");
+  assert.deepEqual(writes, []);
+  await click(label);
+  assert.deepEqual(writes, [setup.querySelector("pre").textContent]);
+  assert.deepEqual(JSON.parse(writes[0]), {
+    display_information: { name: "Meerkat Channel Reader" },
+    oauth_config: { redirect_urls: ["http://127.0.0.1:3118/mcp/oauth/callback"], scopes: { user: ["channels:history"] } },
+  });
+  assert.match(setup.textContent, /Copied\./);
+  await edit("Registered callback port", "3119");
+  assert.doesNotMatch(setup.textContent, /Copied\.|3118/);
+  assert.match(setup.querySelector("pre").textContent, /:3119\//);
+  assert.equal(document.querySelector('[type="checkbox"]').checked, false);
+  await edit("Registered callback port", "80");
+  assert.ok(!button(label) && !setup.querySelector("pre"));
+  assert.deepEqual(calls, []);
+  assert.equal(writes.length, 1);
+  assert.ok(!ready.some(Boolean));
+});
+
+test("a browser without clipboard access keeps the Slack manifest available for manual copy", async t => {
+  const { document, edit, click, calls } = await mount(t);
+  await edit("Source", "slack");
+  await edit("Registered callback port", "4321");
+  await click("Copy Slack app manifest");
+  assert.match(document.body.textContent, /copy it manually/);
+  assert.match(document.querySelector("details pre").textContent, /:4321\/mcp\/oauth\/callback/);
+  assert.deepEqual(calls, []);
+});

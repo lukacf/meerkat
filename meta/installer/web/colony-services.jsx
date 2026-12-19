@@ -4,7 +4,7 @@ import {
   matchesInputs, prepareReads, publicResultLimit, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
-import { Action, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
 
@@ -255,6 +255,32 @@ function SlackPrompt() {
     separate protected window for the client secret. Never paste it here. Sign-in and member grants are separate.</p>;
 }
 
+function SlackAppSetup({ callback }) {
+  const manifest = callback && JSON.stringify({
+    display_information: { name: "Meerkat Channel Reader" },
+    oauth_config: { redirect_urls: [callback], scopes: { user: ["channels:history"] } },
+  }, null, 2);
+  return <details>
+    <summary>Set up a new internal Slack app</summary>
+    <p>The app can request access to public channel history beyond your chosen channel.
+      Connect limits this read to the channel you review below.</p>
+    {manifest ? <>
+      <p>Check the callback and user scope. Copy this manifest for a new app only.
+        If you change the port, update the redirect URL in Slack too.</p>
+      <CopyableText key={callback} text={manifest} label="Copy Slack app manifest" />
+      <ol>
+        <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">Slack app settings</a>.
+          Create a new app, choose <strong>Paste a manifest</strong> and select the intended workspace.
+          Review the settings in Slack before creating the app.</li>
+        <li>Under <strong>Agents</strong>, enable the Slack Model Context Protocol (MCP) Server.</li>
+        <li>Check the redirect URL and user scope under <strong>OAuth &amp; Permissions</strong>.
+          From <strong>Basic Information</strong>, copy only the app ID and client ID into this form.
+          Keep the client secret out of Forge.</li>
+      </ol>
+    </> : <p>Enter a valid callback port above to prepare the manifest. For example, use 3118 if available.</p>}
+  </details>;
+}
+
 function SlackRead({ draft, change, optional, scope }) {
   const callback = slackCallback(draft.callback_port);
   return <>
@@ -263,6 +289,11 @@ function SlackRead({ draft, change, optional, scope }) {
       target="_blank" rel="noopener noreferrer">Slack’s registration instructions</a>.
       Use a workspace user with exactly the <code>channels:history</code> user scope. Bot accounts and
       enterprise-wide installs are unsupported. You can configure one Slack read per destination.</p>
+    <Field label="Registered callback port" inputMode="numeric" value={draft.callback_port}
+      placeholder="3118" onChange={callback_port => change({ callback_port })} />
+    <p>Register this exact callback URL in Slack{" "}
+      <code>{callback ?? "http://127.0.0.1:PORT/mcp/oauth/callback"}</code></p>
+    <SlackAppSetup callback={callback} />
     <Field label="Slack app ID" value={draft.app_id} placeholder="A123" onChange={app_id => change({ app_id })} />
     <Field label="Slack client ID" value={draft.client_id} placeholder="123.456" onChange={client_id => change({ client_id })} />
     <SlackChannelLink draft={draft} change={change} />
@@ -270,10 +301,6 @@ function SlackRead({ draft, change, optional, scope }) {
       Enter it after the workspace ID, as in <code>T123:U456</code> or <code>T123:W456</code>.</p>
     <Field label="Workspace ID and user ID" value={draft.account} placeholder="T123:U456"
       onChange={account => change({ account })} />
-    <Field label="Registered callback port" inputMode="numeric" value={draft.callback_port}
-      placeholder="3118" onChange={callback_port => change({ callback_port })} />
-    <p>Register this exact callback URL in Slack{" "}
-      <code>{callback ?? "http://127.0.0.1:PORT/mcp/oauth/callback"}</code></p>
     <Field label="Slack client secret setup" value={draft.browser_prompt ? "browser" : "file"}
       onChange={value => change({ browser_prompt: value === "browser" ? true : undefined, secret_file: undefined })}>
       <option value="browser">Protected browser window</option>

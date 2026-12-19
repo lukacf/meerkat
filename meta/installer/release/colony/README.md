@@ -212,6 +212,17 @@ user and the single user scope `channels:history`. This connector cannot use a
 bot or an enterprise-wide installation. Register the exact callback shown
 in the form. For port 3118 this is `http://127.0.0.1:3118/mcp/oauth/callback`.
 
+For a new internal app, enter the callback port and expand **Set up a new
+internal Slack app**. Check the displayed settings and choose **Copy Slack
+app manifest**. The JSON contains a fixed display name, the loopback callback
+and one user scope. It contains no team, account or client data.
+In [Slack app settings](https://api.slack.com/apps), create a new app using
+[Paste a manifest](https://docs.slack.dev/ai/slack-mcp-server/developing/).
+Choose the workspace and review the settings before creating the app. Enable
+the MCP server under **Agents**. Check **OAuth & Permissions** again if you
+change the port. Slack's user scope can cover other public channels, while
+Connect binds this read to the selected channel.
+
 Enter the app and client IDs, workspace and member IDs together (for example
 `T123:U456`), a public channel ID and a message limit from 1 to 100. The
 destination supports one Slack read. It requests a single page and can miss

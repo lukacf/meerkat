@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 
 export function Field({ label, value, onChange, children, ...props }) {
   const Control = children ? "select" : "input";
@@ -11,6 +11,23 @@ export function Field({ label, value, onChange, children, ...props }) {
 
 export function Action({ primary, ...props }) {
   return <button type="button" className={primary ? "setup-action primary" : "setup-action"} {...props} />;
+}
+
+export function CopyableText({ text, label }) {
+  const [notice, setNotice] = useState("");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice("Copied.");
+    } catch {
+      setNotice("Select the text above to copy it manually.");
+    }
+  }
+  return <>
+    <pre tabIndex={0}>{text}</pre>
+    <button type="button" className="setup-action" onClick={copy}>{label}</button>
+    {notice && <p role="status">{notice}</p>}
+  </>;
 }
 
 export function PublicSearchDetails({ read }) {

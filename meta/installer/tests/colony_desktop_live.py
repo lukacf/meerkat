@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 
 async def serve(home: Path, port: int):
@@ -21,6 +22,7 @@ async def serve(home: Path, port: int):
     from launchkit.colony_browser_session import reopen_colony_browser
     if reopen_colony_browser(home):
         return
+    (home / "checked").touch()
     from launchkit.local_team import serve as serve_forge
     from launchkit.server import STUDIO_ROOT, app
     if STUDIO_ROOT != home:
@@ -45,6 +47,8 @@ async def serve(home: Path, port: int):
                     break
                 await asyncio.sleep(.1)
             else:
+                if server.done():
+                    await server
                 raise RuntimeError("Browser did not enter Forge")
         owner.request_quit()
         await asyncio.wait_for(server, 25)
@@ -58,8 +62,11 @@ async def serve(home: Path, port: int):
 def wait_for(path, seconds):
     deadline = time.monotonic() + seconds
     while not path.exists():
+        failure = path.parent / "failed"
+        if failure.exists():
+            raise RuntimeError(f"Desktop server failed: {failure.read_text()}")
         if time.monotonic() >= deadline:
-            stages = ["started", "imported", "issued", "opened", "reopened", "stopped"]
+            stages = ["started", "checked", "imported", "issued", "opened", "reopened", "stopped"]
             seen = [stage for stage in stages if (path.parent / stage).exists()]
             raise RuntimeError(f"Desktop check did not reach {path.name}. Observed {seen}")
         time.sleep(.2)
@@ -90,7 +97,18 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int)
     args = parser.parse_args()
     if args.serve:
-        asyncio.run(serve(Path(os.environ["META_FORGE_HOME"]), args.port))
+        root = Path(os.environ["META_FORGE_HOME"])
+        try:
+            asyncio.run(serve(root, args.port))
+        except Exception as error:
+            # Launch Services discards stderr. Report code locations only,
+            # never request contents, private paths or exception messages.
+            frames = traceback.extract_tb(error.__traceback__)
+            location = " ".join(f"{Path(f.filename).name}:{f.lineno}" for f in frames)
+            report = root / "failure.tmp"
+            report.write_text(f"{type(error).__name__} {location}")
+            report.replace(root / "failed")
+            raise
     else:
         with tempfile.TemporaryDirectory(prefix="forge-desktop-") as folder:
             launch(Path(folder).resolve())

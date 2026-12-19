@@ -38,9 +38,11 @@ jobs:
           node-version: '22'
       - name: Build the local Forge web application
         run: |
-          python -m pip install ./sdk/python -e ./installer
+          python -m venv "$RUNNER_TEMP/forge-env"
+          "$RUNNER_TEMP/forge-env/bin/python" -I -m pip install ./sdk/python -e ./installer
           npm --prefix console ci --ignore-scripts
           npm --prefix installer/web ci
           npm --prefix installer/web run build
       - name: Verify two browser admissions on one local server
-        run: python -I -B installer/tests/colony_desktop_live.py
+        run: |
+          "$RUNNER_TEMP/forge-env/bin/python" -I -B installer/tests/colony_desktop_live.py

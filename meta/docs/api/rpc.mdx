@@ -3064,9 +3064,9 @@ session_id?, seat?, instructions?, schedules?}`. `state` is `committed`,
 `removed`. `seat`, on a create and on the settle of a preparation, is
 `seated` or `owed` (see [`meta/identity/create`](#meta%2Fidentity%2Fcreate)). `instructions` is on the
 first answer of an update that names `set.instructions` (see
-[`meta/identity/update`](#meta%2Fidentity%2Fupdate)). `schedules` is on the first
-answer of an archive, an unarchive and a removal, and says what became of
-the schedules that target the agent (see those methods below).
+[`meta/identity/update`](#meta%2Fidentity%2Fupdate)). `schedules` describes the latest
+attempt to apply an archive, unarchive or removal to the agent's schedules
+(see those methods below).
 
 ### Refusals
 
@@ -3526,7 +3526,7 @@ schedule for it (`meta/schedule/*`):
 - a **removal** ends every schedule that targets the agent.
 
 The agent's entry of the answer says how the agent's schedules stand after
-the change, on the first answer of the change: `schedules: {effect, count,
+each attempt in `schedules: {effect, count,
 schedules, incomplete?}`, where `effect` is `paused`, `resumed` or `ended`
 and each schedule is `{schedule_id, name?}`. After an archive the list is
 the agent's schedules that are paused for it; after an unarchive it is the
@@ -3534,7 +3534,10 @@ agent's schedules that are active after the call, one a person resumed by
 name while the agent was archived included; after a removal it is the ended
 ones. A schedule somebody paused by name is on neither of the first two
 lists. `incomplete: true` is written when a schedule could not be read or
-changed; the same request asked again follows the rest. A plan of the
+changed. Repeat the same request to try the rest. Each retry that still
+applies returns a fresh report. A removal retry counts only schedules ended
+on that pass. Earlier deletions have already left the active list. A retry
+of a superseded change skips this step and omits the report. A plan of the
 change (`meta/identity/plan`) carries the same member with the list the
 change would answer, as the schedules are when the plan is made; it is no
 part of the rendering.

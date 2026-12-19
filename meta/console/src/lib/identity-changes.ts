@@ -374,10 +374,7 @@ export interface ScheduleRef {
   name?: string;
 }
 
-/** What became of the schedules that target an agent: paused by its
- * archive, resumed by its unarchive, ended by its removal. Only the first
- * answer of such a change states it; the same request answered again
- * states none. */
+/** The schedule owner's report for this attempt. */
 export interface SchedulesFollowed {
   /** `paused`, `resumed` or `ended`. */
   effect: string;
@@ -386,9 +383,6 @@ export interface SchedulesFollowed {
   /** A schedule could not be read or changed: the list is what was done
    * so far, and the same request sent again follows the rest. */
   incomplete: boolean;
-  /** The console's own: the same request was sent again after an answer
-   * that was incomplete, and that answer states nothing of the schedules. */
-  askedAgain?: boolean;
 }
 
 export interface AgentOutcome {
@@ -484,26 +478,6 @@ function agentOutcomeOf(value: unknown): AgentOutcome | null {
     ...(instructionKind ? { instructions: { kind: instructionKind, ...(reason ? { reason } : {}) } } : {}),
     ...(schedules ? { schedules } : {}),
   };
-}
-
-/**
- * The outcome of a request that was sent again, with what its first answer
- * said of the agent's schedules. The same request answered again states
- * the agent's state and nothing of its schedules, so an answer is never
- * taken whole in place of the first: where it says nothing of an agent's
- * schedules and the first answer did, the first answer's word stays, marked
- * as asked again. An answer that states them itself is kept as it is.
- */
-export function keepFirstSchedules(first: IdentityOutcome, again: IdentityOutcome): IdentityOutcome {
-  if (!("agents" in first) || !("agents" in again)) return again;
-  let kept = false;
-  const agents = again.agents.map((agent) => {
-    const said = first.agents.find((known) => known.name === agent.name)?.schedules;
-    if (agent.schedules || !said) return agent;
-    kept = true;
-    return { ...agent, schedules: { ...said, askedAgain: true } };
-  });
-  return kept ? { ...again, agents } : again;
 }
 
 /** The answer of a change or of the operation read; null for an answer
@@ -1011,7 +985,7 @@ function schedulesSentence(followed: SchedulesFollowed, done: string): string | 
  * What a change did to the schedules that target its agent, in words: how
  * many, what was done, and which by name. A schedule without a name is
  * counted and never shown by its id (the ids are for Technical details).
- * Nothing for an answer that states none (a replay, a team whose host
+ * Nothing for an answer that states none (a superseded change, a team whose host
  * gives the family no schedules), for a change that had none to follow,
  * and for an effect this console has no words for.
  */
@@ -1036,13 +1010,9 @@ export function schedulesWords(followed: SchedulesFollowed | undefined): string[
   const sentence = schedulesSentence(followed, done);
   if (sentence) lines.push(sentence);
   if (followed.incomplete) {
-    if (followed.askedAgain) {
-      lines.push("Not every schedule could be changed at first. The team was asked again to follow the rest.");
-    } else {
-      lines.push(sentence
-        ? "Not every schedule could be changed. Try again to follow the rest."
-        : "Its schedules could not be changed. Try again to follow them.");
-    }
+    lines.push(sentence
+      ? "Not every schedule could be changed. Try again to follow the rest."
+      : "Its schedules could not be changed. Try again to follow them.");
   }
   return lines;
 }
@@ -1069,11 +1039,9 @@ export function plannedSchedulesWords(planned: SchedulesFollowed | undefined): s
   }
 }
 
-/** Whether a change's answer says that not every schedule was followed
- * and the same request has not been sent again since: trying again is
- * then what follows the rest. */
+/** A partial result can be retried under the same request id. */
 export function schedulesOweRetry(outcome: IdentityOutcome): boolean {
-  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true && !agent.schedules.askedAgain);
+  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true);
 }
 
 /** What the host's roster and an agent's record say of one name, as a
@@ -1159,7 +1127,7 @@ export function outcomeWords(change: IdentityChangeKind, outcome: IdentityOutcom
   lines.push(...schedulesWords(agent?.schedules));
   const instructions = instructionOutcomeWords(agent?.instructions);
   if (instructions) lines.push(instructions);
-  return { tone: "ok", title, lines };
+  return { tone: schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
 }
 
 /**

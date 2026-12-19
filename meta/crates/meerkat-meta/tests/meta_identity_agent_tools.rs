@@ -2348,7 +2348,7 @@ fn the_descriptions_say_what_a_model_must_know() {
     for (tool, own) in follows_schedules {
         for sentence in [
             own,
-            "The first `done` answer says how they stand in `agents[0].schedules`: `effect` and \
+            "Each `done` answer that checks schedules reports that attempt in `agents[0].schedules`: `effect` and \
              `count` (how many), never which schedules they are.",
             "`incomplete: true` there means one could not be read or changed yet: the identical \
              call with the same `request_id` follows the rest.",
@@ -3352,7 +3352,8 @@ async fn identity_get_reads_one_agent_and_answers_unknown_for_a_name_it_is_not_s
 /// A launch's schedules as its host gives them to the family: two schedules
 /// target the agent, whoever wrote them, and each change of the agent takes
 /// both with it.
-struct TwoSchedules;
+#[derive(Default)]
+struct TwoSchedules(std::sync::atomic::AtomicUsize);
 
 impl TwoSchedules {
     fn both(effect: ScheduleEffect) -> SchedulesFollowed {
@@ -3375,6 +3376,15 @@ impl AgentSchedules for TwoSchedules {
         _agent: &str,
         effect: ScheduleEffect,
     ) -> SchedulesFollowed {
+        // The middle attempt of each operation fails partway through.
+        // Its caller must see that, even after an earlier complete pass.
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 == 1 {
+            return SchedulesFollowed::new(
+                effect,
+                vec![ScheduleRef::new("sched-nightly", None)],
+                true,
+            );
+        }
         Self::both(effect)
     }
 
@@ -3401,7 +3411,7 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
     assert!(
         rig.runtime.attach_identity_policy(
             policy(),
-            IdentityFamilyOptions::new().with_schedules(Arc::new(TwoSchedules)),
+            IdentityFamilyOptions::new().with_schedules(Arc::new(TwoSchedules::default())),
         ),
         "the launch attaches its identity policy and its schedules"
     );
@@ -3418,13 +3428,16 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
         .as_str()
         .expect("a spec digest")
         .to_owned();
-    let one = json!({"name": "scout", "expected_spec_digest": digest});
-
     for (tool, effect) in [
         (IDENTITY_ARCHIVE, "paused"),
         (IDENTITY_UNARCHIVE, "resumed"),
         (IDENTITY_REMOVE, "ended"),
     ] {
+        let one = json!({
+            "name": "scout",
+            "expected_spec_digest": digest,
+            "request_id": format!("schedules-{effect}"),
+        });
         let answer = rig
             .tool(LEAD, &format!("schedules-{tool}"), tool, one.clone())
             .await;
@@ -3438,6 +3451,20 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
             json!({"effect": effect, "count": 2}),
             "{tool} tells an agent the effect and the count, and no list: {}",
             answer.content
+        );
+        let retry = rig
+            .tool(LEAD, &format!("retry-{effect}"), tool, one.clone())
+            .await;
+        assert_eq!(
+            retry.content["agents"][0]["schedules"],
+            json!({"effect": effect, "count": 1, "incomplete": true}),
+            "{tool} reports the new partial result"
+        );
+        let settled = rig.tool(LEAD, &format!("settle-{effect}"), tool, one).await;
+        assert_eq!(
+            settled.content["agents"][0]["schedules"],
+            json!({"effect": effect, "count": 2}),
+            "{tool} reports convergence"
         );
         let said = answer.content.to_string();
         for hidden in [

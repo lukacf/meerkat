@@ -737,17 +737,16 @@ class AgentOutcome:
     and its first message did not start; it is seated without a restart at
     its next delivery. ``instructions`` is on an update's outcome only.
     ``schedules`` says how the agent's schedules stand after the change
-    (:class:`SchedulesFollowed`): it is on the first answer of an archive,
-    an unarchive and a removal, on a launch whose host gives the family its
-    schedules (the stdio gateway does).
+    (:class:`SchedulesFollowed`). When the host connects schedules, each
+    archive, unarchive or removal that still applies reports its own
+    attempt. A removal retry counts schedules ended on that pass.
 
     ``seat`` and ``session_id`` say how the agent stands when the outcome is
     answered: a replay of the request, and a later ``operation`` read,
     answer today's session, and no ``seat`` once the agent is neither seated
-    nor owed its seat (it was archived or removed since). A replay and an
-    ``operation`` read state no ``schedules`` either, so do not compare a
-    retry's answer whole with the first one: the ``operation_id`` and each
-    agent's ``state`` and ``spec_digest`` are what stays.
+    nor owed its seat (it was archived or removed since). An ``operation``
+    read does not run or report a schedule attempt. Compare retries by
+    ``operation_id`` and each agent's ``state`` and ``spec_digest``.
     """
 
     name: str

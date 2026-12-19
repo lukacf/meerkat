@@ -370,6 +370,66 @@ feature from the Meerkat repository:
 ./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc
 ```
 
+### Optional camera input on public GPT Live 1.2
+
+Use `answerGptLiveVideoOffer` only when the host has explicitly enabled video
+on `gpt-live-1.2`. The host owns the model choice. The default remains
+`gpt-live-1.1`. The `video_in` flag describes frame uploads through
+`live/send_input`. Camera frames travel directly on the WebRTC peer.
+
+Import the standalone `@rkat/sdk/live-webrtc` module in browser code.
+It runs without Node built-ins or the Node WebSocket client. Use a
+bundler or import map to resolve the package name.
+
+On a fresh browser peer, add the microphone track and set up the call's
+event channel first. Register the session readiness listener **before**
+creating the offer. In this example, `waitUntilReady(channelId, signal)`
+is an application callback that resolves for that channel after the
+session starts and rejects on cancellation or failure. The SDP answer
+alone does not establish readiness. Use a browser bridge that implements
+`LiveWebrtcAnswerClient` by forwarding the request to the owning Node
+client's `liveWebrtcAnswer`. Keep credentials and delegation on the server.
+
+```ts
+import { answerGptLiveVideoOffer } from "@rkat/sdk/live-webrtc";
+
+if (opened.transport.transport !== "webrtc") throw new Error("Expected WebRTC");
+// The call owner aborts this signal on hangup, transport loss or replacement.
+const call = new AbortController();
+const video = await answerGptLiveVideoOffer(
+  bridge, opened.channel_id, opened.transport, peer,
+  {
+    model: "gpt-live-1.2",
+    codecs: RTCRtpSender.getCapabilities("video")?.codecs ?? [],
+    signal: call.signal,
+    waitUntilReady,
+  },
+);
+shareButton.disabled = !video.available;
+shareButton.onclick = async () => {
+  try {
+    await video.startCamera(navigator.mediaDevices);
+  } catch {
+    // Permission denial leaves the microphone running.
+    statusLabel.textContent = "Camera unavailable. Voice is still available.";
+  }
+};
+stopButton.onclick = () => video.stopCamera();
+```
+
+The helper negotiates a send-only H.264 transceiver before creating the
+offer and waits for ICE gathering to finish. It leaves the camera off until
+the user starts sharing. If H.264 is unavailable or the answer declines
+video, `available` is false and the call can continue by voice. Stopping
+and restarting the camera reuses the same sender. An audio-only offer
+requires a new call to add video.
+
+Abort the call signal on teardown, including during setup. Once connected,
+`await video.close()` also stops capture and waits for detachment. The call
+owner still closes the channel, microphone and peer. Earlier images can
+remain in the provider's conversation after capture stops. See
+[OpenAI's WebRTC video guide](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video).
+
 ### Session lifecycle on wrappers
 
 Cancellation and archive operations live on the runtime-backed session wrappers:

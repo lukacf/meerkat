@@ -646,8 +646,7 @@ methods do not proxy a placed member's host-local session in multi-host v1.
 
 A Rust host can opt in to [`gpt-live-1.2`](https://developers.openai.com/api/docs/models/gpt-live-1.2)
 for continuous voice over WebRTC. Meerkat's public Live path still defaults to
-`gpt-live-1.1`, and hosts can keep a `gpt-live-1` pin. This path carries audio
-only. It does not enable camera input.
+`gpt-live-1.1`, and hosts can keep a `gpt-live-1` pin. With 1.2, a browser can also share a camera over the same WebRTC connection.
 
 OpenAI's Live API schedules speech continuously. When a request needs tools,
 files, or reasoning, the voice model delegates it to Meerkat. The channel's
@@ -673,6 +672,28 @@ To opt in, set `PublicGptLiveOpenAuthorityConfig.execution_identity.model` to
 `live/open` request across all three revisions. The profile ID
 `openai.gpt-live-1.client-context.v1` selects client delegation, and the host
 owns the model choice.
+
+**Optional camera sharing on 1.2.** Have the host tell the browser which model
+it selected for this channel. Use the TypeScript SDK's
+`answerGptLiveVideoOffer` on a fresh peer with the microphone and event
+channel already attached. Register the channel's readiness listener before
+creating the offer. The helper negotiates a send-only H.264 video transceiver
+alongside audio. It waits for the application's `waitUntilReady` callback
+to confirm that this session has started. An audio-only offer requires a
+new call to add video.
+
+Enable the share button only when the returned controller is `available`.
+Call `startCamera(navigator.mediaDevices)` from a user action and
+`stopCamera()` to end capture. If permission is denied or the peer declines
+video, voice remains available. Abort the supplied signal on hangup,
+connection loss or channel replacement, even during setup. Stopping capture
+cannot retract images already shared with the provider.
+
+Camera media travels to Live over WebRTC. The broker discards sampled
+image fragments from the sideband and continues to send text delegations
+to the durable executor. The `video_in` flag remains false because it
+describes frames uploaded through `live/send_input`. See the
+[WebRTC video guide](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video).
 
 Set `PublicGptLiveOpenAuthorityConfig.voice` before opening the session. The
 broker recognizes the new [Live voice names](https://developers.openai.com/api/docs/guides/live-conversations#voice-options)
@@ -1430,7 +1451,7 @@ least one release.
 
 ## Limitations and known gaps
 
-- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public GPT Live (`gpt-live-1.1`, `gpt-live-1`) uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
+- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public GPT Live (`gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1`) uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
 - **One live channel per session.** A session has at most one live channel at a time. For per-member live channels in mobs, open channels against individual member sessions.
 - **Deferred sessions are model-gated.** `live/open` may materialize a deferred session whose resolved model is realtime-capable; a deferred non-realtime session is rejected before channel creation. When the open materializes a deferred session, or opens one whose create-time prompt is still staged, the prompt reaches the realtime model as the session's first user row: the run-start hooks admit it once, and a later text turn does not deliver it again. A hook that refuses it keeps it staged for the first text turn; the open goes ahead without it and reports `staged_prompt_refused` in the result's `advisories`.
 - **Live rows wait for a running member turn.** Transcript rows commit in arrival order behind a running turn of the member, so the persisted transcript can lag the conversation by that turn's length (on a WebSocket or WebRTC channel, by each member turn queued behind it while turns run back to back; that channel's voice and events keep flowing meanwhile); rows handed to a channel close are held in memory until they commit and are lost if the process exits first, and a row released mid-close can commit ahead of an earlier held row (see [Transcript rows while the member's turn runs](#transcript-rows-while-the-member%E2%80%99s-turn-runs)).

@@ -67,11 +67,24 @@ export async function answerLiveWebrtcOffer(
     throw new Error("RTCPeerConnection.createOffer() did not produce SDP");
   }
   await peerConnection.setLocalDescription(offer);
+  return exchangeLiveWebrtcSdp(client, channelId, transport, peerConnection, offer.sdp);
+}
+
+async function exchangeLiveWebrtcSdp(
+  client: LiveWebrtcAnswerClient,
+  channelId: string,
+  transport: WireLiveTransportBootstrapWebrtc,
+  peerConnection: Pick<LiveWebrtcPeerConnectionLike, "setRemoteDescription">,
+  offerSdp: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const result = await client.liveWebrtcAnswer({
     channel_id: channelId,
     token: transport.token,
-    offer_sdp: offer.sdp,
+    offer_sdp: offerSdp,
   });
+  signal?.throwIfAborted();
+  if (!result.answer_sdp?.trim()) throw new Error("Missing WebRTC answer SDP");
   await peerConnection.setRemoteDescription({
     type: "answer",
     sdp: result.answer_sdp,
@@ -192,4 +205,189 @@ export function parseLiveNotification(
     default:
       return undefined;
   }
+}
+
+// Structural browser types keep this module usable in Node without lib.dom.
+interface CameraTrack {
+  readonly kind: string;
+  readonly readyState: string;
+  stop(): void;
+  addEventListener(type: "ended", listener: () => void): void;
+  removeEventListener(type: "ended", listener: () => void): void;
+}
+
+interface VideoCodec {
+  readonly mimeType: string;
+}
+
+interface VideoTransceiver {
+  readonly currentDirection: string | null;
+  readonly sender: { replaceTrack(track: CameraTrack | null): Promise<void> };
+  setCodecPreferences(codecs: VideoCodec[]): void;
+}
+
+export interface GptLiveVideoPeer
+  extends Pick<LiveWebrtcPeerConnectionLike, "createOffer" | "setRemoteDescription"> {
+  readonly localDescription: LiveWebrtcOfferDescription | null;
+  readonly iceGatheringState: string;
+  addEventListener(type: "icegatheringstatechange", listener: () => void): void;
+  removeEventListener(type: "icegatheringstatechange", listener: () => void): void;
+  addTransceiver(kind: "video", init: { direction: "sendonly" }): VideoTransceiver;
+  setLocalDescription(description: { type: "offer"; sdp: string }): Promise<void>;
+}
+
+export interface GptLiveVideoOptions {
+  /** The host's explicit choice for this channel. Never sent to live/open. */
+  readonly model: "gpt-live-1.2";
+  /** RTCRtpSender.getCapabilities("video")?.codecs from the browser. */
+  readonly codecs: readonly VideoCodec[];
+  /** Abort on hangup, transport loss, or channel replacement. */
+  readonly signal: AbortSignal;
+  /** Resolve only for the same started session. Observe the signal while waiting. */
+  waitUntilReady(channelId: string, signal: AbortSignal): Promise<void>;
+}
+
+export interface GptLiveVideo {
+  /** False if the browser lacks H.264, the answer declined video, or the call ended. */
+  readonly available: boolean;
+  readonly sharing: boolean;
+  /** Call from a user action with navigator.mediaDevices. */
+  startCamera(mediaDevices: {
+    getUserMedia(constraints: { audio: false; video: true }): Promise<{ getTracks(): CameraTrack[] }>;
+  }): Promise<void>;
+  stopCamera(): Promise<void>;
+  /** Releases only this video sender. The caller owns the microphone and peer. */
+  close(): Promise<void>;
+}
+
+function waitForIce(peer: GptLiveVideoPeer, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      peer.removeEventListener("icegatheringstatechange", check);
+      signal.removeEventListener("abort", abort);
+    };
+    const check = () => {
+      if (peer.iceGatheringState === "complete") {
+        cleanup();
+        resolve();
+      }
+    };
+    const abort = () => {
+      cleanup();
+      reject(signal.reason);
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out gathering WebRTC ICE candidates"));
+    }, 10_000);
+    peer.addEventListener("icegatheringstatechange", check);
+    signal.addEventListener("abort", abort);
+    if (signal.aborted) abort();
+    else check();
+  });
+}
+
+/**
+ * Opt in on a fresh peer with microphone audio and the call's event channel
+ * already attached. Negotiate a sender without opening the camera. The
+ * returned controller belongs exclusively to this peer and channel.
+ */
+export async function answerGptLiveVideoOffer(
+  client: LiveWebrtcAnswerClient,
+  channelId: string,
+  transport: WireLiveTransportBootstrapWebrtc,
+  peer: GptLiveVideoPeer,
+  options: GptLiveVideoOptions,
+): Promise<GptLiveVideo> {
+  const { signal } = options;
+  signal.throwIfAborted();
+  if (options.model !== "gpt-live-1.2") throw new Error("Video requires a GPT Live 1.2 host");
+  const h264 = options.codecs.filter(codec => codec.mimeType.toLowerCase() === "video/h264");
+  const video = h264.length ? peer.addTransceiver("video", { direction: "sendonly" }) : undefined;
+  video?.setCodecPreferences(h264);
+  const offer = await peer.createOffer();
+  signal.throwIfAborted();
+  if (!offer.sdp?.trim()) throw new Error("Missing WebRTC offer SDP");
+  await peer.setLocalDescription({ type: "offer", sdp: offer.sdp });
+  await waitForIce(peer, signal);
+  signal.throwIfAborted();
+  const sdp = peer.localDescription?.sdp;
+  if (!sdp?.trim()) throw new Error("Missing gathered WebRTC offer SDP");
+  await exchangeLiveWebrtcSdp(client, channelId, transport, peer, sdp, signal);
+  signal.throwIfAborted();
+  await options.waitUntilReady(channelId, signal);
+  signal.throwIfAborted();
+  return cameraController(video, signal);
+}
+
+function cameraController(video: VideoTransceiver | undefined, signal: AbortSignal): GptLiveVideo {
+  let closed = false;
+  let request: symbol | undefined;
+  let camera: CameraTrack | undefined;
+  let sharing = false;
+  // Sequence detach after a pending attach, including across stop/start races.
+  let pending = Promise.resolve();
+  function replace(track: CameraTrack | null) {
+    const change = pending.then(() => video?.sender.replaceTrack(track));
+    pending = change.catch(() => {});
+    return change;
+  }
+  function ended() {
+    void stop();
+  }
+  function stop() {
+    request = undefined;
+    sharing = false;
+    if (!camera) return pending;
+    camera.removeEventListener("ended", ended);
+    camera.stop();
+    camera = undefined;
+    // Even a closed peer which refuses detachment has no live capture left.
+    void replace(null);
+    return pending;
+  }
+  function close() {
+    closed = true;
+    signal.removeEventListener("abort", close);
+    return stop();
+  }
+  signal.addEventListener("abort", close);
+  const available = () => !closed && video?.currentDirection === "sendonly";
+  return {
+    get available() {
+      return available();
+    },
+    get sharing() {
+      return sharing;
+    },
+    async startCamera(mediaDevices) {
+      if (!available() || request) throw new Error("Camera unavailable or already requested");
+      const attempt = Symbol();
+      request = attempt;
+      try {
+        const stream = await mediaDevices.getUserMedia({ audio: false, video: true });
+        const tracks = stream.getTracks();
+        const track = tracks.find(t => t.kind === "video" && t.readyState === "live");
+        for (const other of tracks) if (other !== track) other.stop();
+        if (!track) throw new Error("No live camera track");
+        if (request !== attempt || !available()) {
+          track.stop();
+          throw new Error("Camera request cancelled");
+        }
+        camera = track;
+        track.addEventListener("ended", ended);
+        await replace(track);
+        if (request !== attempt || track.readyState !== "live" || !available()) {
+          throw new Error("Camera request cancelled");
+        }
+        sharing = true;
+      } catch (error) {
+        if (request === attempt) await stop();
+        throw error;
+      }
+    },
+    stopCamera: stop,
+    close,
+  };
 }

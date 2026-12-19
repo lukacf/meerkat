@@ -1411,6 +1411,8 @@ impl PublicLiveBrokerFactory {
             // always has a provider that is listening.
             wake_policy: None,
             idle_timeout_s: None,
+            speech_eagerness: None,
+            safety_identifier: Field::Absent,
         }
     }
 
@@ -3879,8 +3881,13 @@ impl SessionState {
             | ServerEvent::Ringing { .. }
             | ServerEvent::Answered { .. }
             | ServerEvent::TransportFailed { .. } => {}
-            ServerEvent::Response { .. } => {
-                // Client delegation never produces backend Responses events.
+            // The camera is a WebRTC input to Live only. A sampled fragment
+            // on the sideband carries neither a new task nor permission to
+            // forward media to the durable executor. Drop it at this boundary.
+            ServerEvent::DelegationVideoDelta { .. } => {}
+            ServerEvent::Warmed { .. } | ServerEvent::Response { .. } => {
+                // We use direct offers with client delegation. Neither Instant
+                // Connect warm-up nor backend Responses events are expected.
                 self.queued_observations
                     .push_back(GptLiveBrokerObservation::UnsupportedProviderEvent);
             }
@@ -13660,6 +13667,7 @@ mod tests {
 
     #[derive(Default)]
     struct Capture {
+        video: bool,
         create_body: Option<Value>,
         create_authorization: Option<String>,
         attach_authorization: Option<String>,
@@ -13673,6 +13681,11 @@ mod tests {
         body: Bytes,
     ) -> Response {
         let mut capture = capture.lock().expect("capture lock");
+        let answer = if capture.video {
+            VIDEO_ANSWER
+        } else {
+            AUDIO_ANSWER
+        };
         capture.create_body = serde_json::from_slice(&body).ok();
         capture.create_authorization = headers
             .get("authorization")
@@ -13681,7 +13694,7 @@ mod tests {
         (
             StatusCode::CREATED,
             [("content-type", "application/json")],
-            json!({"session":{"id":"live_fixture"},"transport":{"type":"webrtc","sdp":"v=0\r\nPUBLIC_ANSWER_SDP"}})
+            json!({"session":{"id":"live_fixture"},"transport":{"type":"webrtc","sdp":answer}})
                 .to_string(),
         )
             .into_response()
@@ -13750,7 +13763,24 @@ mod tests {
         assert_eq!(seed["type"], "session.commentary.append");
         assert!(seed["delegation_id"].is_null());
         send_json(&mut socket, json!({"type":"session.commentary.appended","event_id":"a1","client_event_id":seed["event_id"],"start_ms":1.0,"end_ms":1.0})).await;
-        send_json(&mut socket, delegation_created("dlg_public", "client")).await;
+        let mut created = delegation_created("dlg_public", "client");
+        let video = capture.lock().expect("capture lock").video;
+        if video {
+            created["delegation"]["video_frame_count"] = json!(1);
+        }
+        send_json(&mut socket, created).await;
+        if video {
+            let chunk = json!({
+                "type":"session.delegation.video.delta", "event_id":"vid1",
+                "delegation_id":"dlg_public", "frame_index":0, "offset_ms":3400,
+                "mime_type":"image/jpeg", "chunk_index":0, "chunk_count":1,
+                "delta":"cHJpdmF0ZQ=="
+            });
+            // Replayed video must not create another delegation, interrupt
+            // voice, or put image content into an observation.
+            send_json(&mut socket, chunk.clone()).await;
+            send_json(&mut socket, chunk).await;
+        }
         expect_progress_notice(&mut socket, &capture, "dlg_public").await;
         send_json(&mut socket, output_delta("one moment")).await;
         let release = recv_json(&mut socket, &capture).await;
@@ -13780,8 +13810,24 @@ mod tests {
         send_json(socket, json!({"type":"session.instructions.appended","event_id":"n1","client_event_id":notice["event_id"],"start_ms":1.0,"end_ms":1.0})).await;
     }
 
-    async fn local_server() -> (String, SharedCapture, tokio::task::JoinHandle<()>) {
-        let capture = Arc::new(std::sync::Mutex::new(Capture::default()));
+    const AUDIO_OFFER: &str = "v=0\r\nOFFER_SDP";
+    const AUDIO_ANSWER: &str = "v=0\r\nPUBLIC_ANSWER_SDP";
+    // Signaling fixture only. The broker must carry SDP verbatim in both
+    // directions, leaving codec negotiation to the two WebRTC endpoints.
+    const VIDEO_OFFER: &str = concat!(
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n"
+    );
+    const VIDEO_ANSWER: &str = concat!(
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=recvonly\r\n"
+    );
+
+    async fn local_server(video: bool) -> (String, SharedCapture, tokio::task::JoinHandle<()>) {
+        let capture = Arc::new(std::sync::Mutex::new(Capture {
+            video,
+            ..Capture::default()
+        }));
         let app = Router::new()
             .route("/v1/live/sessions", post(create_session))
             .route("/v1/live/sessions/{session_id}/attach", get(attach))
@@ -13798,27 +13844,41 @@ mod tests {
 
     #[tokio::test]
     async fn broker_creates_attaches_seeds_and_lowers_public_events() {
-        check_public_session("gpt-live-1.1", "marin").await;
+        check_public_session("gpt-live-1.1", "marin", false).await;
     }
 
     #[tokio::test]
     async fn broker_opens_opt_in_gpt_live_1_2_with_new_voice() {
-        check_public_session("gpt-live-1.2", "sandeul").await;
+        check_public_session("gpt-live-1.2", "sandeul", false).await;
     }
 
-    async fn check_public_session(model: &str, voice: &str) {
-        let (base_url, capture, server) = local_server().await;
+    #[tokio::test]
+    async fn broker_passes_video_sdp_and_keeps_sampled_images_out_of_client_delegation() {
+        check_public_session("gpt-live-1.2", "sandeul", true).await;
+    }
+
+    async fn check_public_session(model: &str, voice: &str, video: bool) {
+        let (offer, answer) = if video {
+            (VIDEO_OFFER, VIDEO_ANSWER)
+        } else {
+            (AUDIO_OFFER, AUDIO_ANSWER)
+        };
+        let (base_url, capture, server) = local_server(video).await;
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
             realtime_target(model, OpenAiBackendKind::OpenAiApi),
             &base_url,
         )
         .expect("admitted factory");
-        let config = PublicLiveOpenConfig::new("v=0\r\nOFFER_SDP", voice)
+        let config = PublicLiveOpenConfig::new(offer, voice)
             .expect("valid config")
             .with_instructions("Catalog guidance.");
         let bootstrap = factory.open(config).await.expect("public bootstrap");
-        assert_eq!(bootstrap.answer_sdp(), "v=0\r\nPUBLIC_ANSWER_SDP");
-        assert!(!format!("{bootstrap:?}").contains("PUBLIC_ANSWER_SDP"));
+        assert_eq!(bootstrap.answer_sdp(), answer);
+        assert!(!format!("{bootstrap:?}").contains(if video {
+            "H264"
+        } else {
+            "PUBLIC_ANSWER_SDP"
+        }));
         let (_, session) = bootstrap.into_parts();
         {
             let capture = capture.lock().expect("capture lock");
@@ -13829,7 +13889,10 @@ mod tests {
             assert!(body["session"]["audio"].get("format").is_none());
             assert_eq!(body["session"]["instructions"], "Catalog guidance.");
             assert_eq!(body["transport"]["type"], "webrtc");
-            assert_eq!(body["transport"]["sdp"], "v=0\r\nOFFER_SDP");
+            assert_eq!(body["transport"]["sdp"], offer);
+            assert!(body["session"].get("video").is_none());
+            assert!(body["session"].get("speech_eagerness").is_none());
+            assert!(body["session"].get("safety_identifier").is_none());
             assert_eq!(
                 capture.create_authorization.as_deref(),
                 Some("Bearer credential-secret")

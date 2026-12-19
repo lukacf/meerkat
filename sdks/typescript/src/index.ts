@@ -59,6 +59,7 @@ export type {
 export { LiveChannel } from "./live.js";
 export type { LiveChannelOptions } from "./live.js";
 export {
+  answerGptLiveVideoOffer,
   answerLiveWebrtcOffer,
   applyLiveAssistantPlaybackHint,
   isLiveWebrtcBootstrap,
@@ -70,6 +71,9 @@ export {
   liveWebrtcMediaConstraints,
 } from "./live_webrtc.js";
 export type {
+  GptLiveVideo,
+  GptLiveVideoOptions,
+  GptLiveVideoPeer,
   LiveAssistantPlaybackGateOptions,
   LiveAssistantPlaybackHint,
   LiveAudioParamLike,

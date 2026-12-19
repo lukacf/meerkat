@@ -29,6 +29,7 @@ mod cleanup;
 mod prepare;
 mod remote;
 mod retained;
+mod setup;
 mod slack;
 mod terminal;
 use terminal::Terminal;
@@ -155,7 +156,7 @@ struct Session<'a> {
     inbox: Arc<Inbox>,
     catalog: Arc<RwLock<Catalog>>,
     candidates: Vec<Candidate>,
-    writer: Option<LocalSetup>,
+    writer: LocalSetup,
 }
 
 // Hash the exact UTF-8 text delivered through Core. No reformatting,
@@ -260,13 +261,9 @@ impl<'a> Session<'a> {
                 .map_err(|_| "Catalog unavailable")
         })?
         .with_proposals(inbox.clone());
-        let writer = options
-            .node
-            .as_ref()
-            .map(|_| workbook::setup())
-            .transpose()?;
-        let tools = if let Some(setup) = &writer {
-            tools.with_local_setup(setup.clone())?
+        let writer = workbook::setup()?;
+        let tools = if options.node.is_some() {
+            tools.with_local_setup(writer.clone())?
         } else {
             tools
         };
@@ -345,7 +342,14 @@ impl<'a> Session<'a> {
             .read()
             .map_err(|_| "Catalog unavailable")?
             .clone();
-        for (i, proposal) in self.inbox.proposals()?.iter().enumerate() {
+        let proposals = self.inbox.proposals()?;
+        let listings = self.inbox.listings()?;
+        if !proposals.is_empty() || !listings.is_empty() {
+            eprintln!(
+                "Use /setup to choose a discovery result. Use /review separately for open access requests."
+            );
+        }
+        for (i, proposal) in proposals.iter().enumerate() {
             eprintln!(
                 "Unverified suggestion {}   {:?} for {:?} via {:?}   {:?}",
                 i + 1,
@@ -354,12 +358,10 @@ impl<'a> Session<'a> {
                 proposal.operation,
                 proposal.source
             );
-            if let Some(setup) = self
-                .writer
-                .as_ref()
-                .filter(|s| s.matches_proposal(proposal))
-            {
-                if setup.available(&catalog) {
+            if self.writer.matches_proposal(proposal) {
+                if self.options.node.is_none() {
+                    eprintln!("Start with --node to use the built-in Excel writer.");
+                } else if self.writer.available(&catalog) {
                     eprintln!(
                         "Local setup available. Use /workbook to choose the destination and review the built-in Excel writer."
                     );
@@ -396,7 +398,11 @@ impl<'a> Session<'a> {
                     );
                 }
             } else if proposal.bundle.is_some() {
-                eprintln!("Use /prepare {} to inspect the proposed bundle.", i + 1);
+                if self.options.node.is_some() {
+                    eprintln!("Use /prepare {} to inspect the proposed bundle.", i + 1);
+                } else {
+                    eprintln!("Start with --node to use local packages.");
+                }
             } else if let Some(draft) = &proposal.public_read {
                 eprintln!(
                     "Proposed public read of {} for {} with {}. Use /public {} to review.",
@@ -412,7 +418,7 @@ impl<'a> Session<'a> {
                 );
             }
         }
-        for (i, item) in self.inbox.listings()?.iter().enumerate() {
+        for (i, item) in listings.iter().enumerate() {
             eprintln!(
                 "Registry lead {0}   {1:?} version {2:?} at {3:?}. Use /explore {0} to review.",
                 i + 1,
@@ -552,19 +558,13 @@ impl<'a> Session<'a> {
             eprintln!("No decision made.");
             return Ok(());
         }
-        let resume = self.options.continue_after_approval && self.grants.outstanding()? == 1;
-        if resume {
-            eprintln!(
-                "Once connected, the operator will send one continuation turn. The model may use available tools and incur charges."
-            );
-        }
         let session = LiveSession {
             machine: &self.grants.machine,
             bindings: &self.grants.bindings,
             router: self.routes.router(),
             catalog: || self.agent.tool_catalog_view(),
         };
-        match candidate {
+        let after_attachment = match candidate {
             Candidate::Local(local) => {
                 if let Err(err) = local.stage(terminal, self.root, self.options).await {
                     eprintln!(
@@ -580,10 +580,17 @@ impl<'a> Session<'a> {
                     .as_deref()
                     .ok_or("Missing Node executable")?;
                 eprintln!("This launches reviewed software as your OS user using {node:?}.");
-                if terminal.ask(&format!("Type launch {name}")).await? != format!("launch {name}") {
+                let Some(action) = prepare::confirm_attachment(
+                    terminal,
+                    &format!("launch {name}"),
+                    self.grants.outstanding()?,
+                    self.options.continue_after_approval,
+                )
+                .await?
+                else {
                     eprintln!("Launch cancelled. No decision made.");
                     return Ok(());
-                }
+                };
                 let output = Command::new(node).env_clear().arg("--version").output()?;
                 let version = std::str::from_utf8(&output.stdout)?.trim();
                 if !output.status.success() {
@@ -606,6 +613,7 @@ impl<'a> Session<'a> {
                 self.grants.decide(&held, true).await?;
                 installation.attach(session,&held,version).await
                     .map_err(|err| format!("Connector attachment failed for {name}. Check the reviewed tool and schema before retrying. {err}"))?;
+                action
             }
             Candidate::Http(route) => {
                 if let Some(read) = route.selected_read()
@@ -618,13 +626,19 @@ impl<'a> Session<'a> {
                     return Ok(());
                 }
                 eprintln!("Connecting allows this agent to issue the exact reviewed read.");
-                if terminal.ask(&format!("Type connect {name}")).await? != format!("connect {name}")
-                {
+                let Some(action) = prepare::confirm_attachment(
+                    terminal,
+                    &format!("connect {name}"),
+                    self.grants.outstanding()?,
+                    self.options.continue_after_approval,
+                )
+                .await?
+                else {
                     eprintln!(
                         "Connection cancelled. No grant decision made. Any existing sign-in remains."
                     );
                     return Ok(());
-                }
+                };
                 if let Some(read) = route.selected_read()
                     && self.accounts.status(read).await? != meerkat::HostMcpAuthPhase::Authorized
                 {
@@ -632,10 +646,13 @@ impl<'a> Session<'a> {
                 }
                 self.grants.decide(&held, true).await?;
                 self.routes.attach(session, &held, route).await?;
+                action
             }
-        }
+        };
         eprintln!("{} is available to this agent.", offer.tool);
-        if resume && self.grants.outstanding()? == 0 {
+        if matches!(after_attachment, prepare::AfterAcceptance::Request)
+            && self.grants.outstanding()? == 0
+        {
             self.turn("Continue the original request using the tools now available. Respect any denials and do not repeat completed work.".to_owned(),terminal).await?;
         }
         Ok(())
@@ -673,6 +690,13 @@ impl<'a> Session<'a> {
             };
             match (words.clone().next(), number(), words.nth(2)) {
                 (Some("/quit"), _, _) => return Ok(()),
+                (Some("/setup"), _, _) if line.trim() == "/setup" => {
+                    match self.setup(terminal).await {
+                        Ok(Some(action)) => self.after_publication(action, terminal).await?,
+                        Ok(None) => {}
+                        Err(err) => eprintln!("Setup stopped. {:?}", err.to_string()),
+                    }
+                }
                 (
                     Some(command @ ("/http" | "/public" | "/profile" | "/prepare" | "/slack")),
                     Some(index),
@@ -731,7 +755,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N accepts a reviewed app registration and one channel read. /profile N reviews a matching built-in public read. /explore asks the agent to select a read from a verified public server. /explore N reviews registry lead N. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /setup guides you through discovery results. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N accepts a reviewed app registration and one channel read. /profile N reviews a matching built-in public read. /explore asks the agent to select a read from a verified public server. /explore N reviews registry lead N. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,

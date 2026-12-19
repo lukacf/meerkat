@@ -52,7 +52,17 @@ def unresolved(send, first, prompt):
     print("No query supplied. One correction, no candidate and no grant.")
 
 
-def explore_server(send, prompt, missing, first, registry):
+def guided_selection(menu, listing):
+    # Setup numbers belong to this menu alone. Match the entire operator
+    # listing, including its version, before using the host's current number.
+    matches = re.findall(r"^Setup ([1-9][0-9]*)   Public registry · " +
+                         re.escape(listing) + r"\r?$", menu, re.M)
+    if len(matches) != 1:
+        raise AssertionError("Expected exactly one matching registry setup choice")
+    return matches[0]
+
+
+def explore_server(send, prompt, missing, first, registry, guided=False):
     premature_access = r"^(Candidate |Open access request|Grant request |Review SHA-256 |Offer published\.)"
 
     def research_only(output):
@@ -62,20 +72,28 @@ def explore_server(send, prompt, missing, first, registry):
 
     research_only(first)
     command = "/explore"
+    action = "Setup" if guided else "Exploration"
     confirmation = "inspect learn"
     if registry:
         require(r"^Registry search started\.\r?$", first)
         # Only follow a host-issued index for the independently expected name and URL.
-        lead = require(
+        lead_pattern = (
             r'^Registry lead ([1-9][0-9]*)   ("' + re.escape(REGISTRY_NAME) +
             r'" version "[^"\r\n]+" at "' + re.escape(ENDPOINT) +
-            r'")\. Use /explore \1 to review\.\r?$', first)
+            r'")\. Use /explore \1 to review\.\r?$')
+        lead = require(lead_pattern, first)
+        if guided and len(re.findall(lead_pattern, first, re.M)) != 1:
+            raise AssertionError("Ambiguous Microsoft Learn registry listing")
         command += " " + lead[1]
         confirmation += " at learn.microsoft.com"
         print("Matched the Microsoft Learn registry listing and public endpoint.", flush=True)
 
+    def setup_number():
+        menu = research_only(send("/setup", b"Setup number or cancel > "))
+        return guided_selection(menu, lead[2])
+
     def begin():
-        review = research_only(send(command, b"Server name > "))
+        review = research_only(send(setup_number() if guided else command, b"Server name > "))
         if registry:
             require(r"^Unverified registry listing   " + re.escape(lead[2]) + r"\r?$", review)
             response = "learn"
@@ -85,11 +103,20 @@ def explore_server(send, prompt, missing, first, registry):
         setup = research_only(send(response, f"Type {confirmation} > ".encode()))
         require(r'^Inspect "' + re.escape(ENDPOINT) + '" for available operations', setup)
 
-    def cancelled(output):
-        require(r'^Exploration stopped\. "Cancelled"\r?$', research_only(output))
+    def cancelled(output, *, menu=False):
+        expected = r'^Setup cancelled\.\r?$' if menu else rf'^{action} stopped\. "Cancelled"\r?$'
+        require(expected, research_only(output))
+        if menu and re.search(r"^(Unverified registry listing |Inspect |Untrusted operation names |Agent reply )",
+                              output, re.M):
+            raise AssertionError("Menu cancellation started inspection or a model turn")
         catalog = research_only(send("/list"))
         if registry:
             require("^" + re.escape(lead[0].rstrip("\r")) + r"\r?$", catalog)
+
+    if guided:
+        setup_number()
+        cancelled(send("cancel"), menu=True)
+        print("Cancelled guided setup before inspection. Registry lead preserved.", flush=True)
 
     if registry:
         begin()
@@ -115,7 +142,7 @@ def explore_server(send, prompt, missing, first, registry):
     if result.endswith(CONNECT.decode()):
         count = len(re.findall(r"^Unverified suggestion ", result, re.M))
         selected = bool(re.search(r"^Agent selected ", result, re.M))
-        stopped = bool(re.search(r"^Exploration stopped", result, re.M))
+        stopped = bool(re.search(rf"^{action} stopped", result, re.M))
         raise AssertionError(f"Selection ended before scope review. Suggestions {count}, "
                              f"selected {selected}, exploration stopped {stopped}")
     if len(re.findall(r"^Unverified suggestion ", result, re.M)) != 1:
@@ -130,9 +157,10 @@ def explore_server(send, prompt, missing, first, registry):
 
 
 def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
-             single_request=False, builtin_writer=False, explore=False, registry=False):
-    args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
-            "--continue-after-approval"]
+             single_request=False, builtin_writer=False, explore=False, registry=False, guided=False):
+    args = [binary, "agent", "--config", config, "--model", model, "--exa-search"]
+    if not guided:
+        args.append("--continue-after-approval")
     if registry:
         explore = True
         args.append("--registry-search")
@@ -187,7 +215,7 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         prompt = b"Type use to review this scope or edit to replace it > "
         missing = b"Type draft to share the schema or edit for manual scope > "
         if explore:
-            inspection = explore_server(send, prompt, missing, first, registry)
+            inspection = explore_server(send, prompt, missing, first, registry, guided)
         else:
             proposal = require(
                 r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
@@ -271,11 +299,13 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         pending = send("accept learn and continue")
         require(r"^Candidate 1 +learn / microsoft_docs_search as learn_microsoft_docs_search", pending)
         require(r"^Open access request\. Use /review 1\b", pending)
-        review = send("/review 1", b"Type approve learn or deny learn > ")
+        review = send("/review" if guided else "/review 1", b"Type approve learn or deny learn > ")
         if pin not in review or DEFINITION not in review or "Grant request " not in review:
             raise AssertionError("Unexpected grant review")
-        send("approve learn", b"Type connect learn > ")
-        result = exchange("connect learn")
+        approval = send("approve learn", b"Type connect learn > ")
+        if guided:
+            require(r"^To resume the task after connecting, type 'connect learn and continue'\.", approval)
+        result = exchange("connect learn and continue" if guided else "connect learn")
         require(r"^learn_microsoft_docs_search is available to this agent\.", result)
         require(r'^Connector "learn_microsoft_docs_search" returned [1-9][0-9]* content blocks\.', result)
         require(r'^Agent reply +".*https://learn\.microsoft\.com/', result)
@@ -312,7 +342,11 @@ if __name__ == "__main__":
                         help="Ask the agent to choose from live names after public research")
     parser.add_argument("--registry", action="store_true",
                         help="Discover Microsoft Learn through the public MCP registry and Exa, then explore it")
+    parser.add_argument("--guided", action="store_true",
+                        help="Use /setup with --registry and opt into continuation at connection time")
     args = parser.parse_args()
+    if args.guided and (not args.registry or args.workbook):
+        parser.error("--guided requires --registry and cannot be combined with --workbook")
     if (args.explore or args.registry) and (args.after_inspection or args.single_request or args.missing_query):
         parser.error("--explore and --registry start with research only and a known query")
     if args.builtin_writer and not (args.workbook or args.single_request):
@@ -324,4 +358,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
                  args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
-                 args.single_request, args.builtin_writer, args.explore, args.registry)
+                 args.single_request, args.builtin_writer, args.explore, args.registry, args.guided)

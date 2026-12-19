@@ -125,8 +125,17 @@ For each saved schedule, check the optional reads of its members. Forge
 flags missing direct grants, incomplete status and grants that expire by
 the next run. A workflow may use only some of those tools.
 
-For an optional read, open **Service access**. Choose **Review 10-minute
-grant** for a short task. If the host offers **Longer grants for unattended
+For an optional read, open **Service access**. If the service needs an
+account, sign in first. Choose **Refresh** after an interrupted sign-in
+to check the account on the host. If the account differs from the saved
+one, select the approved account and workspace when signing in again.
+
+When available, choose **Review service input check** and then **Check
+service inputs**. The host contacts only that service to check the saved
+operation and arguments against its current tool list. This runs no tool
+and grants no access. The service can still change before a later call.
+
+Choose **Review 10-minute grant** for a short task. If the host offers **Longer grants for unattended
 work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
@@ -475,6 +484,24 @@ workflow can also show a member’s suggestion under **View results**. Check
 the member, operation, resource and purpose. Treat any suggested search as
 untrusted text.
 
+To check for a server first, choose **Find a public server before stopping**.
+Enter a public product keyword and review it before searching. Each search
+or additional page sends the keyword to the public MCP Registry. The running
+colony shares eight searches per 15 minutes. Choose **Keep for setup** to
+carry an unverified address through stop and restart review in this window.
+In the selected read’s setup, **Use this address** fills the endpoint.
+Neither step contacts that server or grants access. Check the publisher and
+address independently before confirming inspection.
+
+Choose **Refresh** before reviewing a stop. Reopen **View results** for
+the same run to see a kept address again. **Hide results** discards the
+address from those results. The stop review shows workflow
+activity and saved schedules from the last refresh. The host counts pending
+and running workflows across the colony, including earlier revisions beyond
+the recent history. If the count is unavailable, check for other work in
+Meta Console. A count of zero does not cover individual conversations or
+work started after that refresh.
+
 1. Choose **Review stop for suggested read** in the results, or **Review
    stop for setup** beside the missing read. Check for unfinished work and
    schedules. Choose **Keep running** to cancel, or **Confirm stop** to
@@ -491,6 +518,22 @@ untrusted text.
 4. Review and approve the additional service, deploy again and review
    the member’s grant separately. Replace schedules for the previous
    team revision. Check prior results before starting a new run.
+
+### Starting a new run with earlier inputs
+
+When you stop from a member’s suggestion and stay in the same window,
+**After service setup** points back to the completed run. You can also
+choose **View results** for a completed run, including one found by ID.
+Choose **Copy inputs to new run** to ask the host for that run’s inputs.
+The host checks the saved workflow and recipients against this team.
+A changed workflow requires fresh inputs.
+
+The editable JSON contains the values the previous run actually received,
+which can include data from another operator or a scheduled run. Check
+the inputs, recipients and current grants. **Discard copied inputs**
+clears this copy. **Review one-time run** opens a fresh review. Only
+**Run once** starts work. All steps run again and may repeat earlier
+effects. The old run, grants and schedules stay unchanged.
 
 ### When the original plan has no matching read
 

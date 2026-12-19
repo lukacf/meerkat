@@ -7,6 +7,8 @@ mod browser;
 #[cfg(unix)]
 mod browser_commands;
 #[cfg(unix)]
+mod browser_registry;
+#[cfg(unix)]
 mod console;
 mod daily;
 mod draft;

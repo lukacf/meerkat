@@ -1,5 +1,5 @@
 import { canonicalJson } from "./state.mjs";
-import { endpointHost, publicSearchError } from "./colony-services.mjs";
+import { endpointHost, publicSearchError, suggestedRows } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -35,7 +35,10 @@ function readScope(row, ids) {
     object(row.target) && (row.server === null || text(row.server)) &&
     !Object.hasOwn(row, "public_search") && validPublicRead(row) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
-    validGrants(row.active, ids);
+    validGrants(row.active, ids) &&
+    (row.account_phase === undefined || (text(row.server) && row.public_read == null &&
+      text(row.account_phase) && Object.hasOwn(accountPhases, row.account_phase))) &&
+    (!Object.hasOwn(row, "can_verify_inputs") || canVerifyInputs(row));
 }
 
 const readFields = ["identity", "operation", "resource", "purpose"];
@@ -210,6 +213,37 @@ function checkedRuns({ workflows, runs, runs_complete }) {
   return { runs: rows, runs_complete: runs_complete === true && rows.length === runs.length };
 }
 
+// A paused schedule can still have a pending occurrence in the calendar.
+export function nextRunAt(row) {
+  const due = row.next_due_at_utc;
+  if (!row.current || row.phase !== "active" ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(due)) return null;
+  const next = Date.parse(due);
+  return Number.isFinite(next) && new Date(next).toISOString().startsWith(due.slice(0, 19)) ? due : null;
+}
+
+// Counts cover the host's whole run list, including earlier revisions.
+// Older hosts supply only recent rows. Show those as a lower bound, even
+// if every visible row is terminal. Never infer that stopping is safe.
+export function stopActivity(controls) {
+  if (!controls) return null;
+  const { runs, schedules, workflow_activity: counts } = controls;
+  const visible = { pending: 0, running: 0 };
+  for (const run of runs) {
+    if (run.status === "pending" || run.status === "running") visible[run.status]++;
+  }
+  const known = exactFields(counts, ["pending", "running"]) &&
+    Object.entries(visible).every(([state, n]) => Number.isSafeInteger(counts[state]) &&
+      counts[state] >= n && (!controls.runs_complete || counts[state] === n));
+  let next = null, outdated = 0;
+  for (const row of schedules) {
+    if (!row.current) outdated++;
+    const at = nextRunAt(row);
+    if (at && (!next || Date.parse(at) < Date.parse(next.at))) next = { flow: row.flow, at };
+  }
+  return { ...(known ? counts : visible), known, saved: schedules.length, outdated, next };
+}
+
 export function checkedRunStatus(value, id, controls) {
   const [run] = checkedRuns({ workflows: controls.workflows, runs: [value] }).runs;
   if (!run || run.run_id !== id) throw new Error("The host could not verify this run for this team. Check the run ID.");
@@ -286,7 +320,7 @@ export const accountPhases = {
 // The running host emits only true flags. A missing prompt flag on a reload
 // means the operator approved a private file, a different source of the secret.
 const slackFlags = ["slack_prompt", "can_set_slack", "can_reload_slack"];
-const slackReviewFields = new Set([...readFields, ...slackFlags, "tool", "target", "server", "public_arguments",
+const accountReviewFields = new Set([...readFields, ...slackFlags, "can_verify_inputs", "tool", "target", "server", "public_arguments",
   "account_phase", "gated", "running_build", "complete", "active"]);
 
 function slackAction(row) {
@@ -299,7 +333,21 @@ function slackAction(row) {
   return row.can_reload_slack ? "reload_slack" : "unknown";
 }
 
-export const accountOperations = ["account", "login", "logout", "set_slack", "reload_slack"];
+// An account check needs the host's explicit offer for this one published
+// tool. Local account status alone never authorizes contacting the provider.
+function canVerifyInputs(row) {
+  const { server, tool, target, public_arguments: args } = row;
+  return row.can_verify_inputs === true && row.account_phase === "authorized" &&
+    (!Object.hasOwn(row, "running_build") || typeof row.running_build === "boolean") &&
+    readId(server) && !Object.hasOwn(row, "public_read") && slackAction(row) !== null &&
+    exactFields(target, ["kind", "server", "tools"]) && target.kind === "mcp_server" &&
+    target.server === server && Array.isArray(target.tools) && target.tools.length === 1 &&
+    target.tools[0] === tool &&
+    (!Object.hasOwn(row, "public_arguments") || (object(args) && suggestedRows(args) !== null)) &&
+    Object.keys(row).every(key => accountReviewFields.has(key));
+}
+
+export const accountOperations = ["account", "login", "logout", "set_slack", "reload_slack", "verify_inputs"];
 
 // An absent or unfamiliar offer keeps the original ten-minute command.
 // Never infer support for a longer grant from a review reply.
@@ -332,14 +380,13 @@ function matchesAccess(details, command, controls) {
     row.public_arguments, row.public_read]);
   if (!readScope(selected) || scope(selected) !== scope(read)) return false;
   // A local sign-in review can proceed even when the host cannot list grants.
-  // Only the fresh host review carries the account phase.
+  // Older hosts report the phase only in the review.
   if (accountOperations.includes(command.operation)) {
-    if (!text(read.server) || read.public_read != null || !text(read.account_phase) ||
-        !Object.hasOwn(accountPhases, read.account_phase) ||
+    if (!read.account_phase ||
         (Object.hasOwn(selected, "account_phase") && selected.account_phase !== read.account_phase)) return false;
     // The full review is visible in Forge. A Slack action carries flags, never
     // client configuration, a secret value, or a URL for entering it.
-    if (slackAction(read) && !Object.keys(read).every(key => slackReviewFields.has(key))) return false;
+    if (slackAction(read) && !Object.keys(read).every(key => accountReviewFields.has(key))) return false;
     return slackFlags.every(key => selected[key] === read[key]) &&
       accessOperations(selected).includes(command.operation) && accessOperations(read).includes(command.operation);
   }
@@ -362,6 +409,38 @@ function sameWorkflow(selected, candidate) {
     });
 }
 
+function validInputText(params) {
+  // Validate the container only. Keep the actual JSON text intact, even
+  // for numbers outside the browser's exact integer range.
+  if (!text(params) || new TextEncoder().encode(params).length > 16 * 1024) return false;
+  try { return object(JSON.parse(params)); } catch { return false; }
+}
+
+// Keep a reference, never the prior inputs or outputs, across a service stop.
+// The destination must independently recheck the saved run on an explicit read.
+export function runSource(run, controls) {
+  const workflow = controls.workflows[run.flow];
+  if (!canViewResults(run) || !matchesWorkflow(run, controls.workflows) ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(run.run_id) ||
+      !/^sha256:[a-f0-9]{64}$/.test(workflow.definition_digest)) return null;
+  return { run_id: run.run_id, flow: run.flow, definition_digest: workflow.definition_digest,
+    steps: workflow.steps.map(({ step, member, receives_outputs_from }) => ({ step, member, receives_outputs_from })) };
+}
+
+export function sameRunWorkflow(source, controls) {
+  return source && Object.hasOwn(controls.workflows, source.flow) &&
+    sameWorkflow(controls.workflows[source.flow], source);
+}
+
+export function checkedRunInputs(reply, source, controls) {
+  if (!sameRunWorkflow(source, controls) ||
+      !exactFields(reply, ["run_id", "flow", "definition_digest", "params_json"]) ||
+      reply.run_id !== source.run_id || reply.flow !== source.flow ||
+      reply.definition_digest !== source.definition_digest || !validInputText(reply.params_json))
+    throw new Error("The host could not verify these inputs for the current workflow.");
+  return { ...source, format: "json", drafts: { json: reply.params_json } };
+}
+
 // Only a stale schedule selected in this calendar can supply a draft. An
 // absent or unusable draft never takes away the ordinary removal decision.
 export function replacementDraft(details, controls) {
@@ -375,12 +454,7 @@ export function replacementDraft(details, controls) {
       !dailyReview({ flow, time, timezone, inputs: "" }) ||
       !object(replacement) || !sameWorkflow(controls.workflows[flow], replacement)) return null;
   const { params_json, definition_digest, steps } = replacement;
-  // Check the container only. The original text is the sole source for
-  // display and submission, including integers beyond browser precision.
-  if (!text(params_json) || new TextEncoder().encode(params_json).length > 16 * 1024) return null;
-  try {
-    if (!object(JSON.parse(params_json))) return null;
-  } catch { return null; }
+  if (!validInputText(params_json)) return null;
   return { id, flow, time, timezone, params_json, definition_digest, steps, deployment };
 }
 
@@ -439,11 +513,17 @@ export function accessOperations(row) {
     operations.push("revoke");
   }
   const slack = slackAction(row);
-  if (server && slack !== null) {
+  if (server && row.public_read == null && slack !== null) {
+    if (canVerifyInputs(row)) operations.unshift("verify_inputs");
     operations.push("account");
     if (!slack || slack === "reload_slack") operations.push("login");
     operations.push("logout");
     if (slack && slack !== "unknown") operations.push(slack);
+    if (operations.includes("grant") && row.account_phase !== "authorized") {
+      const next = slack === "set_slack" ? slack
+        : row.account_phase && operations.includes("login") ? "login" : "account";
+      return [next, ...operations.filter(action => action !== next)];
+    }
   }
   return operations;
 }

@@ -3,13 +3,16 @@
 use super::{Host, Result, missing_read_view, operator};
 use crate::{operator::Review, release_run};
 use meerkat_mob::{MobRun, MobRunStatus, RunId, StepId, StepRunStatus};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 const UNAVAILABLE: &str =
     "Could not verify completed results for this team. Refresh the workflow runs.";
 const STATUS_UNAVAILABLE: &str =
     "Could not verify a workflow run with this ID for the current team.";
+const INPUTS_UNAVAILABLE: &str =
+    "Could not verify reusable inputs for this completed workflow. Refresh the workflow runs.";
 const SUMMARY_BYTES: usize = 256 * 1024;
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
@@ -21,6 +24,30 @@ pub(super) async fn list(host: &Host<'_>) -> Option<Vec<MobRun>> {
         .await
         .ok()?
         .ok()
+}
+
+pub(super) fn activity(review: &Review, runs: Option<&[MobRun]>) -> Option<Value> {
+    // With no current workflows, list() skips Core and returns an empty
+    // history for the UI. Earlier revisions may still have active runs.
+    if review.flows.reviewed.is_empty() {
+        return None;
+    }
+    let runs = runs?;
+    let mut seen = HashSet::with_capacity(runs.len());
+    let (mut pending, mut running) = (0_usize, 0_usize);
+    for run in runs {
+        if run.mob_id.as_str() != review.flows.project || !seen.insert(&run.run_id) {
+            return None;
+        }
+        // Count the whole destination, including runs whose definition
+        // or recipients no longer qualify for an individual summary.
+        match run.status() {
+            MobRunStatus::Pending => pending += 1,
+            MobRunStatus::Running => running += 1,
+            MobRunStatus::Completed | MobRunStatus::Failed | MobRunStatus::Canceled => {}
+        }
+    }
+    Some(json!({"pending":pending, "running":running}))
 }
 
 fn summary(review: &Review, id: &RunId, run: &MobRun) -> Option<Value> {
@@ -95,6 +122,55 @@ pub(super) async fn status(host: &Host<'_>, id: RunId) -> Result<Value> {
         .ok_or(STATUS_UNAVAILABLE)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InputSelection {
+    #[serde(deserialize_with = "exact_run_id")]
+    run_id: RunId,
+    flow: String,
+    definition_digest: String,
+}
+
+fn exact_run_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<RunId, D::Error> {
+    let text = String::deserialize(input)?;
+    text.parse::<RunId>()
+        .ok()
+        .filter(|id| !id.as_uuid().is_nil() && id.to_string() == text)
+        .ok_or_else(|| serde::de::Error::custom("expected an exact run ID"))
+}
+
+impl InputSelection {
+    pub(super) async fn inputs(self, host: &Host<'_>) -> Result<Value> {
+        let run = lookup(host, &self.run_id, INPUTS_UNAVAILABLE).await?;
+        self.draft(host.review, &run).ok_or(INPUTS_UNAVAILABLE)
+    }
+
+    fn draft(&self, review: &Review, run: &MobRun) -> Option<Value> {
+        let flow = review.flows.reviewed.get(&self.flow)?;
+        if !run.activation_params.is_object()
+            || self.definition_digest != flow.definition_digest()
+            || flow.status(&self.run_id, &release_run::projection(run).ok()?)?
+                != MobRunStatus::Completed
+        {
+            return None;
+        }
+        // For role-bound meta/run_flow calls Core stores only the caller's
+        // params here. Bindings and any schedule key are separate. Recheck
+        // that this exact object can enter a fresh review without changes.
+        let params_json = run.activation_params.to_string();
+        let request = review.flows.activation(&self.flow, &params_json)?;
+        if request["params"] != run.activation_params {
+            return None;
+        }
+        Some(json!({
+            "run_id": self.run_id, "flow": self.flow,
+            "definition_digest": flow.definition_digest(), "params_json": params_json,
+        }))
+    }
+}
+
 pub(super) async fn results(host: &Host<'_>, id: RunId) -> Result<Value> {
     let run = lookup(host, &id, UNAVAILABLE).await?;
     let record = release_run::projection(&run).map_err(|_| UNAVAILABLE)?;
@@ -148,6 +224,120 @@ mod tests {
     use crate::release_run::tests::fixture;
     use meerkat_mob::run::flow_run;
     use std::collections::BTreeMap;
+
+    fn completed_run() -> (Review, InputSelection, MobRun) {
+        let (review, run_id, mut record) = fixture();
+        let selection = InputSelection {
+            run_id,
+            flow: "prototype".into(),
+            definition_digest: review.flows.reviewed["prototype"]
+                .definition_digest()
+                .into(),
+        };
+        let when = "2026-12-19T00:14:00Z";
+        let mut state = flow_run::State::default();
+        for step in ["build", "review"] {
+            state
+                .step_status
+                .insert(step.into(), Some(flow_run::StepRunStatus::Completed));
+        }
+        for row in record["step_ledger"].as_array_mut().unwrap() {
+            row["timestamp"] = json!(when);
+        }
+        record["created_at"] = json!(when);
+        record["completed_at"] = json!(when);
+        record["flow_state"] = json!(state);
+        record["failure_ledger"] = json!([]);
+        record["activation_params"] = json!({"ticket":u64::MAX,"topic":["private input"]});
+        (review, selection, serde_json::from_value(record).unwrap())
+    }
+
+    #[test]
+    fn only_run_inputs_returns_the_effective_object_as_text() {
+        let (review, selection, mut run) = completed_run();
+        let id = &selection.run_id;
+        let params = run.activation_params.to_string();
+        assert!(params.contains("18446744073709551615"));
+        assert_eq!(
+            selection.draft(&review, &run).unwrap(),
+            json!({
+                "run_id": id, "flow":"prototype", "definition_digest":selection.definition_digest,
+                "params_json":params,
+            })
+        );
+        let status = summary(&review, id, &run).unwrap();
+        let (recent, complete) = recent(&review, Some(std::slice::from_mut(&mut run)));
+        assert!(complete);
+        assert_eq!(recent, [status.clone()]);
+        let results = outputs(
+            &review,
+            id,
+            &release_run::projection(&run).unwrap(),
+            &run.step_status_snapshot().unwrap(),
+        )
+        .unwrap();
+        for view in [status, results] {
+            assert!(!view.to_string().contains("private input"));
+            assert!(view.get("params_json").is_none());
+        }
+    }
+
+    #[test]
+    fn run_inputs_requires_the_exact_completed_record_and_current_selection() {
+        let (review, mut selection, run) = completed_run();
+        let mut record = json!(run);
+        for field in [
+            "/run_id",
+            "/mob_id",
+            "/flow_id",
+            "/flow_definition_digest",
+            "/role_targets/tester/0",
+            "/role_targets",
+        ] {
+            let mut bad = record.clone();
+            *bad.pointer_mut(field).unwrap() = match field {
+                "/run_id" => json!(RunId::new()),
+                "/role_targets" => Value::Null,
+                _ => json!("other"),
+            };
+            assert!(
+                selection
+                    .draft(&review, &serde_json::from_value(bad).unwrap())
+                    .is_none(),
+                "{field}"
+            );
+        }
+        for state in ["pending", "running", "failed", "canceled"] {
+            record["status"] = json!(state);
+            assert!(
+                selection
+                    .draft(&review, &serde_json::from_value(record.clone()).unwrap())
+                    .is_none()
+            );
+        }
+        selection.flow = "other".into();
+        assert!(selection.draft(&review, &run).is_none());
+        selection.flow = "prototype".into();
+        selection.definition_digest.push('0');
+        assert!(selection.draft(&review, &run).is_none());
+    }
+
+    #[test]
+    fn run_inputs_reuses_the_activation_object_and_byte_limits() {
+        let (review, selection, mut run) = completed_run();
+        for params in [
+            json!(null),
+            json!([]),
+            json!("private input"),
+            json!({"x":"é".repeat(8189)}),
+        ] {
+            run.activation_params = params;
+            assert!(selection.draft(&review, &run).is_none());
+        }
+        run.activation_params = json!({"x":"é".repeat(8188)});
+        assert_eq!(run.activation_params.to_string().len(), 16 * 1024);
+        assert!(selection.draft(&review, &run).is_some());
+    }
 
     fn failed_run() -> (Review, RunId, MobRun) {
         let (review, id, mut record) = fixture();
@@ -206,6 +396,50 @@ mod tests {
         assert_eq!(view["run_id"], json!(id));
         assert!(!rows.iter().any(|row| row["run_id"] == view["run_id"]));
         assert!(!view.to_string().contains("private"));
+    }
+
+    #[test]
+    fn activity_counts_older_revisions_beyond_recent_history_without_disclosing_them() {
+        let (review, _, mut run) = failed_run();
+        let mut history = vec![run.clone(); 12];
+        for newer in &mut history {
+            newer.run_id = RunId::new();
+        }
+        run.created_at = "2026-12-18T00:00:00Z".parse().unwrap();
+        run.completed_at = None;
+        run.flow_definition_digest = Some("previous".into());
+        run.status = MobRunStatus::Running;
+        history.push(run.clone());
+        run.run_id = RunId::new();
+        run.flow_id = "retired".into();
+        run.status = MobRunStatus::Pending;
+        history.push(run.clone());
+        run.run_id = RunId::new();
+        run.status = MobRunStatus::Running;
+        history.push(run);
+
+        assert_eq!(
+            activity(&review, Some(&history)),
+            Some(json!({"pending":1,"running":2}))
+        );
+        let (rows, complete) = recent(&review, Some(&mut history));
+        assert!(!complete);
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().all(|row| row["status"] == "failed"));
+    }
+
+    #[test]
+    fn activity_distinguishes_observed_idle_from_unknown() {
+        let (mut review, _, mut run) = failed_run();
+        let idle = Some(json!({"pending":0,"running":0}));
+        assert_eq!(activity(&review, Some(&[])), idle);
+        assert_eq!(activity(&review, Some(std::slice::from_ref(&run))), idle);
+        assert_eq!(activity(&review, None), None);
+        assert_eq!(activity(&review, Some(&[run.clone(), run.clone()])), None);
+        run.mob_id = "another-team".into();
+        assert_eq!(activity(&review, Some(&[run])), None);
+        review.flows.reviewed.clear();
+        assert_eq!(activity(&review, Some(&[])), None);
     }
 
     #[test]

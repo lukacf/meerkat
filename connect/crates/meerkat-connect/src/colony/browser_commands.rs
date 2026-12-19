@@ -8,6 +8,7 @@ mod receipts;
 mod runs;
 
 use super::{
+    browser_registry::{Search, Window},
     daily,
     http::{AccountAction, Accounts},
     operator::{self, GrantWindow, Read, Review},
@@ -38,6 +39,7 @@ const UNCONFIRMED: &str =
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Controls {},
+    Registry(Search),
     RecentPublicReads {
         identity: String,
     },
@@ -50,6 +52,7 @@ pub(super) enum Request {
     RunResults {
         run_id: meerkat_mob::RunId,
     },
+    RunInputs(runs::InputSelection),
     Delivery(publication::Selection),
     Publish(publication::Selection),
     Review(Access),
@@ -110,6 +113,7 @@ enum Operation {
     ReloadSlack {},
     Logout {},
     Account {},
+    VerifyInputs {},
 }
 
 fn selected_window<'de, D: serde::Deserializer<'de>>(
@@ -146,6 +150,7 @@ pub(super) struct Host<'a> {
 #[derive(Default)]
 pub(super) struct Commands {
     pending: Option<Pending>,
+    registry: Window,
     publication: Option<Box<publication::Holding>>,
 }
 
@@ -160,11 +165,12 @@ struct Pending {
 }
 
 impl Pending {
+    fn expired(&self) -> bool {
+        self.offered.elapsed() >= REVIEW_TTL
+    }
+
     fn validate<'a>(self, plan: Plan<'a>) -> Result<Effect<'a>> {
-        if self.offered.elapsed() >= REVIEW_TTL
-            || plan.details != self.details
-            || plan.account != self.account
-        {
+        if self.expired() || plan.details != self.details || plan.account != self.account {
             return Err(STALE);
         }
         Ok(plan.effect)
@@ -183,12 +189,26 @@ enum Effect<'a> {
     Revoke(&'a Read, ToolGrantId),
     Respawn(&'a Read, String),
     Account(&'a super::Id, AccountAction),
+    VerifyInputs(&'a super::Id),
     RunOnce(&'a ReviewedWorkflow, Value),
     Create(Box<CreateScheduleRequest>),
     Remove(ScheduleId, ScheduleRevision),
 }
 
 impl Commands {
+    // A directory lookup must never replace a review or withdraw a Meta hold.
+    fn registry(&mut self, review: &Review) -> Option<&mut Window> {
+        // An expired offer may still need cleanup on the decision path.
+        // Leave it in place without blocking unrelated directory searches.
+        (review.allow_public
+            && self.pending.as_ref().is_none_or(Pending::expired)
+            && self
+                .publication
+                .as_deref()
+                .is_none_or(publication::Holding::expired))
+        .then_some(&mut self.registry)
+    }
+
     fn offer(&mut self, request: Request, plan: Plan<'_>) -> Value {
         let id = Uuid::new_v4();
         let reply = json!({"review_id":id, "summary":plan.summary, "details":plan.details});
@@ -205,7 +225,7 @@ impl Commands {
     fn take(&mut self, id: Uuid) -> Result<Pending> {
         self.pending
             .take()
-            .filter(|p| p.id == id && p.offered.elapsed() < REVIEW_TTL)
+            .filter(|p| p.id == id && !p.expired())
             .ok_or(STALE)
     }
 
@@ -234,6 +254,10 @@ impl Commands {
                 host.check()?;
                 runs::results(host, run_id).await
             }
+            Request::RunInputs(selection) => {
+                host.check()?;
+                selection.inputs(host).await
+            }
             Request::Delivery(selection) => {
                 host.check()?;
                 Box::pin(selection.delivery(host)).await
@@ -255,7 +279,20 @@ impl Commands {
             }
             Request::Controls {} => {
                 host.check()?;
-                host.controls().await
+                let mut controls = host.controls().await?;
+                if let Some(registry) = self.registry(host.review) {
+                    controls["registry_remaining"] = json!(registry.remaining());
+                }
+                Ok(controls)
+            }
+            Request::Registry(search) => {
+                host.check()?;
+                let registry = self.registry(host.review).ok_or(
+                    "Registry search is unavailable. Finish any pending review and refresh the controls.",
+                )?;
+                let result = Box::pin(registry.search(search)).await?;
+                host.check()?;
+                Ok(result)
             }
             Request::Confirm { review_id } => {
                 // Consume even on uncertainty, expired grants or interrupted RPC.
@@ -337,6 +374,13 @@ fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
             .collect(),
     );
     view
+}
+
+fn show_account(view: &mut Value, phase: &meerkat::HostMcpAuthPhase, optional: bool) {
+    view["account_phase"] = json!(phase);
+    if optional && *phase == meerkat::HostMcpAuthPhase::Authorized {
+        view["can_verify_inputs"] = json!(true);
+    }
 }
 
 // Report only the action the account owner currently permits. Missing or
@@ -516,9 +560,15 @@ impl<'a> Host<'a> {
             };
             let mut view = read_view(self.review, row, list);
             if let (Some(accounts), Some(server)) = (self.accounts, row.mcp_server.as_ref()) {
-                let _ =
-                    tokio::time::timeout_at(deadline, slack_action(accounts, server, &mut view))
-                        .await;
+                let _ = tokio::time::timeout_at(deadline, async {
+                    slack_action(accounts, server, &mut view).await;
+                    // Refresh only observes local status. Never list tools or
+                    // start a login while rendering the service controls.
+                    if let Ok(phase) = accounts.phase(server).await {
+                        show_account(&mut view, &phase, accounts.optional_account(server));
+                    }
+                })
+                .await;
             }
             reads.push(view);
         }
@@ -536,6 +586,7 @@ impl<'a> Host<'a> {
             }
         }
         let mut history = runs::list(self).await;
+        let workflow_activity = runs::activity(self.review, history.as_deref());
         let (runs, runs_complete) = runs::recent(self.review, history.as_deref_mut());
         let (builds, complete) = publication::recent(self, history);
         self.check()?;
@@ -544,7 +595,7 @@ impl<'a> Host<'a> {
             "public_read_tools":receipts::tools(self.review).collect::<Vec<_>>(),
             "grant_windows":GrantWindow::EXTENDED,
             "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
-            "runs":runs, "runs_complete":runs_complete,
+            "runs":runs, "runs_complete":runs_complete, "workflow_activity":workflow_activity,
             "publications":self.review.publications, "builds":builds, "builds_complete":complete
         }))
     }
@@ -662,6 +713,7 @@ impl<'a> Host<'a> {
             Operation::Login {}
             | Operation::Logout {}
             | Operation::Account {}
+            | Operation::VerifyInputs {}
             | Operation::SetSlack {}
             | Operation::ReloadSlack {} => {
                 let server = http()?;
@@ -669,8 +721,19 @@ impl<'a> Host<'a> {
                 let status = accounts.status(server).await?;
                 let slack = slack_action(accounts, server, &mut view).await;
                 let prompt = accounts.slack_prompt(server);
-                view["account_phase"] = json!(status.phase);
+                show_account(&mut view, &status.phase, accounts.optional_account(server));
                 account = Some(Box::new(status));
+                if matches!(operation, Operation::VerifyInputs {}) {
+                    if view["can_verify_inputs"] != true {
+                        return Err(STALE);
+                    }
+                    return Ok(Plan {
+                        summary: "List tools on this service with the signed-in account and check the approved operation and inputs. No tool will run. Grants stay unchanged.",
+                        details: access_details(operation, view),
+                        account,
+                        effect: Effect::VerifyInputs(server),
+                    });
+                }
                 let (summary, action) = match operation {
                     Operation::SetSlack {} if slack == Some(AccountAction::SetSlack) => (
                         "Open a separate protected browser window to set the Slack client secret. Sign-in and member grants require separate approval.",
@@ -745,13 +808,13 @@ impl<'a> Host<'a> {
                 }
                 "Rebuilt this member on the same session."
             }
+            Effect::VerifyInputs(server) => {
+                Box::pin(self.accounts.ok_or(STALE)?.verify_optional_inputs(server)).await
+            }
             Effect::Account(server, action) => {
                 let owner = self.accounts.ok_or(STALE)?;
                 match action {
-                    AccountAction::Login => {
-                        owner.try_command(server, action).await?;
-                        "Account authorized. Check member grants separately."
-                    }
+                    AccountAction::Login => login_receipt(owner.try_command(server, action).await)?,
                     AccountAction::Logout => owner.try_command(server, action).await?,
                     // As in startup, report the host's outcome even on prompt
                     // cancellation so the browser refreshes the account state.
@@ -793,6 +856,16 @@ impl<'a> Host<'a> {
             }
         };
         Ok(message.to_owned())
+    }
+}
+
+// A confirmed refusal can be displayed and followed by a fresh controls
+// snapshot. Uncertain outcomes must remain errors.
+fn login_receipt(outcome: Result<&'static str>) -> Result<&'static str> {
+    match outcome {
+        Ok(_) => Ok("Account authorized. Check member grants separately."),
+        Err(super::http::ACCOUNT_MISMATCH) => Ok(super::http::ACCOUNT_MISMATCH),
+        Err(error) => Err(error),
     }
 }
 

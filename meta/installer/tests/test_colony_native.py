@@ -68,6 +68,46 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
     await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True)
 
 
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp_path):
+    home = tmp_path.resolve()
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    team = _team()
+    plan = await client.plan(team)
+    try:
+        optional = {"kind": "oauth", "url": "https://calendar.invalid/mcp",
+                    "account": "reviewed-account", "operation": "calendar_read",
+                    "public_arguments": {}, "confirm": "read"}
+        review = (await plan.setup({"action": "prepare", "bindings": [
+            {"kind": "text", "text": "Launch on Friday."}, optional]}))["result"]
+        await plan.setup({"action": "authorize", "review_id": review["review_id"],
+                          "destination_sha256": review["destination_sha256"], "confirm": team.project})
+        assert plan.services["ready"]
+        exited = await plan.deploy(str(uuid4()))
+        instance = (await _running(client, team.digest, exited))["instance"]
+
+        async def command(action, **fields):
+            return await client.control(team.digest, {"action": action, **fields}, instance)
+
+        try:
+            row, = (await command("controls"))["reads"]
+            assert row["account_phase"] == "authorization_required"
+            assert "can_verify_inputs" not in row and row["active"] == []
+            assert "reviewed-account" not in json.dumps(row)
+            read = {"identity": row["identity"], "tool": row["tool"]}
+            assert "error" in await command("review", operation="verify_inputs", **read)
+            login = await command("review", operation="login", **read)
+            assert login["details"]["read"] == row
+            assert "message" in await command("cancel", review_id=login["review_id"])
+            assert (await command("controls"))["reads"] == [row]
+        finally:
+            await command("stop")
+            assert await asyncio.to_thread(exited.wait, 10)
+    finally:
+        await plan.close()
+
+
 @skipUnless("MEERKAT_TEST_COLONY_LIVE_CONFIG" in os.environ, "requires live model access")
 async def test_packaged_workflow_reaches_both_results(tmp_path):
     config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
@@ -80,7 +120,8 @@ async def _live_run(client, digest, instance, exited):
         assert not exited.is_set(), "Colony host exited during a live workflow"
         return await client.control(digest, {"action": action, **fields}, instance)
 
-    offer = await request("run_once", flow="briefing", params_json='{"text":"Summarize the launch date."}')
+    params = '{"text":"Summarize the launch date.","id":18446744073709551615}'
+    offer = await request("run_once", flow="briefing", params_json=params)
     assert offer["details"]["flow"] == "briefing"
     receipt = await request("confirm", review_id=offer["review_id"])
     # Admission alone missed an abort on a default-sized worker stack.
@@ -90,12 +131,30 @@ async def _live_run(client, digest, instance, exited):
             assert state["runs_complete"] and state["schedules"] == []
             if state["runs"]:
                 run, = state["runs"]
+                assert state["workflow_activity"] == {
+                    phase: int(run["status"] == phase) for phase in ("pending", "running")
+                }
                 assert receipt["message"] == f"Workflow started. Run ID {run['run_id']}"
                 if run["completed_at"] is not None:
                     assert run["status"] == "completed"
                     break
             await asyncio.sleep(1)
     assert await request("run_status", run_id=run["run_id"]) == run
+    assert "Summarize the launch date." not in json.dumps(state)
+    selection = {"run_id": run["run_id"], "flow": run["flow"],
+                 "definition_digest": state["workflows"][run["flow"]]["definition_digest"]}
+    for mismatch in ({"flow": "other"}, {"definition_digest": "sha256:" + "0" * 64}):
+        assert set(await request("run_inputs", **{**selection, **mismatch})) == {"error"}
+    draft = await request("run_inputs", **selection)
+    assert draft == {**selection, "params_json": offer["details"]["effective_params_json"]}
+    assert json.loads(draft["params_json"]) == json.loads(params)
+    # A copied draft requires a new review. Leave the single real run intact.
+    review = await request("run_once", flow=draft["flow"], params_json=draft["params_json"])
+    assert review["review_id"] != offer["review_id"]
+    assert review["details"]["effective_params_json"] == draft["params_json"]
+    assert "message" in await request("cancel", review_id=review["review_id"])
+    after = await request("controls")
+    assert after["runs"] == [run] and after["schedules"] == []
     result = await request("run_results", run_id=run["run_id"])
     assert result["run_id"] == run["run_id"] and result["flow"] == "briefing"
     assert {(row["step"], row["member"]) for row in result["outputs"]} == {
@@ -107,6 +166,7 @@ async def _live_run(client, digest, instance, exited):
     reader, = (row for row in result["outputs"] if row["step"] == "research")
     assert "proposed_read" not in reader
     assert "Please add read " not in reader["text"]
+    return selection, draft, run
 
 
 async def _expect_rejection(operation):
@@ -573,11 +633,16 @@ async def _exercise(home, binary, config, *, extend=False):
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
         assert controls["runs"] == [] and controls["runs_complete"]
+        assert controls["workflow_activity"] == {"pending": 0, "running": 0}
         await _exercise_revocation(reopened, team.digest, instance,
                                    {"identity": "editor:main", "tool": "release_calendar"})
         for action in ("run_status", "run_results"):
             missing = await reopened.control(team.digest, {"action": action, "run_id": str(uuid4())}, instance)
             assert set(missing) == {"error"} and "Could not verify" in missing["error"]
+
+        missing_inputs = {"action": "run_inputs", "run_id": str(uuid4()), "flow": "briefing",
+                          "definition_digest": controls["workflows"]["briefing"]["definition_digest"]}
+        assert set(await reopened.control(team.digest, missing_inputs, instance)) == {"error"}
 
         # Reviewing and cancelling a run must leave both ledgers untouched.
         once = {"action": "run_once", "flow": "briefing", "params_json": '{"text":"hello"}'}
@@ -632,7 +697,7 @@ async def _exercise(home, binary, config, *, extend=False):
             state = await reopened.control(team.digest, {"action": "controls"}, instance)
             assert not state["schedules"] and not state["runs"]
         if config is not None:
-            await _live_run(reopened, team.digest, instance, exited)
+            selection, draft, completed = await _live_run(reopened, team.digest, instance, exited)
         stopped = await reopened.control(team.digest, {"action": "stop"}, instance)
         assert stopped == {"status": "stopped", "instance": instance}
         assert await asyncio.to_thread(exited.wait, 10)
@@ -646,6 +711,19 @@ async def _exercise(home, binary, config, *, extend=False):
             assert "Launch on Friday." not in json.dumps(restored.services)
             assert "Calendar reviewed on Thursday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
+            if config is not None and not extend:
+                with patch.object(subprocess, "Popen", remember_child):
+                    restarted = await restored.deploy(str(uuid4()))
+                observed = await _running(reopened, team.digest, restarted)
+                new_instance = observed["instance"]
+                assert new_instance != instance
+                copied = await reopened.control(team.digest, {"action": "run_inputs", **selection}, new_instance)
+                assert copied == draft
+                snapshot = await reopened.control(team.digest, {"action": "controls"}, new_instance)
+                assert snapshot["runs"] == [completed] and snapshot["schedules"] == []
+                assert "Summarize the launch date." not in json.dumps(snapshot)
+                await reopened.control(team.digest, {"action": "stop"}, new_instance)
+                assert await asyncio.to_thread(restarted.wait, 10)
             if extend:
                 await _extend_stopped(reopened, team, restored, running, remember_child, saved, proposal["details"])
         finally:

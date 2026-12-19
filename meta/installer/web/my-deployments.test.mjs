@@ -351,7 +351,9 @@ test('a saved colony key without a deployment is removable only after explicit r
   }, true);
 });
 
-test('a verified member suggestion crosses an explicit stop and restart review without sending a search', async () => {
+for (const lookup of [false, true]) test('a member suggestion crosses stop and restart ' +
+  (lookup ? 'with a separately chosen registry address' : 'without sending a search'), async () => {
+  const listing = { name: 'com.example.maps/maps', version: '1.0', endpoint: 'https://maps.example.com/mcp' };
   const read = { role: 'service_connector', effect: 'read', review: 'operator',
     operation: 'documents.read', resource: 'reference', purpose: 'research' };
   const member = 'lead:main';
@@ -371,7 +373,9 @@ test('a verified member suggestion crosses an explicit stop and restart review w
   const public_search = 'Microsoft Learn documentation MCP connector';
   const step = { member, step: 'lookup', receives_outputs_from: [] };
   const when = '2026-12-18T12:00:00Z';
-  const run = { run_id: 'run-1', flow: 'brief', status: 'completed', created_at: when, completed_at: when,
+  const definition_digest = 'sha256:' + 'a'.repeat(64);
+  const params_json = '{"ticket":18446744073709551615}';
+  const run = { run_id: 'ec4be031-ffee-4cfa-ba0d-000000000001', flow: 'brief', status: 'completed', created_at: when, completed_at: when,
     steps: [{ ...step, status: 'completed' }] };
   const commands = [];
   await mounted(async (url, options) => {
@@ -386,14 +390,20 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     const body = JSON.parse(options.body);
     commands.push(body);
     if (body.command?.action === 'controls') return {
-      reads: [], schedules: [], missing_reads: [missing], runs: [run], runs_complete: true,
-      workflows: { brief: { definition_digest: 'a'.repeat(64), all_steps_receive_parameters: true, steps: [step] } },
+      registry_remaining: 8, reads: [], schedules: [{ id: "daily", flow: "brief", current: true, phase: "active",
+        next_due_at_utc: "2026-12-20T09:00:00Z" }], missing_reads: [missing], runs: [run], runs_complete: false,
+      workflow_activity: { pending: 1, running: 2 },
+      workflows: { another: { definition_digest: 'sha256:' + 'b'.repeat(64), all_steps_receive_parameters: true, steps: [step] },
+        brief: { definition_digest, all_steps_receive_parameters: true, steps: [step] } },
     };
+    if (body.command?.action === 'registry') return { registry_remaining: 7, listings: [listing] };
     if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
       outputs: [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
         missing_read: { ...missing, public_search } }] };
     if (body.action === 'stop_for_setup') return { ...selection, status: 'stopped' };
-    if (body.action === 'plan') return { ...selection, status: 'review', review_id: 'review',
+    if (body.action === 'deploy') return { ...selection, status: 'running', instance: 'instance-2' };
+    if (body.command?.action === 'run_inputs') return { run_id: run.run_id, flow: run.flow, definition_digest, params_json };
+    if (body.action === 'plan' || body.command?.action === 'skip') return { ...selection, status: 'review', review_id: 'review',
       team: portable_team, services: { authorized: true, ready: true, required: [], optional: [slot], servers: [],
         allow_public: true, hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
         addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false } } };
@@ -406,9 +416,28 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     await click('View results');
     await click('Review stop for suggested read');
     assert.match(document.activeElement.textContent, /documents.read.*reference.*lead:main/);
+    assert.match(document.activeElement.textContent, /2 running · 1 pending.*may interrupt/);
+    assert.match(document.activeElement.textContent, /Saved schedules · 1.*brief.*2026-12-20T09:00:00Z/);
+    assert.doesNotMatch(document.activeElement.textContent, /Microsoft Learn/);
     await click('Keep running');
     assert.equal(commands.length, 2);
+    if (lookup) {
+      const field = document.querySelector('[aria-label="Suggested service read"] .colony-running-registry input');
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(field, 'maps');
+        field.dispatchEvent(new window.Event('input', { bubbles: true }));
+        await settle();
+      });
+      await click('Search public registry for “maps”');
+      assert.deepEqual(commands.at(-1).command, { action: 'registry', keyword: 'maps', confirm: 'search' });
+      await click('Keep for setup');
+      await click('Refresh');
+      assert.ok(!document.body.textContent.includes(listing.endpoint));
+      await click('View results');
+      assert.ok(document.body.textContent.includes(listing.endpoint));
+    }
     await click('Review stop for suggested read');
+    assert.equal(document.activeElement.textContent.includes(listing.endpoint), lookup);
     await click('Confirm stop');
     assert.deepEqual(commands.at(-1), { ...selection, action: 'stop_for_setup', instance: 'instance-1' });
     await click('Review restart');
@@ -420,8 +449,36 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     assert.equal(field.value, '');
     await click('Copy to public request');
     assert.equal(field.value, public_search);
-    assert.deepEqual(commands.map(body => body.command?.action ?? body.action), ['controls', 'run_results', 'stop_for_setup', 'plan']);
+    if (lookup) {
+      await click('Use this address');
+      assert.ok([...document.querySelectorAll('input')].some(field => field.value === listing.endpoint));
+      assert.ok(!JSON.stringify(commands).includes(listing.endpoint));
+    }
+    assert.deepEqual(commands.map(body => body.command?.action ?? body.action),
+      ['controls', 'run_results', ...(lookup ? ['registry', 'controls', 'run_results'] : []), 'stop_for_setup', 'plan']);
     assert.ok(!JSON.stringify(commands).includes(public_search));
+    // Restart without granting anything. Only a fresh request to the new
+    // instance may load the previous inputs, even when the selection survived.
+    await click('Discard service update');
+    await act(settle);
+    await click('Deploy');
+    await act(settle);
+    const form = document.querySelector('[aria-label="Run a workflow once"]');
+    assert.match(form.textContent, /After service setup · brief/);
+    assert.equal(form.querySelector('select').value, 'another');
+    assert.equal(form.querySelector('textarea').value, '');
+    assert.ok(!commands.some(body => body.command?.action === 'run_inputs'));
+    await click('Copy inputs to new run');
+    await act(settle);
+    assert.deepEqual(commands.at(-1), { ...selection, action: 'control', instance: 'instance-2',
+      command: { action: 'run_inputs', run_id: run.run_id, flow: run.flow, definition_digest } });
+    assert.equal(form.querySelector('select').value, 'brief');
+    assert.equal(form.querySelector('textarea').value, params_json);
+    assert.ok(!JSON.stringify(commands).includes('18446744073709551615'));
+    assert.ok(!commands.some(body => ['confirm', 'run_once', 'review'].includes(body.command?.action)));
+    await click('Discard copied inputs');
+    await click('Dismiss previous run');
+    assert.doesNotMatch(form.textContent, /After service setup/);
     assert.deepEqual(Object.values(window.sessionStorage), ['z'.repeat(43)]);
     assert.equal(window.localStorage.length, 0);
   }, true);

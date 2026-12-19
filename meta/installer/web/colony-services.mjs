@@ -16,6 +16,38 @@ export function registryKeyword(term) {
   return typeof term === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,79}$/.test(term);
 }
 
+// Mirror Connect's directory listing shape. A reverse-domain name and a
+// same-origin website are only consistency checks, never proof of ownership.
+const registryTerm = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(value);
+
+function registryAddress(value, limit) {
+  if (typeof value !== "string" || value.length > limit || !endpointHost(value)) return;
+  const url = new URL(value);
+  if (url.href === value && !url.port && /^[a-zA-Z0-9/_~.-]+$/.test(url.pathname)) return url;
+}
+
+export function validRegistryLead(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) ||
+      !["name", "version", "endpoint"].every(key => Object.hasOwn(item, key)) ||
+      !Object.keys(item).every(key => ["name", "version", "endpoint", "website"].includes(key))) return false;
+  const { name, version, endpoint, website } = item;
+  if (typeof name !== "string" || name.length > 334 || !registryTerm(version)) return false;
+  const [namespace, slug, extra] = name.split("/");
+  if (!registryTerm(slug) || extra !== undefined || !namespace.includes(".")) return false;
+  const url = registryAddress(endpoint, 512);
+  if (!url || url.hostname.length > 253) return false;
+  const labels = url.hostname.split(".");
+  const suffix = labels.at(-1);
+  const domain = namespace.split(".").reverse().join(".");
+  if ((url.hostname !== domain && !url.hostname.endsWith("." + domain)) ||
+      !/^[a-z]{2,}$/.test(suffix) ||
+      ["localhost", "local", "internal", "invalid", "test", "example", "onion", "arpa", "home", "lan"].includes(suffix) ||
+      !labels.every(label => /^[a-z0-9-]{1,63}$/.test(label) && !label.startsWith("-") &&
+        !label.endsWith("-") && !label.startsWith("xn--"))) return false;
+  return !Object.hasOwn(item, "website") ||
+    (website !== endpoint && registryAddress(website, 256)?.origin === url.origin);
+}
+
 // Preserve the entire suggested object and its types or offer manual entry.
 // Never coerce a list, a null or a numeric identifier into a different value.
 export function suggestedRows(values) {

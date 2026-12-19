@@ -124,8 +124,10 @@ outcome before starting another run.
 
 Return to **My deployments** in Forge and choose **Manage colony**.
 You can review service access and set a daily schedule. Closing your
-browser leaves the colony running. Use **Stop colony**
-and confirm to stop the host. Scheduled work requires a running host.
+browser leaves the colony running. Choose **Refresh**, then **Stop colony**
+to review pending and running workflows and saved schedules. Check individual
+agent activity in Meta Console. Choose **Keep running** to cancel or **Confirm
+stop** to stop the host. Scheduled work requires a running host.
 
 If the setup lists several deployments or an unknown status, choose
 **Open and manage** first. Check the revision and team fingerprint
@@ -139,8 +141,17 @@ inputs and the host’s values. Quote long IDs as strings to preserve them.
 Choose **Schedule daily run** to confirm. Every run uses the same inputs.
 Keep secrets out of them. Runs can overlap and incur model charges.
 
-For an optional read, open **Service access**. Choose **Review 10-minute
-grant** for a short task. If the host offers **Longer grants for unattended
+For an optional read, open **Service access**. If the service needs an
+account, sign in first. Choose **Refresh** after an interrupted sign-in
+to check the account on the host. If the account differs from the saved
+one, select the approved account and workspace when signing in again.
+
+When available, choose **Review service input check** and then **Check
+service inputs**. The host contacts only that service to check the saved
+operation and arguments against its current tool list. This runs no tool
+and grants no access. The service can still change before a later call.
+
+Choose **Review 10-minute grant** for a short task. If the host offers **Longer grants for unattended
 work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
@@ -409,6 +420,15 @@ then **Add optional services**. Review the updated team before deploying
 again. Remove and replace any schedules for the earlier team revision.
 
 ### Adding a service after deployment
+
+To check for a server first, choose **Find a public server before stopping**.
+Enter a public product keyword and review it before searching. Each search
+or additional page sends the keyword to the public MCP Registry. The running
+colony shares eight searches per 15 minutes. Choose **Keep for setup** to
+carry an unverified address through stop and restart review in this window.
+In the selected read’s setup, **Use this address** fills the endpoint.
+Neither step contacts that server or grants access. Check the publisher and
+address independently before confirming inspection.
 
 If a member proposes a read in a completed workflow, open **View results**.
 Check the member, operation, resource and purpose. Check for unfinished

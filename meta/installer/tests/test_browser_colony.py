@@ -259,6 +259,76 @@ async def _deploy(api):
             "generation": str(uuid4()), "private": "must not reach browser"}
 
 
+async def test_registry_search_reaches_only_the_selected_running_instance(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "registry", "keyword": "maps", "confirm": "search"}
+    api.client.control.reset_mock()
+    for invalid in ({"keyword": []}, {"confirm": True}, {"after": None}, {"after": "c" * 63},
+                    {"after": "X" * 64}, {"endpoint": "https://example.org"}, {"member": "reader"}):
+        assert (await api.post("control", instance=instance, command={**command, **invalid})).status_code == 422
+    assert (await api.post("control", instance=instance, command={"action": "registry", "keyword": "maps"})).status_code == 422
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    for extra in ({}, {"after": "b" * 64}):
+        reply = {"listings": [], "registry_remaining": 3}
+        api.client.control.side_effect = [host, reply]
+        response = await api.post("control", instance=instance, command={**command, **extra})
+        assert response.json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], {**command, **extra}, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_run_inputs_only_reads_from_the_selected_running_instance(api):
+    host = await _deploy(api)
+    selection = {"run_id": str(uuid4()), "flow": "daily_brief-2", "definition_digest": "sha256:" + "a" * 64}
+    command = {"action": "run_inputs", **selection}
+    instance = host["instance"]
+    api.client.control.reset_mock()
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in selection:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await api.post("control", instance=instance, command=incomplete)).status_code == 422
+    for invalid in ({"run_id": str(uuid4()).replace("-", "")}, {"run_id": 1}, {"run_id": "unknown"},
+                    {"run_id": "00000000-0000-0000-0000-000000000000"}, {"run_id": "ABCD1234-1234-1234-1234-123456789012"},
+                    {"flow": ""}, {"flow": "Other"}, {"flow": "a" * 41}, {"flow": "a/b"},
+                    {"definition_digest": "a" * 64}, {"definition_digest": "sha256:" + "A" * 64},
+                    {"definition_digest": "sha256:" + "0" * 63}, {"definition_digest": "sha256:" + "z" * 64},
+                    {"params_json": "{}"}, {"review_id": str(uuid4())}, {"confirm": "yes"}):
+        assert (await api.post("control", instance=instance, command={**command, **invalid})).status_code == 422
+    assert (await api.post("control", version=2, instance=instance, command=command)).status_code == 409
+    api.client.control.assert_not_called()
+
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    api.client.control.reset_mock()
+    reply = {**selection, "params_json": '{"id":18446744073709551615}'}
+    api.client.control.side_effect = [host, reply]
+    response = await api.post("control", instance=instance, command=command)
+    assert response.json() == reply
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_input_check_relays_only_the_reviewed_selection(api):
+    host = await _deploy(api)
+    api.client.control.reset_mock()
+    command = {"action": "review", "operation": "verify_inputs", "identity": "editor:main", "tool": "calendar"}
+    for field in ("server", "url", "account", "public_arguments", "grant_window", "can_verify_inputs"):
+        response = await api.post("control", instance=host["instance"], command={**command, field: "override"})
+        assert response.status_code == 422
+    api.client.control.assert_not_called()
+    offer = {"review_id": str(uuid4()), "details": {"operation": "verify_inputs"}}
+    api.client.control.side_effect = [host, offer]
+    response = await api.post("control", instance=host["instance"], command=command)
+    assert response.json() == offer
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, host["instance"])
+
+
 async def test_grant_windows_relay_only_the_selected_review_and_confirm_by_id(api):
     host = await _deploy(api)
     grant = {"action": "review", "operation": "grant", "identity": "editor:main", "tool": "release_calendar"}

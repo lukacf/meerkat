@@ -100,12 +100,16 @@ pub(super) struct Holding {
 }
 
 impl Holding {
+    pub(super) fn expired(&self) -> bool {
+        self.offered.elapsed() >= REVIEW_TTL
+    }
+
     pub(super) async fn withdraw(self, runtime: &UnifiedRuntime) -> crate::Result<()> {
         self.held.withdraw(runtime).await
     }
 
     pub(super) async fn decide(self, host: &Host<'_>, id: Uuid, approve: bool) -> Result<Value> {
-        if self.review_id != id || self.offered.elapsed() >= REVIEW_TTL || host.check().is_err() {
+        if self.review_id != id || self.expired() || host.check().is_err() {
             Box::pin(self.withdraw(host.runtime))
                 .await
                 .map_err(|_| UNCONFIRMED)?;

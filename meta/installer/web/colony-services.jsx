@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
-  matchesInputs, prepareReads, publicResultLimit, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
+  matchesInputs, prepareReads, publicResultLimit, registryKeyword, validRegistryLead, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
@@ -62,7 +62,14 @@ function listingKey({ name, version, endpoint, website }) {
   return JSON.stringify([name, version, endpoint, website]);
 }
 
-function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false }) {
+function RegistryListing({ item }) {
+  return <>
+    <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.endpoint}</code></p>
+    {item.website && <p>Website · <bdi>{item.website}</bdi></p>}
+  </>;
+}
+
+export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, running = false }) {
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const exhausted = remaining === 0;
   const details = useRef(null);
@@ -86,11 +93,14 @@ function Registry({ run, select, registry = {}, update, url, remaining, signIn =
   }
 
   return <details ref={details}>
-    <summary>{signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    <summary>{running ? "Find a public server before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    {running && <p>Choosing an address does not contact the server or stop the colony.</p>}
     {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
       Choosing an address won’t contact the service or sign you in.</p>}
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
-    {exhausted ? <p role="status">No public registry searches remain in this setup.
+    {running ? <p role="status">The colony shares a limit of 8 searches per 15 minutes. Each additional page uses one search.
+      {Number.isInteger(remaining) && ` ${remaining} remaining.`} Refresh after 15 minutes to check the remaining searches.</p>
+      : exhausted ? <p role="status">No public registry searches remain in this setup.
       You can still choose earlier results or enter a verified endpoint below.</p>
       : <p>Each search or additional page uses one of 8 public searches shared across service setup.
         {Number.isInteger(remaining) && ` ${remaining} remaining.`}</p>}
@@ -99,15 +109,14 @@ function Registry({ run, select, registry = {}, update, url, remaining, signIn =
       Search public registry{keyword && ` for “${keyword}”`}
     </Action>
     {!!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
-    {!!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
+    {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
     {listings?.map(item => <div key={listingKey(item)}>
-      <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.endpoint}</code></p>
-      {item.website && <p>Website · <bdi>{item.website}</bdi></p>}
-      <Action disabled={!!url || !endpointHost(item.endpoint)} onClick={() => {
-        select(item.endpoint);
+      <RegistryListing item={item} />
+      <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)} onClick={() => {
+        select(running ? item : item.endpoint);
         details.current.open = false;
         details.current.querySelector("summary").focus();
-      }}>Use this address</Action>
+      }}>{running ? "Keep for setup" : "Use this address"}</Action>
     </div>)}
     {emptyPage && <p role="status">No new eligible servers on this page.{!next && !exhausted && " Try another keyword."}</p>}
     {canFind && !url && emptyPage && !listings.length &&
@@ -337,13 +346,15 @@ function SlackRead({ draft, change, optional, scope }) {
   </>;
 }
 
-function Source({ scope, services, draft, replace, optional, selected, ...actions }) {
+function Source({ scope, services, draft, replace, optional, selected, registryLead, ...actions }) {
   const { kind, hosted } = draft;
   const savedSlack = hasSavedSlack(services);
   const lookupUrl = hosted ? draft.endpoint : draft.url;
   const allowLookup = services.allow_public === true && !services.interrupted && !services.addition?.retry_sha256 &&
     !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed;
   const change = patch => replace({ ...draft, confirmed: false, ...patch });
+  const selectPublicUrl = (url, finderRequest) => replace({ kind: "public", source: "public", url, finderRequest,
+    registry: draft.registry && { ...draft.registry, finderRequest: undefined }, finderLead: draft.finderLead });
   // Field names and values belong to the chosen operation and account.
   const hasPair = draft.account && draft.operation;
   const editPair = patch => change(hasPair ? { ...patch, args: [] } : patch);
@@ -364,6 +375,14 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
   return <section className="portable-workflows" aria-label={`${scope.member} · ${scope.resource}`}>
     <h4>{selected && <><mark>Selected read</mark>{" "}</>}{scope.member} · {scope.resource}</h4>
     <p>{scope.operation} · {scope.purpose}</p>
+    {registryLead && <div>
+      <p><strong>Unverified registry lead</strong> · You chose this address before stopping the colony.
+        Check the publisher and endpoint independently before connecting.</p>
+      <RegistryListing item={registryLead} />
+      {emptyPublicEndpoint(draft)
+        ? <Action onClick={() => selectPublicUrl(registryLead.endpoint)}>Use this address</Action>
+        : draft.url !== registryLead.endpoint && <p>Clear the current source or endpoint first to use this address.</p>}
+    </div>}
     <Field label="Source" value={draft.source} onChange={choose}>
       <option value="">{optional && !services.addition?.extension ? "Leave unconfigured" : "Choose a source…"}</option>
       {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
@@ -393,8 +412,7 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
     </>}
     {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services} switchToSlack={switchToSlack}
       useSignIn={() => replace({ kind: "oauth", source: "oauth", url: draft.url })}
-      selectUrl={(url, finderRequest) => replace({ kind, source: "public", url, finderRequest,
-        registry: draft.registry && { ...draft.registry, finderRequest: undefined }, finderLead: draft.finderLead })} />}
+      selectUrl={selectPublicUrl} />}
     {kind === "slack" && <SlackRead draft={draft} change={change} optional={optional} scope={scope} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
@@ -686,7 +704,7 @@ function sameRead(hint, row) {
     row.resource === hint.resource && row.purpose === hint.purpose;
 }
 
-function proposalKey(hint, services, addition) {
+function proposalKey(hint, services, addition, registryLead) {
   // Older hosts and teams without unresolved slots can have no addition
   // object. Only carry a suggestion across a verifiable host epoch.
   const epoch = addition === null ? services.extend_epoch : addition?.epoch;
@@ -696,7 +714,8 @@ function proposalKey(hint, services, addition) {
   // A change of purpose cannot create another read for an existing target.
   if ([...services.required, ...(services.optional ?? [])].some(row => row.member === hint.identity &&
       row.operation === hint.operation && row.resource === hint.resource)) return null;
-  return JSON.stringify([epoch, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search]);
+  return JSON.stringify([epoch, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search,
+    registryLead && listingKey(registryLead)]);
 }
 
 // The stopped host can allocate a different tool. Match the declared read
@@ -710,7 +729,7 @@ function requestedScope(hint, optional, addition) {
     !Object.hasOwn(row, "operator_reviewed") || row.operator_reviewed === true)) return missing[0];
 }
 
-function ServiceEditor({ services, project, request, busy, onReady, requestedRead, chosenProposal, setChosenProposal }) {
+function ServiceEditor({ services, project, request, busy, onReady, requestedRead: handoff, chosenProposal, setChosenProposal }) {
   const [drafts, setDrafts] = useState({});
   const [inventory, setInventory] = useState(null);
   const [prepared, setPrepared] = useState(null);
@@ -727,7 +746,11 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const valid = saved !== null && matchesOptionalReads(services);
   const addition = valid && services.addition;
   const extension = addition?.extension;
-  const proposal = proposalKey(requestedRead, services, addition);
+  // Only the browser carries a directory result. Keep it separate from the
+  // member's wire scope and Finder text, even on a copied proposal.
+  const { registryLead, ...requestedRead } = handoff ?? {};
+  const lead = services.allow_public === true && validRegistryLead(registryLead) ? registryLead : undefined;
+  const proposal = proposalKey(requestedRead, services, addition, lead);
   const copied = proposal && creating === proposal;
   const selected = extension
     ? proposal && chosenProposal === proposal && sameRead(requestedRead, extension) && extension
@@ -801,7 +824,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   function source(scope, optional) {
     const key = scopeKey(scope);
     return <Source key={key} scope={scope} services={choices} optional={optional} finderId={finderId}
-      selected={scope === selected}
+      selected={scope === selected} registryLead={scope === selected ? lead : undefined}
       draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
       discover={command => run(command, result => setInventory({ ...result, key }))}
       replace={draft => {

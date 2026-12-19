@@ -8,6 +8,7 @@ use additions::Addition;
 use super::{
     ContentDigest, Id, LocalDeployment, PortableTeam, Result, ReviewedFile, TeamSelection,
     allow_public,
+    browser_registry::Search,
     draft::{self, Names, StartupDraft},
     http, managed, report,
 };
@@ -23,7 +24,7 @@ use meerkat_connect::{
             PublicInspection, PublicInventory, PublicReadProfile, PublicResultLimit, PublicSearch,
         },
         lead::citation,
-        research::registry::{Registry, registry_after},
+        research::registry::Registry,
     },
 };
 use meerkat_core::Config;
@@ -63,12 +64,7 @@ pub(super) enum Action {
         review_id: Uuid,
         confirm: String,
     },
-    Registry {
-        keyword: String,
-        confirm: String,
-        #[serde(default, deserialize_with = "registry_after")]
-        after: Option<ContentDigest>,
-    },
+    Registry(Search),
     LookupAccount {
         url: String,
         confirm: String,
@@ -738,25 +734,7 @@ impl Review {
                 let preview = question.ok_or("Review the public question first.")?;
                 Box::pin(preview.query(team, config, review_id, confirm, self)).await
             }
-            Action::Registry {
-                keyword,
-                confirm,
-                after,
-            } => {
-                if confirm != "search" {
-                    return Err("Confirm the public keyword before searching.".into());
-                }
-                let remaining = self.registry.remaining();
-                match Box::pin(self.registry.lookup_page(&keyword, after.as_ref())).await {
-                    Ok(page) => Ok(serde_json::to_value(page)?),
-                    // A failed outbound call still costs a search. Refresh the
-                    // count for every read, even if retries are still available.
-                    Err(_) if self.registry.remaining() < remaining => {
-                        Ok(json!({"registry_failed": true}))
-                    }
-                    Err(reason) => Err(reason.into()),
-                }
-            }
+            Action::Registry(search) => Ok(Box::pin(search.lookup(&self.registry)).await?.result),
             Action::LookupAccount { url, confirm } => {
                 if self.interrupted
                     || self

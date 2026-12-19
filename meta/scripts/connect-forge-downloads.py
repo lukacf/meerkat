@@ -161,9 +161,12 @@ def smoke(archive, directory, prefix):
     # provider configuration, checkout paths or writable state inside it.
     home = directory / "home"
     home.mkdir(mode=0o700)
-    subprocess.run([directory / prefix / "meta-forge", "serve", "--colony", "--prepare-only"],
-                   cwd=directory, env={"PYTHON_BIN": sys.executable, "HOME": str(home),
-                                       "PATH": "/usr/bin:/bin"}, check=True, timeout=180)
+    bundle = directory / prefix
+    env = {"PYTHON_BIN": sys.executable, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    subprocess.run([bundle / "meta-forge", "serve", "--colony", "--prepare-only"],
+                   cwd=directory, env=env, check=True, timeout=180)
+    subprocess.run([sys.executable, "-I", "-S", "-B", FORGE / "tests/test_colony_native.py", bundle],
+                   cwd=directory, env=env, check=True, timeout=240)
 
 
 def build(output):

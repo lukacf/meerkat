@@ -51,7 +51,7 @@ import { responsePhaseWords } from "../lib/agents";
 import { agentHealth, agentStateWord } from "../lib/agent-status";
 import { sideChatAudienceText } from "../lib/side-chat";
 import type { LiveSpeechItem } from "../lib/voice-session";
-import { VoiceButton, VoiceUnavailable } from "./VoiceBar";
+import { VoiceButton, VoiceUnavailable, type VoiceLayout } from "./VoiceBar";
 import { AUTOMATIC, type ConsoleRequestBy } from "../../../packages/console-core/src/mob-door";
 import { humanizeEnum } from "../../../packages/console-components/src/panel-kit/format";
 import {
@@ -153,7 +153,9 @@ interface ChatPaneProps extends ConversationApprovalProps {
   /// composer. ConsoleApp owns the state + handlers; ChatPane just
   /// reserves the slot. Pass `null` (or omit) to suppress.
   stackSlot?: React.ReactNode;
-  voiceSlot?: React.ReactNode;
+  /** Render the overlay from the same uncommitted items as the transcript. */
+  voiceSlot?: React.ReactNode | ((provisionalSpeech?: readonly LiveSpeechItem[]) => React.ReactNode);
+  voiceLayout?: VoiceLayout;
   onVoiceToggle?: () => void;
   /**
    * Provisional speech for an active voice call on this identity, straight
@@ -2137,6 +2139,7 @@ export function ChatPane({
   onLoadOlder,
   stackSlot,
   voiceSlot,
+  voiceLayout,
   onVoiceToggle,
   voiceActive = false,
   voiceDisabled = false,
@@ -2502,7 +2505,7 @@ export function ChatPane({
       nav.style.bottom = `${bottom}px`;
       // Turn previews cap their width to the pane. The pane is deliberately
       // not a size container (see .conv__head-frame), so publish its width.
-      nav.style.setProperty("--conv-pane-inline-size", `${paneBounds.width}px`);
+      nav.style.setProperty("--conv-pane-inline-size", `${bodyBounds.width}px`);
       // The rail's height is what its two offsets leave of the pane: the
       // rail has no padding and no border, and the pane (`.conv`) no border.
       // It is worked out here and not observed on the rail, which this
@@ -2658,7 +2661,7 @@ export function ChatPane({
   submitComposerRef.current = async function submitComposerNow() {
     if (staged.length && (sending || uploading.current)) return;
     if (staged.length > 0 && !canAttachImages) {
-      setAttachmentError("model cannot see images");
+      setAttachmentError(voiceActive ? "Background agent cannot read image attachments." : "model cannot see images");
       return;
     }
     if (readOnly || sendWithheld) {
@@ -2733,6 +2736,7 @@ export function ChatPane({
     <div
       className="conv"
       data-finding={findOpen || undefined}
+      data-live-view={voiceSlot ? voiceLayout ?? "strip" : undefined}
       data-testid={`chat-pane:${identity}`}
       onKeyDown={(event) => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -2852,11 +2856,15 @@ export function ChatPane({
       {onQuoteSelection ? <QuoteSelectionAction key={`${identity}:${conversationId ?? ""}:${viewportKey?.authority ?? ""}`} viewportRef={bodyRef} onQuote={onQuoteSelection} onError={setQuoteError} disabled={readOnly} /> : null}
       {scroll.awayFromEnd ? <JumpToLatest onClick={scroll.jumpToLatest} working={phase !== null} /> : null}
       {stackSlot}
+      {voiceSlot ? (
+        <div className="conv__voice">
+          {typeof voiceSlot === "function" ? voiceSlot(visibleLiveSpeech) : voiceSlot}
+        </div>
+      ) : null}
       <div className="composer">
 
         {quoteError ? <p role="alert">{quoteError}</p> : null}
         {contextSlot}
-        {voiceSlot}
         <div
           className={`composer__shell${dragActive && canAttachImages ? " is-drag-active" : ""}`}
           onDragLeave={() => setDragActive(false)}
@@ -2980,7 +2988,7 @@ export function ChatPane({
           {phase && <FooterFact tone="live">{responsePhaseWords(phase)}</FooterFact>}
           {readOnly && <FooterFact tone="locked">view only</FooterFact>}
           {!readOnly && sendWithheld && <FooterFact tone="locked">send not permitted</FooterFact>}
-          {!readOnly && !modelSeesImages && <FooterFact>model cannot see images</FooterFact>}
+          {!readOnly && !modelSeesImages && <FooterFact>{voiceActive ? "no image attachments" : "model cannot see images"}</FooterFact>}
           {imagesNotOffered && <FooterFact>{IMAGES_NOT_OFFERED_FACT}</FooterFact>}
           {attachmentError && <FooterFact tone="crit"><span role="alert">{attachmentError}</span></FooterFact>}
         </div>

@@ -1,8 +1,9 @@
 import React from "react";
-import { Button, StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
+import { StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
 import { useReducedMotion, useVizTokens } from "../../../packages/console-components/src/viz/tokens";
 import { Icon } from "../icon";
-import type { VoiceSessionSnapshot } from "../lib/voice-session";
+import { LivePreview } from "./LivePreview";
+import type { LiveSpeechItem, VoiceSessionSnapshot } from "../lib/voice-session";
 import { voiceContextFailureMessage } from "../lib/voice-context";
 import "./voice-bar.css";
 import { countRender } from "../lib/render-counts";
@@ -18,36 +19,166 @@ const CONTEXT_STAGE_TITLES = {
 } as const;
 export type WaveformSampler = (source: WaveformSource, samples: Float32Array<ArrayBuffer>) => void;
 
-interface VoiceBarProps {
+export type VoiceLayout = "strip" | "stage" | "focus";
+type DeviceSelect = (channelId: string, deviceId: string) => void;
+
+export interface VoiceBarProps {
   state: VoiceSessionSnapshot;
   sampleWaveform: WaveformSampler;
   onClose: () => void;
   onToggleMicrophone: () => void;
   onToggleSpeaker: () => void;
-  onStartCamera: (channelId: string) => void;
+  onStartCamera: (channelId: string, deviceId?: string) => void;
   onStopCamera: () => void;
+  onStartScreen?: (channelId: string) => void;
+  onFlipCamera?: (channelId: string) => void;
+  onSelectMicrophone?: DeviceSelect;
+  onSelectSpeaker?: DeviceSelect;
+  layout?: VoiceLayout;
+  focusAvailable?: boolean;
+  onLayoutChange?: (layout: VoiceLayout) => void;
+  provisionalSpeech?: readonly LiveSpeechItem[];
+  startedAt?: number;
 }
 
-function CameraControls({ state, onStartCamera, onStopCamera }: Pick<VoiceBarProps, "state" | "onStartCamera" | "onStopCamera">) {
-  const { activeChannelId, camera, cameraError } = state;
-  if (state.phase !== "active" || state.reconnecting || (!camera && !cameraError)) return null;
-  const sharing = camera === "sharing";
-  const requesting = camera === "requesting";
-  const tone: Tone = sharing ? "live" : requesting ? "info" : cameraError ? "warn" : "neutral";
+function Elapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const minutes = String(Math.floor(elapsed / 60)).padStart(2, "0");
+  const seconds = String(elapsed % 60).padStart(2, "0");
+  return <time className="voice-bar__time" dateTime={`PT${elapsed}S`}>{minutes}:{seconds}</time>;
+}
+
+function DevicePicker({
+  name, devices, current, onSelect, disabled,
+}: {
+  name: string;
+  devices?: readonly { deviceId: string; label: string }[];
+  current?: string;
+  onSelect?: (id: string) => void;
+  disabled?: boolean;
+}) {
+  if (!onSelect || !devices?.length) return null;
+  const selected = devices.find((device) => device.deviceId === current);
   return (
-    <div className="voice-bar__camera">
-      <span className="voice-bar__camera-status" role="status" data-tone={tone}>
-        <StatusMark tone={tone} />
-        {sharing ? "Sharing camera with GPT Live" : requesting ? "Starting camera" : cameraError ?? "Camera off"}
-      </span>
-      {sharing || requesting ? (
-        <Button size="sm" onClick={onStopCamera}>
-          {requesting ? "Cancel camera request" : "Stop sharing camera"}
-        </Button>
-      ) : camera === "off" && activeChannelId ? (
-        <Button size="sm" onClick={() => onStartCamera(activeChannelId)}>Share camera with GPT Live</Button>
-      ) : null}
+    <label className="voice-key__picker" title={selected?.label || `Choose ${name}`}>
+      <Glyph name="i-chevron" />
+      <select
+        aria-label={`Choose ${name}`}
+        disabled={disabled}
+        value={selected?.deviceId ?? ""}
+        onChange={(event) => onSelect(event.currentTarget.value)}
+      >
+        {!selected && <option value="" disabled>Choose {name}</option>}
+        {devices.map(({ deviceId, label }, index) => (
+          <option key={deviceId} value={deviceId}>{label || `${name[0].toUpperCase()}${name.slice(1)} ${index + 1}`}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function MediaKey({
+  title, label, glyph, pressed, lit, onClick, disabled, picker, stop,
+}: {
+  title: string;
+  label: string;
+  glyph: React.ReactNode;
+  pressed?: boolean;
+  lit?: boolean;
+  onClick: () => void;
+  disabled?: boolean;
+  picker?: React.ReactNode;
+  stop?: boolean;
+}) {
+  return (
+    <div className="voice-key" data-stop={stop || undefined}>
+      <div className="voice-key__cap">
+        <button
+          type="button"
+          aria-label={title}
+          title={title}
+          aria-pressed={pressed}
+          data-lit={lit}
+          disabled={disabled}
+          className="voice-bar__control"
+          onClick={onClick}
+        >
+          {glyph}
+          <span className="voice-key__label" aria-hidden="true">{label}</span>
+        </button>
+        {picker}
+      </div>
     </div>
+  );
+}
+
+function VideoControls({
+  state, onStartCamera, onStopCamera, onStartScreen, onFlipCamera, focusAvailable,
+}: VoiceBarProps) {
+  const { camera, activeChannelId, videoSource = "camera" } = state;
+  if (state.phase !== "active" || state.reconnecting || !camera) return null;
+  const requesting = camera === "requesting";
+  const sharing = camera === "sharing";
+  const canStart = activeChannelId && focusAvailable !== false && !requesting;
+  function sourceKey(source: "camera" | "screen") {
+    const cameraKey = source === "camera";
+    const selected = videoSource === source && (requesting || sharing);
+    if (!selected && !(canStart && (cameraKey || (state.screenAvailable && onStartScreen)))) return null;
+    const title = selected
+      ? requesting ? `Cancel ${source} request` : `Stop sharing ${source}`
+      : sharing ? `Switch to ${source} sharing with GPT Live` : `Share ${source} with GPT Live`;
+    const label = selected ? (requesting ? "Cancel" : "Stop") : cameraKey ? "Camera" : "Screen";
+    return (
+      <MediaKey
+        title={title}
+        label={label}
+        glyph={(
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            {cameraKey ? (
+              <>
+                <rect x="3" y="6" width="11" height="12" rx="1.5" />
+                <path d="m14 10 7-4v12l-7-4" />
+                {!selected && <path d="m3 3 18 18" />}
+              </>
+            ) : (
+              <>
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M8 20h8M12 16v4M12 13V8M9.5 10.5 12 8l2.5 2.5" />
+              </>
+            )}
+          </svg>
+        )}
+        lit={selected && sharing}
+        stop={selected}
+        onClick={() => {
+          if (selected) onStopCamera();
+          else if (activeChannelId && cameraKey) onStartCamera(activeChannelId);
+          else if (activeChannelId) onStartScreen?.(activeChannelId);
+        }}
+        picker={cameraKey && canStart && selected && activeChannelId && (
+          <DevicePicker
+            name="camera"
+            devices={state.cameraDevices}
+            current={state.cameraDeviceId}
+            onSelect={(deviceId) => onStartCamera(activeChannelId, deviceId)}
+          />
+        )}
+      />
+    );
+  }
+  return (
+    <>
+      {sourceKey("camera")}
+      {canStart && activeChannelId && sharing && videoSource === "camera" && state.canFlipCamera && onFlipCamera && (
+        <MediaKey title="Flip camera" label="Flip" glyph={<Glyph name="i-refresh" />} onClick={() => onFlipCamera(activeChannelId)} />
+      )}
+      {sourceKey("screen")}
+    </>
   );
 }
 
@@ -216,10 +347,14 @@ function AudioWaveform({
       context.lineJoin = "round";
       context.lineCap = "round";
       context.beginPath();
+      // Keep the same pixels per sample in Strip as on the full-size meter.
+      // Otherwise quiet incoming speech disappears when the display shrinks.
+      const headroom = Math.max(0, middle - 2);
+      const gain = Math.max(17, headroom) * 2.4;
       for (let index = 0; index < samples.length; index += 1) {
         const x = index * width / (samples.length - 1);
-        const amplitude = Math.max(-1, Math.min(1, samples[index] * 2.4));
-        const y = middle - amplitude * (middle - 3);
+        const amplitude = Math.max(-headroom, Math.min(headroom, samples[index] * gain));
+        const y = middle - amplitude;
         if (index === 0) context.moveTo(x, y);
         else context.lineTo(x, y);
       }
@@ -243,15 +378,8 @@ function AudioWaveform({
 /// Memoised: the app root re-renders on every coalesced frame flush and on
 /// each debounced draft publish, and the props here are stable references
 /// (see ConsoleApp), so unchanged input skips the whole subtree.
-export const VoiceBar = React.memo(function VoiceBar({
-  state,
-  sampleWaveform,
-  onClose,
-  onToggleMicrophone,
-  onToggleSpeaker,
-  onStartCamera,
-  onStopCamera,
-}: VoiceBarProps): React.JSX.Element | null {
+export const VoiceBar = React.memo(function VoiceBar(props: VoiceBarProps): React.JSX.Element | null {
+  const { state, sampleWaveform, onClose, onToggleMicrophone, onToggleSpeaker } = props;
   countRender("VoiceBar");
   if (!state.target && !state.error && !state.notice) return null;
   const active = state.phase === "active";
@@ -303,90 +431,149 @@ export const VoiceBar = React.memo(function VoiceBar({
   const contextMessage = !active ? null : state.contextStatusError ??
     (preparation?.phase === "failed" ? voiceContextFailureMessage(preparation.reason) : null);
 
+  const { startedAt, onLayoutChange, focusAvailable, onSelectMicrophone, onSelectSpeaker } = props;
+  const { activeChannelId, videoSource = "camera", camera } = state;
+  const interactive = active && !reconnecting;
+  const layout = !interactive || focusAvailable === false ? "strip" : props.layout ?? "strip";
+  const sharing = interactive && camera === "sharing";
+  const videoStatus = !interactive ? null
+    : sharing ? `Sharing ${videoSource} with GPT Live`
+      : camera === "requesting" ? (videoSource === "screen" ? "Choose a screen to share" : "Starting camera")
+        : state.cameraError;
+  const preview = sharing && layout !== "strip" ? state.videoPreview : null;
+  const sourceName = videoSource === "screen" ? "Screen"
+    : state.cameraDevices?.find(device => device.deviceId === state.cameraDeviceId)?.label
+      || (state.cameraFacing === "user" ? "Front camera" : state.cameraFacing === "environment" ? "Rear camera" : "Camera");
+  const audioReady = interactive && activeChannelId && focusAvailable !== false;
+  const showControls = active || transitioning;
+  const closeLabel = showControls ? "End voice conversation" : "Dismiss voice";
   return (
     <section
       className="voice-bar"
       aria-label={state.target ? `Voice with ${state.target.label}` : "Voice"}
       data-testid="voice-bar"
       data-phase={state.phase}
+      data-voice-layout={layout}
     >
-      <div className="voice-bar__header">
-        <div className="voice-bar__heading">
-          <span className="voice-bar__icon" aria-hidden="true"><Icon name="i-voice" /></span>
-          <div className="voice-bar__titles">
-            <span className="voice-bar__name" title={state.target?.label}>
-              {state.target ? <>Voice with <strong>{state.target.label}</strong></> : "Voice"}
-            </span>
-            <span className="voice-bar__status" role="status" data-testid="voice-status" data-tone={statusTone} data-talk-ready={talkReady || undefined}>
-              <StatusMark tone={statusTone} className="voice-bar__mark" />
-              <span className="voice-bar__status-text">{status}</span>
-              {contextLabel && <span className="voice-bar__sep" aria-hidden="true">·</span>}
-              {contextLabel && (
-                <span
-                  className="voice-bar__context"
-                  data-context={contextState ?? undefined}
-                  data-context-stage={preparation?.phase === "preparing" ? preparation.stage : undefined}
-                  title={contextTitle}
-                >{contextLabel}</span>
-              )}
-            </span>
-          </div>
+      <div className="voice-bar__body">
+        <div className="voice-bar__header">
+          <span className="voice-bar__name" title={state.target?.label}>
+            {state.target ? <><span>Voice with </span><strong>{state.target.label}</strong></> : "Voice"}
+          </span>
+          {active && startedAt !== undefined && <Elapsed startedAt={startedAt} />}
+          {interactive && focusAvailable !== false && onLayoutChange && (
+            <div className="voice-bar__layouts" role="group" aria-label="Live layout">
+              {(["strip", "stage", "focus"] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  title={mode === "strip" ? "Compact controls" : mode === "stage" ? "Expand live media" : "Focus on live media beside the transcript"}
+                  aria-pressed={layout === mode}
+                  onClick={() => onLayoutChange(mode)}
+                >
+                  {mode === "strip" ? "Strip" : mode === "stage" ? "Stage" : "Focus"}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
+        {showControls && (
+          <div className="voice-bar__display">
+            {preview ? (
+              <LivePreview
+                key={activeChannelId}
+                stream={preview}
+                source={sourceName}
+                caption={(props.provisionalSpeech ?? state.liveSpeech).at(-1)}
+              />
+            ) : (
+              <div className="voice-bar__channels">
+                <div className="voice-bar__channel">
+                  <span>You</span>
+                  <AudioWaveform source="microphone" sampleWaveform={sampleWaveform} active={talkReady} />
+                </div>
+                <div className="voice-bar__channel">
+                  <span>Agent</span>
+                  <AudioWaveform source="speaker" sampleWaveform={sampleWaveform} active={active} />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         <div className="voice-bar__controls">
+          {showControls && (
+            <>
+              <MediaKey
+                title={state.microphoneMuted ? "Unmute microphone" : "Mute microphone"}
+                label={state.microphoneMuted ? "Muted" : "Mic"}
+                glyph={<Glyph name={state.microphoneMuted ? "i-mic-off" : "i-mic"} />}
+                pressed={state.microphoneMuted}
+                lit={talkReady}
+                disabled={!active}
+                onClick={onToggleMicrophone}
+                picker={audioReady && activeChannelId && onSelectMicrophone && (
+                  <DevicePicker
+                    name="microphone"
+                    current={state.microphoneDeviceId}
+                    devices={state.microphoneDevices}
+                    disabled={state.audioDevicePending}
+                    onSelect={id => onSelectMicrophone(activeChannelId, id)}
+                  />
+                )}
+              />
+              <VideoControls {...props} />
+              <MediaKey
+                title={state.speakerMuted ? "Unmute speakers" : "Mute speakers"}
+                label={state.speakerMuted ? "Silent" : "Speaker"}
+                glyph={<Glyph name={state.speakerMuted ? "i-speaker-off" : "i-speaker"} />}
+                pressed={state.speakerMuted}
+                lit={interactive && !state.speakerMuted}
+                disabled={!active}
+                onClick={onToggleSpeaker}
+                picker={audioReady && activeChannelId && onSelectSpeaker && (
+                  <DevicePicker
+                    name="speaker"
+                    current={state.speakerDeviceId}
+                    devices={state.speakerDevices}
+                    disabled={state.audioDevicePending}
+                    onSelect={id => onSelectSpeaker(activeChannelId, id)}
+                  />
+                )}
+              />
+            </>
+          )}
           <button
-            className="voice-bar__control"
+            className="voice-bar__end"
             type="button"
-            aria-label={state.microphoneMuted ? "Unmute microphone" : "Mute microphone"}
-            title={state.microphoneMuted ? "Unmute microphone" : "Mute microphone"}
-            aria-pressed={state.microphoneMuted}
-            disabled={!active}
-            onClick={onToggleMicrophone}
-          >
-            <Glyph name={state.microphoneMuted ? "i-mic-off" : "i-mic"} />
-          </button>
-          <button
-            className="voice-bar__control"
-            type="button"
-            aria-label={state.speakerMuted ? "Unmute speakers" : "Mute speakers"}
-            title={state.speakerMuted ? "Unmute speakers" : "Mute speakers"}
-            aria-pressed={state.speakerMuted}
-            disabled={!active}
-            onClick={onToggleSpeaker}
-          >
-            <Glyph name={state.speakerMuted ? "i-speaker-off" : "i-speaker"} />
-          </button>
-          <span className="voice-bar__separator" aria-hidden="true" />
-          <button
-            className="voice-bar__control voice-bar__control--close"
-            type="button"
-            aria-label={active || transitioning ? "End voice conversation" : "Dismiss voice"}
-            title={active || transitioning ? "End voice conversation" : "Dismiss voice"}
+            aria-label={closeLabel}
+            title={closeLabel}
             onClick={onClose}
             disabled={state.phase === "closing"}
           >
-            <Glyph name="i-close" />
+            {active ? "End live" : transitioning ? "Cancel" : "Dismiss"}
           </button>
         </div>
-      </div>
-      {(active || transitioning) && (
-        <div className="voice-bar__channels">
-          <div className="voice-bar__channel">
-            <div className="voice-bar__channel-label">
-              <span className="voice-bar__channel-who"><StatusMark tone="live" className="voice-bar__speaking" />You</span>
-              <span>{state.microphoneMuted ? "Muted" : "Microphone"}</span>
-            </div>
-            <AudioWaveform source="microphone" sampleWaveform={sampleWaveform} active={active && !state.microphoneMuted} />
-          </div>
-          <div className="voice-bar__channel">
-            <div className="voice-bar__channel-label">
-              <span className="voice-bar__channel-who"><StatusMark tone="live" className="voice-bar__speaking" />Agent</span>
-              <span>{state.speakerMuted ? "Speakers muted" : "Live audio"}</span>
-            </div>
-            <AudioWaveform source="speaker" sampleWaveform={sampleWaveform} active={active} />
-          </div>
+        <div className="voice-bar__readout">
+          <span className="voice-bar__status" role="status" data-testid="voice-status" data-tone={statusTone} data-talk-ready={talkReady || undefined}>
+            <StatusMark tone={statusTone} className="voice-bar__mark" />
+            <span className="voice-bar__status-text">{status}</span>
+            {contextLabel && (
+              <span
+                className="voice-bar__context"
+                data-context={contextState ?? undefined}
+                data-context-stage={preparation?.phase === "preparing" ? preparation.stage : undefined}
+                title={contextTitle}
+              >{contextLabel}</span>
+            )}
+          </span>
+          {videoStatus && (
+            <span className="voice-bar__camera-status" role="status" data-tone={sharing ? "live" : state.cameraError ? "warn" : "info"}>
+              {videoStatus}
+            </span>
+          )}
         </div>
-      )}
-      <CameraControls state={state} onStartCamera={onStartCamera} onStopCamera={onStopCamera} />
+      </div>
+      {interactive && state.audioDeviceError && <p className="voice-bar__message voice-bar__message--error" role="alert">{state.audioDeviceError}</p>}
       {state.error && <p className="voice-bar__message voice-bar__message--error" role="alert">{state.error}</p>}
       {contextMessage && <p className="voice-bar__message voice-bar__message--error" role="alert">{contextMessage}</p>}
       {state.notice && <p className="voice-bar__message" role="status">{state.notice}</p>}

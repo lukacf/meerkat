@@ -103,12 +103,23 @@ export interface OpenAiLiveStdioConfig extends OpenAiLiveGatewayConfig {
   readonly playbackPolicy?: "caller_confirmed_snapshots" | "provider_managed_unmeasured";
 }
 
+/** Console-only opt-ins, both omitted by default. */
+export interface ConsoleVoiceGatewayConfig extends OpenAiLiveGatewayConfig {
+  /** Prepare WebRTC before Start on hosts with a configured Live webhook. */
+  readonly instantConnect?: boolean;
+  /** Enable strict external stdio calls with their own trusted guidance.
+   * They share Console's principal, binding, voice and unmeasured playback.
+   * Ordinary WebSocket access remains a separate opt-in. */
+  readonly externalLiveSessionInstructions?: string;
+}
+
 export function openAiLiveGatewayConfigToWire(
-  config: OpenAiLiveStdioConfig,
+  config: OpenAiLiveStdioConfig | ConsoleVoiceGatewayConfig,
   route: "openai_live" | "console_voice" = "openai_live",
 ): Record<string, unknown> {
   const keys = ["principal", "realm", "authBinding", "voice", "sessionInstructions", "summary", "webrtcCamera"];
   if (route === "openai_live") keys.push("playbackPolicy");
+  else keys.push("instantConnect", "externalLiveSessionInstructions");
   assertExactKeys(
     asRecord(config, "openai live config"),
     keys,
@@ -138,7 +149,19 @@ export function openAiLiveGatewayConfigToWire(
   ) {
     result.webrtc_camera = true;
   }
-  if (route === "openai_live" && config.playbackPolicy !== undefined) {
+  if (route === "console_voice") {
+    if ("instantConnect" in config && config.instantConnect !== undefined &&
+        requireBoolean(config.instantConnect, "console voice instantConnect")) {
+      result.instant_connect = true;
+    }
+    if ("externalLiveSessionInstructions" in config && config.externalLiveSessionInstructions !== undefined) {
+      result.external_live = {
+        session_instructions: requireString(
+          config.externalLiveSessionInstructions, "console voice externalLiveSessionInstructions",
+        ),
+      };
+    }
+  } else if ("playbackPolicy" in config && config.playbackPolicy !== undefined) {
     if (config.playbackPolicy === "provider_managed_unmeasured") {
       result.playback_policy = config.playbackPolicy;
     } else if (config.playbackPolicy !== "caller_confirmed_snapshots") {
@@ -302,6 +325,13 @@ export type LiveContinuityMode =
   | { readonly mode: "provider_native_resume"; readonly providerSessionId: string }
   | { readonly mode: "unknown"; readonly debug: string };
 
+/** Previous voice owner displaced by this open. Carries no authority. */
+export interface SupersededLiveOwner {
+  readonly owner: "console_voice" | "external_live";
+  readonly identity: string;
+  readonly channelId?: string;
+}
+
 export interface LiveChannelHandle {
   readonly channelId: string;
   readonly targetIdentity: string;
@@ -316,6 +346,7 @@ export interface LiveChannelHandle {
    * string the server sent.
    */
   readonly advisories?: readonly string[];
+  readonly superseded?: SupersededLiveOwner;
 }
 
 export interface PendingLiveChannelHandle {
@@ -328,6 +359,7 @@ export interface PendingLiveChannelHandle {
   readonly continuity: LiveContinuityMode;
   /** What the open went ahead without, as on {@link LiveChannelHandle}. */
   readonly advisories?: readonly string[];
+  readonly superseded?: SupersededLiveOwner;
 }
 
 export interface ActiveLiveChannelHandle {
@@ -505,6 +537,22 @@ export function supportsLiveExecutionMode(
   );
 }
 
+function parseSuperseded(raw: unknown): { superseded?: SupersededLiveOwner } {
+  if (raw === undefined) return {};
+  const d = asRecord(raw, "superseded");
+  assertExactKeys(d, ["owner", "identity", "channel_id"], "superseded");
+  if (d.owner !== "console_voice" && d.owner !== "external_live") {
+    throw new TypeError("superseded voice owner is unknown");
+  }
+  return {
+    superseded: {
+      owner: d.owner,
+      identity: requireString(d.identity, "superseded.identity"),
+      ...(d.channel_id === undefined ? {} : { channelId: requireString(d.channel_id, "superseded.channel_id") }),
+    },
+  };
+}
+
 /** Parse a canonical wire handle and reject drift in the typed top-level shape. */
 export function parseLiveChannelHandle(raw: unknown): LiveChannelHandle {
   const d = asRecord(raw, "live channel handle");
@@ -517,6 +565,7 @@ export function parseLiveChannelHandle(raw: unknown): LiveChannelHandle {
       "capabilities",
       "continuity",
       "advisories",
+      "superseded",
     ],
     "live channel handle",
   );
@@ -530,6 +579,7 @@ export function parseLiveChannelHandle(raw: unknown): LiveChannelHandle {
     capabilities,
     continuity,
     ...parseAdvisories(d.advisories, "live channel handle"),
+    ...parseSuperseded(d.superseded),
   };
 }
 
@@ -556,6 +606,7 @@ export function parsePendingLiveChannelHandle(
       "capabilities",
       "continuity",
       "advisories",
+      "superseded",
     ],
     "pending live channel handle",
   );
@@ -574,6 +625,7 @@ export function parsePendingLiveChannelHandle(
     capabilities: parseCapabilities(d.capabilities),
     continuity: parseContinuity(d.continuity),
     ...parseAdvisories(d.advisories, "pending live channel handle"),
+    ...parseSuperseded(d.superseded),
   };
 }
 
@@ -642,6 +694,7 @@ export function pendingLiveChannelHandleToWire(
       capabilities: handle.capabilities,
       continuity: handle.continuity,
       advisories: handle.advisories,
+      superseded: handle.superseded,
     }),
     execution_mode: handle.executionMode,
     pending_receipt: requireString(handle.pendingReceipt, "pendingReceipt"),
@@ -771,6 +824,13 @@ export function liveChannelHandleToWire(
       provider_native_resume: handle.capabilities.providerNativeResume,
     },
     continuity,
+    ...(handle.superseded === undefined ? {} : {
+      superseded: {
+        owner: handle.superseded.owner,
+        identity: handle.superseded.identity,
+        ...(handle.superseded.channelId === undefined ? {} : { channel_id: handle.superseded.channelId }),
+      },
+    }),
     ...(handle.advisories !== undefined && handle.advisories.length > 0
       ? { advisories: [...handle.advisories] }
       : {}),

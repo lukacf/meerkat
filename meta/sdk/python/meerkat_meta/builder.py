@@ -121,6 +121,8 @@ class MetaBuilderConfig:
     console_mcp: bool | None = None
     # Each host registration opts in independently.
     console_voice_webrtc_camera: bool = False
+    console_voice_instant_connect: bool = False
+    console_voice_external_live_session_instructions: str | None = None
     openai_live_webrtc_camera: bool = False
     openai_live_playback_policy: Literal[
         "caller_confirmed_snapshots", "provider_managed_unmeasured"
@@ -550,7 +552,12 @@ class MetaBuilder:
         return self
 
     def console_voice(
-        self, config: OpenAiLiveGatewayConfig, *, webrtc_camera: bool = False
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        instant_connect: bool = False,
+        external_live_session_instructions: str | None = None,
     ) -> MetaBuilder:
         """Register authenticated console voice via ``runtime_options.console_voice``.
 
@@ -558,10 +565,24 @@ class MetaBuilder:
         gateway. The principal must match the authenticated console subject.
         Set ``webrtc_camera=True`` to use GPT Live 1.2 and let the caller
         choose when to share a camera. Voice alone defaults to GPT Live 1.1.
+        Set ``instant_connect=True`` to let Console prepare a WebRTC ticket
+        without opening the microphone. Requires a configured Live webhook.
+        Supplying ``external_live_session_instructions`` also enables strict
+        stdio Live under the same principal, binding and playback policy.
+        Only those external calls use the supplied trusted instructions.
+        The ordinary WebSocket route remains a separate opt-in.
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("console_voice requires OpenAiLiveGatewayConfig")
-        config.to_dict(webrtc_camera=webrtc_camera)
+        config.to_console_dict(
+            webrtc_camera=webrtc_camera,
+            instant_connect=instant_connect,
+            external_live_session_instructions=external_live_session_instructions,
+        )
+        self._config.console_voice_instant_connect = instant_connect
+        self._config.console_voice_external_live_session_instructions = (
+            external_live_session_instructions
+        )
         self._config.console_voice_config = config
         self._config.console_voice_webrtc_camera = webrtc_camera
         return self

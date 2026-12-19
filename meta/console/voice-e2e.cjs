@@ -82,8 +82,9 @@ async function startServer() {
   };
 }
 
-async function installConsoleFixture(page, { available = true, camera = false, publishTimeline = () => {} } = {}) {
+async function installConsoleFixture(page, { available = true, camera = false, instant = false, publishTimeline = () => {} } = {}) {
   const requests = [];
+  const prepared = new Map();
   let timeline = [];
   let sequence = 0;
   const channels = new Map();
@@ -137,7 +138,11 @@ async function installConsoleFixture(page, { available = true, camera = false, p
       return respond({ methods: ["meta/console/send"], feature_capabilities: available ? ["live.execution_identity.v1", "live.execution.client_context.v1"] : [] });
     }
     if (method === "meta/console/voice/readiness") {
-      return respond({ identity: params.identity, available: available && agents.some((agent) => agent.identity === params.identity) });
+      return respond({
+        identity: params.identity,
+        available: available && agents.some((agent) => agent.identity === params.identity),
+        ...(instant ? { instant_connect: true, webrtc_camera: camera } : {}),
+      });
     }
     if (method === "meta/console/voice/replacement") {
       const channel = [...channels.values()].find((channel) => channel.requestId === params.request_id && channel.identity === params.identity && !channel.closed);
@@ -198,11 +203,28 @@ async function installConsoleFixture(page, { available = true, camera = false, p
     if (method === "meta/live/playback_owner/register") {
       return respond({ channel_id: params.channel_id, readiness_receipt: `ready-${params.channel_id}` });
     }
-    if (method === "live/webrtc/answer") {
-      const answerSdp = await page.evaluate(async ({ offer, channelId }) => {
+    if (method === "live/webrtc/answer" && params.preparation_id !== undefined) {
+      const ticket = prepared.get(params.preparation_id);
+      assert.ok(ticket && ticket.identity === params.identity && ticket.offer === params.offer_sdp,
+        "a single-use preparation belongs to its exact peer and identity");
+      prepared.delete(params.preparation_id);
+      await page.evaluate(async ({ preparationId, channelId }) => {
+        const providers = window.voiceFixture.providers;
+        const provider = providers.get(preparationId);
+        providers.delete(preparationId);
+        providers.set(channelId, provider);
+        await provider.context.resume();
+      }, { preparationId: params.preparation_id, channelId: params.channel_id });
+      return respond({ answer_sdp: ticket.answerSdp });
+    }
+    if (method === "live/webrtc/answer" || method === "meta/console/voice/prepare") {
+      const preflight = method === "meta/console/voice/prepare";
+      assert.ok(!preflight || instant);
+      const channelId = preflight ? crypto.randomUUID() : params.channel_id;
+      const answerSdp = await page.evaluate(async ({ offer, channelId, preflight }) => {
         const peer = new RTCPeerConnection();
         const context = new AudioContext();
-        await context.resume();
+        if (!preflight) await context.resume();
         const oscillator = context.createOscillator();
         oscillator.frequency.value = 180;
         const volume = context.createGain();
@@ -229,7 +251,11 @@ async function installConsoleFixture(page, { available = true, camera = false, p
           });
         }
         return peer.localDescription.sdp;
-      }, { offer: params.offer_sdp, channelId: params.channel_id });
+      }, { offer: params.offer_sdp, channelId, preflight });
+      if (preflight) {
+        prepared.set(channelId, { identity: params.identity, offer: params.offer_sdp, answerSdp });
+        return respond({ preparation_id: channelId, answer_sdp: answerSdp, expires_at: Math.floor(Date.now() / 1000) + 60 });
+      }
       for (const [requestId, replacement] of replacements) {
         if (replacement.replacement.channel_id === params.channel_id) replacements.delete(requestId);
       }
@@ -344,19 +370,24 @@ async function assertVoiceLayout(page) {
   const layout = await page.getByTestId("voice-bar").evaluate((bar) => {
     const bounds = bar.getBoundingClientRect();
     const controls = bar.querySelector(".voice-bar__controls").getBoundingClientRect();
-    const composer = bar.closest(".composer");
+    const pane = bar.closest(".conv");
+    const composer = pane.querySelector(".composer");
+    const slotBounds = bar.closest(".conv__voice").getBoundingClientRect();
+    const paneBounds = pane.getBoundingClientRect();
     const composerBounds = composer.getBoundingClientRect();
     const send = composer.querySelector(".composer__send").getBoundingClientRect();
     return {
       width: bounds.width,
       right: bounds.right,
       viewport: window.innerWidth,
-      clipped: bounds.top < Math.max(composerBounds.top, 0) - 1 ||
-        send.bottom > Math.min(composerBounds.bottom, window.innerHeight) + 1,
+      clipped: bounds.top < Math.max(slotBounds.top, paneBounds.top, 0) - 1 ||
+        controls.bottom > Math.min(slotBounds.bottom, paneBounds.bottom, window.innerHeight) + 1 ||
+        send.bottom > Math.min(composerBounds.bottom, paneBounds.bottom, window.innerHeight) + 1,
       overflowingControls: [...bar.querySelectorAll("button")].filter((button) => {
+        if (!button.getClientRects().length) return false; // Focus is hidden on phones.
         const rect = button.getBoundingClientRect();
         return rect.left < bounds.left || rect.right > bounds.right;
-      }).map((button) => button.getAttribute("aria-label")),
+      }).map((button) => button.getAttribute("aria-label") || button.textContent),
       overflowingText: [...bar.querySelectorAll(".voice-bar__status, .voice-bar__message")].filter((element) => {
         const rect = element.getBoundingClientRect();
         return rect.left < bounds.left || rect.right > bounds.right || element.scrollWidth > element.clientWidth + 1;
@@ -481,6 +512,35 @@ async function verifyCamera(browser, url) {
   try {
     const page = await context.newPage();
     const fixture = await installConsoleFixture(page, { camera: true });
+    await page.addInitScript(() => {
+      // Exercise a genuine video track and the negotiated sender without
+      // exposing a test runner's desktop or requiring an OS display picker.
+      navigator.mediaDevices.getDisplayMedia = async (constraints) => {
+        if (!navigator.userActivation.isActive || constraints.audio !== false) {
+          throw new Error("Screen sharing needs a user action and video only");
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = 640;
+        canvas.height = 360;
+        const context = canvas.getContext("2d");
+        const stream = canvas.captureStream(12);
+        const [track] = stream.getVideoTracks();
+        window.voiceFixture.display = track;
+        function paint() {
+          if (track.readyState !== "live") return;
+          context.fillStyle = "#242321";
+          context.fillRect(0, 0, 640, 360);
+          context.fillStyle = "#ff6322";
+          context.fillRect(32, 190, 200 + 100 * Math.sin(performance.now() / 300), 6);
+          context.fillStyle = "white";
+          context.font = "24px sans-serif";
+          context.fillText("Shared test window", 32, 160);
+          requestAnimationFrame(paint);
+        }
+        paint();
+        return stream;
+      };
+    });
     await page.goto(`${url}/console`);
     const capable = await page.evaluate(() => RTCRtpSender.getCapabilities("video")?.codecs
       .some(codec => codec.mimeType.toLowerCase() === "video/h264"));
@@ -500,8 +560,49 @@ async function verifyCamera(browser, url) {
           row.type === "inbound-rtp" && row.kind === "video" && row.framesDecoded > 0 &&
           stats.get(row.codecId)?.mimeType?.toLowerCase() === "video/h264");
       }, undefined, { timeout: 15000 });
+      const bar = page.getByTestId("voice-bar");
+      const transcript = page.getByLabel("Conversation transcript").first();
+      const draft = page.getByTestId("chat-composer:identity:alpha");
+      const snapshot = async (name) => {
+        if (!process.env.VOICE_SCREENSHOT_DIR) return;
+        await fs.mkdir(process.env.VOICE_SCREENSHOT_DIR, { recursive: true });
+        await page.screenshot({ path: path.join(process.env.VOICE_SCREENSHOT_DIR, `voice-${name}.png`) });
+      };
+      assert.equal(await bar.getAttribute("data-voice-layout"), "stage");
+      await bar.locator("video").waitFor();
+      await draft.fill("Keep this draft through layout changes");
+      await assertVoiceLayout(page);
+      await snapshot("stage");
+      await bar.getByRole("button", { name: "Focus", exact: true }).click();
+      await page.locator('[data-testid="mkdock"][data-maximized="true"]').waitFor();
+      const videoRect = await bar.boundingBox();
+      const textRect = await transcript.boundingBox();
+      assert.ok(videoRect && textRect && videoRect.x + videoRect.width <= textRect.x + 1,
+        "Focus places the existing transcript beside the preview");
+      await assertVoiceLayout(page);
+      await snapshot("focus");
+      await bar.getByRole("button", { name: "Strip", exact: true }).click();
+      assert.equal(await bar.locator("video").count(), 0);
+      assert.equal(await page.getByTestId("mkdock").getAttribute("data-maximized"), null);
+      assert.equal(await draft.inputValue(), "Keep this draft through layout changes");
+      assert.equal(await stop.isVisible(), true);
+      assert.equal(await page.evaluate(() => window.voiceFixture.cameraTracks.at(-1).readyState), "live");
+      await snapshot("strip-sharing");
+      await bar.getByRole("button", { name: "Stage", exact: true }).click();
+      for (const [name, viewport] of [
+        ["phone-sharing", { width: 390, height: 844 }],
+        ["narrow-sharing", { width: 320, height: 550 }],
+        ["landscape-sharing", { width: 785, height: 392 }],
+      ]) {
+        await page.setViewportSize(viewport);
+        await assertVoiceLayout(page);
+        assert.equal(await stop.isVisible(), true);
+        await snapshot(name);
+      }
+      await page.setViewportSize({ width: 1280, height: 720 });
       await stop.click();
       await share.waitFor();
+      assert.equal(await bar.getAttribute("data-voice-layout"), "strip");
       assert.deepEqual(await page.evaluate(() => [
         window.voiceFixture.cameraTracks.at(-1).readyState,
         window.voiceFixture.microphoneTracks.at(-1).readyState,
@@ -509,6 +610,32 @@ async function verifyCamera(browser, url) {
       await share.click();
       await stop.waitFor();
       assert.equal(await page.evaluate(() => window.voiceFixture.cameraTracks.length), 2);
+      await bar.getByRole("button", { name: "Switch to screen sharing with GPT Live" }).click();
+      await bar.getByRole("button", { name: "Stop sharing screen" }).waitFor();
+      await page.waitForFunction(() => {
+        const video = document.querySelector('[data-testid="voice-bar"] video');
+        return video?.videoWidth > 0 && video.muted &&
+          video.srcObject?.getVideoTracks()[0] === window.voiceFixture.display;
+      });
+      assert.deepEqual(await page.evaluate(() => [
+        window.voiceFixture.cameraTracks.at(-1).readyState,
+        window.voiceFixture.display.readyState,
+        window.voiceFixture.microphoneTracks.at(-1).readyState,
+      ]), ["ended", "live", "live"]);
+      await page.waitForFunction(async () => {
+        const { peer } = window.voiceFixture.providers.values().next().value;
+        return [...(await peer.getStats()).values()].some(row =>
+          row.type === "inbound-rtp" && row.kind === "video" && row.frameWidth === 640 && row.frameHeight === 360);
+      }, undefined, { timeout: 15000 });
+      await snapshot("screen");
+      await bar.getByRole("button", { name: "Switch to camera sharing with GPT Live" }).click();
+      await stop.waitFor();
+      assert.deepEqual(await page.evaluate(() => [
+        window.voiceFixture.display.readyState,
+        window.voiceFixture.cameraTracks.at(-1).readyState,
+        window.voiceFixture.microphoneTracks.at(-1).readyState,
+      ]), ["ended", "live", "live"]);
+      assert.equal(await draft.inputValue(), "Keep this draft through layout changes");
     } else {
       assert.equal(await share.count(), 0);
     }
@@ -516,8 +643,64 @@ async function verifyCamera(browser, url) {
     await page.getByRole("button", { name: "End voice conversation" }).click();
     await page.waitForFunction(() => [...window.voiceFixture.cameraTracks,
       ...window.voiceFixture.microphoneTracks].every(track => track.readyState === "ended"));
-    console.log(capable ? "Camera E2E passed with H.264, stop, restart and hangup" :
+    console.log(capable ? "Camera E2E passed with H.264, stop, restart, camera to screen and back, and hangup" :
       "Camera E2E passed with voice fallback on a browser without H.264");
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyInstantConnect(browser, url) {
+  const context = await browser.newContext({ permissions: ["microphone", "camera"] });
+  try {
+    const page = await context.newPage();
+    const fixture = await installConsoleFixture(page, { camera: true, instant: true });
+    await page.addInitScript(() => {
+      const apply = RTCPeerConnection.prototype.setRemoteDescription;
+      window.appliedAnswers = 0;
+      RTCPeerConnection.prototype.setRemoteDescription = function (description) {
+        if (description.type === "answer") window.appliedAnswers++;
+        return apply.call(this, description);
+      };
+    });
+    const prepared = page.waitForResponse(response => response.url().endsWith("/console/rpc") &&
+      response.request().postDataJSON()?.method === "meta/console/voice/prepare");
+    await page.goto(`${url}/console`);
+    await openAgent(page, "Alpha");
+    await (await prepared).finished();
+    assert.deepEqual(await page.evaluate(() => [
+      window.appliedAnswers, window.voiceFixture.microphoneTracks.length, window.voiceFixture.cameraTracks.length,
+    ]), [0, 0, 0]);
+    assert.equal(fixture.channels.size, 0);
+    await page.getByRole("button", { name: "Start voice with Alpha" }).click();
+    await waitForVoice(page, fixture.requests);
+    const claims = fixture.requests.filter(r => r.method === "live/webrtc/answer");
+    assert.equal(claims.length, 1);
+    assert.ok(claims[0].params.preparation_id, "start claimed the prepared transport");
+    assert.equal(fixture.requests.filter(r => r.method === "meta/console/voice/prepare").length, 1);
+    assert.equal(fixture.requests.filter(r => r.method === "meta/console/voice/answer_received").length, 1);
+    assert.equal(await page.evaluate(() => window.appliedAnswers), 1);
+    await page.waitForFunction(async () => {
+      const { peer } = window.voiceFixture.providers.values().next().value;
+      const stats = await peer.getStats();
+      return [...stats.values()].some(row => row.type === "inbound-rtp" && row.kind === "audio" && row.packetsReceived > 0);
+    });
+    const capable = await page.evaluate(() => RTCRtpSender.getCapabilities("video")?.codecs
+      .some(codec => codec.mimeType.toLowerCase() === "video/h264"));
+    assert.equal(await page.evaluate(() => window.voiceFixture.cameraTracks.length), 0);
+    if (capable) {
+      await page.getByRole("button", { name: "Share camera with GPT Live" }).click();
+      await page.waitForFunction(async () => {
+        const { peer } = window.voiceFixture.providers.values().next().value;
+        const stats = await peer.getStats();
+        return [...stats.values()].some(row => row.type === "inbound-rtp" && row.kind === "video" &&
+          row.framesDecoded > 0 && stats.get(row.codecId)?.mimeType?.toLowerCase() === "video/h264");
+      });
+    }
+    await page.getByRole("button", { name: "End voice conversation" }).click();
+    await page.waitForFunction(() => [...window.voiceFixture.microphoneTracks,
+      ...window.voiceFixture.cameraTracks].every(track => track.readyState === "ended"));
+    console.log(`Instant Connect E2E passed with one prepared peer, gated capture, audio${capable ? ", H.264" : ""} and hangup`);
   } finally {
     await context.close();
   }
@@ -533,6 +716,7 @@ async function main() {
       args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
     });
     await verifyCamera(browser, url);
+    await verifyInstantConnect(browser, url);
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, permissions: ["microphone"] });
     const page = await context.newPage();
     if (process.env.VOICE_DEBUG) {

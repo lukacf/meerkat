@@ -1675,7 +1675,7 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
                 "console_voice requires persistent_sessions and auth_config"
             ));
         }
-        meerkat_meta::public_live_config::PublicLiveRegistration::parse(voice)
+        meerkat_meta::public_live_config::PublicLiveRegistration::parse_console(voice)
             .map_err(|error| anyhow!("console_voice: {error}"))?;
     }
     Ok((raw.get("id").cloned().unwrap_or(Value::Null), parsed))
@@ -4878,7 +4878,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             machine,
             factory,
             config,
-            meerkat_meta::public_live_config::PublicLiveRegistration::parse(registration)
+            meerkat_meta::public_live_config::PublicLiveRegistration::parse_console(registration)
                 .map_err(|error| anyhow!("console_voice: {error}"))?,
         )
         .map_err(|error| anyhow!("console voice composition failed: {error}"))?

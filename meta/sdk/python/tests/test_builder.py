@@ -205,6 +205,47 @@ class TestBuilderChain:
         with pytest.raises(TypeError):
             builder.console_voice(config, playback_policy=policy)
 
+    def test_console_voice_preparation_and_shared_stdio_are_independent_opt_ins(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+            session_instructions="Console only.",
+        )
+        builder = Meta.builder().console_voice(
+            config, webrtc_camera=True, instant_connect=True,
+            external_live_session_instructions="Shared room.",
+        )
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {
+            **config.to_dict(), "webrtc_camera": True, "instant_connect": True,
+            "external_live": {"session_instructions": "Shared room."},
+        }
+        assert "openai_live" not in options
+        assert not options.get("live")
+        builder.console_voice(config, instant_connect=True)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {**config.to_dict(), "instant_connect": True}
+        builder.console_voice(config, external_live_session_instructions="Private speaker.")
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {
+            **config.to_dict(), "external_live": {"session_instructions": "Private speaker."},
+        }
+        builder.console_voice(config, instant_connect=False)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == config.to_dict()
+        for invalid in (None, 1, 0, "true", "false"):
+            with pytest.raises(TypeError, match="instant_connect"):
+                builder.console_voice(config, instant_connect=invalid)
+        for invalid in ("", "  ", 1, False):
+            with pytest.raises(ValueError, match="external_live_session_instructions"):
+                builder.console_voice(config, external_live_session_instructions=invalid)
+        with pytest.raises(TypeError):
+            builder.openai_live(config, instant_connect=True)
+        with pytest.raises(TypeError):
+            builder.openai_live(config, external_live_session_instructions="Private speaker.")
+
     def test_openai_live_reaches_public_runtime_option(self):
         b = Meta.builder().openai_live(
             OpenAiLiveGatewayConfig(

@@ -152,6 +152,13 @@ async fn voice_rpc_with_params(
         )
         .await
         .expect("response");
+    if method == "meta/console/voice/prepare" {
+        assert_eq!(
+            response.headers().get(axum::http::header::CACHE_CONTROL),
+            Some(&axum::http::HeaderValue::from_static("private, no-store")),
+            "a browser's prepared answer stays private even when preparation fails"
+        );
+    }
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -307,6 +314,35 @@ async fn console_voice_readiness_is_target_scoped_and_false_without_a_host() {
 }
 
 #[tokio::test]
+async fn console_voice_prepare_requires_auth_and_a_strict_browser_offer() {
+    let mut state = decision_state();
+    state.console.require_app_auth = true;
+    let method = "meta/console/voice/prepare";
+    let offer = json!({"identity":"agent-a", "offer_sdp":"v=0\r\nCONSOLE_FIXTURE_OFFER"});
+    let (status, _) =
+        voice_rpc_with_params(state.clone(), method, false, offer.clone(), None).await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    let (_, disabled) =
+        voice_rpc_with_params(state.clone(), method, true, offer.clone(), None).await;
+    assert_eq!(disabled["error"]["data"]["kind"], "voice_unavailable");
+    assert!(disabled["result"].is_null());
+    for invalid in [
+        json!({"identity":"agent-a"}),
+        json!({"offer_sdp":"offer"}),
+        json!({"identity":"agent-a","offer_sdp":"  "}),
+        json!({"identity":"agent-a","offer_sdp":"offer","session_id":"untrusted"}),
+        json!({"identity":"agent-a","offer_sdp":"offer","preparation_id":"untrusted"}),
+    ] {
+        let (_, malformed) =
+            voice_rpc_with_params(state.clone(), method, true, invalid, None).await;
+        assert_eq!(malformed["error"]["code"], -32602, "{malformed}");
+    }
+    state.console.read_only = true;
+    let (_, read_only) = voice_rpc_with_params(state, method, true, offer, None).await;
+    assert_eq!(read_only["error"]["data"]["kind"], "read_only");
+}
+
+#[tokio::test]
 async fn console_voice_channel_activation_rechecks_agent_permissions_before_dispatch() {
     let mut state = decision_state();
     state.console.require_app_auth = true;
@@ -317,6 +353,7 @@ async fn console_voice_channel_activation_rechecks_agent_permissions_before_disp
     })
     .expect("access controller");
     for method in [
+        "meta/console/voice/prepare",
         "meta/console/voice/readiness",
         "meta/console/voice/replacement",
         "meta/console/voice/activity",
@@ -353,6 +390,7 @@ async fn console_voice_channel_activation_rechecks_agent_permissions_before_disp
 async fn console_voice_http_never_promotes_anonymous_console_access_to_live_authority() {
     for method in [
         "meta/console/voice/open",
+        "meta/console/voice/prepare",
         "meta/console/voice/readiness",
         "meta/console/voice/close",
     ] {

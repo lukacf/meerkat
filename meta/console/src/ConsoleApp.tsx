@@ -373,6 +373,8 @@ import { memberKeyPrefixes, memberOfMob, mobIncarnationsStorageKey, readSeenMobs
 
 import { VoiceBar, voiceLimitedToLaunchMobReason } from "./panels/VoiceBar";
 import { useVoiceController } from "./lib/use-voice-controller";
+import { useVoiceLayout } from "./lib/use-voice-layout";
+import type { LiveSpeechItem } from "./lib/voice-session";
 import {
   useVoiceReadiness,
   voiceReadinessDenied,
@@ -3435,10 +3437,21 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // Expanding a pane is temporary. Keep the saved sidebar, rail and split
   // dimensions intact, including when a compact workspace changes size.
   const [maximizedPane, setMaximizedPane] = React.useState<string | null>(null);
-  const maximized = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
+  const focusedVoiceIdentity = dock.focusedTarget?.kind === "agent-chat"
+    ? dock.focusedTarget.identity || dock.focusedTarget.memberId
+    : null;
+  const voiceView = useVoiceLayout(voiceState, focusedVoiceIdentity);
+  // Focus temporarily expands the pane. Leaving the call restores whatever
+  // the user had maximized independently of voice.
+  const paneExpanded = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
+  const maximized = paneExpanded || voiceView.layout === "focus";
   React.useLayoutEffect(() => {
-    if (maximizedPane && !maximized) setMaximizedPane(null);
-  }, [maximizedPane, maximized]);
+    if (maximizedPane && !paneExpanded) setMaximizedPane(null);
+  }, [maximizedPane, paneExpanded]);
+  const maximizePane = React.useCallback((panelId: string | null) => {
+    if (panelId === null && voiceView.layout === "focus") voiceView.setLayout("stage");
+    setMaximizedPane(panelId);
+  }, [voiceView.layout, voiceView.setLayout]);
 
   const currentDockLayoutStorageKey = React.useMemo(
     () => dockLayoutStorageKey(sendScope),
@@ -4722,14 +4735,17 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     dock.openTarget(buildControlTarget("gating"), "replace_focused");
   }
   const hasVoiceHost = experience?.voice?.readiness_method === "meta/console/voice/readiness";
+  const mayPrepareVoice = voiceState.phase === "idle" && focusedVoiceIdentity && agents.some((agent) =>
+    [agent.identity, agent.member_id, agent.agent_id].includes(focusedVoiceIdentity) &&
+    agent.affordances?.can_send_message === true,
+  );
   const voiceReadiness = useVoiceReadiness(
     baseUrl,
-    dock.focusedTarget?.kind === "agent-chat"
-      ? dock.focusedTarget.identity || dock.focusedTarget.memberId
-      : null,
+    focusedVoiceIdentity,
     voiceState.target?.identity ?? null,
     hasVoiceHost && !consoleReadOnly && voice !== null,
     memberDoorForRequest,
+    mayPrepareVoice && voice ? voice : undefined,
   );
   React.useEffect(() => {
     const target = voiceState.target;
@@ -7766,7 +7782,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const closeVoice = React.useCallback(() => void voiceRef.current?.close(), []);
   const toggleVoiceMicrophone = React.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
   const toggleVoiceSpeaker = React.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
-  const startVoiceCamera = React.useCallback((channelId: string) => void voiceRef.current?.startCamera(channelId), []);
+  const startVoiceCamera = React.useCallback((channelId: string, deviceId?: string) => void voiceRef.current?.startCamera(channelId, deviceId), []);
+  const startVoiceScreen = React.useCallback((channelId: string) => void voiceRef.current?.startScreen(channelId), []);
+  const flipVoiceCamera = React.useCallback((channelId: string) => void voiceRef.current?.flipCamera(channelId), []);
+  const selectVoiceMicrophone = React.useCallback((channelId: string, deviceId: string) => void voiceRef.current?.selectMicrophone?.(channelId, deviceId), []);
+  const selectVoiceSpeaker = React.useCallback((channelId: string, deviceId: string) => void voiceRef.current?.selectSpeaker?.(channelId, deviceId), []);
   const stopVoiceCamera = React.useCallback(() => voiceRef.current?.stopCamera(), []);
   const openAgentChatRef = React.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
@@ -7961,14 +7981,23 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // RENDER: CHAT PANEL — reads from 3 identity-keyed refs
   // =========================================================================
 
-  const voiceBar = (
+  const voiceBar = (provisionalSpeech?: readonly LiveSpeechItem[]) => (
     <VoiceBar
       state={voiceState}
+      provisionalSpeech={provisionalSpeech}
+      startedAt={voiceView.startedAt}
+      layout={voiceView.layout}
+      focusAvailable={voiceView.focusAvailable}
+      onLayoutChange={voiceView.setLayout}
       sampleWaveform={sampleVoiceWaveform}
       onClose={closeVoice}
       onToggleMicrophone={toggleVoiceMicrophone}
       onToggleSpeaker={toggleVoiceSpeaker}
+      onSelectMicrophone={selectVoiceMicrophone}
+      onSelectSpeaker={selectVoiceSpeaker}
       onStartCamera={startVoiceCamera}
+      onStartScreen={startVoiceScreen}
+      onFlipCamera={flipVoiceCamera}
       onStopCamera={stopVoiceCamera}
     />
   );
@@ -8282,7 +8311,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         earlierHistory={earlierHistoryFor(identity, identityLog, agent)}
         onLoadOlder={(by) => void loadOlderIdentityTimeline(identity, by)}
         stackSlot={stackSlot}
-        voiceSlot={dock.viewState.focusedPanelId === panel.id ? voiceBar : null}
+        voiceSlot={dock.viewState.focusedPanelId === panel.id && (voiceState.target || voiceState.error || voiceState.notice) ? voiceBar : null}
+        voiceLayout={dock.viewState.focusedPanelId === panel.id ? voiceView.layout : undefined}
         onVoiceToggle={
           voice && voiceReadinessOffersVoice(voiceReadiness[identity]) && agent?.affordances?.can_send_message === true
             ? () => {
@@ -9129,11 +9159,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         railCollapsed={maximized || railCollapsed}
         railVisible={railVisible}
         onToggleSidebar={maximized ? () => {
-          setMaximizedPane(null);
+          maximizePane(null);
           if (sidebarCollapsed) layout.toggleSidebar();
         } : layout.toggleSidebar}
         onToggleRail={maximized ? () => {
-          setMaximizedPane(null);
+          maximizePane(null);
           if (railCollapsed) layout.toggleRail();
         } : layout.toggleRail}
       />
@@ -9204,7 +9234,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           <PanelDensityDefaultProvider density={display.settings.density}>
           <MetaDock
             maximized={maximized}
-            onMaximize={setMaximizedPane}
+            onMaximize={maximizePane}
             viewState={dock.viewState}
             agents={agents}
             renderPanelBody={renderPanelBody}
@@ -9231,7 +9261,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
             }}
           />
           </PanelDensityDefaultProvider>
-          {dock.focusedTarget?.kind !== "agent-chat" ? voiceBar : null}
+          {dock.focusedTarget?.kind !== "agent-chat" ? voiceBar() : null}
         </main>
         {railVisible ? (
           <SignalsRail

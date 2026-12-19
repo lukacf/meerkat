@@ -1878,24 +1878,53 @@ summary of that agent's context; it does not change the background agent's text 
 The voice strip above the composer names the voice agent and shows separate
 waveforms for your microphone and the live model's audio.
 
-**Optional live camera.** Set `"webrtc_camera": true` inside the gateway's
-`console_voice` registration to use GPT Live 1.2. In TypeScript use
-`gateway.consoleVoice({ ...config, webrtcCamera: true })`. In Python use
-`gateway.console_voice(config, webrtc_camera=True)`. For a headless application using its own WebRTC peer, supply the option
-on the separate `openai_live` registration instead. That registration does
-not create a Console voice call.
+**Show the agent a camera or screen.** Set `"webrtc_camera": true` inside
+the gateway's `console_voice` registration to use GPT Live 1.2. In TypeScript
+use `gateway.consoleVoice({ ...config, webrtcCamera: true })`. In Python use
+`gateway.console_voice(config, webrtc_camera=True)`.
 
-Start voice, then choose **Share camera with GPT Live** and grant browser
-permission. The camera stays off until you choose to share. The browser sends
-video directly to the Live model. The background agent receives the text
-delegation without the video frames. Choose **Stop sharing camera** to end
-capture while continuing the conversation. Muting the microphone controls
-audio only. Stopping cannot retract images the model already received.
+Start voice, then choose **Camera** or **Screen** and grant access in the
+browser. The preview shows the source you are sending. Choosing another
+source replaces the previous one. Screen sharing sends video without system
+audio. Use **Stop** to end sharing and keep talking. Muting the microphone
+leaves the video on. The device menus let you change the microphone, camera
+and, where the browser supports it, speaker.
 
-If the browser or the remote peer cannot negotiate H.264, the call continues
-by voice. You can cancel a pending camera request or retry after a permission
-denial. A connection interruption, channel replacement or hangup ends the
-share. Start sharing again explicitly on the active call.
+- **Strip** keeps the conversation compact, with a control to stop a share.
+- **Stage** opens when you start sharing. The preview and live captions stay
+  in the conversation. On phones the controls sit below the preview.
+- **Focus** puts the transcript and composer alongside a larger preview on
+  wide screens. Your draft stays in place when you change layouts.
+
+The browser sends the selected source to GPT Live. Meerkat does not save
+video frames to the chat or include them in text delegations. The preview
+cannot show which details the model noticed. Stopping a share cannot retract
+previously sent frames. An interruption, replacement or hangup ends sharing.
+Start a new share explicitly. If a source is unavailable or H.264 negotiation
+fails, voice can continue.
+
+**Reduce startup time with Instant Connect.** This option needs a project
+API key with Live write access and a gateway that can receive a signed
+[OpenAI transport event](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#start-an-instant-connect-session-from-your-server).
+Leave it off for an ordinary local gateway without a webhook.
+
+1. Route HTTPS POST requests for `/console/voice/transport-connected` to
+   the gateway serving the call. Preserve the unmodified body and webhook
+   headers. Subscribe that endpoint to `live.transport.connected` in the
+   same OpenAI project. Only the callback route needs to be reachable by
+   the provider.
+2. Set `MEERKAT_LIVE_WEBHOOK_SECRET` in the gateway environment to the
+   endpoint's signing secret. Keep it out of the browser and agent settings.
+3. Enable `"instant_connect": true` on `console_voice`. The Python builder
+   accepts `instant_connect=True` and the TypeScript builder accepts
+   `instantConnect: true`. The video option is independent.
+
+Console can prepare a short-lived WebRTC offer for the focused chat before
+you click. Preparation sends transport information only. It leaves the
+microphone and camera closed and starts no conversation. If there is no
+usable prepared connection when you click, voice starts normally. If a
+prepared connection is selected but its signed event fails to arrive,
+check callback delivery and start the call again.
 
 The microphone is requested during the click, alongside the gateway readiness
 check (**Allow microphone access**); a negative readiness releases it again

@@ -108,6 +108,7 @@ pub use live::OpenAiLiveClient;
 pub use public_live::{
     GPT_LIVE_MODEL_FAMILY, GptLiveProviderInputLatency, GptLiveProviderInputLatencyStatus,
     PublicLiveBootstrap, PublicLiveBrokerFactory, PublicLiveBrokerSession, PublicLiveOpenConfig,
+    PublicLivePreparedConnection, parse_connected_webhook,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "copilot"))]
 pub use runtime::OpenAiCopilotChatCompletionsClientFactory;

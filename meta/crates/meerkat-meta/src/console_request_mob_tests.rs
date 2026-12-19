@@ -1593,6 +1593,7 @@ async fn a_console_method_served_from_the_launch_mobs_wiring_refuses_a_second_mo
     let mut wrong = Vec::new();
     for method in [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,
@@ -1635,14 +1636,25 @@ async fn a_console_method_served_from_the_launch_mobs_wiring_refuses_a_second_mo
     );
 }
 
+/// Preparing an SDP answer contacts a provider. A candidate gateway must
+/// refuse it. As with voice open, the offer stays out of change audit rows.
+#[test]
+fn voice_preparation_requires_an_authoritative_launch_and_stays_out_of_the_audit_log() {
+    let method = crate::console_voice::VOICE_PREPARE_METHOD;
+    let params = json!({"identity":"alice","offer_sdp":"fixture"});
+    assert!(crate::rpc::candidate_launch_refuses(method, &params, None));
+    assert!(!audit::is_audited_console_method(method));
+}
+
 /// The console's list of the methods served from the launch mob's own
-/// wiring names the eight voice methods and nothing else, and the door
+/// wiring names the voice methods and nothing else, and the door
 /// takes them, and the voice channel methods the same handler answers, for
 /// the launch mob only; no other method is taken that way.
 #[test]
 fn the_methods_of_the_launch_mobs_wiring_are_the_voice_methods() {
     let mut voice = [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,

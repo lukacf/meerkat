@@ -37,6 +37,8 @@ use oai_rt_rs::live::{
     InitialRole, InitialText, InitialTextType, LiveClient, LiveReceiver, LiveSender, MessageType,
     Nullable, ServerEvent, ServerFrame, SessionConfig, Voice, WebRtcTransport,
 };
+use oai_rt_rs::live::{ConnectionRequest, IncomingWebhookEvent, LiveConnection, WebRtcStartup};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::OpenAiBackendKind;
@@ -1144,10 +1146,78 @@ impl std::fmt::Debug for PublicLiveOpenConfig {
     }
 }
 
+/// A single-use Instant Connect answer for the original peer. There is no
+/// Live session yet. The host associates this value with the authorized
+/// caller, target and opaque webhook reference until expiry or cancellation.
+pub struct PublicLivePreparedConnection {
+    answer_sdp: String,
+    offer_digest: [u8; 32],
+    target: std::sync::Arc<PreparedTarget>,
+    expires_at: u64,
+}
+
+impl std::fmt::Debug for PublicLivePreparedConnection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PublicLivePreparedConnection(<redacted>)")
+    }
+}
+
+impl PublicLivePreparedConnection {
+    /// Return only to the peer which supplied the corresponding SDP offer.
+    #[must_use]
+    pub fn answer_sdp(&self) -> &str {
+        &self.answer_sdp
+    }
+
+    /// Provider expiry in Unix seconds.
+    #[must_use]
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// Match the exact offer, including its original line endings.
+    #[must_use]
+    pub fn matches_offer(&self, offer_sdp: &str) -> bool {
+        self.offer_digest == <[u8; 32]>::from(Sha256::digest(offer_sdp.as_bytes()))
+    }
+
+    fn expired(&self) -> bool {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(true, |now| now.as_secs() >= self.expires_at)
+    }
+}
+
+/// Decode an **already signature-verified** Live webhook. Returns the opaque
+/// application reference and provider session ID for a connected WebRTC peer.
+/// Direct calls without a reference and unrelated webhook events are ignored.
+/// The host still checks replay, request ownership, expiry and the reference
+/// before using the session ID. Never accept a session ID from the browser.
+pub fn parse_connected_webhook(raw: &[u8]) -> Result<Option<(String, String)>, GptLiveBrokerError> {
+    let IncomingWebhookEvent::Connected { data, .. } =
+        serde_json::from_slice(raw).map_err(|_| protocol_error())?
+    else {
+        return Ok(None);
+    };
+    let Some(value) = data.app.as_ref().and_then(|app| app.get("ref")) else {
+        return Ok(None);
+    };
+    let reference = value
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(protocol_error)?;
+    if data.session_id.trim().is_empty() {
+        return Err(protocol_error());
+    }
+    Ok(Some((reference.to_owned(), data.session_id)))
+}
+
 /// Concrete provider factory admitted from one exact resolved realtime target.
 pub struct PublicLiveBrokerFactory {
-    model: String,
     client: LiveClient,
+    target: std::sync::Arc<PreparedTarget>,
+    request_timeout: std::time::Duration,
+    event_capacity: usize,
     #[cfg(feature = "test-realtime-fixtures")]
     thinking_capture: Option<thinking_capture::Capture>,
     #[cfg(feature = "test-realtime-fixtures")]
@@ -1164,7 +1234,16 @@ impl std::fmt::Debug for PublicLiveBrokerFactory {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct PreparedTarget {
+    model: String,
+    endpoint: String,
+    credential_identity: meerkat_core::AuthCredentialIdentity,
+    credential_digest: [u8; 32],
+}
+
 struct AdmittedPublicLiveTarget {
+    credential_identity: meerkat_core::AuthCredentialIdentity,
     model: String,
     api_key: String,
     base_url: Option<String>,
@@ -1228,12 +1307,25 @@ impl PublicLiveBrokerFactory {
         admitted: AdmittedPublicLiveTarget,
         options: ClientOptions,
     ) -> Result<Self, ProviderClientError> {
+        // A prepared transport must not cross a target change between
+        // preparation and the host's fresh resolution at open. Keep only a
+        // private equality witness, never expose or persist it.
+        let target = std::sync::Arc::new(PreparedTarget {
+            model: admitted.model,
+            endpoint: options.base_url.to_string(),
+            credential_identity: admitted.credential_identity,
+            credential_digest: Sha256::digest(admitted.api_key.as_bytes()).into(),
+        });
+        let request_timeout = options.request_timeout;
+        let event_capacity = options.event_capacity;
         let client = LiveClient::with_options(&admitted.api_key, options).map_err(|_| {
             ProviderClientError::ClientInit("failed to construct public Live client".to_string())
         })?;
         Ok(Self {
-            model: admitted.model,
+            target,
             client,
+            request_timeout,
+            event_capacity,
             #[cfg(feature = "test-realtime-fixtures")]
             thinking_capture: thinking_capture::Capture::current(),
             #[cfg(feature = "test-realtime-fixtures")]
@@ -1286,10 +1378,95 @@ impl PublicLiveBrokerFactory {
             .resolved_secret()
             .ok_or(ProviderClientError::NoCredentialMaterial)?;
         Ok(AdmittedPublicLiveTarget {
+            credential_identity: connection.credential_identity,
             model: identity.model,
             api_key,
             base_url: connection.backend_profile.base_url.clone(),
         })
+    }
+
+    /// Prepare transport only. No session settings, dialogue or instructions
+    /// leave the host here. A ticket ID is useful only for refresh and is
+    /// deliberately discarded. Cancellation and expiry call for a new peer.
+    pub async fn prepare_connection(
+        &self,
+        offer_sdp: &str,
+        webhook_ref: &str,
+    ) -> Result<PublicLivePreparedConnection, GptLiveBrokerError> {
+        if offer_sdp.trim().is_empty() {
+            return Err(GptLiveBrokerError::MissingOfferSdp);
+        }
+        if webhook_ref.trim().is_empty() {
+            return Err(protocol_error());
+        }
+        let ticket = self
+            .client
+            .create_connection(&ConnectionRequest {
+                transport: WebRtcTransport::WebRtc {
+                    sdp: offer_sdp.to_owned(),
+                },
+                session: None,
+                app: Some(
+                    [("ref".to_owned(), serde_json::Value::from(webhook_ref))]
+                        .into_iter()
+                        .collect(),
+                ),
+            })
+            .await
+            .map_err(map_live_error)?;
+        let prepared = PublicLivePreparedConnection {
+            answer_sdp: ticket.transport.sdp().to_owned(),
+            offer_digest: Sha256::digest(offer_sdp.as_bytes()).into(),
+            target: self.target.clone(),
+            expires_at: ticket.expires_at,
+        };
+        if prepared.expired() {
+            return Err(protocol_error());
+        }
+        Ok(prepared)
+    }
+
+    /// Attach the connected webhook's authenticated session to this offer.
+    /// Only the host's subsequent answer receipt may release the sealed seed
+    /// through `await_ready_and_seed_session_context`.
+    pub async fn open_prepared(
+        &self,
+        config: PublicLiveOpenConfig,
+        prepared: PublicLivePreparedConnection,
+        verified_session_id: &str,
+    ) -> Result<PublicLiveBootstrap, GptLiveBrokerError> {
+        if prepared.target != self.target
+            || !prepared.matches_offer(&config.offer_sdp)
+            || prepared.expired()
+            || verified_session_id.trim().is_empty()
+        {
+            return Err(protocol_error());
+        }
+        // Only an explicit 503 on the attach handshake may be retried.
+        // Preparation and the subsequent session.start are always single writes.
+        let sideband = tokio::time::timeout(self.request_timeout, async {
+            for ms in [50, 100, 200] {
+                match self.client.attach_pending(verified_session_id).await {
+                    Err(LiveError::Http { status: 503, .. }) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    result => return result,
+                }
+            }
+            self.client.attach_pending(verified_session_id).await
+        })
+        .await
+        .map_err(|_| map_live_error(LiveError::Timeout))?
+        .map_err(map_live_error)?;
+        Ok(self.bootstrap(
+            prepared.answer_sdp,
+            sideband,
+            Some(Box::new(PreparedStart {
+                config: Mutex::new(Some(self.session_config(&config))),
+                timeout: self.request_timeout,
+                event_capacity: self.event_capacity,
+            })),
+        ))
     }
 
     /// Create the public WebRTC session and attach its sideband before
@@ -1372,14 +1549,24 @@ impl PublicLiveBrokerFactory {
             .attach(&created.session.id)
             .await
             .map_err(map_live_error)?;
+        Ok(self.bootstrap(answer_sdp, sideband, None))
+    }
+
+    fn bootstrap(
+        &self,
+        answer_sdp: String,
+        sideband: LiveConnection,
+        prepared: Option<Box<PreparedStart>>,
+    ) -> PublicLiveBootstrap {
         let (sender, receiver) = sideband.split();
         #[cfg(feature = "test-realtime-fixtures")]
         if let Some(capture) = &self.thinking_capture {
             capture.record(thinking_capture::EventKind::SessionAttached);
         }
-        Ok(PublicLiveBootstrap {
+        PublicLiveBootstrap {
             answer_sdp,
             session: PublicLiveBrokerSession {
+                prepared,
                 sender,
                 receiver: Mutex::new(receiver),
                 state: Mutex::new(SessionState::default()),
@@ -1388,12 +1575,12 @@ impl PublicLiveBrokerFactory {
                 #[cfg(feature = "test-realtime-fixtures")]
                 provider_recording: self.provider_recording.clone(),
             },
-        })
+        }
     }
 
     fn session_config(&self, config: &PublicLiveOpenConfig) -> SessionConfig {
         SessionConfig {
-            model: self.model.clone(),
+            model: self.target.model.clone(),
             // WebRTC negotiates media; only the voice is selected here.
             audio: Some(AudioConfig {
                 format: None,
@@ -1508,11 +1695,24 @@ mod finished_notice_pause {
     }
 }
 
+/// A single startup command held under the existing answer-delivery gate.
+struct PreparedStart {
+    config: Mutex<Option<SessionConfig>>,
+    timeout: std::time::Duration,
+    event_capacity: usize,
+}
+
+enum ReceiveUntil {
+    Observation,
+    Started { remaining_frames: usize },
+}
+
 /// Opaque connected sideband handle for one public Live session.
 ///
 /// Provider session identity and raw events are intentionally not exposed.
 /// Events are lowered to sanitized observations inside this crate.
 pub struct PublicLiveBrokerSession {
+    prepared: Option<Box<PreparedStart>>,
     sender: LiveSender,
     receiver: Mutex<LiveReceiver>,
     state: Mutex<SessionState>,
@@ -1539,8 +1739,44 @@ impl PublicLiveBrokerSession {
         }
     }
 
-    /// Seed one ordered canonical commentary envelope after the answer has
-    /// been delivered and the sideband has attached. The exact commentary
+    async fn start_prepared(&self, prepared: &PreparedStart) -> Result<(), GptLiveBrokerError> {
+        // Consume before writing. A cancelled or ambiguous command can
+        // never be issued a second time. The SDK driver reads concurrently.
+        let session = prepared
+            .config
+            .lock()
+            .await
+            .take()
+            .ok_or_else(protocol_error)?;
+        let mut receiver = self.receiver.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.close_requested || state.closed_observed || state.session_started_observed {
+                return Err(protocol_error());
+            }
+            self.sender
+                .send_startup(WebRtcStartup::Start { session })
+                .await
+                .map_err(map_live_error)?;
+        }
+        self.receive_until(
+            &mut receiver,
+            ReceiveUntil::Started {
+                remaining_frames: prepared.event_capacity,
+            },
+        )
+        .await?;
+        let state = self.state.lock().await;
+        if !state.session_started_observed || state.closed_observed || state.close_requested {
+            return Err(protocol_error());
+        }
+        Ok(())
+    }
+
+    /// After answer delivery, start the private session for a prepared
+    /// transport and wait for its own `session.started`, even without a
+    /// commentary seed. Direct sessions already started at creation.
+    /// Then seed one ordered canonical commentary envelope. The exact commentary
     /// acknowledgement is the server-side readiness evidence when a seed
     /// exists. Valid observations that race ahead of the acknowledgement are
     /// preserved in order. Any missing, ambiguous, or mismatched
@@ -1550,6 +1786,11 @@ impl PublicLiveBrokerSession {
         commentary: Option<String>,
     ) -> Result<(), GptLiveBrokerError> {
         let seeded = async {
+            if let Some(prepared) = &self.prepared {
+                tokio::time::timeout(prepared.timeout, self.start_prepared(prepared))
+                    .await
+                    .map_err(|_| map_live_error(LiveError::Timeout))??;
+            }
             let Some(commentary) = commentary else {
                 return Ok(());
             };
@@ -2245,12 +2486,37 @@ impl PublicLiveBrokerSession {
         &self,
     ) -> Result<Option<GptLiveBrokerObservation>, GptLiveBrokerError> {
         let mut receiver = self.receiver.lock().await;
+        self.receive_until(&mut receiver, ReceiveUntil::Observation)
+            .await
+    }
+
+    // One ordered receive path for both direct and prepared sessions. During
+    // startup keep every observation queued for the ordinary consumer.
+    async fn receive_until(
+        &self,
+        receiver: &mut LiveReceiver,
+        mut until: ReceiveUntil,
+    ) -> Result<Option<GptLiveBrokerObservation>, GptLiveBrokerError> {
         loop {
             {
                 let mut state = self.state.lock().await;
-                if let Some(observation) = state.queued_observations.pop_front() {
-                    tracing::debug!(?observation, "public Live lowered a sideband observation");
-                    return Ok(Some(observation));
+                match &mut until {
+                    ReceiveUntil::Observation => {
+                        if let Some(observation) = state.queued_observations.pop_front() {
+                            tracing::debug!(
+                                ?observation,
+                                "public Live lowered a sideband observation"
+                            );
+                            return Ok(Some(observation));
+                        }
+                    }
+                    ReceiveUntil::Started { remaining_frames } => {
+                        if state.session_started_observed {
+                            return Ok(None);
+                        }
+                        *remaining_frames =
+                            remaining_frames.checked_sub(1).ok_or_else(protocol_error)?;
+                    }
                 }
             }
             // Missing transcript events are neither silence nor completion.
@@ -2288,6 +2554,16 @@ impl PublicLiveBrokerSession {
                 }
                 return Ok(None);
             };
+            if matches!(until, ReceiveUntil::Started { .. })
+                && matches!(
+                    frame.event,
+                    ServerEvent::Error { .. }
+                        | ServerEvent::Closed { .. }
+                        | ServerEvent::Warmed { .. }
+                )
+            {
+                return Err(protocol_error());
+            }
             let mut state = self.state.lock().await;
             #[cfg(feature = "test-realtime-fixtures")]
             if let (
@@ -3886,8 +4162,8 @@ impl SessionState {
             // forward media to the durable executor. Drop it at this boundary.
             ServerEvent::DelegationVideoDelta { .. } => {}
             ServerEvent::Warmed { .. } | ServerEvent::Response { .. } => {
-                // We use direct offers with client delegation. Neither Instant
-                // Connect warm-up nor backend Responses events are expected.
+                // Both paths use client delegation and start directly.
+                // Neither sends a warm command or enables Responses.
                 self.queued_observations
                     .push_back(GptLiveBrokerObservation::UnsupportedProviderEvent);
             }
@@ -13840,6 +14116,319 @@ mod tests {
             axum::serve(listener, app).await.expect("serve fixture");
         });
         (format!("http://{address}/v1/"), capture, server)
+    }
+
+    #[test]
+    fn instant_connect_parses_only_referenced_webrtc_connections() {
+        let mut event = json!({"id":"evt_1","type":"live.transport.connected","object":"event",
+            "created_at":1800000000_u64,"data":{"type":"webrtc","session_id":"live_fixture"}});
+        let parse = |event: &Value| parse_connected_webhook(event.to_string().as_bytes());
+        assert_eq!(parse(&event).unwrap(), None);
+        assert_eq!(parse(&json!({"type":"elsewhere"})).unwrap(), None);
+        event["data"]["app"] = json!({"ref":"opaque"});
+        assert_eq!(
+            parse(&event).unwrap(),
+            Some(("opaque".into(), "live_fixture".into()))
+        );
+        for invalid in [json!(null), json!(" "), json!(5)] {
+            event["data"]["app"]["ref"] = invalid;
+            assert_protocol_error(parse(&event).unwrap_err());
+        }
+        event["data"]["app"]["ref"] = json!("opaque");
+        event["data"]["session_id"] = json!("");
+        assert_protocol_error(parse(&event).unwrap_err());
+        event["data"]["session_id"] = json!("live_fixture");
+        event["data"]["type"] = json!("sip");
+        assert_protocol_error(parse(&event).unwrap_err());
+    }
+
+    #[derive(Default)]
+    struct InstantFixture {
+        capture: SharedCapture,
+        attaches: std::sync::atomic::AtomicUsize,
+        wrote_start: tokio::sync::Notify,
+        confirm_start: tokio::sync::Notify,
+    }
+
+    async fn prepare_instant(
+        State(fixture): State<Arc<InstantFixture>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let mut capture = fixture.capture.lock().unwrap();
+        capture.create_body = Some(serde_json::from_slice(&body).unwrap());
+        capture.create_authorization = Some(headers["authorization"].to_str().unwrap().to_string());
+        (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "id":"ticket_only","expires_at":4102444800_u64,
+                "transport":{"type":"webrtc","sdp":VIDEO_ANSWER}
+            })),
+        )
+            .into_response()
+    }
+
+    async fn attach_instant(
+        State(fixture): State<Arc<InstantFixture>>,
+        headers: HeaderMap,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        if fixture
+            .attaches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        fixture.capture.lock().unwrap().attach_authorization =
+            Some(headers["authorization"].to_str().unwrap().to_string());
+        upgrade.on_upgrade(move |mut socket| async move {
+            let Some(Ok(AxumMessage::Text(text))) = socket.recv().await else {
+                return;
+            };
+            let startup = serde_json::from_str(&text).unwrap();
+            fixture.capture.lock().unwrap().client_events.push(startup);
+            send_json(&mut socket, input_delta("first")).await;
+            fixture.wrote_start.notify_one();
+            fixture.confirm_start.notified().await;
+            send_json(&mut socket, instant_started()).await;
+            send_json(&mut socket, output_delta("second")).await;
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            send_json(&mut socket, session_closed()).await;
+        })
+    }
+
+    fn instant_started() -> Value {
+        json!({"type":"session.started", "event_id":"s",
+            "session":{"id":"live_fixture","model":"gpt-live-1.2","status":"active","expires_at":4102444800_u64}
+        })
+    }
+
+    async fn attach_wrong_session(
+        State(fixture): State<Arc<InstantFixture>>,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        upgrade.on_upgrade(move |mut socket| async move {
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            send_json(&mut socket, instant_started()).await;
+        })
+    }
+
+    async fn instant_server() -> (String, Arc<InstantFixture>, tokio::task::JoinHandle<()>) {
+        let fixture = Arc::new(InstantFixture::default());
+        let app = Router::new()
+            .route("/v1/live/connections", post(prepare_instant))
+            .route("/v1/live/sessions/live_fixture/attach", get(attach_instant))
+            .route(
+                "/v1/live/sessions/live_other/attach",
+                get(attach_wrong_session),
+            )
+            .with_state(Arc::clone(&fixture));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1/"), fixture, server)
+    }
+
+    fn instant_factory(base_url: &str, model: &str) -> PublicLiveBrokerFactory {
+        PublicLiveBrokerFactory::__try_from_target_with_base_url(
+            realtime_target(model, OpenAiBackendKind::OpenAiApi),
+            base_url,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn instant_connect_defers_private_start_and_requires_started_even_without_commentary() {
+        use meerkat_core::types::UserMessage;
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        assert_eq!(prepared.expires_at(), 4102444800_u64);
+        assert_eq!(prepared.answer_sdp(), VIDEO_ANSWER);
+        assert!(prepared.matches_offer(VIDEO_OFFER));
+        assert!(!prepared.matches_offer(AUDIO_OFFER));
+        assert_eq!(
+            format!("{prepared:?}"),
+            "PublicLivePreparedConnection(<redacted>)"
+        );
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.create_body,
+                Some(json!({
+                    "transport":{"type":"webrtc","sdp":VIDEO_OFFER},"app":{"ref":"opaque"}
+                }))
+            );
+            assert_eq!(
+                capture.create_authorization.as_deref(),
+                Some("Bearer credential-secret")
+            );
+            assert_eq!(capture.attach_authorization, None);
+        }
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul")
+            .unwrap()
+            .with_instructions("Server guidance.")
+            .with_history(&[Message::User(UserMessage::text("Private history."))]);
+        let expected = serde_json::to_value(factory.session_config(&config)).unwrap();
+        let (answer, session) = instant_factory(&url, "gpt-live-1.2")
+            .open_prepared(config, prepared, "live_fixture")
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(answer, VIDEO_ANSWER);
+        assert_eq!(
+            fixture.attaches.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert!(
+            session
+                .prepared
+                .as_ref()
+                .unwrap()
+                .config
+                .lock()
+                .await
+                .is_some()
+        );
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.attach_authorization.as_deref(),
+                Some("Bearer credential-secret")
+            );
+            assert!(capture.client_events.is_empty());
+        }
+        let ready = session.await_ready_and_seed_session_context(None);
+        tokio::pin!(ready);
+        tokio::select! {
+            result = &mut ready => panic!("ready before provider start: {result:?}"),
+            () = fixture.wrote_start.notified() => {}
+        }
+        assert!(futures::poll!(&mut ready).is_pending());
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.client_events,
+                [json!({"type":"session.start","session":expected})]
+            );
+            assert_eq!(expected["delegation"]["type"], "client");
+            assert_eq!(
+                expected["input"][0]["content"][0]["text"],
+                "Private history."
+            );
+            assert_eq!(expected["instructions"], "Server guidance.");
+        }
+        fixture.confirm_start.notify_one();
+        ready.await.unwrap();
+        assert!(session.state.lock().await.session_started_observed);
+        let mut ordered = Vec::new();
+        while ordered.len() < 2 {
+            if let GptLiveBrokerObservation::UserTranscriptFragment { text, .. }
+            | GptLiveBrokerObservation::AssistantTranscriptFragment { text, .. } =
+                session.next_observation().await.unwrap().unwrap()
+            {
+                ordered.push(text);
+            }
+        }
+        assert_eq!(ordered, ["first", "second"]);
+        session.close().await.unwrap();
+        while session.next_observation().await.unwrap().is_some() {}
+        assert_eq!(fixture.capture.lock().unwrap().client_events.len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_requires_the_verified_session_and_never_replays_start() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let (_, session) = factory
+            .open_prepared(config, prepared, "live_other")
+            .await
+            .unwrap()
+            .into_parts();
+        for _ in 0..2 {
+            assert_protocol_error(
+                session
+                    .await_ready_and_seed_session_context(None)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(fixture.capture.lock().unwrap().client_events.len(), 1);
+        assert!(!session.state.lock().await.session_started_observed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_closed_before_answer_receipt_sends_no_private_start() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let (_, session) = factory
+            .open_prepared(config, prepared, "live_fixture")
+            .await
+            .unwrap()
+            .into_parts();
+        session.close().await.unwrap();
+        assert_protocol_error(
+            session
+                .await_ready_and_seed_session_context(None)
+                .await
+                .unwrap_err(),
+        );
+        assert!(fixture.capture.lock().unwrap().client_events.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_refuses_retargeted_expired_and_wrong_offer_before_attach() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let prepare = || factory.prepare_connection(VIDEO_OFFER, "opaque");
+        let wrong_model = instant_factory(&url, "gpt-live-1.1");
+        let ticket = prepare().await.unwrap();
+        assert_protocol_error(
+            wrong_model
+                .open_prepared(config.clone(), ticket, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        let wrong_offer = PublicLiveOpenConfig::new(AUDIO_OFFER, "sandeul").unwrap();
+        let ticket = prepare().await.unwrap();
+        assert_protocol_error(
+            factory
+                .open_prepared(wrong_offer, ticket, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        let mut expired = prepare().await.unwrap();
+        expired.expires_at = 0;
+        assert_protocol_error(
+            factory
+                .open_prepared(config, expired, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            fixture.attaches.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        server.abort();
     }
 
     #[tokio::test]

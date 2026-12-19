@@ -108,6 +108,19 @@ pub use owner::{
 pub(crate) enum LiveDoor {
     Console,
     External,
+    /// The shared Console owner admits only the host-registered profile on
+    /// this route unless the host separately opted in to ordinary Live.
+    ExternalPeer {
+        ordinary_live: bool,
+    },
+}
+
+/// An external registration sharing the gateway's existing Console member and
+/// lifecycle owner. The two routes keep distinct per-open grants and transports.
+#[cfg(feature = "openai-live")]
+pub(crate) struct ExternalLivePeer {
+    pub capability: LiveCapabilityProvider,
+    pub ordinary_live: bool,
 }
 
 /// Operation-specific authority input for a future authenticated HTTP live
@@ -1416,14 +1429,15 @@ impl LiveCapabilityProvider {
         shared_live_host: Arc<ServiceMemberLiveHost<B>>,
         live_adapter_host: Arc<LiveAdapterHost>,
         execution_policy: meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy,
-    ) -> Self {
+        peer: Option<&Self>,
+    ) -> (Self, Option<Self>) {
         let Some(configured) = self.configured.as_ref() else {
-            return Self::disabled();
+            return (Self::disabled(), None);
         };
         let ExperimentalLiveActivatorRegistration::Uncomposed(mob_mcp_state) =
             &configured.activator
         else {
-            return self.clone();
+            return (self.clone(), None);
         };
         let downstream =
             meerkat_mob_mcp::live_delegation::compose_experimental_live_delegation_coordinator_with_policy(
@@ -1444,8 +1458,28 @@ impl LiveCapabilityProvider {
             machine,
             shared_live_host,
             Arc::clone(&configured.open_authority),
-            downstream,
+            downstream.clone(),
         );
+        // A second machine mirror would replace the first one. Route both
+        // through the installed owner, with one delegation coordinator and
+        // per-channel admission, transport and observation custody.
+        let peer = peer.and_then(|peer| peer.configured.as_ref()).map(|other| {
+            other.open_authority.bind_post_close_work_source(downstream);
+            let companion = activator.for_shared_host(Arc::clone(&other.open_authority));
+            Self::composed(other, companion, Arc::clone(&live_adapter_host))
+        });
+        (
+            Self::composed(configured, activator, live_adapter_host),
+            peer,
+        )
+    }
+
+    #[cfg(feature = "openai-live")]
+    fn composed(
+        configured: &ConfiguredLiveCapabilityProvider,
+        activator: Arc<dyn meerkat::experimental_gpt_live::ExperimentalLiveBoundChannelActivator>,
+        live_adapter_host: Arc<LiveAdapterHost>,
+    ) -> Self {
         Self {
             configured: Some(Arc::new(ConfiguredLiveCapabilityProvider {
                 factory: Arc::clone(&configured.factory),
@@ -1702,15 +1736,7 @@ pub fn live_rpc_handler_with_capabilities<B: SessionAgentBuilder + 'static>(
     machine: Arc<MeerkatMachine>,
     capability_provider: LiveCapabilityProvider,
 ) -> LiveRpcHandler {
-    live_rpc_handler_with_policy(
-        ctx,
-        service,
-        machine,
-        capability_provider,
-        None,
-        meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy::default(),
-        LiveDoor::External,
-    )
+    live_rpc_handler_with_policy(ctx, service, machine, capability_provider, None, None).0
 }
 
 #[cfg(feature = "openai-live")]
@@ -1720,15 +1746,15 @@ pub(crate) fn live_rpc_handler_with_console_policy<B: SessionAgentBuilder + 'sta
     machine: Arc<MeerkatMachine>,
     capability_provider: LiveCapabilityProvider,
     summary: meerkat::session_runtime::live_summary::LiveContextSummaryPolicy,
-) -> LiveRpcHandler {
+    peer: Option<ExternalLivePeer>,
+) -> (LiveRpcHandler, Option<LiveRpcHandler>) {
     live_rpc_handler_with_policy(
         ctx,
         service,
         machine,
         capability_provider,
         Some(summary),
-        meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy::ExistingMember,
-        LiveDoor::Console,
+        peer,
     )
 }
 
@@ -1739,15 +1765,57 @@ fn live_rpc_handler_with_policy<B: SessionAgentBuilder + 'static>(
     machine: Arc<MeerkatMachine>,
     capability_provider: LiveCapabilityProvider,
     summary: Option<meerkat::session_runtime::live_summary::LiveContextSummaryPolicy>,
-    execution_policy: meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy,
-    door: LiveDoor,
-) -> LiveRpcHandler {
+    peer: Option<ExternalLivePeer>,
+) -> (LiveRpcHandler, Option<LiveRpcHandler>) {
+    use meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy;
     let host = shared_live_host(&ctx, &service, &machine);
-    let host = match summary {
-        Some(policy) => host.with_context_summary_policy(policy),
-        None => host,
+    let (host, policy, door) = match summary {
+        Some(policy) => (
+            host.with_context_summary_policy(policy),
+            LiveDelegationExecutionPolicy::ExistingMember,
+            LiveDoor::Console,
+        ),
+        None => (
+            host,
+            LiveDelegationExecutionPolicy::default(),
+            LiveDoor::External,
+        ),
     };
     let shared_live_host = Arc::new(host);
+    let (primary, companion) = capability_provider.compose_for_host(
+        Arc::clone(&machine),
+        Arc::clone(&shared_live_host),
+        Arc::clone(&ctx.host),
+        policy,
+        peer.as_ref().map(|peer| &peer.capability),
+    );
+    let companion = companion.zip(peer).map(|(capability, peer)| {
+        live_dispatch_handler(
+            Arc::clone(&ctx),
+            Arc::clone(&service),
+            Arc::clone(&machine),
+            Arc::clone(&shared_live_host),
+            capability,
+            LiveDoor::ExternalPeer {
+                ordinary_live: peer.ordinary_live,
+            },
+        )
+    });
+    (
+        live_dispatch_handler(ctx, service, machine, shared_live_host, primary, door),
+        companion,
+    )
+}
+
+#[cfg(feature = "openai-live")]
+fn live_dispatch_handler<B: SessionAgentBuilder + 'static>(
+    ctx: Arc<GatewayLiveContext>,
+    service: Arc<PersistentSessionService<B>>,
+    machine: Arc<MeerkatMachine>,
+    shared_live_host: Arc<ServiceMemberLiveHost<B>>,
+    capability_provider: LiveCapabilityProvider,
+    door: LiveDoor,
+) -> LiveRpcHandler {
     let custody_host = Arc::clone(&shared_live_host);
     let custody_read: LiveCustodyRead = Arc::new(move |channel, receipt| {
         let host = Arc::clone(&custody_host);
@@ -1757,13 +1825,6 @@ fn live_rpc_handler_with_policy<B: SessionAgentBuilder + 'static>(
                 .map_err(|error| error.to_string())
         })
     });
-    #[cfg(feature = "openai-live")]
-    let capability_provider = capability_provider.compose_for_host(
-        Arc::clone(&machine),
-        Arc::clone(&shared_live_host),
-        Arc::clone(&ctx.host),
-        execution_policy,
-    );
     let dispatch_capability_provider = capability_provider.clone();
     let dispatch =
         Arc::new(
@@ -2107,7 +2168,16 @@ async fn handle_live_method_with_host<B: SessionAgentBuilder + 'static>(
                     )
                     .await
                 }
-                LiveDoor::External => {
+                LiveDoor::ExternalPeer { ordinary_live }
+                    if !peer_accepts_open(params, ordinary_live) =>
+                {
+                    live_error(
+                        rpc_id,
+                        INVALID_PARAMS_CODE,
+                        "shared external live/open requires the host-registered execution identity and supported open parameters",
+                    )
+                }
+                LiveDoor::External | LiveDoor::ExternalPeer { .. } => {
                     handle_live_open_arbitrated(
                         ctx,
                         machine,
@@ -3920,6 +3990,34 @@ async fn handle_live_open<B: SessionAgentBuilder + 'static>(
             format!("failed to serialize LiveOpenResult: {err}"),
         ),
     }
+}
+
+/// Reject an ordinary open or an unregistered profile before it can
+/// supersede an existing Console call. The paired route has no per-call
+/// authority, prompt, model or credential parameters.
+#[cfg(feature = "openai-live")]
+fn peer_accepts_open(params: &Value, ordinary_live: bool) -> bool {
+    let Ok(identity) = crate::live_contracts::parse_live_open_execution_identity(params) else {
+        return false;
+    };
+    let Some(identity) = identity else {
+        return ordinary_live;
+    };
+    identity.profile_id == meerkat::experimental_gpt_live::GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID
+        && crate::live_contracts::validate_experimental_live_open_surface(params).is_ok()
+        && params.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "identity"
+                        | "execution_identity"
+                        | "turning_mode"
+                        | "transport"
+                        | "seed_max_chars"
+                )
+            })
+        })
+        && serde_json::from_value::<GatewayLiveOpenParams>(params.clone()).is_ok()
 }
 
 /// Take the gateway's single live voice path for this member before opening,
@@ -5799,6 +5897,34 @@ mod tests {
     }
 
     #[cfg(feature = "openai-live")]
+    #[test]
+    fn paired_stdio_accepts_open_only_for_the_registered_profile_or_explicit_ordinary_live() {
+        let mut params = serde_json::json!({"identity": "robot"});
+        assert!(!peer_accepts_open(&params, false));
+        assert!(peer_accepts_open(&params, true));
+        params["execution_identity"] = serde_json::json!({
+            "version": "v1",
+            "profile_id": meerkat::experimental_gpt_live::GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
+        });
+        assert!(peer_accepts_open(&params, false));
+        for field in [
+            "session_instructions",
+            "model",
+            "instructions",
+            "auth_binding",
+            "tools",
+        ] {
+            let mut overridden = params.clone();
+            overridden[field] = serde_json::json!("caller");
+            assert!(!peer_accepts_open(&overridden, false));
+            assert!(!peer_accepts_open(&overridden, true));
+        }
+        params["execution_identity"]["profile_id"] = serde_json::json!("unknown");
+        assert!(!peer_accepts_open(&params, false));
+        assert!(!peer_accepts_open(&params, true));
+    }
+
+    #[cfg(feature = "openai-live")]
     struct StaticSessionOwner(bool);
 
     #[cfg(feature = "openai-live")]
@@ -5926,33 +6052,57 @@ mod tests {
             None,
         );
         let authority = Arc::new(RecordingPostCloseAuthority::default());
-        let provider = LiveCapabilityProvider {
+        let peer_authority = Arc::new(RecordingPostCloseAuthority::default());
+        let state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        let registration = |authority: &Arc<RecordingPostCloseAuthority>| LiveCapabilityProvider {
             configured: Some(Arc::new(ConfiguredLiveCapabilityProvider {
                 factory: Arc::new(AgentFactory::minimal()),
                 realm: RealmId::parse("mob.example").expect("realm"),
                 experimental_factory: None,
-                open_authority: Arc::clone(&authority) as _,
+                open_authority: Arc::clone(authority) as _,
                 answer_transport: Arc::new(UnusedAnswerTransport),
                 public_observation_publisher: Arc::new(UnusedPublicObservationPublisher),
-                activator: ExperimentalLiveActivatorRegistration::Uncomposed(
-                    meerkat_mob_mcp::MobMcpState::new_in_memory(),
-                ),
+                activator: ExperimentalLiveActivatorRegistration::Uncomposed(Arc::clone(&state)),
                 live_adapter_host: None,
                 phase_authority_composed: false,
             })),
         };
-        let _composed = provider.compose_for_host(
+        let provider = registration(&authority);
+        let peer = registration(&peer_authority);
+        let (primary, companion) = provider.compose_for_host(
             Arc::clone(&machine),
             Arc::new(shared_live_host(&ctx, &service, &machine)),
             Arc::clone(&ctx.host),
             meerkat_mob_mcp::live_delegation::LiveDelegationExecutionPolicy::default(),
+            Some(&peer),
         );
+        let companion = companion.expect("paired host composes both transports");
+        let primary_owner = primary.open_authority_arc().expect("Console owner");
+        let peer_owner = companion.open_authority_arc().expect("stdio owner");
+        assert!(Arc::ptr_eq(
+            &primary_owner,
+            &provider
+                .open_authority_arc()
+                .expect("registered Console owner")
+        ));
+        assert!(Arc::ptr_eq(
+            &peer_owner,
+            &peer.open_authority_arc().expect("registered stdio owner")
+        ));
+        assert!(!Arc::ptr_eq(&primary_owner, &peer_owner));
         let source = authority
             .bound
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .expect("the composition binds its coordinator as the post-close work source");
+        let peer_source = peer_authority
+            .bound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the stdio peer sees the same existing-member coordinator");
+        assert!(Arc::ptr_eq(&source, &peer_source));
         assert!(
             !source.has_undelivered_post_close_result(&SessionId::new()),
             "a fresh coordinator reports no work outliving a channel"

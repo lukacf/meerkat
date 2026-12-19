@@ -27,6 +27,8 @@ pub(crate) mod capabilities;
 mod captions;
 mod context_status;
 #[cfg(feature = "openai-live")]
+pub(crate) mod instant;
+#[cfg(feature = "openai-live")]
 pub(crate) mod live_host;
 pub(crate) mod readiness_trace;
 mod summary;
@@ -41,6 +43,7 @@ pub(crate) use context_status::{
 };
 
 pub(crate) const VOICE_OPEN_METHOD: &str = "meta/console/voice/open";
+pub(crate) const VOICE_PREPARE_METHOD: &str = "meta/console/voice/prepare";
 pub(crate) const VOICE_READINESS_METHOD: &str = "meta/console/voice/readiness";
 pub(crate) const VOICE_CLOSE_METHOD: &str = "meta/console/voice/close";
 pub(crate) const VOICE_ANSWER_RECEIVED_METHOD: &str = "meta/console/voice/answer_received";
@@ -62,6 +65,15 @@ pub(crate) struct VoiceActivity {
 #[serde(deny_unknown_fields)]
 pub(crate) struct VoiceReadiness {
     pub identity: String,
+}
+
+/// A browser may contribute a transport offer only. The host supplies the
+/// webhook reference, credential and session settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VoicePrepare {
+    pub identity: String,
+    pub offer_sdp: String,
 }
 
 pub(crate) fn is_channel_method(method: &str) -> bool {
@@ -241,6 +253,7 @@ pub(crate) trait ConsoleVoiceSession: Send + Sync {
     async fn close(&self) -> Result<(), VoiceError>;
     async fn dispatch(
         &self,
+        _private_owner_key: Option<&str>,
         _method: &str,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, VoiceError> {
@@ -289,6 +302,17 @@ pub(crate) trait ConsoleVoiceHost: Send + Sync {
         identity: &str,
         spelled: Option<&str>,
     ) -> Result<bool, VoiceError>;
+    /// Issue a transport ticket without opening a call or touching the arbiter.
+    async fn prepare(
+        &self,
+        _principal: &str,
+        _private_owner_key: Option<&str>,
+        _identity: &str,
+        _spelled: Option<&str>,
+        _offer_sdp: &str,
+    ) -> Result<serde_json::Value, VoiceError> {
+        Err(VoiceError::Unavailable)
+    }
     /// Open a call on `identity`, with `spelled` as for [`Self::ready`].
     async fn open(
         &self,
@@ -582,6 +606,8 @@ type RequestKey = (String, String);
 #[derive(Clone, Default)]
 pub struct ConsoleVoiceController {
     host: Option<Arc<dyn ConsoleVoiceHost>>,
+    #[cfg(feature = "openai-live")]
+    instant: Option<(Arc<instant::InstantBook>, bool)>,
     requests: Arc<Mutex<HashMap<RequestKey, Arc<RequestSlot>>>>,
     stopped: Arc<AtomicBool>,
     /// The gateway's single live voice path, shared with the external
@@ -626,6 +652,9 @@ pub(crate) struct ReadinessFlight {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VoiceReadinessReport {
     pub available: bool,
+    /// Only enabled hosts advertise preparation. The flag tells the browser
+    /// whether the early offer may reserve a video sender.
+    instant_camera: Option<bool>,
     /// Typed reason when unavailable because another owner holds the live
     /// path. Plain unavailability (no host, no credential, unauthorized
     /// target) carries no reason, as before.
@@ -639,6 +668,12 @@ impl VoiceReadinessReport {
 
     pub(crate) fn to_wire(&self, identity: &str) -> serde_json::Value {
         let mut wire = serde_json::json!({ "identity": identity, "available": self.available });
+        if self.available
+            && let Some(camera) = self.instant_camera
+        {
+            wire["instant_connect"] = serde_json::Value::Bool(true);
+            wire["webrtc_camera"] = serde_json::Value::Bool(camera);
+        }
         if let Some(reason) = self.reason {
             wire["reason"] = serde_json::Value::String(reason.to_string());
         }
@@ -838,6 +873,63 @@ impl ConsoleVoiceController {
         }
     }
 
+    #[cfg(feature = "openai-live")]
+    pub(crate) fn instant_book(&self) -> Option<&Arc<instant::InstantBook>> {
+        self.instant.as_ref().map(|(book, _)| book)
+    }
+
+    pub(crate) fn instant_capabilities(&self) -> Option<bool> {
+        #[cfg(feature = "openai-live")]
+        if let Some((_, camera)) = self.instant.as_ref() {
+            return Some(*camera);
+        }
+        None
+    }
+
+    /// The preparation belongs to the same authenticated caller and target
+    /// as a later open. It never displaces an existing call.
+    pub(crate) async fn prepare(
+        &self,
+        principal: &str,
+        private_owner_key: Option<&str>,
+        identity: &str,
+        resolved: Option<&str>,
+        offer_sdp: &str,
+    ) -> Result<serde_json::Value, VoiceError> {
+        validate_identity(identity)?;
+        if principal.trim().is_empty() {
+            return Err(VoiceError::Unauthorized);
+        }
+        if offer_sdp.len() > 64 * 1024 || offer_sdp.trim().is_empty() {
+            return Err(VoiceError::InvalidRequest);
+        }
+        if !self.configured() || self.instant_capabilities().is_none() {
+            return Err(VoiceError::Unavailable);
+        }
+        if let Some(arbiter) = &self.arbiter
+            && arbiter.holder().await.is_some()
+        {
+            return Err(VoiceError::Busy);
+        }
+        let host = self.host.as_ref().ok_or(VoiceError::Unavailable)?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            host.prepare(
+                principal,
+                private_owner_key,
+                resolved.unwrap_or(identity),
+                resolved.map(|_| identity),
+                offer_sdp,
+            ),
+        )
+        .await
+        .map_err(|_| VoiceError::Unavailable)??;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(VoiceError::Closed);
+        }
+        Ok(result)
+    }
+
     /// Readiness with the typed reason and holder when the external live
     /// channel holds the gateway's voice path. Never opens a provider. The
     /// HTTP route holds the flight itself (see
@@ -972,6 +1064,7 @@ impl ConsoleVoiceController {
             );
             return Ok(VoiceReadinessReport {
                 available: false,
+                instant_camera: None,
                 reason: Some(VoiceReadinessReport::EXTERNAL_LIVE_ACTIVE),
                 holder: Some(holder),
             });
@@ -980,6 +1073,11 @@ impl ConsoleVoiceController {
             available: self
                 .ready_resolved(principal, private_owner_key, identity, spelled)
                 .await?,
+            instant_camera: if holder.is_none() {
+                self.instant_capabilities()
+            } else {
+                None
+            },
             reason: None,
             holder: None,
         })
@@ -1048,6 +1146,7 @@ impl ConsoleVoiceController {
     pub(crate) async fn dispatch_channel(
         &self,
         principal: &str,
+        private_owner_key: Option<&str>,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, VoiceError> {
@@ -1074,7 +1173,7 @@ impl ConsoleVoiceController {
             {
                 let session = Arc::clone(session);
                 drop(state);
-                return session.dispatch(method, params).await;
+                return session.dispatch(private_owner_key, method, params).await;
             }
         }
         Err(VoiceError::RequestConflict)
@@ -1105,6 +1204,8 @@ impl ConsoleVoiceController {
     pub(crate) fn new(host: Arc<dyn ConsoleVoiceHost>) -> Self {
         Self {
             host: Some(host),
+            #[cfg(feature = "openai-live")]
+            instant: None,
             requests: Arc::default(),
             stopped: Arc::default(),
             arbiter: None,
@@ -2216,6 +2317,49 @@ mod tests {
             .expect("close while read pending");
         host.session.release_context.notify_one();
         assert_eq!(pending.await.expect("read task"), Err(VoiceError::Closed));
+    }
+
+    #[tokio::test]
+    async fn console_voice_preparation_rejects_invalid_input_and_never_opens_a_disabled_host() {
+        for field in [
+            "model",
+            "session",
+            "app",
+            "session_id",
+            "request_id",
+            "webrtc_camera",
+        ] {
+            let mut request = serde_json::json!({"identity":"agent-a","offer_sdp":"offer"});
+            request[field] = serde_json::json!("caller-selected");
+            assert!(serde_json::from_value::<VoicePrepare>(request).is_err());
+        }
+        let host = Host::new(true, false);
+        let controller = ConsoleVoiceController::new(host.clone());
+        assert_eq!(
+            controller
+                .prepare("alice", None, "agent-a", None, "offer")
+                .await,
+            Err(VoiceError::Unavailable)
+        );
+        for offer in [" ".to_string(), "x".repeat(64 * 1024 + 1)] {
+            assert_eq!(
+                controller
+                    .prepare("alice", None, "agent-a", None, &offer)
+                    .await,
+                Err(VoiceError::InvalidRequest)
+            );
+        }
+        let oversized = "x".repeat(257);
+        for resolved in [None, Some("absent")] {
+            assert_eq!(
+                controller
+                    .prepare("alice", None, &oversized, resolved, "offer")
+                    .await,
+                Err(VoiceError::InvalidRequest)
+            );
+        }
+        assert_eq!(host.opens.load(Ordering::SeqCst), 0);
+        assert!(host.checked_identities.lock().await.is_empty());
     }
 
     #[test]

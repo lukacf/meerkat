@@ -85,6 +85,38 @@ test("continuous playback is an explicit stdio host option", () => {
   )), /unknown field playbackPolicy/);
 });
 
+test("Console ticket preparation and shared stdio are independent host options", () => {
+  const defaults = runtimeOptions(Meta.builder().consoleVoice(registration));
+  assert.ok("console_voice" in defaults && defaults.console_voice && typeof defaults.console_voice === "object");
+  const builder = Meta.builder().consoleVoice({
+    ...registration, webrtcCamera: true, instantConnect: true, externalLiveSessionInstructions: "Shared room.",
+  });
+  const options = runtimeOptions(builder);
+  assert.ok("console_voice" in options);
+  assert.deepEqual(options.console_voice, {
+    ...defaults.console_voice, webrtc_camera: true, instant_connect: true,
+    external_live: { session_instructions: "Shared room." },
+  });
+  assert.equal("openai_live" in options, false);
+  assert.equal("live" in options, false);
+  assert.deepEqual(runtimeOptions(builder.consoleVoice({ ...registration, instantConnect: false })), defaults);
+  for (const instantConnect of [null, "true", "false", 0, 1]) {
+    assert.throws(() => runtimeOptions(builder.consoleVoice({
+      ...registration, instantConnect,
+    } as never)), /instantConnect/);
+  }
+  for (const externalLiveSessionInstructions of [null, 0, false, "", "   "]) {
+    assert.throws(() => runtimeOptions(builder.consoleVoice({
+      ...registration, externalLiveSessionInstructions,
+    } as never)), /externalLiveSessionInstructions/);
+  }
+  for (const extra of [{ instantConnect: true }, { externalLiveSessionInstructions: "Shared room." }]) {
+    assert.throws(() => runtimeOptions(Meta.builder().openaiLive({
+      ...registration, ...extra,
+    })), /unknown field/);
+  }
+});
+
 for (const route of ["openaiLive", "consoleVoice"] as const) {
   test(`${route} opts in to WebRTC camera independently`, () => {
     const builder = Meta.builder().openaiLive(registration).consoleVoice(registration);

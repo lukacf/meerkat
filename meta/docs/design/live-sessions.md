@@ -138,6 +138,52 @@ Voice can continue if the camera is unavailable. Sampled video fragments
 stay out of the durable executor. The generic `video_in` capability still
 refers only to frame uploads.
 
+### Instant Connect transport preparation
+
+An authenticated, writable Console can opt into [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#use-instant-connect)
+with `console_voice.instant_connect: true` and a project webhook. The
+default is off. The process reads the endpoint signing key from
+`MEERKAT_LIVE_WEBHOOK_SECRET` at host composition. A Rust registration
+literal must set `instant_connect` explicitly. Use `parse_console` to parse
+this option. The public stdio registration rejects it.
+
+1. A visible, focused, eligible chat may prepare once per focus. The
+   authenticated `meta/console/voice/prepare` request carries only identity
+   and an offer from the original peer. The gateway checks view and send
+   access, resolves the live target and calls `POST /v1/live/connections`
+   with a random application reference. It omits the session entirely.
+   No device, history, instruction, voice reservation or tool is used.
+2. The browser keeps an opaque preparation ID, SDP answer and expiry in
+   memory. The gateway retains up to 32 preparations and limits them to
+   120 seconds or provider expiry, whichever comes first. The browser
+   disposes of an idle peer after at most 90 seconds or on focus loss.
+   A future preparation uses a new peer. Expiry does not refresh a ticket
+   in the background.
+3. Start applies the answer on the original peer in parallel with ordinary
+   permission and readiness checks. During normal channel binding the browser
+   submits its preparation ID alongside its original offer. A claim requires
+   the same authenticated audience, requested identity, canonical member,
+   session and offer. Claim consumes the slot even if the request is cancelled.
+4. The project delivers `live.transport.connected` to
+   `POST /console/voice/transport-connected` on this gateway. Verify the
+   [Standard Webhooks signature](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+   over the raw body with a five-minute timestamp tolerance. Only the first
+   matching callback supplies the provider session ID. It can arrive before
+   or after the claim. A claim waits up to eight seconds within its validity
+   window. Keep routing sticky to the same gateway process.
+5. The verified ID permits the pending sideband attachment. The ordinary
+   Live authority still owns admission, answer receipt and activation.
+   On delivery the broker sends the configured session and seed privately
+   and waits for `session.started`. A failed prepared attempt is torn down.
+   It does not initiate a second provider conversation.
+
+The bounded audit in `specs/machines/meerkat_machine/live_instant_connect_audit.sh`
+checks both event orders against the generated admission and binding actions.
+The HTTP tests cover the signature boundary and the browser tests cover
+device gating. No model of a callback proves microphone or speaker behavior.
+
+### Console registration
+
 The console voice registration uses the shared public profile shape:
 
 ```json
@@ -166,6 +212,21 @@ credential is sent to the browser by the voice endpoints.
 public GPT Live door. Ordinary `live: true` may be registered beside
 `console_voice`; see the next section. Console voice does not alter ordinary
 agent text RPCs.
+
+### Strict application calls beside Console
+
+In the stdio gateway a host may also supply
+`console_voice.external_live.session_instructions` as a nonempty string.
+For example a robot host can register separate, trusted room guidance with
+`builder.console_voice(config, webrtc_camera=True, external_live_session_instructions=room_guidance)`.
+In TypeScript set `externalLiveSessionInstructions` in `consoleVoice`.
+The application gets a strict public WebRTC entry on `meta/live/*` with
+the same principal, realm, binding, model and voice, and unmeasured
+playback. The guidance is fixed at registration and never read from the
+calling agent. Console retains its own instructions and camera consent.
+The gateway shares the arbiter and the context mirror. This option alone
+does not enable the ordinary WebSocket route. Continue to use standalone
+`openai_live` for a headless-only application.
 
 ### One shared live owner: console voice beside the external live channel
 

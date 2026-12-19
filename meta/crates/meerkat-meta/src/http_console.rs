@@ -2441,6 +2441,12 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES)),
         )
         .route("/blobs/{blob_id}", get(blob_get_handler));
+    // Only the dedicated signed event endpoint accepts provider callbacks.
+    #[cfg(feature = "openai-live")]
+    let router = router.route(
+        "/console/voice/transport-connected",
+        post(crate::console_voice::instant::webhook).layer(DefaultBodyLimit::max(64 * 1024)),
+    );
     // The door is one route of this router where the host switched it on,
     // beside the Console's own and inside the same check of the host a
     // request names: a `POST`, as the Console's request door is.
@@ -3608,7 +3614,9 @@ pub async fn console_rpc_handler(
     uri: Uri,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
-    console_rpc_with_resolver(state, voice, None, headers, uri, request).await
+    let private_transport = is_transport_preparation(&request);
+    let response = console_rpc_with_resolver(state, voice, None, headers, uri, request).await;
+    console_rpc_response(response, private_transport)
 }
 
 /// `POST /console/rpc` as the console's router mounts it: the handler above
@@ -3627,12 +3635,32 @@ async fn console_rpc_route(
     let personal = mcp_tokens::available(&state);
     let names_the_door = mcp_door::mounted(&state)
         && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
+    let private_transport = is_transport_preparation(&request);
     let (status, Json(mut response)) =
         console_rpc_with_resolver(state, voice, resolver, headers, uri, request).await;
     if names_the_door {
         mcp_door::advertise(&mut response, personal);
     }
-    (status, Json(response))
+    console_rpc_response((status, Json(response)), private_transport)
+}
+
+fn is_transport_preparation(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str)
+        == Some(crate::console_voice::VOICE_PREPARE_METHOD)
+}
+
+fn console_rpc_response(
+    result: (StatusCode, Json<Value>),
+    private_transport: bool,
+) -> axum::response::Response {
+    let mut response = result.into_response();
+    if private_transport {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    response
 }
 
 async fn console_rpc_with_resolver(
@@ -4495,6 +4523,7 @@ const CONSOLE_METHODS_OF_THE_LAUNCH_MOBS_WIRING: &[&str] = &[
     "meta/console/voice/close",
     "meta/console/voice/context_status",
     "meta/console/voice/open",
+    "meta/console/voice/prepare",
     "meta/console/voice/readiness",
     "meta/console/voice/replacement",
 ];
@@ -6141,6 +6170,29 @@ async fn handle_console_voice_rpc_inner(
     let resolved_identity = resolved_identity.filter(|resolved| {
         request.params.get("identity").and_then(Value::as_str) != Some(resolved.as_str())
     });
+    if request.method == crate::console_voice::VOICE_PREPARE_METHOD {
+        let parsed: crate::console_voice::VoicePrepare =
+            match serde_json::from_value(request.params) {
+                Ok(parsed) => parsed,
+                Err(_) => return error(VoiceError::InvalidRequest),
+            };
+        let Some(controller) = controller else {
+            return error(VoiceError::Unavailable);
+        };
+        return match controller
+            .prepare(
+                principal,
+                auth.audience.private_owner_key(),
+                &parsed.identity,
+                resolved_identity.as_deref(),
+                &parsed.offer_sdp,
+            )
+            .await
+        {
+            Ok(value) => response_value(id, Some(value), None),
+            Err(failure) => error(failure),
+        };
+    }
     if request.method == VOICE_READINESS_METHOD {
         let parsed: VoiceReadiness = match serde_json::from_value(request.params) {
             Ok(parsed) => parsed,
@@ -6212,7 +6264,12 @@ async fn handle_console_voice_rpc_inner(
             return error(VoiceError::Unavailable);
         };
         return match controller
-            .dispatch_channel(principal, &request.method, request.params)
+            .dispatch_channel(
+                principal,
+                auth.audience.private_owner_key(),
+                &request.method,
+                request.params,
+            )
             .await
         {
             Ok(value) => response_value(id, Some(value), None),
@@ -10179,6 +10236,7 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/console/recover_send"
             | crate::rpc::CONSOLE_ATTENTION_DISMISS_METHOD
             | crate::console_voice::VOICE_OPEN_METHOD
+            | crate::console_voice::VOICE_PREPARE_METHOD
             | "meta/blob/upload"
             | "meta/ensure_member"
             | "meta/retire_member"
@@ -11472,6 +11530,7 @@ fn console_rpc_access_requirements(
         crate::console_voice::VOICE_CONTEXT_STATUS_METHOD
         | crate::console_voice::VOICE_CAPTIONS_METHOD => one(ACTION_AGENT_VIEW, identity),
         crate::console_voice::VOICE_OPEN_METHOD
+        | crate::console_voice::VOICE_PREPARE_METHOD
         | crate::console_voice::VOICE_READINESS_METHOD
         | crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD
         | crate::console_voice::VOICE_REPLACEMENT_METHOD
@@ -33253,6 +33312,19 @@ comms = true
         assert!(super::is_console_mutating_rpc_method(
             crate::console_voice::VOICE_OPEN_METHOD
         ));
+        assert!(super::is_console_mutating_rpc_method(
+            crate::console_voice::VOICE_PREPARE_METHOD
+        ));
+        assert_eq!(
+            super::console_rpc_access_requirements(
+                crate::console_voice::VOICE_PREPARE_METHOD,
+                &params
+            ),
+            super::console_rpc_access_requirements(
+                crate::console_voice::VOICE_OPEN_METHOD,
+                &params
+            )
+        );
         assert!(!super::is_console_mutating_rpc_method(
             crate::console_voice::VOICE_CLOSE_METHOD
         ));

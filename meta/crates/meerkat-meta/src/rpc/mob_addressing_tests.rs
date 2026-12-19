@@ -178,6 +178,12 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ),
     ("meta/console/voice/open", false, true, UnknownMob::Foreign),
     (
+        "meta/console/voice/prepare",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
         "meta/console/voice/readiness",
         false,
         true,

@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { queryVoiceAvailability, type VoiceAvailability } from "./voice-session";
+import { queryVoiceReadiness, type VoiceAvailability, type VoiceReadinessDetail } from "./voice-session";
 import {
   nextVoiceReadiness,
   READINESS_REFRESH_INTERVAL_MS,
@@ -11,8 +11,9 @@ import {
   voiceReadinessRetryDelayMs,
 } from "./use-voice-readiness";
 
-vi.mock("./voice-session", () => ({ queryVoiceAvailability: vi.fn() }));
-const query = vi.mocked(queryVoiceAvailability);
+vi.mock("./voice-session", () => ({ queryVoiceReadiness: vi.fn() }));
+const details = vi.mocked(queryVoiceReadiness);
+const query = vi.fn<(...args: Parameters<typeof queryVoiceReadiness>) => Promise<VoiceAvailability>>();
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -22,6 +23,7 @@ function deferred<T>() {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  details.mockReset().mockImplementation(async (...args) => ({ availability: await query(...args) }));
   query.mockReset();
   query.mockResolvedValue("available");
 });
@@ -206,4 +208,54 @@ it("folds check results so only definite answers replace known values and denial
 it("backs off 1 s, 2 s, 4 s, 8 s and caps at the refresh cadence", () => {
   expect([0, 1, 2, 3, 4, 5, 6, 50].map(voiceReadinessRetryDelayMs))
     .toEqual([15_000, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000]);
+});
+
+it("prepares only for the visible, focused, confirmed identity, and discards on scope or readiness loss", async () => {
+  const owner = { prepare: vi.fn(async () => {}), discardPreparation: vi.fn() };
+  const first = deferred<VoiceReadinessDetail>();
+  const allowed = { availability: "available", instantConnect: { webrtcCamera: true } } as const;
+  details.mockReturnValueOnce(first.promise).mockResolvedValue(allowed);
+  const view = renderHook(
+    ({ focus, active }: { focus: string; active: string | null }) =>
+      useVoiceReadiness("/gateway", focus, active, true, undefined, owner),
+    { initialProps: { focus: "alpha", active: null } as { focus: string; active: string | null } },
+  );
+  view.rerender({ focus: "beta", active: null });
+  await act(async () => first.resolve(allowed));
+  expect(owner.prepare.mock.calls).toEqual([["beta", allowed.instantConnect]]);
+  owner.discardPreparation.mockClear();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  try {
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(owner.discardPreparation).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(READINESS_REFRESH_INTERVAL_MS));
+    expect(owner.prepare).toHaveBeenCalledOnce();
+  } finally {
+    visibility.mockRestore();
+  }
+  owner.discardPreparation.mockClear();
+  details.mockResolvedValue({ availability: "unavailable" });
+  await act(() => vi.advanceTimersByTimeAsync(READINESS_REFRESH_INTERVAL_MS));
+  expect(owner.discardPreparation).toHaveBeenCalledOnce();
+  details.mockResolvedValue(allowed);
+  view.rerender({ focus: "beta", active: "alpha" });
+  await act(async () => {});
+  expect(owner.prepare).toHaveBeenCalledOnce();
+  view.unmount();
+});
+
+it("does not churn tickets on idle polls or recreate them during a page hide", async () => {
+  const owner = { prepare: vi.fn(async () => {}), discardPreparation: vi.fn() };
+  details.mockResolvedValue({ availability: "available", instantConnect: { webrtcCamera: false } });
+  const view = renderHook(() => useVoiceReadiness("/gateway", "alpha", null, true, undefined, owner));
+  await act(() => vi.advanceTimersByTimeAsync(10 * READINESS_REFRESH_INTERVAL_MS));
+  expect(details.mock.calls.length).toBeGreaterThan(9);
+  expect(owner.prepare).toHaveBeenCalledOnce();
+  window.dispatchEvent(new Event("pagehide"));
+  await act(() => vi.advanceTimersByTimeAsync(READINESS_REFRESH_INTERVAL_MS));
+  expect(owner.prepare).toHaveBeenCalledOnce();
+  window.dispatchEvent(new Event("pageshow"));
+  await act(() => vi.advanceTimersByTimeAsync(READINESS_REFRESH_INTERVAL_MS));
+  expect(owner.prepare).toHaveBeenCalledTimes(2);
+  view.unmount();
 });

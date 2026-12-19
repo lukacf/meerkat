@@ -60,7 +60,7 @@ function listingKey({ name, version, endpoint, website }) {
   return JSON.stringify([name, version, endpoint, website]);
 }
 
-function Registry({ run, select, registry = {}, update, url, remaining }) {
+function Registry({ run, select, registry = {}, update, url, remaining, signIn = false }) {
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const exhausted = remaining === 0;
   const details = useRef(null);
@@ -84,7 +84,9 @@ function Registry({ run, select, registry = {}, update, url, remaining }) {
   }
 
   return <details ref={details}>
-    <summary>Find a public server</summary>
+    <summary>{signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
+      Choosing an address won’t contact the service or sign you in.</p>}
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
     {exhausted ? <p role="status">No public registry searches remain in this setup.
       You can still choose earlier results or enter a verified endpoint below.</p>
@@ -141,7 +143,7 @@ function LinkedSuggestion({ draft, change }) {
   </section>;
 }
 
-function PublicRead({ draft, change, inventory, discover, run, selectUrl, services, finderId }) {
+function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderId }) {
   const { url, profile, operation, inspection } = draft;
   const domain = endpointHost(url);
   const confirm = `inspect ${domain}`;
@@ -155,6 +157,11 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, servic
     </>}
     <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>
     {domain && !inspection && <>
+      {!profile && !operation && <>
+        <p>Does this service require an account? Switch to sign-in setup to keep the address and clear
+          any public suggestion. Check the publisher and sign-in requirements first.</p>
+        <Action onClick={useSignIn}>Use this address with sign-in</Action>
+      </>}
       <p>Connect will contact <code>{url}</code> without an account to list tools. It won’t run them.</p>
       <Field label={`Type ${confirm} to allow this connection`} value={draft.permission}
         onChange={permission => change({ permission })} />
@@ -231,10 +238,15 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
       <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
     </>}
     {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services}
+      useSignIn={() => replace({ kind: "oauth", source: "oauth", url: draft.url })}
       selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
-        <p>Use a verified address without credentials, query or fragment.</p>
+        {services.allow_public && !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed &&
+          <Registry signIn run={actions.run} registry={draft.registry} url={draft.url} remaining={services.registry_remaining}
+            update={registry => change({ registry })} select={url => change({ url })} />}
+        <p>Use a verified address without credentials, query or fragment. Confirm that the service supports
+          your host’s sign-in method. A registry listing alone doesn’t establish compatibility.</p>
         <Field label="HTTPS MCP endpoint" value={draft.url} maxLength={2048} onChange={url => change({ url })} />
       </>}
       <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => change({ operation })} />
@@ -441,7 +453,9 @@ function NewRead({ members, initial, cancel, choose }) {
 // even when the host discards and replaces a read at the same revision.
 export function ColonyServices(props) {
   const { epoch, extension, retry_sha256 } = props.services.addition ?? {};
-  const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256]);
+  // A catalog change retires any draft or review referencing its old pins and addresses.
+  const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256,
+    props.services.hosted]);
   // An explicit choice can carry a search suggestion across the host's
   // transition into source setup. Drafts and approvals never cross it.
   const [chosenProposal, setChosenProposal] = useState(null);

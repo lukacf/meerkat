@@ -375,7 +375,7 @@ test("an interrupted selection cannot skip re-entry or promote an optional sourc
 test("optional service selections preserve skipped slots and require a later grant", async t => {
   const extra = { ...scope, resource: "park", tool: "park", server: "connect-2" };
   const optional = { ...scope, resource: "routes", tool: "routes", server: "connect-3" };
-  const { edit, click, document, calls } = await mount(t, { ...services, optional: [extra, optional] });
+  const { edit, click, document, calls, button, ready } = await mount(t, { ...services, optional: [extra, optional] });
   await edit("Source", "text");
   await edit("One-line excerpt", "Path closed");
   await edit("Source", "oauth", 2);
@@ -383,8 +383,15 @@ test("optional service selections preserve skipped slots and require a later gra
   await edit("Read-only operation on the server", operation);
   await edit("Verified account subject ID", "subject");
   await act(async () => document.querySelector('[type="checkbox"]').click());
-  await click("Review service access", { ...preview, review: { ...preview.review,
-    http_reads: [{ ...optional, raw_operation: operation, public_arguments: {}, account: "subject", url: endpoint }] } });
+  const response = account => ({ ...preview, review: { ...preview.review,
+    http_reads: [{ ...optional, raw_operation: operation, public_arguments: {}, account, url: endpoint }] } });
+  await click("Review service access", response("wrong-subject"));
+  assert.match(document.body.textContent, /does not match the selected reads/);
+  assert.doesNotMatch(document.body.textContent, /wrong-subject/);
+  assert.ok(!button("Approve service setup"));
+  assert.equal(ready.at(-1), false);
+  await click("Review service access", response("subject"));
+  assert.deepEqual(calls.map(row => row.action), ["prepare", "prepare"]);
   assert.deepEqual(calls[0].bindings, [{ kind: "text", text: "Path closed" }, { kind: "skip" },
     { kind: "oauth", operation, account: "subject", url: endpoint, public_arguments: {}, confirm: "read" }]);
   assert.match(document.body.textContent, /Available at startup.*Path closed.*Optional sources.*grant access separately.*routes.*Left unconfigured.*park/);
@@ -400,6 +407,59 @@ const update = { review_id: "addition", epoch, destination_sha256: "d".repeat(64
   review: { project: "trails", snapshots: [{ ...need, resource: "routes", tool: "routes",
     operator_reviewed: true, data: { text: "Alternative route" } }] } };
 const pending = { ...stopped, ready: false, addition: { ...stopped.addition, pending: true } };
+
+test("account previews match the entire chosen read at startup, in optional setup and in stopped additions", () => {
+  const account = "subject";
+  const args = [{ name: "id", type: "integer", value: "42" }, { name: "open", type: "boolean", value: "false" }];
+  const alias = { ...hosted, identity: { ...hosted.identity, name: "other" } };
+  const allocated = { ...skipped, tool: "routes_2", server: "connect-2_2" };
+  const addition = { ...stopped, required: [], optional: [later, allocated],
+    addition: { ...stopped.addition, missing: [later, allocated], retry_sha256: update.destination_sha256 } };
+  for (const choices of [services, { ...services, required: [], optional: [scope] }, addition]) {
+    const required = choices.required.length > 0;
+    const section = required ? "startup_http_reads" : "http_reads";
+    const slot = choices.addition ? allocated : scope;
+    const route = { ...slot, raw_operation: operation, account, public_arguments: { open: false, id: 42 } };
+    for (const kind of ["oauth", "hosted"]) {
+      const location = kind === "hosted" ? { hosted } : { url: endpoint };
+      const draft = { kind, ...location, account, operation, args, confirmed: true };
+      const { bindings } = prepareReads(choices, choices.addition ? [{}, draft] : [draft]);
+      const row = { ...route, ...location };
+      const check = (read, fields = {}) => checkPreview({ ...(choices.addition ? update : preview),
+        review: { project: "trails", [section]: [read], ...fields } }, choices, bindings, "trails");
+      assert.ok(check(row));
+      assert.ok(check(row, { snapshots: [], startup_reports: [] }));
+      const anonymous = { ...row };
+      delete anonymous.account;
+      for (const wrong of [anonymous, { ...route, ...(kind === "hosted" ? { url: endpoint } : { hosted }) },
+        ...[{ account: "other" }, { url: endpoint + "/other" }, { hosted: alias },
+          { hosted: { ...hosted, library_digest: "d".repeat(64) } }, { hosted: { ...hosted, strategy: "other" } },
+          { hosted, url: endpoint },
+          { raw_operation: "list_maps" }, { server: "other" }, { tool: "other" }, { member: "other:main" },
+          { operation: "other.read" }, { purpose: "other" }, { resource: "other" },
+          { public_arguments: { open: false, id: "42" } }, { public_arguments: { id: 42 } },
+          { public_definition_sha256: null }, { public_result_kib: 16 }, { public_search: null },
+          { data: { text: "unselected" } }, { extra: true }].map(patch => ({ ...row, ...patch }))])
+        assert.throws(() => check(wrong), /does not match/);
+      for (const field of ["snapshots", "startup_reports", required ? "http_reads" : "startup_http_reads"])
+        assert.throws(() => check(row, { [section]: [], [field]: [row] }), /does not match/);
+      assert.throws(() => check(row, { project: "another" }), /does not match/);
+      assert.throws(() => check(row, { [section]: [row, row] }), /does not match/);
+    }
+  }
+  assert.throws(() => prepareReads(services, [{ kind: "hosted", hosted: alias, account, operation, confirmed: true }]),
+    /Choose an available hosted service/);
+});
+
+test("local selections cannot be replaced with account reads, even in the selected section", () => {
+  const route = { ...scope, raw_operation: operation, url: endpoint, account: "subject", public_arguments: {} };
+  for (const [section, binding] of [["snapshots", { kind: "text", text: "Path closed" }],
+    ["startup_reports", { kind: "report", path: "/private/latest.json", max_age_seconds: 60 }]]) {
+    for (const review of [{ startup_http_reads: [route] }, { [section]: [route] }])
+      assert.throws(() => checkPreview({ ...preview, review: { project: "trails", ...review } },
+        services, [binding], "trails"), /does not match/);
+  }
+});
 
 test("stopped updates select only missing optional reads and bind approval to the exact host revision", async t => {
   const { edit, click, render, button, ready, calls, document } = await mount(t, stopped);
@@ -1771,4 +1831,87 @@ test("large saved inventories collapse by timing while preserving every read and
   assert.equal(section.querySelectorAll("li").length, 9);
   assert.match(section.querySelector("p").textContent, /Earlier grants/);
   assert.equal(savedSourceSummary(view).required.length, 8);
+});
+
+test("switching a registry address to sign-in discards the public inspection and requires fresh review", async t => {
+  const { edit, click, calls, document, button } = await mount(t);
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [{ name: "Maps", endpoint, version: "1" }] });
+  await click("Use this address");
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", new Error("Account required"));
+  assert.match(document.body.textContent, /Account required/);
+  await click("Use this address with sign-in");
+  assert.equal(document.querySelector("select").value, "oauth");
+  assert.ok(!button("List tools at maps.example"));
+  assert.doesNotMatch(document.body.textContent, /Account required/);
+  assert.deepEqual([...document.querySelectorAll("input")].filter(n => n.type !== "checkbox" && n.value)
+    .map(n => n.value), [endpoint]);
+  const check = document.querySelector('[type="checkbox"]');
+  assert.equal(check.checked, false);
+  await edit("Read-only operation on the server", operation);
+  await edit("Verified account subject ID", "subject");
+  await click("Review service access");
+  assert.deepEqual(calls.map(c => c.action), ["registry", "discover"]);
+  await act(async () => check.click());
+  await click("Review service access", { ...preview, review: { project: "trails",
+    startup_http_reads: [{ ...scope, url: endpoint, raw_operation: operation, public_arguments: {}, account: "subject" }] } });
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [
+    { kind: "oauth", account: "subject", url: endpoint, operation, public_arguments: {}, confirm: "read" },
+  ] });
+  assert.match(document.body.textContent, /Account subject · subject/);
+  assert.ok(button("Approve service setup").disabled);
+});
+
+test("the sign-in form can search directly without contacting a selected server or sharing account details", async t => {
+  const { edit, click, calls, button, document, render } = await mount(t, finderServices);
+  await edit("Source", "oauth");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [{ name: "Maps", endpoint, version: "1" }] });
+  await click("Use this address");
+  assert.equal(document.querySelector('input[maxlength="2048"]').value, endpoint);
+  assert.ok(button("Use this address").disabled);
+  await edit("Verified account subject ID", "subject");
+  assert.ok(!button("Use this address"));
+  assert.deepEqual(calls, [{ action: "registry", keyword: "maps", confirm: "search" }]);
+  await edit("Verified account subject ID", "");
+  await render({ ...finderServices, allow_public: false });
+  assert.ok(!button("Use this address"));
+  assert.equal(document.querySelector('input[maxlength="2048"]').value, endpoint);
+});
+
+test("a changed hosted catalog retires a review before the operator can approve the prior address", async t => {
+  const { edit, click, calls, document, render, button } = await mount(t);
+  await edit("Source", "hosted:0");
+  await edit("Read-only operation on the server", operation);
+  await edit("Verified account subject ID", "subject");
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await click("Review service access", { ...preview, review: { project: "trails",
+    startup_http_reads: [{ ...scope, hosted, raw_operation: operation, public_arguments: {}, account: "subject" }] } });
+  await edit("Type trails to approve this service setup", "trails");
+  assert.equal(button("Approve service setup").disabled, false);
+  await render({ ...services, hosted: [] });
+  assert.ok(!button("Approve service setup"));
+  assert.equal(document.querySelector("select").value, "");
+  assert.deepEqual(calls.map(c => c.action), ["prepare"]);
+});
+
+test("a reviewed keyword reaches only an empty sign-in form and retains the selected source type", async t => {
+  const ui = await mount(t, finderServices);
+  const { edit, click, button, calls, document } = ui;
+  await edit("Source", "oauth");
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", finderReview("keywords"));
+  await click("Send to model", { keywords: ["trains"] });
+  const transfer = "Review search for “trains”";
+  await edit("Verified account subject ID", "private");
+  assert.ok(button(transfer).disabled);
+  await edit("Verified account subject ID", "");
+  await click(transfer);
+  assert.equal(document.activeElement.value, "trains");
+  assert.ok(button(transfer).disabled);
+  assert.ok(button("Search public registry for “trains”"));
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] select').value, "oauth");
+  assert.deepEqual(calls.map(row => row.action), ["finder_preview", "finder_query"]);
 });

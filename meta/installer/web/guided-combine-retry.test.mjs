@@ -1304,3 +1304,69 @@ test('browser guide hides startup model defaults during Send and quits only afte
     dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   } });
 });
+
+test('browser proposal shows actual startup and later access before the plan is accepted', async () => {
+  const state = structuredClone(readyRefinement);
+  const read = { role: 'service_connector', operation: 'documents.read', effect: 'read', purpose: 'evidence' };
+  state.proposal.requirements = {
+    'researcher:main': {
+      needs: [{ ...read, resource: 'startup-docs' }],
+      may_request: [{ ...read, resource: 'optional-docs', review: 'operator' }],
+    },
+  };
+  state.summary = 'Both reads are optional';
+  await mountedGuide({ value: packageStorage(state) }, async (document, calls, { render }) => {
+    const section = () => document.querySelector('.setup-review-card [aria-label="Requested reads"]');
+    assert.ok(!section());
+    await act(async () => {
+      render({ config: { local_team_browser: true, architect: { available: true } } });
+      await settle();
+    });
+    assert.ok(usePlan(document));
+    const [required, optional] = section().querySelectorAll('li');
+    assert.match(required.textContent, /researcher:main needs to read startup-docs/);
+    assert.match(optional.textContent, /researcher:main may ask to read optional-docs/);
+    assert.match(section().textContent, /without a separate grant/);
+    assert.match(section().textContent, /separate grant after deployment/);
+    assert.ok(section().compareDocumentPosition(usePlan(document)) & 4);
+    assert.deepEqual(calls.filter(call => call.method === 'POST'), []);
+  }, packageReads(state, null));
+});
+
+for (const altered of [false, true]) test(`defer one startup read through the Guide with a ${altered ? 'changed' : 'matching'} check`, async () => {
+  const state = structuredClone(readyRefinement);
+  const need = { role: 'service_connector', operation: 'documents.read', effect: 'read', purpose: 'evidence', resource: 'docs' };
+  const other = { ...need, resource: 'archive' };
+  state.proposal.agent_classes = [{ id: 'researcher', name: 'Researcher', instances: 1 }];
+  state.proposal.requirements = { 'researcher:main': { needs: [need, other], may_request: [] } };
+  const candidate = structuredClone(state.proposal);
+  candidate.requirements['researcher:main'] = { needs: [other], may_request: [{ ...need, review: 'operator' }] };
+  const check = '/api/blueprint/import', respond = `/api/guide/${state.id}/respond`;
+  let finish;
+  const result = new Promise(resolve => { finish = resolve; });
+  await mountedGuide({ value: packageStorage(state) }, async (document, calls, { render }) => {
+    await act(async () => { render({ config: { local_team_browser: true, architect: { available: true } } }); await settle(); });
+    const action = document.querySelector('[aria-label="Ask Guide to make documents.read on docs optional for researcher:main"]');
+    assert.ok(action);
+    await act(async () => { action.click(); action.click(); await settle(); });
+    const posts = () => calls.filter(c => c.method === 'POST');
+    assert.deepEqual(posts(), [{ url: check, method: 'POST', body: candidate }]);
+    assert.ok(usePlan(document).disabled);
+    await act(async () => {
+      finish({ blueprint: altered ? { ...candidate, connections: [{ name: 'other' }] } : candidate });
+      await settle();
+    });
+    if (altered) {
+      assert.match(document.body.textContent, /changed other settings/);
+      assert.equal(posts().length, 1);
+    } else {
+      assert.deepEqual(posts().map(c => c.url), [check, respond]);
+      assert.equal(posts()[1].body.action, 'manual');
+      assert.deepEqual(posts()[1].body.blueprint, candidate);
+      assert.equal(posts()[1].body.version, state.version);
+    }
+  }, packageReads(state, null, {
+    [check]: () => result,
+    [respond]: () => ({ httpError: 422, detail: 'Review the proposed change.' }),
+  }), { allowedPosts: [check, respond] });
+});

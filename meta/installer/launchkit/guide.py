@@ -1003,6 +1003,16 @@ A fixed read can use a public HTTPS service without an account, a signed-in
 service, a private report or a saved excerpt. Explain limits if the user
 needs arbitrary queries or writes. Preserve those requirements and ask
 before changing scope. Keep the brief's full service inventory.
+The timing of access is part of the person's decision. A read described as
+optional, on request or subject to a later grant belongs ONLY in may_request
+with review "operator". Even if the source is known or each workflow run
+can use it, never promote an optional read to needs. For example:
+"requirements":{"researcher:main":{"may_request":[{"role":"service_connector",
+"operation":"documents.read","effect":"read","resource":"external-docs",
+"purpose":"evidence","review":"operator"}]}}
+Check the actual declaration against the person's requested timing before
+offering the plan. If timing is unclear, ask. Use needs only for a required
+startup read that will have no per-run grant.
 For example, when a researcher needs a public documentation search before
 startup, put this in the Blueprint, using the actual member and resource:
 "requirements":{"researcher:main":{"needs":[{"role":"service_connector",
@@ -1088,6 +1098,14 @@ model can see them and the service receives the selection. If approved
 choices cannot answer a question, report the gap. Do not promise arbitrary
 queries, editing an approved source in place or adding a second grant to
 expand the phrase list.
+If a read requires sign-in, explain this order. In Connect services, choose
+MCP service with sign-in. Find a service with sign-in can search the public
+registry. Verify provider compatibility, operation, arguments and account
+subject ID in the service form. Never ask for these in chat. A registry
+listing does not mean the host supports the provider. Required startup reads
+need sign-in after service approval, before Deploy. For an OPTIONAL read,
+Deploy FIRST. Then under Service access choose Review sign-in and Sign in
+for the member's server before reviewing the separate grant.
 Deployment starts a local background host. Closing Forge leaves it running.
 When you explain a workflow using an optional service, always include this
 step between Deploy and Run once. Under Service access choose Review

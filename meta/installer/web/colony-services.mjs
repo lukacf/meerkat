@@ -96,8 +96,9 @@ export function publicSearchError(search, fixed) {
 }
 
 export function hostedSource(services, hosted) {
-  return services.hosted?.find(item => item.hosted.library_digest === hosted?.library_digest &&
-    item.hosted.strategy === hosted.strategy);
+  if (!hosted) return;
+  const pin = canonicalJson(hosted);
+  return services.hosted?.find(item => canonicalJson(item.hosted) === pin);
 }
 
 export function publicResultLimit({ public_result_kib = 16 }) {
@@ -272,77 +273,92 @@ export function reviewGroups(review) {
   };
 }
 
-// A local scope and its one optional binding are a single reviewed update.
-// Compare the complete wire document, including the fixed inputs, without
-// relying on the order in which the host serialized object keys.
-function matchesExtension(review, extension, bindings, project) {
-  const { member, operation, resource, purpose, tool, server } = extension;
-  const local_read_v1 = { member, operation, resource, purpose };
-  const source = { project };
-  const [binding] = bindings;
-  if (bindings.length !== 1 || typeof project !== "string" || !project) return false;
-  const row = { ...local_read_v1, tool };
-  if (binding.kind === "text") {
-    const description = review?.source?.snapshots?.[0]?.description;
-    if (description !== undefined && typeof description !== "string") return false;
-    source.snapshots = [{ ...row, operator_reviewed: true, data: { text: binding.text },
-      ...(description !== undefined && { description }) }];
-  } else if (["public", "hosted", "oauth"].includes(binding.kind)) {
-    const remote = { ...row, server, raw_operation: binding.operation, public_arguments: binding.public_arguments };
-    if (binding.kind === "hosted") remote.hosted = binding.hosted;
-    else remote.url = binding.url;
-    if (binding.kind === "public") {
-      remote.public_definition_sha256 = binding.definition_sha256;
-      if (binding.public_search !== undefined) remote.public_search = binding.public_search;
-      if (binding.public_result_kib !== undefined) remote.public_result_kib = binding.public_result_kib;
-    } else remote.account = binding.account;
-    source.http_reads = [remote];
-  } else return false;
-  return canonicalJson(review) === canonicalJson({ local_read_v1, source });
+// Mirror the destination's document shape. Check the whole row, including
+// which fields are absent, so sign-in, public and local reads cannot mix.
+function matchesSource(section, row, scope, selected, optional, services) {
+  const { server, ...local } = scope;
+  const { member, operation, resource, purpose, tool } = scope;
+  let expected;
+  if (selected.kind === "text") {
+    if (section !== "snapshots" || !selected.text ||
+        (row.description !== undefined && typeof row.description !== "string")) return false;
+    expected = { ...local, operator_reviewed: optional, data: { text: selected.text },
+      ...(row.description !== undefined && { description: row.description }) };
+  } else if (selected.kind === "report") {
+    if (optional || section !== "startup_reports") return false;
+    expected = { ...local, path: selected.path, max_age_seconds: selected.max_age_seconds };
+  } else {
+    if (section !== (optional ? "http_reads" : "startup_http_reads") || !server || !selected.operation ||
+        (selected.kind !== "hosted" && !selected.url)) return false;
+    expected = { member, operation, resource, purpose, tool, server,
+      raw_operation: selected.operation, public_arguments: selected.public_arguments };
+    if (selected.kind === "public") {
+      expected.url = selected.url;
+      expected.public_definition_sha256 = selected.definition_sha256;
+      if (selected.public_search !== undefined) expected.public_search = selected.public_search;
+      // Accept the default limit both explicitly and by omission.
+      if (selected.public_result_kib !== undefined || Object.hasOwn(row, "public_result_kib"))
+        expected.public_result_kib = selected.public_result_kib ?? 16;
+    } else {
+      if (!selected.account) return false;
+      expected.account = selected.account;
+      if (selected.kind === "oauth") expected.url = selected.url;
+      else if (selected.kind === "hosted" && hostedSource(services, selected.hosted))
+        expected.hosted = selected.hosted;
+      else return false;
+    }
+  }
+  return canonicalJson(row) === canonicalJson(expected);
 }
 
-// Check both timing and membership. Optional sources must never appear in the
-// startup section, even if their member and resource also occur there.
+// The destination groups rows by source type. Match each to exactly one
+// chosen scope, independently of row order and JSON object key order.
+function matchesSources(review, services, bindings) {
+  const { required, optional = [] } = services;
+  const scopes = [...required, ...optional];
+  if (scopes.length !== bindings.length) return false;
+  const pending = new Map();
+  for (const [i, scope] of scopes.entries()) {
+    const selected = bindings[i];
+    if (i >= required.length && selected.kind === "skip") continue;
+    const key = scopeKey(scope);
+    if (pending.has(key)) return false;
+    pending.set(key, { scope, selected, optional: i >= required.length });
+  }
+  if (!pending.size) return false;
+  for (const [section, rows] of Object.entries(review)) {
+    if (section === "project") continue;
+    if (!["snapshots", "startup_reports", "startup_http_reads", "http_reads"].includes(section) ||
+        !Array.isArray(rows) || (!rows.length && services.addition?.extension)) return false;
+    for (const row of rows) {
+      const key = row && scopeKey(row);
+      const choice = pending.get(key);
+      if (!choice || !matchesSource(section, row, choice.scope, choice.selected, choice.optional, services))
+        return false;
+      pending.delete(key);
+    }
+  }
+  return !pending.size;
+}
+
 export function checkPreview(prepared, services, bindings, project) {
   const addition = services.addition;
   const extension = addition?.extension;
   const review = extension ? prepared.review?.source : prepared.review;
-  if (extension ? !matchesExtension(prepared.review, extension, bindings, project) :
-      (review && ("local_read_v1" in review || "source" in review)))
-    throw new Error("The update does not match the new read and source. Check the stopped team again.");
-  if (!review?.project || !prepared.review_id || !/^[a-f0-9]{64}$/.test(prepared.destination_sha256))
+  if (typeof review?.project !== "string" || !review.project || !prepared.review_id ||
+      !/^[a-f0-9]{64}$/.test(prepared.destination_sha256))
     throw new Error("The destination preview is incomplete. Review the sources again.");
   if (prepared.epoch !== addition?.epoch ||
       (addition?.retry_sha256 && prepared.destination_sha256 !== addition.retry_sha256))
     throw new Error("The review does not match the current service update. Check the stopped colony again.");
-  const groups = reviewGroups(review);
-  function matches(scopes, rows, optional) {
-    const pending = new Map();
-    scopes.forEach((scope, i) => {
-      const selected = bindings[optional ? services.required.length + i : i];
-      if (!optional || selected.kind !== "skip") pending.set(scopeKey(scope), { selected, server: scope.server });
-    });
-    return rows.every(row => {
-      const key = scopeKey(row);
-      if (!pending.has(key)) return false;
-      const { selected, server } = pending.get(key);
-      pending.delete(key);
-      if (selected.kind !== "public") return !row.public_definition_sha256 &&
-        row.public_result_kib === undefined && !Object.hasOwn(row, "public_search");
-      const { public_result_kib = 16 } = row;
-      return row.server && row.server === server && row.url === selected.url && row.raw_operation === selected.operation &&
-        !Object.hasOwn(row, "account") && !Object.hasOwn(row, "hosted") &&
-        canonicalJson(row.public_arguments) === canonicalJson(selected.public_arguments) &&
-        Object.hasOwn(row, "public_search") === Object.hasOwn(selected, "public_search") &&
-        canonicalJson(row.public_search) === canonicalJson(selected.public_search) &&
-        row.public_definition_sha256 === selected.definition_sha256 &&
-        public_result_kib === (selected.public_result_kib ?? 16);
-    }) && !pending.size;
+  if (extension) {
+    const { member, operation, resource, purpose } = extension;
+    if (!project || Object.keys(prepared.review).length !== 2 ||
+        canonicalJson(prepared.review.local_read_v1) !== canonicalJson({ member, operation, resource, purpose }) ||
+        services.required.length || canonicalJson(services.optional) !== canonicalJson([extension]))
+      throw new Error("The update does not match the new read and source. Check the stopped team again.");
   }
-  if (!matches(services.required, groups.required, false) || !matches(services.optional ?? [], groups.optional, true) ||
-      review.snapshots?.some(row => typeof row.operator_reviewed !== "boolean" || !row.data?.text) ||
-      [...(review.startup_http_reads ?? []), ...(review.http_reads ?? [])].some(row =>
-        !row.server || !row.raw_operation || !(row.url || hostedSource(services, row.hosted))))
+  if ((project !== undefined && review.project !== project) || !matchesSources(review, services, bindings))
     throw new Error("The destination preview does not match the selected reads. Check this team again.");
   return prepared;
 }

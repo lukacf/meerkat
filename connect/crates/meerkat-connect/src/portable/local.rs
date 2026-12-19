@@ -7,7 +7,9 @@
 //! Meta's claim protects one generation, not a switch between generations.
 
 mod additions;
+mod plan;
 pub use additions::AdditionReview;
+pub use plan::{local_plan, local_read_preview};
 
 use super::{
     PortableTeam,
@@ -101,6 +103,7 @@ pub struct LocalDeployment<'a> {
     team: ReviewedFile<'a>,
     base: Option<ReviewedFile<'a>>,
     additions: Vec<ReviewedFile<'a>>,
+    extended_plan: Option<crate::embedded::ReadPlan>,
     records: DestinationReads,
     reports: Option<Arc<dyn ReportSource>>,
 }
@@ -291,12 +294,12 @@ impl<'a> LocalDeployment<'a> {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self> {
-        let parsed = PortableTeam::parse(project, team.bytes)?;
         let additions: Vec<_> = additions.into_iter().collect();
+        let resolved = plan::resolve(project, team.bytes, additions.iter().map(|f| f.bytes), None)?;
         let records = DestinationReads::parse_with_public_reads(
-            &parsed,
+            &resolved.team,
             base.map(|f| f.bytes),
-            additions.iter().map(|f| f.bytes),
+            resolved.sources,
             permits,
             reports.clone(),
         )?;
@@ -305,9 +308,18 @@ impl<'a> LocalDeployment<'a> {
             team,
             base,
             additions,
+            extended_plan: resolved.extended.then_some(resolved.team.plan),
             records,
             reports,
         })
+    }
+
+    fn prefix(&self, count: usize) -> Result<(PortableTeam, Vec<&'a [u8]>)> {
+        local_plan(
+            self.project,
+            self.team.bytes,
+            self.additions[..count].iter().map(|f| f.bytes),
+        )
     }
 
     fn prefix_definition(
@@ -315,16 +327,16 @@ impl<'a> LocalDeployment<'a> {
         count: usize,
         preview: Option<Arc<dyn McpAuthResolver>>,
     ) -> Result<meerkat_mob::MobDefinition> {
-        let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
+        let (team, additions) = self.prefix(count)?;
         let sources = DestinationReads::parse_with_public_reads(
-            &base_team,
+            &team,
             self.base.map(|f| f.bytes),
-            self.additions[..count].iter().map(|f| f.bytes),
+            additions,
             |_, _| false,
             self.reports.clone(),
         )?;
         let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
-        Ok(base_team.prepare_meta(Some(reads))?.definition)
+        Ok(team.prepare_meta(Some(reads))?.definition)
     }
 
     /// Validate account setup targets before acquiring any persistent state.
@@ -396,13 +408,14 @@ impl<'a> LocalDeployment<'a> {
     }
 
     async fn prepare_inner(
-        self,
+        mut self,
         root: &Path,
         launch: Launch<'_>,
         mut resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
     ) -> Result<LocalTeam> {
         let resume = matches!(launch, Launch::Resume(_));
-        let existing = resume || matches!(launch, Launch::Reviewed(Some(_)));
+        let extended = self.extended_plan.is_some();
+        let existing = extended || resume || matches!(launch, Launch::Reviewed(Some(_)));
         let fresh = matches!(launch, Launch::Reviewed(None));
         let (apply_at, expected) = match launch {
             Launch::Reviewed(expected) => (None, expected),
@@ -421,7 +434,9 @@ impl<'a> LocalDeployment<'a> {
             .records
             .host_reads(preview.clone())?
             .allow_unconfigured_optional();
-        let checked = PortableTeam::parse(self.project, self.team.bytes)?
+        let checked = self
+            .prefix(self.additions.len())?
+            .0
             .prepare_meta(Some(check))?
             .definition;
 
@@ -468,7 +483,7 @@ impl<'a> LocalDeployment<'a> {
         if &selected.active != self.team.digest {
             return Err(SelectionError::NotCurrent.into());
         }
-        if resume {
+        if resume || extended {
             if !state.symlink_metadata()?.is_dir() {
                 return Err("invalid selected generation directory".into());
             }
@@ -481,7 +496,7 @@ impl<'a> LocalDeployment<'a> {
             .persistent_state(&state)
             .continuity_from_state_dir(&state)
             .await?;
-        let (current, team) = selector
+        let (current, mut team) = selector
             .recover(selected.revision, self.team.digest, self.team.bytes, ready)
             .await?;
         if current != selected {
@@ -502,6 +517,14 @@ impl<'a> LocalDeployment<'a> {
             additions::existing(&store, selected.generation, &digests).await?;
         }
         drop(checked);
+        // Selection recovery authenticates the immutable export. Only the
+        // validated read plan changes, under the same generation claim.
+        if let Some(plan) = self.extended_plan.take() {
+            if !resume {
+                additions::require_deployed(&state).await?;
+            }
+            team.plan = plan;
+        }
         let previous = |count: usize| self.prefix_definition(count, preview);
         let auth = http.then(|| resolver(Some(&state))).transpose()?;
         let reads = self.records.host_reads(auth)?.allow_unconfigured_optional();
@@ -519,7 +542,7 @@ impl<'a> LocalDeployment<'a> {
                 &digests,
                 &state,
                 &prepared.definition,
-                apply_at,
+                additions::Change::new(apply_at, extended),
                 previous,
             )
             .await?

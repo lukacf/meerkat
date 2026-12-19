@@ -1,10 +1,13 @@
-//! A stopped host may declare one additional file at a time. Only reads the
-//! selected team already declared and has no adapter for are eligible.
+//! A stopped host may declare one additional file at a time. The file may
+//! supply missing sources or pair one new local read with its own source.
 use super::*;
 use meerkat_connect::portable::local::{AdditionReview, Start};
 
 pub(super) struct Addition {
     revision: AdditionReview,
+    committed: Box<PortableTeam>,
+    pub(super) local_reads: Vec<Value>,
+    pub(super) extension: Option<Extension>,
     retry: Option<ContentDigest>,
     slots: BTreeMap<usize, (String, String)>,
     pub(super) proposal: Option<Proposal>,
@@ -13,19 +16,77 @@ pub(super) struct Addition {
     pub(super) refresh: bool,
 }
 
+pub(super) struct Extension {
+    scope: Value,
+    candidate: Box<PortableTeam>,
+    tool: String,
+    server: String,
+}
+
+impl Extension {
+    fn read(&self) -> Result<(ReadRequirement<'_>, String, String)> {
+        let scope = self
+            .candidate
+            .plan
+            .requirements()?
+            .find(|r| {
+                r.operator_reviewed
+                    && self.scope["member"] == r.member.as_str()
+                    && self.scope["operation"] == r.access.operation.as_str()
+                    && self.scope["resource"] == r.access.resource.as_str()
+                    && self.scope["purpose"] == r.purpose.as_str()
+            })
+            .ok_or("Expected the requested additional read.")?;
+        Ok((scope, self.tool.clone(), self.server.clone()))
+    }
+}
+
 impl Addition {
+    pub(super) fn extend(&mut self, bytes: &[u8], files: &Files, scope: Value) -> Result<()> {
+        // Reuse the portable plan parser, including roster, uniqueness,
+        // publication and size checks. Nothing is written during preview.
+        let candidate = meerkat_connect::portable::local::local_read_preview(
+            self.committed.definition.id.as_str(),
+            bytes,
+            files.additions.iter().map(Vec::as_slice),
+            &scope,
+        )?;
+        let (tool, server) = files.reserve()?.allocate(
+            scope["resource"].as_str().ok_or("Missing resource.")?,
+            requirements(&candidate)?.len(),
+        );
+        let extension = Extension {
+            scope,
+            candidate: Box::new(candidate),
+            tool,
+            server,
+        };
+        extension.read()?;
+        self.extension = Some(extension);
+        Ok(())
+    }
+
+    pub(super) fn has_choices(&self) -> bool {
+        !self.slots.is_empty() || self.extension.is_some()
+    }
+
     pub(super) fn retrying(&self) -> bool {
         self.retry.is_some()
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.retrying() || self.proposal.is_some() || self.refresh
+        self.retrying() || self.extension.is_some() || self.proposal.is_some() || self.refresh
     }
 
-    pub(super) fn missing<'a>(
-        &self,
-        team: &'a PortableTeam,
-    ) -> Result<Vec<(ReadRequirement<'a>, String, String)>> {
+    pub(super) fn choices(&self) -> Result<Vec<(ReadRequirement<'_>, String, String)>> {
+        match &self.extension {
+            Some(extension) => Ok(vec![extension.read()?]),
+            None => self.missing(),
+        }
+    }
+
+    fn missing(&self) -> Result<Vec<(ReadRequirement<'_>, String, String)>> {
+        let team = &self.committed;
         Ok(requirements(team)?
             .enumerate()
             .filter_map(|(i, (scope, _, _))| {
@@ -35,16 +96,19 @@ impl Addition {
             .collect())
     }
 
-    pub(super) fn view(&self, team: &PortableTeam) -> Result<Value> {
+    pub(super) fn view(&self) -> Result<Value> {
         let missing = self
-            .missing(team)?
+            .missing()?
             .into_iter()
             .map(|(scope, tool, server)| row(scope, &tool, &server))
             .collect::<Vec<_>>();
-        Ok(
-            json!({"epoch": self.revision.epoch.to_string(), "missing":missing,
-            "retry_sha256":self.retry, "pending":self.proposal.is_some()}),
-        )
+        let mut status = json!({"epoch":self.revision.epoch.to_string(),"missing":missing,
+            "retry_sha256":self.retry,"pending":self.proposal.is_some()});
+        if let Some(extension) = &self.extension {
+            let (scope, tool, server) = extension.read()?;
+            status["extension"] = row(scope, &tool, &server);
+        }
+        Ok(status)
     }
 }
 
@@ -58,6 +122,7 @@ impl Files {
         let mut names = Names::default();
         for bytes in self.base.iter().chain(&self.additions) {
             let doc: Value = serde_json::from_slice(bytes)?;
+            let doc = doc.get("source").unwrap_or(&doc);
             for field in [
                 "snapshots",
                 "startup_reports",
@@ -74,19 +139,26 @@ impl Files {
 
     fn catalog(
         &self,
-        team: &PortableTeam,
+        project: &str,
+        bytes: &[u8],
         config: &Config,
-    ) -> Result<super::super::DestinationReads> {
-        let records =
-            super::super::catalog_with_additions(team, self.base.as_deref(), &self.additions)?;
+    ) -> Result<(PortableTeam, super::super::DestinationReads)> {
+        let (team, records) =
+            super::super::local_catalog(project, bytes, self.base.as_deref(), &self.additions)?;
         if records.has_public_reads() && !allow_public(config) {
             return Err("Public reads are disabled by the destination host.".into());
         }
-        Ok(records)
+        Ok((team, records))
     }
 }
 
 impl Review {
+    pub(super) fn effective<'a>(&'a self, base: &'a PortableTeam) -> &'a PortableTeam {
+        self.addition
+            .as_ref()
+            .map_or(base, |a| a.committed.as_ref())
+    }
+
     pub(super) fn files(&self, root: &Path) -> Result<Files> {
         let base = self
             .destination_sha256()
@@ -162,13 +234,6 @@ impl Review {
         let Some((selection, pins)) = &self.observed else {
             return Ok(());
         };
-        if !team
-            .plan
-            .requirements()?
-            .any(|scope| scope.operator_reviewed)
-        {
-            return Ok(());
-        }
         let project = team.definition.id.as_str();
         let mut files = self.files(root)?;
         let deployment = self.deployment(project, bytes, config, &files, None)?;
@@ -179,13 +244,30 @@ impl Review {
         else {
             return Ok(());
         };
+        let mut interrupted = None;
         let retry = if revision.retry_last {
-            files.additions.pop().ok_or("Missing pinned read.")?;
+            let last = files.additions.pop().ok_or("Missing pinned read.")?;
+            interrupted = serde_json::from_slice::<Value>(&last)?
+                .get("local_read_v1")
+                .cloned();
             Some(pins.last().ok_or("Missing addition pin.")?.clone())
         } else {
             None
         };
-        let prior = files.catalog(team, config)?;
+        let (committed, prior) = files.catalog(project, bytes, config)?;
+        let team = &committed;
+        // Project only the scopes and pins of validated, committed files.
+        // Never expose the local sources or the uncommitted tail here.
+        let mut local_reads = Vec::new();
+        for (file, pin) in files.additions.iter().zip(pins) {
+            if let Some(mut scope) = serde_json::from_slice::<Value>(file)?
+                .get("local_read_v1")
+                .cloned()
+            {
+                scope["sha256"] = json!(pin);
+                local_reads.push(scope);
+            }
+        }
         // A deployment that started without a base file can have committed
         // optional reads. Never describe an interrupted append as installed.
         if self.destination_sha256().is_none() || retry.is_some() {
@@ -198,17 +280,22 @@ impl Review {
                 slots.insert(i, names.allocate(scope.access.resource.as_str(), i + 1));
             }
         }
-        if !slots.is_empty() {
-            self.addition = Some(Addition {
-                revision,
-                retry,
-                slots,
-                proposal: None,
-                refresh: false,
-            });
-        } else if retry.is_some() {
+        let mut addition = Addition {
+            revision,
+            retry,
+            slots,
+            committed: Box::new(committed),
+            local_reads,
+            extension: None,
+            proposal: None,
+            refresh: false,
+        };
+        if let Some(scope) = interrupted {
+            addition.extend(bytes, &files, scope)?;
+        } else if addition.retrying() && addition.slots.is_empty() {
             return Err("No missing reads match the interrupted declaration.".into());
         }
+        self.addition = Some(addition);
         Ok(())
     }
 
@@ -221,6 +308,13 @@ impl Review {
         bindings: Vec<Binding>,
     ) -> Result<Value> {
         let document = self.document(team, config, bindings)?;
+        let document =
+            if let Some(extension) = self.addition.as_ref().and_then(|a| a.extension.as_ref()) {
+                let source: Value = serde_json::from_slice(&document)?;
+                draft::document_bytes(&json!({"local_read_v1":extension.scope,"source":source}))?
+            } else {
+                document
+            };
         let digest = ContentDigest::of_bytes(&document);
         let mut files = self.files(root)?;
         let addition = self.addition.as_mut().ok_or("No addition to review.")?;
@@ -231,11 +325,12 @@ impl Review {
         } else {
             files.additions.push(document.clone());
         }
-        let sources = files.catalog(team, config)?;
+        let (candidate, sources) = files.catalog(team.definition.id.as_str(), bytes, config)?;
         let (reads, _) = http::Accounts::attach(&sources, None, config)?;
-        let prepared =
-            PortableTeam::parse(team.definition.id.as_str(), bytes)?.prepare_meta(Some(reads))?;
-        if prepared.unconfigured_reads.len() >= addition.slots.len() {
+        let prepared = candidate.prepare_meta(Some(reads))?;
+        if prepared.unconfigured_reads.len()
+            >= addition.slots.len() + usize::from(addition.extension.is_some())
+        {
             return Err("Choose at least one unconfigured read.".into());
         }
         let review_id = Uuid::new_v4();

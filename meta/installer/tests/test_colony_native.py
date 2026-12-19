@@ -33,6 +33,8 @@ from launchkit.portable_team import export_team
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
+EXTRA_READ = {"member": "editor:main", "operation": "issues.read",
+              "resource": "launch-issues", "purpose": "check-blockers"}
 
 
 def _team():
@@ -63,7 +65,7 @@ async def _running(client, digest, exited):
 
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
 async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
-    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None)
+    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True)
 
 
 @skipUnless("MEERKAT_TEST_COLONY_LIVE_CONFIG" in os.environ, "requires live model access")
@@ -170,21 +172,24 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
         await plan.close()
 
 
-async def _exercise_revocation(client, digest, instance):
+async def _exercise_revocation(client, digest, instance, read, *, restart=None):
     async def command(action, **fields):
         return await client.control(digest, {"action": action, **fields}, instance)
 
     async def current():
         controls = await command("controls")
-        row, = [r for r in controls["reads"] if r["identity"] == "editor:main" and r["tool"] == "release_calendar"]
+        row, = [r for r in controls["reads"] if r["identity"] == read["identity"] and r["tool"] == read["tool"]]
         assert row["complete"] and row["gated"]
         return row["active"]
 
-    read = {"identity": "editor:main", "tool": "release_calendar"}
     assert await current() == []
     grant = await command("review", operation="grant", **read)
+    assert await current() == []
     assert "message" in await command("confirm", review_id=grant["review_id"])
     active, = await current()
+    if restart is not None:
+        instance = await restart(instance)
+        assert await current() == [active]
     grant_id = active["grant_id"]
     assert "error" in await command("review", operation="revoke", grant_id=str(uuid4()), **read)
     review = await command("review", operation="revoke", grant_id=grant_id, **read)
@@ -196,7 +201,106 @@ async def _exercise_revocation(client, digest, instance):
     assert "error" in await command("review", operation="revoke", grant_id=grant_id, **read)
 
 
-async def _exercise(home, binary, config):
+async def _extend_stopped(client, team, plan, original, remember_child):
+    scope = EXTRA_READ
+    extend = {"action": "extend_read", **scope}
+    excerpt = {"kind": "text", "text": "Blockers cleared on Wednesday."}
+    prepare = {"action": "prepare", "bindings": [excerpt]}
+    saved = plan.services["saved_sources"]
+    base = plan.services["destination_sha256"]
+    assert scope["operation"] not in team.content.decode()
+    assert scope["member"] in plan.services["extend_members"]
+    assert plan.services["addition"] is None
+
+    def approve(preview):
+        return {"action": "authorize", "review_id": preview["review_id"],
+                "destination_sha256": preview["destination_sha256"], "confirm": f"apply {preview['epoch']}"}
+
+    await _expect_rejection(plan.setup({**extend, "member": "unknown:main"}))
+    await plan.setup(extend)
+    extension = plan.services["addition"]["extension"]
+    assert {key: extension[key] for key in scope} == scope
+    assert not plan.services["ready"]
+    await _expect_rejection(plan.setup({**prepare, "bindings": [excerpt, excerpt]}))
+    wrong_epoch = (await plan.setup(prepare))["result"]
+    await _expect_rejection(plan.setup({**approve(wrong_epoch), "confirm": "apply 0"}))
+    await _expect_rejection(plan.setup(approve(wrong_epoch)))
+    cancelled = (await plan.setup(prepare))["result"]
+    await plan.setup({"action": "skip"})
+    assert plan.services["ready"] and plan.services["addition"] is None
+    assert plan.services["saved_sources"] == saved and not plan.services["additions_sha256"]
+    await _expect_rejection(plan.setup(approve(cancelled)))
+
+    # Two planners can review a stopped deployment. Only the first approval
+    # may append to the observed generation and definition epoch.
+    stale = await client.plan(team)
+    try:
+        await stale.setup(extend)
+        old = (await stale.setup(prepare))["result"]
+        await plan.setup(extend)
+        preview = (await plan.setup(prepare))["result"]
+        assert preview["epoch"] == old["epoch"] == plan.services["addition"]["epoch"]
+        assert preview["review"]["local_read_v1"] == scope
+        source = preview["review"]["source"]
+        assert set(source) == {"project", "snapshots"} and source["project"] == team.project
+        row, = source["snapshots"]
+        assert {key: row[key] for key in scope} == scope
+        assert row["operator_reviewed"] is True and row["tool"] == extension["tool"]
+        assert row["data"] == {"text": excerpt["text"]}
+        assert not plan.services["ready"] and plan.services["saved_sources"] == saved
+        applied = (await plan.setup(approve(preview)))["result"]
+        pin = preview["destination_sha256"]
+        assert applied["addition_sha256"] == pin and int(applied["epoch"]) > int(preview["epoch"])
+        await _expect_rejection(stale.setup(approve(old)))
+    finally:
+        await stale.close()
+
+    def check_saved(services):
+        assert services["ready"] and services["destination_sha256"] == base
+        assert services["additions_sha256"] == [pin]
+        assert services["local_reads"] == [{**scope, "sha256": pin}]
+        extra = {**scope, "kind": "excerpt", "tool": extension["tool"], "operator_reviewed": True}
+        assert len(services["saved_sources"]) == len(saved) + 1
+        assert all(row in services["saved_sources"] for row in [*saved, extra])
+        assert excerpt["text"] not in json.dumps(services)
+
+    async def launch(current, previous):
+        check_saved(current.services)
+        launch_id = str(uuid4())
+        with patch.object(subprocess, "Popen", remember_child):
+            exited = await current.deploy(launch_id)
+        observed = await _running(client, team.digest, exited)
+        assert observed["launch"] == launch_id and observed["instance"] != previous
+        assert observed["generation"] == original["generation"]
+        return observed["instance"], exited
+
+    async def stop(instance, exited):
+        stopped = await client.control(team.digest, {"action": "stop"}, instance)
+        assert stopped == {"status": "stopped", "instance": instance}
+        assert await asyncio.to_thread(exited.wait, 10)
+
+    instance, exited = await launch(plan, original["instance"])
+    controls = await client.control(team.digest, {"action": "controls"}, instance)
+    row, = [row for row in controls["reads"] if row["tool"] == extension["tool"]]
+    assert row["identity"] == scope["member"]
+    assert all(row[key] == scope[key] for key in ("operation", "resource", "purpose"))
+
+    async def restart(previous):
+        nonlocal instance, exited
+        await stop(previous, exited)
+        fresh = await client.plan(team)
+        try:
+            instance, exited = await launch(fresh, previous)
+            return instance
+        finally:
+            await fresh.close()
+
+    read = {"identity": scope["member"], "tool": extension["tool"]}
+    await _exercise_revocation(client, team.digest, instance, read, restart=restart)
+    await stop(instance, exited)
+
+
+async def _exercise(home, binary, config, *, extend=False):
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
     client = ColonyClient(home, binary, config, colony_env=env)
@@ -221,6 +325,8 @@ async def _exercise(home, binary, config):
     try:
         assert [row["resource"] for row in plan.services["required"]] == ["launch-channel"]
         assert [row["resource"] for row in plan.services["optional"]] == ["release-calendar"]
+        if extend:
+            await _expect_rejection(plan.setup({"action": "extend_read", **EXTRA_READ}))
         with patch.object(subprocess, "Popen", remember_child):
             await _expect_rejection(plan.deploy(str(uuid4()), before_launch=refuse_unreviewed_launch))
         assert not children
@@ -266,7 +372,8 @@ async def _exercise(home, binary, config):
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
         assert controls["runs"] == [] and controls["runs_complete"]
-        await _exercise_revocation(reopened, team.digest, instance)
+        await _exercise_revocation(reopened, team.digest, instance,
+                                   {"identity": "editor:main", "tool": "release_calendar"})
         for action in ("run_status", "run_results"):
             missing = await reopened.control(team.digest, {"action": action, "run_id": str(uuid4())}, instance)
             assert set(missing) == {"error"} and "Could not verify" in missing["error"]
@@ -337,6 +444,8 @@ async def _exercise(home, binary, config):
             assert "Launch on Friday." not in json.dumps(restored.services)
             assert "Calendar reviewed on Thursday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
+            if extend:
+                await _extend_stopped(reopened, team, restored, running, remember_child)
         finally:
             await restored.close()
     finally:

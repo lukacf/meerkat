@@ -39,7 +39,8 @@ pub struct ServiceAccess {
     pub resource: Id,
 }
 
-fn valid_tool_name(name: &str) -> bool {
+/// Whether a name is available for a service tool, excluding host commands.
+pub fn valid_tool_name(name: &str) -> bool {
     !matches!(
         name,
         REQUEST_TOOL_GRANT_TOOL | grants::NAME | TOOL_CATALOG_LOAD_NAME | TOOL_CATALOG_SEARCH_NAME

@@ -2,7 +2,9 @@
 //! host. A saved draft is inert. The next build rechecks the files,
 //! selection and epoch through the same declaration path as cold startup.
 
-use super::{ContentDigest, PortableTeam, Result, catalog_with_additions, draft, http, operator};
+use super::{
+    ContentDigest, PortableTeam, Result, catalog_sources, draft, http, local_plan, operator,
+};
 use meerkat_mob::{CloseIfIdleOutcome, MobStanding};
 use meerkat_mobkit::UnifiedRuntime;
 use serde_json::{Value, json};
@@ -67,13 +69,17 @@ impl Inputs<'_> {
                 })
     }
 
-    pub(super) fn reserved_names(&self) -> Result<draft::Names> {
+    pub(super) fn reviewed_plan(&self) -> Result<(PortableTeam, Vec<&[u8]>)> {
+        local_plan(
+            &self.options.project,
+            self.team,
+            self.additions.iter().map(Vec::as_slice),
+        )
+    }
+
+    pub(super) fn reserved_names(&self, sources: Vec<&[u8]>) -> Result<draft::Names> {
         let mut names = draft::Names::default();
-        for bytes in self
-            .destination
-            .into_iter()
-            .chain(self.additions.iter().map(Vec::as_slice))
-        {
+        for bytes in self.destination.into_iter().chain(sources) {
             let doc: Value = serde_json::from_slice(bytes)?;
             for field in [
                 "snapshots",
@@ -118,10 +124,22 @@ impl Inputs<'_> {
         review: &operator::Review,
         bytes: Vec<u8>,
     ) -> Result<Preview> {
-        let team = PortableTeam::parse(&self.options.project, self.team)?;
-        let mut additions = self.additions.to_vec();
+        let report = self.preview_report(review, &bytes)?;
+        let epoch = runtime
+            .mob_handle()
+            .definition_revision()
+            .await?
+            .and_then(NonZeroU64::new)
+            .ok_or("no current definition epoch")?;
+        Ok(Preview { epoch, report })
+    }
+
+    fn preview_report(&self, review: &operator::Review, bytes: &[u8]) -> Result<Value> {
+        // A live command may fill a missing read, but cannot declare a new
+        // scope. Unwrap only the additions already approved at startup.
+        let (team, mut additions) = self.reviewed_plan()?;
         additions.push(bytes);
-        let sources = catalog_with_additions(&team, self.destination, &additions)?;
+        let sources = catalog_sources(&team, self.destination, additions)?;
         if sources.has_public_reads() && !super::allow_public(self.config) {
             return Err(
                 "Public reads require a standalone host without governance or confinement".into(),
@@ -147,16 +165,7 @@ impl Inputs<'_> {
         {
             return Err("expected an addition for currently unconfigured reads".into());
         }
-        let epoch = runtime
-            .mob_handle()
-            .definition_revision()
-            .await?
-            .and_then(NonZeroU64::new)
-            .ok_or("no current definition epoch")?;
-        Ok(Preview {
-            epoch,
-            report: json!({"additional_reads":targets,"hosted_recipes":sources.hosted_recipes()}),
-        })
+        Ok(json!({"additional_reads":targets,"hosted_recipes":sources.hosted_recipes()}))
     }
 }
 
@@ -352,6 +361,9 @@ pub(super) async fn close(runtime: &UnifiedRuntime, change: &Change) -> Result<b
         _ => Err("team admission already closed or unconfirmed".into()),
     }
 }
+
+#[cfg(test)]
+mod local_read_tests;
 
 #[cfg(test)]
 mod tests {

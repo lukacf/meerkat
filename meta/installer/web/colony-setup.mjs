@@ -10,18 +10,49 @@ function requiredScopes(rows) {
     JSON.stringify([member, operation, resource, purpose])).sort());
 }
 
-function matchesReview(value, file) {
+// The portable file stays unchanged. Each additional local read must have
+// its own committed update in host order and an optional saved source.
+function matchesLocalReads(services, roster, declared) {
+  const { extend_members = [], local_reads = [], additions_sha256: pins, saved_sources } = services;
+  if (!Array.isArray(extend_members) || !Array.isArray(local_reads)) return false;
+  if (!extend_members.length && !local_reads.length) return true;
+  const members = new Set(roster.map(row => row.identity));
+  if (services.authorized !== true || new Set(extend_members).size !== extend_members.length ||
+      !extend_members.every(member => members.has(member))) return false;
+  if (!local_reads.length) return true;
+  if (!Array.isArray(pins) || new Set(pins).size !== pins.length || !Array.isArray(saved_sources)) return false;
+  const key = row => JSON.stringify([row.member, row.operation, row.resource]);
+  const scopes = new Set(declared.map(key));
+  let offset = 0;
+  return local_reads.every(row => {
+    if (!row || Object.keys(row).length !== 5 || !members.has(row.member) ||
+        ![row.operation, row.resource, row.purpose, row.sha256].every(present) ||
+        !/^[a-f0-9]{64}$/.test(row.sha256) || scopes.has(key(row))) return false;
+    scopes.add(key(row));
+    const index = pins.indexOf(row.sha256, offset);
+    offset = index + 1;
+    return index >= 0 && saved_sources.some(source => source?.operator_reviewed === true &&
+      key(source) === key(row) && source.purpose === row.purpose);
+  });
+}
+
+function matchesReview(value, file, command) {
   if (!present(value.review_id) || !file.portable_team || value.team !== file.portable_team) return false;
-  const { needs, may_request } = JSON.parse(file.portable_team).requirements;
-  return requiredScopes(value.services?.required) === requiredScopes(needs) &&
-    requiredScopes(value.services?.optional ?? []) === requiredScopes(may_request.filter(row => row.effect === "read"));
+  const { roster = [], requirements: { needs, may_request } } = JSON.parse(file.portable_team);
+  const { services } = value;
+  if (!services || !matchesLocalReads(services, roster, [...needs, ...may_request])) return false;
+  const optional = [...may_request.filter(row => row.effect === "read"), ...(services.local_reads ?? [])];
+  if (command?.action === "extend_read" && (!services.addition?.extension ||
+      requiredScopes([services.addition.extension]) !== requiredScopes([command]))) return false;
+  return requiredScopes(services.required) === requiredScopes(needs) &&
+    requiredScopes(services.optional ?? []) === requiredScopes(optional);
 }
 
 // Never combine a host's service review with a different compiler projection.
-export function checkColonyStatus(value, version, file) {
+export function checkColonyStatus(value, version, file, command) {
   if (value?.version !== version || value.sha256 !== file.portable_team_sha256 || !statuses.has(value.status) ||
       (value.status === "running" && !present(value.instance)) ||
-      (value.status === "review" && !matchesReview(value, file))) {
+      (value.status === "review" && !matchesReview(value, file, command))) {
     throw new Error("The host response does not match this saved team. Check its status again.");
   }
   return value;

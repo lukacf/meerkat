@@ -71,7 +71,7 @@ async function mount(t, initial = services) {
   };
   const onReady = value => ready.push(value);
   const render = (value, requestedRead) => act(async () => root.render(React.createElement(ColonyServices,
-    { services: value, request, busy: false, onReady, requestedRead })));
+    { services: value, project: "trails", request, busy: false, onReady, requestedRead })));
   await render(initial);
   const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
   const click = async (label, response) => {
@@ -501,6 +501,148 @@ const stoppedFinder = { ...finderServices, ...stopped,
 const selectedRead = { identity: later.member, operation: later.operation, resource: later.resource, purpose: later.purpose };
 const memberHint = { ...selectedRead, public_search: "Traffic around <b>Zurich</b>" };
 const copySearch = "Copy to public request";
+
+const localRead = { member: need.member, operation: "documents.read", resource: "learn-docs", purpose: "fact-check" };
+const extension = { ...localRead, tool: "learn_docs", server: "connect-4" };
+const emptyTeam = { ...stoppedFinder, required: [], optional: [], saved_sources: [], destination_sha256: null,
+  extend_members: [need.member, "editor:main"], addition: { ...stopped.addition, missing: [] } };
+const extending = { ...emptyTeam, ready: false, addition: { ...emptyTeam.addition, extension } };
+const excerpt = { ...localRead, tool: extension.tool, operator_reviewed: true, data: { text: "Read this" } };
+const proposal = { ...update, review: { local_read_v1: localRead, source: { project: "trails", snapshots: [excerpt] } } };
+
+test("a stopped team without services can add one local read, then review its source without granting it", async t => {
+  const { edit, click, render, button, ready, calls, document, window } = await mount(t, emptyTeam);
+  assert.equal(ready.at(-1), true);
+  assert.ok(!button("Add optional services"));
+  await click("Add a read");
+  assert.equal(ready.at(-1), false);
+  assert.match(document.body.textContent, /startup access stay the same.*grant access separately.*replace existing daily schedules/);
+  assert.ok(button("Choose a source").disabled);
+  await click("Cancel new read");
+  assert.equal(ready.at(-1), true);
+  await click("Add a read");
+  await edit("Member", localRead.member);
+  await edit("Operation", localRead.operation);
+  await edit("Resource", localRead.resource);
+  assert.ok(button("Choose a source").disabled);
+  await edit("Purpose", localRead.purpose);
+  for (const [field, bad, message] of [["Operation","read",/dotted operation/],["Resource","Learn Docs",/Use a resource/],["Purpose","a".repeat(81),/Use a purpose/]]) {
+    await edit(field,bad);
+    assert.ok(button("Choose a source").disabled);
+    assert.match(document.body.textContent,message);
+    await edit(field,localRead[field.toLowerCase()]);
+  }
+  assert.deepEqual(calls, []);
+  await click("Choose a source", new Error("Host declined this read"));
+  assert.match(document.body.textContent, /Host declined/);
+  await click("Choose a source", {});
+  assert.deepEqual(calls, Array(2).fill({ action: "extend_read", ...localRead }));
+  await render(extending);
+  assert.ok(button("Review additional services").disabled);
+  assert.doesNotMatch(document.body.textContent, /Leave unconfigured|Local JSON report/);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Read this");
+  await click("Review additional services", proposal);
+  await render({ ...extending, addition: { ...extending.addition, pending: true } });
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "text", text: "Read this" }] });
+  assert.match(document.body.textContent, /trails.*stays stopped.*New local read and source.*Grant this read separately.*writer:main.*learn-docs.*documents.read.*fact-check.*Read this/);
+  assert.ok(button("Apply additional services").disabled);
+  await edit(`Type apply ${epoch} to approve this service setup`, "apply " + epoch);
+  await click("Apply additional services", {});
+  assert.deepEqual(calls.at(-1), { action: "authorize", review_id: proposal.review_id,
+    destination_sha256: proposal.destination_sha256, confirm: "apply " + epoch });
+  assert.equal(ready.at(-1), false);
+  await render({ ...emptyTeam, optional: [extension], additions_sha256: [proposal.destination_sha256],
+    addition: { ...emptyTeam.addition, epoch: "9007199254740994" },
+    local_reads: [{ ...localRead, sha256: proposal.destination_sha256 }],
+    saved_sources: [{ ...localRead, tool: extension.tool, operator_reviewed: true, kind: "excerpt" }] });
+  assert.equal(ready.at(-1), true);
+  assert.match(document.body.textContent, /Reads added on this computer.*learn-docs.*Update SHA-256/);
+  assert.doesNotMatch(document.body.textContent, /Read this/);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("a local update isolates Finder and drafts from declared optional reads at the same revision", async t => {
+  const view = { ...stoppedFinder, extend_members: [need.member] };
+  const editing = { ...view, addition: { ...view.addition, extension } };
+  const ui = await mount(t, view);
+  const { render, click, edit, document, button, calls, ready } = ui;
+  await render(editing, memberHint);
+  assert.equal(ready.at(-1), false);
+  assert.ok(!button("Add optional services"));
+  await openFinder(ui, "keywords");
+  assert.doesNotMatch(document.body.textContent, /traffic|routes|Selected read/);
+  assert.ok(!document.body.textContent.includes(memberHint.public_search));
+  assert.ok(!button(copySearch));
+  assert.equal([...document.querySelectorAll("label > span")].filter(node => node.textContent === "Source").length, 1);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Read this");
+  await click("Review additional services", proposal);
+  assert.equal(calls[0].bindings.length, 1);
+  await render({ ...editing, addition: { ...editing.addition, extension: { ...extension, purpose: "new" } } });
+  assert.ok(!button("Apply additional services"));
+  assert.ok(button("Review additional services").disabled);
+  await click("Discard service update", {});
+  assert.deepEqual(calls.at(-1), { action: "skip" });
+  await render(view);
+  assert.equal(ready.at(-1), true);
+  assert.ok(button("Add optional services") && button("Add a read"));
+});
+
+test("local retries require the same digest and exact scope and source, with no skip or discard", async t => {
+  const retry = { ...extending, addition: { ...extending.addition, retry_sha256: proposal.destination_sha256 } };
+  const { edit, click, document, button, calls, ready } = await mount(t, retry);
+  assert.match(document.body.textContent, /update was interrupted/);
+  assert.ok(!button("Discard service update") && !button("Add a read") && !button("Help me find a service"));
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Read this");
+  const { review } = proposal;
+  for (const change of [{ epoch: "99" }, { destination_sha256: "1".repeat(64) }, { review: review.source },
+    { review: { ...review, local_read_v1: { ...localRead, purpose: "other" } } },
+    { review: { ...review, local_read_v1: { ...localRead, extra: true } } },
+    ...[{ project: "other" }, { snapshots: [{ ...excerpt, member: "editor:main" }] },
+      { snapshots: [{ ...excerpt, data: { text: "Changed" } }] }, { snapshots: [{ ...excerpt, operator_reviewed: false }] },
+      { snapshots: [excerpt, excerpt] }, { startup_reports: [scope] }].map(patch =>
+      ({ review: { ...review, source: { ...review.source, ...patch } } }))]) {
+    await click("Review additional services", { ...proposal, ...change });
+    assert.ok(!button("Apply additional services"));
+    assert.equal(ready.at(-1), false);
+  }
+  await click("Review additional services", proposal);
+  assert.ok(button("Apply additional services"));
+  assert.ok(!button("Discard service update"));
+  assert.ok(calls.every(command => command.action === "prepare"));
+});
+
+test("a malformed local scope never enables deployment, source selection or approval", async t => {
+  const { render, ready, button, calls } = await mount(t, emptyTeam);
+  for (const row of [{ ...extension, member: "unknown:main" }, { ...extension, operator_reviewed: false },
+    { ...extension, tool: "" }, { ...extension, server: null }]) {
+    await render({ ...emptyTeam, addition: { ...emptyTeam.addition, extension: row } });
+    assert.equal(ready.at(-1), false);
+    assert.ok(!button("Add a read") && !button("Review additional services") && !button("Apply additional services"));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("local remote reads bind the full server operation, arguments, account and result limits", () => {
+  const choices = { ...extending, optional: [extension] };
+  assert.throws(() => prepareReads(choices, [{}]), /Choose a source/);
+  const account = "subject", public_arguments = { id: 1, enabled: true };
+  for (const kind of ["hosted", "oauth", "public"]) {
+    const location = kind === "hosted" ? { hosted } : { url: endpoint };
+    const binding = { kind, operation, public_arguments, ...location, confirm: "read",
+      ...(kind === "public" ? { definition_sha256, public_result_kib: 64 } : { account }) };
+    const row = { ...extension, raw_operation: operation, ...location, public_arguments: { enabled: true, id: 1 },
+      ...(kind === "public" ? { public_definition_sha256: definition_sha256, public_result_kib: 64 } : { account }) };
+    const check = patch => checkPreview({ ...proposal, review: { local_read_v1: localRead,
+      source: { project: "trails", http_reads: [{ ...row, ...patch }] } } }, choices, [binding], "trails");
+    assert.ok(check({}));
+    for (const patch of [{ server: "other" }, { url: "https://other.example" }, { account: "other" },
+      { raw_operation: "another" }, { public_arguments: { id: "1", enabled: true } }, { public_result_kib: 16 }])
+      assert.throws(() => check(patch), /does not match/);
+  }
+});
 
 test("a selected missing read survives host tool renaming and offers an unsent, editable Finder request", async t => {
   const { render, click, edit, button, document, calls, ready } = await mount(t);

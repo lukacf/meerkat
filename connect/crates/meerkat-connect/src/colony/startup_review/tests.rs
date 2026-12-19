@@ -724,3 +724,131 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let project = "browser-new-read";
+    let mut source: Value =
+        serde_json::from_str(&std::str::from_utf8(TEAM)?.replace(PROJECT, project))?;
+    source["requirements"]["needs"] = json!([]);
+    source["requirements"]["may_request"] = json!([]);
+    let bytes = serde_json::to_vec(&source)?;
+    let team = PortableTeam::parse(project, &bytes)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, &bytes, &config, root).await?;
+    let request = json!({"action":"extend_read","member":"researcher:main",
+        "operation":"documents.read","resource":"tool-catalog-search","purpose":"fact-check"});
+    let extend = || serde_json::from_value::<Action>(request.clone()).unwrap();
+    let mut invalid = request.clone();
+    invalid["effect"] = json!("write");
+    assert!(serde_json::from_value::<Action>(invalid).is_err());
+    assert!(
+        review
+            .act(&team, &bytes, &config, root, extend())
+            .await
+            .is_err()
+    );
+    let files = review.files(root)?;
+    let local = review.deployment(project, &bytes, &config, &files, None)?;
+    let prepared =
+        Box::pin(local.open_reviewed(root, None, |_| panic!("unexpected account"))).await?;
+    let runtime = Box::pin(prepared.prepared.builder.build()).await?;
+    assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    drop(runtime);
+    let mut stopped = Review::open(&team, &bytes, &config, root).await?;
+    let mut unknown = request.clone();
+    unknown["member"] = json!("outsider:main");
+    assert!(
+        stopped
+            .act(
+                &team,
+                &bytes,
+                &config,
+                root,
+                serde_json::from_value(unknown)?
+            )
+            .await
+            .is_err()
+    );
+    assert!(stopped.ready());
+    stopped.act(&team, &bytes, &config, root, extend()).await?;
+    assert!(!stopped.ready());
+    let status = stopped.view(&team, &config)?;
+    assert_eq!(status["optional"], json!([]));
+    assert_eq!(status["addition"]["missing"], json!([]));
+    assert_eq!(
+        status["addition"]["extension"]["resource"],
+        "tool-catalog-search"
+    );
+    assert!(
+        stopped
+            .act(
+                &team,
+                &bytes,
+                &config,
+                root,
+                Action::Prepare {
+                    bindings: vec![Binding::Skip {}]
+                }
+            )
+            .await
+            .is_err()
+    );
+    let choice = || Action::Prepare {
+        bindings: vec![Binding::Text {
+            text: "private local evidence".into(),
+        }],
+    };
+    let preview = stopped.act(&team, &bytes, &config, root, choice()).await?;
+    let mut scope = request.clone();
+    scope.as_object_mut().unwrap().remove("action");
+    assert_eq!(preview["review"]["local_read_v1"], scope);
+    let excerpt = &preview["review"]["source"]["snapshots"][0];
+    assert_eq!(excerpt["operator_reviewed"], true);
+    assert_eq!(excerpt["tool"], "tool_catalog_search_2");
+    assert_eq!(excerpt["tool"], status["addition"]["extension"]["tool"]);
+    let confirm = |p: &Value| Action::Authorize {
+        review_id: serde_json::from_value(p["review_id"].clone()).unwrap(),
+        destination_sha256: serde_json::from_value(p["destination_sha256"].clone()).unwrap(),
+        confirm: format!("apply {}", p["epoch"].as_str().unwrap()),
+    };
+    stopped
+        .act(&team, &bytes, &config, root, Action::Skip {})
+        .await?;
+    assert!(stopped.ready());
+    assert!(
+        stopped
+            .act(&team, &bytes, &config, root, confirm(&preview))
+            .await
+            .is_err()
+    );
+    assert!(!root.join("reads").exists());
+    stopped.act(&team, &bytes, &config, root, extend()).await?;
+    let next = stopped.act(&team, &bytes, &config, root, choice()).await?;
+    assert_eq!(next["destination_sha256"], preview["destination_sha256"]);
+    stopped
+        .act(&team, &bytes, &config, root, confirm(&next))
+        .await?;
+    assert!(stopped.ready());
+    assert!(
+        stopped
+            .act(&team, &bytes, &config, root, extend())
+            .await
+            .is_err()
+    );
+    let saved = Review::open(&team, &bytes, &config, root).await?;
+    assert_eq!(saved.observed.as_ref().unwrap().0, prepared.selection);
+    assert!(saved.destination_sha256().is_none());
+    scope["sha256"] = next["destination_sha256"].clone();
+    let status = saved.view(&team, &config)?;
+    assert_eq!(status["local_reads"], json!([scope]));
+    assert_eq!(status["optional"].as_array().unwrap().len(), 1);
+    assert!(status["optional"][0].get("tool").is_none());
+    assert!(status["addition"].is_null());
+    assert_eq!(status["saved_sources"][0]["tool"], excerpt["tool"]);
+    assert!(!status.to_string().contains("private local evidence"));
+    assert!(team.plan.requirements()?.next().is_none());
+    Ok(())
+}

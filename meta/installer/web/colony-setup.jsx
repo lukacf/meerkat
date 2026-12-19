@@ -87,14 +87,15 @@ function ModelAccess({ view, save, busy, onReview }) {
 function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead }) {
   const [authorized, setAuthorized] = useState(false);
   const { required, optional, saved_sources } = status.services;
-  const hasServices = required.length > 0 || optional?.length > 0 ||
+  const hasServices = required.length > 0 || optional?.length > 0 || !!status.services.addition || status.services.extend_members?.length > 0 ||
     (saved_sources !== undefined && (!Array.isArray(saved_sources) || saved_sources.length > 0));
   const ready = status.services.ready === true && (!hasServices || authorized);
   return <>
     <ForgeWelcomeOrientation colony phase={ready ? "deploy" : "services"} />
     <PortableTeamReview plan={plan} validation={file} localSetup browser />
     {hasServices
-      ? <ColonyServices requestedRead={requestedRead} services={status.services} request={setup} busy={busy} onReady={setAuthorized} />
+      ? <ColonyServices requestedRead={requestedRead} services={status.services} project={plan.project.slug}
+          request={setup} busy={busy} onReady={setAuthorized} />
       : <p>This team does not request any service reads.</p>}
     <section className="colony-decision" aria-label="Startup approval">
       <h3>Deploy on this computer</h3>
@@ -196,7 +197,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
         return;
       }
       if (body?.action === "control") return value;
-      const next = checkColonyStatus(value, version, file);
+      const next = checkColonyStatus(value, version, file, body?.command);
       if (!management && body?.action !== "cancel" && ["idle", "failed", "stopped", "unconfirmed"].includes(next.status))
         setProviders(checkColonyProviders(await send(null, true), version, file));
       else setProviders(null);

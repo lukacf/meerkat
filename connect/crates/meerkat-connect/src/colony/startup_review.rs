@@ -1,5 +1,5 @@
 //! Private, single-selection operator review. The browser submits choices,
-//! never a destination document, state path, member scope or grant.
+//! never a destination document, state path, adapter name or grant.
 mod additions;
 mod finder;
 mod sources;
@@ -33,6 +33,12 @@ use uuid::Uuid;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Skip {},
+    ExtendRead {
+        member: Id,
+        operation: Id,
+        resource: Id,
+        purpose: Id,
+    },
     FinderPreview {
         model: String,
         mode: finder::Mode,
@@ -379,6 +385,7 @@ impl Review {
     }
 
     pub(super) fn view(&self, team: &PortableTeam, config: &Config) -> Result<Value> {
+        let team = self.effective(team);
         let (mut required, mut optional) = (Vec::new(), Vec::new());
         for (scope, tool, server) in requirements(team)? {
             let rows = if scope.operator_reviewed {
@@ -386,7 +393,17 @@ impl Review {
             } else {
                 &mut required
             };
-            rows.push(row(scope, &tool, &server));
+            // Replaying the plan in sorted order can change provisional
+            // names. Show the actual tools in saved_sources and only
+            // allocate new names for unresolved slots in addition.missing.
+            if scope.operator_reviewed && self.addition.is_some() {
+                rows.push(
+                    json!({"member":scope.member,"operation":scope.access.operation,
+                    "resource":scope.access.resource,"purpose":scope.purpose}),
+                );
+            } else {
+                rows.push(row(scope, &tool, &server));
+            }
         }
         let (servers, accounts, account_targets) = match &self.state {
             State::Authorized { accounts, .. } => (
@@ -429,12 +446,14 @@ impl Review {
         if self.addition.as_ref().is_some_and(Addition::retrying) {
             pins = &pins[..pins.len() - 1];
         }
+        // Older browsers expect null when there are no unresolved slots.
         let addition = self
             .addition
             .as_ref()
-            .map(|addition| addition.view(team))
+            .filter(|a| a.has_choices())
+            .map(Addition::view)
             .transpose()?;
-        Ok(json!({
+        let mut view = json!({
             "finder_models":providers.keys().collect::<Vec<_>>(), "finder_providers":providers,
             "addition":addition,"additions_sha256":pins,
             "saved_sources":self.saved_sources,
@@ -444,7 +463,19 @@ impl Review {
             "interrupted":self.interrupted,
             "accounts":accounts, "account_targets":account_targets, "allow_public":public, "allow_report":cfg!(unix),
             "hosted":http::candidates()?, "profiles":profiles,
-        }))
+        });
+        if let Some(update) = &self.addition {
+            if !update.retrying() || update.extension.is_some() {
+                view["extend_members"] = json!(
+                    team.roster
+                        .iter()
+                        .map(|member| member.identity.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+            view["local_reads"] = json!(update.local_reads);
+        }
+        Ok(view)
     }
 
     pub(super) async fn act(
@@ -489,11 +520,35 @@ impl Review {
         // the challenge on a failed authorization attempt as well.
         let previous = proposal.take();
         match action {
+            Action::ExtendRead {
+                member,
+                operation,
+                resource,
+                purpose,
+            } => {
+                if previous.is_some() {
+                    return Err("Discard the pending service update first.".into());
+                }
+                let files = self.files(root)?;
+                let addition = self
+                    .addition
+                    .as_mut()
+                    .filter(|a| !a.retrying() && a.extension.is_none())
+                    .ok_or("Review an existing stopped team without a pending update.")?;
+                let scope = json!({"member":member,"operation":operation,"resource":resource,"purpose":purpose});
+                addition.extend(bytes, &files, scope)?;
+                self.inventory = None;
+                self.inspected.clear();
+                Ok(json!({}))
+            }
             Action::Skip {} => {
-                if let Some(addition) = &self.addition {
+                if let Some(addition) = &mut self.addition {
                     if addition.retrying() {
                         return Err("The interrupted update needs an exact review.".into());
                     }
+                    addition.extension = None;
+                    self.inspected.clear();
+                    self.inventory = None;
                     return Ok(json!({}));
                 }
                 if self.interrupted
@@ -681,7 +736,7 @@ impl Review {
         bindings: Vec<Binding>,
     ) -> Result<Vec<u8>> {
         let requirements = match &self.addition {
-            Some(addition) => addition.missing(team)?,
+            Some(addition) => addition.choices()?,
             None => requirements(team)?.collect(),
         };
         if bindings.is_empty() || requirements.len() != bindings.len() {
@@ -869,7 +924,7 @@ impl Review {
                 );
             }
         }
-        self.saved_sources = sources::inventory(team, &prepared.destination)?;
+        self.saved_sources = sources::inventory(self.effective(team), &prepared.destination)?;
         self.state = State::Authorized {
             digest,
             accounts: phases,

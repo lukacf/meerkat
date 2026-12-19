@@ -100,8 +100,8 @@ struct Destination {
     startup_http_reads: Option<Vec<Object<Route>>>,
     #[serde(default, deserialize_with = "present")]
     startup_reports: Option<Vec<Object<Report>>>,
-    #[serde(default)]
-    hosted_discovery: Vec<Id>,
+    #[serde(default, deserialize_with = "present")]
+    hosted_discovery: Option<Vec<Id>>,
 }
 
 #[derive(Deserialize)]
@@ -194,7 +194,72 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+/// The only user-supplied fields of a local optional read declaration.
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocalRead {
+    pub member: Id,
+    pub operation: Id,
+    pub resource: Id,
+    pub purpose: Id,
+}
+
+// Check an addition before merging its declaration into the team. Use the
+// destination decoder on the original bytes, including nested snapshot data.
+// Endpoint policy, tool names and the complete base are checked at binding.
+pub(super) fn addition_scopes(
+    project: &str,
+    bytes: &[u8],
+    extension: bool,
+) -> Result<Vec<LocalRead>, DestinationError> {
+    let input = Destination::decode(bytes, true)?;
+    if input.project.as_str() != project {
+        return Err(DestinationError::Project);
+    }
+    input.check_addition()?;
+    if extension && input.hosted_discovery.is_some() {
+        return Err(DestinationError::Discovery);
+    }
+    Ok(input
+        .snapshots
+        .into_iter()
+        .map(|Object(row)| LocalRead {
+            member: row.member,
+            operation: row.operation,
+            resource: row.resource,
+            purpose: row.purpose,
+        })
+        .chain(input.http_reads.into_iter().map(|Object(row)| LocalRead {
+            member: row.member,
+            operation: row.operation,
+            resource: row.resource,
+            purpose: row.purpose,
+        }))
+        .collect())
+}
+
 impl Destination {
+    fn check_addition(&self) -> Result<(), DestinationError> {
+        if self.startup_http_reads.is_some()
+            || self.startup_reports.is_some()
+            || (self.snapshots.is_empty() && self.http_reads.is_empty())
+            || self
+                .snapshots
+                .iter()
+                .any(|Object(row)| !row.operator_reviewed)
+        {
+            return Err(DestinationError::InvalidAddition);
+        }
+        if self
+            .hosted_discovery
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err(DestinationError::Discovery);
+        }
+        Ok(())
+    }
+
     fn decode(bytes: &[u8], allow_public_reads: bool) -> Result<Self, DestinationError> {
         // Free-form snapshot data would otherwise silently keep the
         // last value for a repeated key, even inside a nested object.
@@ -367,19 +432,11 @@ impl DestinationReads {
             if input.project != project {
                 return Err(DestinationError::Project);
             }
-            if addition
-                && (input.startup_http_reads.is_some()
-                    || input.startup_reports.is_some()
-                    || (input.snapshots.is_empty() && input.http_reads.is_empty())
-                    || input
-                        .snapshots
-                        .iter()
-                        .any(|Object(row)| !row.operator_reviewed))
-            {
-                return Err(DestinationError::InvalidAddition);
+            if addition {
+                input.check_addition()?;
             }
-            for member in input.hosted_discovery {
-                if addition || !discovery.insert(member) {
+            for member in input.hosted_discovery.unwrap_or_default() {
+                if !discovery.insert(member) {
                     return Err(DestinationError::Discovery);
                 }
             }

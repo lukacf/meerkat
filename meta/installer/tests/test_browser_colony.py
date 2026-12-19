@@ -87,6 +87,30 @@ async def test_plan_and_setup_only_show_current_review_and_native_result(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_extend_read_only_relays_a_scope_to_the_current_setup(api):
+    review = (await api.post("plan")).json()
+    review_id = review["review_id"]
+    scope = {"member": "editor:main", "operation": "issues.read",
+             "resource": "launch-issues", "purpose": "check-blockers"}
+    command = {"action": "extend_read", **scope}
+    for key in scope:
+        incomplete = {k: v for k, v in command.items() if k != key}
+        for invalid in (incomplete, {**command, key: []}):
+            assert (await api.post("setup", review_id=review_id, command=invalid)).status_code == 422
+    for extra in ({"tool": "mine"}, {"operator_reviewed": False}, {"bindings": []},
+                  {"grant": True}, {"confirm": "apply 1"}):
+        assert (await api.post("setup", review_id=review_id, command={**command, **extra})).status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"result": {}}
+    response = await api.post("setup", review_id=review_id, command=command)
+    assert response.json() == {**review, "result": {}}
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_finder_confirmation_only_references_the_native_preview(api):
     review = (await api.post("plan")).json()
     plan_id = review["review_id"]

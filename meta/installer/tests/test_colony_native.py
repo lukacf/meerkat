@@ -102,6 +102,11 @@ async def _live_run(client, digest, instance, exited):
         ("research", "research:main"), ("edit", "editor:main")
     }
     assert all(row["text"].strip() for row in result["outputs"])
+    # The fixed excerpt supplies the reader's launch date. A copied example
+    # here would invite the operator to stop the team to install a service.
+    reader, = (row for row in result["outputs"] if row["step"] == "research")
+    assert "proposed_read" not in reader
+    assert "Please add read " not in reader["text"]
 
 
 async def _expect_rejection(operation):

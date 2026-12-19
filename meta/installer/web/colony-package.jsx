@@ -5,6 +5,13 @@ import {
   archiveHost, checkInstallation, checkPackageReview, checkPackageTools, checkSelectedPackage, packageError, validInstallation,
 } from "./colony-package.mjs";
 
+export function RegistryPackage({ item }) {
+  return <>
+    <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
+    <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
+  </>;
+}
+
 function Software({ software }) {
   return <>
     <p><strong><bdi>{software.publisher}/{visibleJson(software.name)}</bdi> · <bdi>{visibleJson(software.version)}</bdi></strong>
@@ -140,13 +147,18 @@ function Inspection({ local, listing, details, inspect }) {
   </>;
 }
 
-export function PackageRead({ draft, change, stale, services, scope, run, review, setReview, Registry, finderReview }) {
+export function PackageRead({ draft, change, stale, services, scope, run, review, setReview, Registry, finderReview, keptPackage }) {
   const [details, setDetails] = useState({});
   const [local, setLocal] = useState(false);
   const [manual, setManual] = useState(false);
   const canList = services.allow_package_listing === true;
   const listing = canList && !manual;
   const clean = !local && !Object.values(details).some(Boolean);
+  function fill({ archive_url, archive_sha256 }, finderRequest) {
+    if (!clean) return;
+    setDetails({ archive_url, archive_sha256 });
+    change({ finderRequest });
+  }
   const { operation, input_schema_json, ...release } = details;
   const { tool } = scope;
   const choose = installed => change({ installed, packageSchema: review?.input_schema_json, packageFields: review?.fields, args: [] });
@@ -186,18 +198,23 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
       <LaunchWarning />
       <Action onClick={() => choose(item)}>Use installed package</Action>
     </section>)}
-    {(services.addition.pending || services.addition.retry_sha256)
+    {services.package_node_missing === true
+      ? <p>The host couldn’t find Node.js. Only an existing installation can be selected.</p>
+      : (services.addition.pending || services.addition.retry_sha256)
       ? <p>Only an existing installation can be selected during a pending service update.</p> : <>
         <h4>Inspect a Node MCPB package</h4>
         <p>Choose a self-contained package for one read without an account, extra launch arguments or settings.
           Use public details only. Verify the publisher, license and operation independently.</p>
+        {keptPackage && <div>
+          <p><strong>Unverified package kept before stopping</strong></p>
+          <RegistryPackage item={keptPackage} />
+          {clean ? <Action onClick={() => fill(keptPackage)}>Fill archive URL and directory digest</Action>
+            : (details.archive_url !== keptPackage.archive_url || details.archive_sha256 !== keptPackage.archive_sha256) &&
+              <p>Clear your package details and choose the download option before copying this release.</p>}
+        </div>}
         <Registry packageSearch={{ services, tool, finderReview, clean }} run={run} registry={draft.registry}
           remaining={services.registry_remaining} update={registry => change({ registry })}
-          select={({ archive_url, archive_sha256 }, finderRequest = draft.registry?.finderRequest) => {
-            if (!clean) return;
-            setDetails({ archive_url, archive_sha256 });
-            change({ finderRequest });
-          }} />
+          select={(item, finderRequest = draft.registry?.finderRequest) => fill(item, finderRequest)} />
         {field("archive_url", "HTTPS release archive URL", 2048)}
         {field("archive_sha256", "Directory or release SHA-256")}
         <p>Get a second copy of the SHA-256 from a trusted, independent source. Do not copy the directory value.</p>

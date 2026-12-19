@@ -68,6 +68,15 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert LOCAL_COLONY_GUIDANCE in captured[-1]
     assert "Open in Meta Console" in " ".join(captured[-1].split())
     assert "Connect services" in captured[-1]
+    browser_prompt = " ".join(captured[-1].split())
+    assert "Local Node MCPB package" in browser_prompt
+    assert "cannot satisfy a required startup read or a write" in browser_prompt
+    assert "Never supply a trusted digest" in browser_prompt
+    assert "operator's file and network access" in browser_prompt
+    assert "Missing a service?" in browser_prompt
+    assert "Find a public server or package before stopping" in browser_prompt
+    assert "replace any outdated schedules separately" in browser_prompt
+    assert "Find a public server or package before stopping" not in terminal_prompt
     assert "missing_sources" in captured[-1]
     assert "Set needed_read to the host's exact request line alone" in captured[-1]
     assert r"JSON escape \n" in captured[-1]

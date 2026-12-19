@@ -3115,6 +3115,70 @@ const installPhrase = "install and allow launch";
 const installConfirm = "Type install and allow launch to approve this installation";
 const downloadConfirm = "Type releases.example.org to confirm the download host";
 
+test("a kept package can fill only the selected read’s empty download form, never the independent pin", async t => {
+  const host = { ...stoppedFinder, allow_packages: true, allow_package_listing: true };
+  const { render, click, edit, button, document, window, calls } = await mount(t);
+  await render(host, { ...memberHint, registryLead: bundle });
+  await click("Add optional services");
+  const selected = document.querySelector("mark").closest("section");
+  assert.equal(selected.ariaLabel, "writer:main · traffic");
+  assert.equal(button("Review kept package").closest("section") === selected, true);
+  assert.ok(!button("Use this address") && !selected.querySelector("a"));
+  await edit("Source", "text", 1);
+  await edit("Fixed excerpt", "Keep this text");
+  assert.ok(!button("Review kept package"));
+  await edit("Source", "", 1);
+  await click("Review kept package");
+  const fill = "Fill archive URL and directory digest";
+  const value = label => [...selected.querySelectorAll("label")].find(node =>
+    node.firstElementChild.textContent === label).querySelector("input").value;
+  assert.equal(value("HTTPS release archive URL"), "");
+  await edit("Public keyword", "another");
+  await edit("Archive source", "local");
+  assert.ok(!button(fill));
+  await edit("Archive source", "download");
+  for (const label of ["Publisher ID", "HTTPS release archive URL", "Directory or release SHA-256", "Independent SHA-256 pin"]) {
+    await edit(label, "working");
+    assert.ok(!button(fill));
+    assert.equal(value(label), "working");
+    await edit(label, "");
+  }
+  await click(fill);
+  assert.equal(value("Public keyword"), "another");
+  assert.equal(value("HTTPS release archive URL"), archive_url);
+  assert.equal(value("Directory or release SHA-256"), archive_sha256);
+  for (const label of ["Independent SHA-256 pin", "Publisher ID", "License", "HTTPS publisher citation", downloadConfirm])
+    assert.equal(value(label), "");
+  assert.ok(button(inspectLabel).disabled && !button(fill));
+  assert.deepEqual(calls, []);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("kept packages require current host support, an exact read and an unmodified directory record", async t => {
+  const host = { ...stoppedFinder, allow_packages: true };
+  const { render, click, button, document, calls } = await mount(t);
+  for (const [patch, hint] of [
+    [{ allow_public: false }, {}], [{ allow_packages: 1 }, {}], [{ package_node_missing: true, installed: [installed] }, {}],
+    [{}, { purpose: "other" }], [{}, { registryLead: { ...bundle, pin: archive_sha256 } }],
+    [{}, { registryLead: { ...bundle, archive_url: archive_url + "?private" } }],
+  ]) {
+    await render({ ...host, ...patch }, { ...memberHint, registryLead: bundle, ...hint });
+    if (button("Add optional services")) await click("Add optional services");
+    assert.ok(!button("Review kept package"));
+    assert.ok(!document.body.textContent.includes(archive_url));
+  }
+  const hint = { ...proposedRead, registryLead: bundle };
+  for (const listing of [{ ...bundle, archive_sha256: "4".repeat(64) },
+    { ...bundle, archive_url: "https://releases.example.org/other.mcpb" }, bundle]) {
+    await render({ ...noSlots, allow_packages: true }, hint);
+    await click(copyRead);
+    await click("Choose a source", {});
+    await render(packageServices, { ...hint, registryLead: listing });
+    assert.equal(!!button("Review kept package"), listing === bundle);
+  }
+  assert.deepEqual(calls, Array(3).fill({ action: "extend_read", ...localRead }));
+});
+
 async function fillRelease({ edit }, manual = true) {
   if (manual) {
     await edit("HTTPS release archive URL", archive_url);
@@ -3177,6 +3241,52 @@ test("a package search, inspection, launch approval and new read update each req
   assert.ok(button("Apply additional services").disabled);
   assert.equal(ready.includes(true), false);
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("Edit sources restores the kept package only for the same copied proposal and reviewed draft", async t => {
+  const { render, click, edit, button, document, calls } = await mount(t);
+  const hint = { ...proposedRead, registryLead: bundle };
+  const view = { ...packageServices, allow_package_listing: true };
+  const reviewing = { ...view, addition: { ...view.addition, pending: true } };
+  async function previewExcerpt() {
+    await render({ ...noSlots, allow_packages: true, allow_package_listing: true }, hint);
+    await click(copyRead);
+    await click("Choose a source", {});
+    await render(view, hint);
+    assert.ok(!!button("Review kept package"));
+    await edit("Source", "text");
+    await edit("Fixed excerpt", excerpt.data.text);
+    await click("Review additional services", proposal);
+    await render(reviewing, hint);
+    assert.ok(!!button("Apply additional services"));
+    assert.ok(!document.body.textContent.includes(archive_url));
+  }
+  await previewExcerpt();
+  await click("Edit sources", {});
+  await render(view, hint);
+  assert.equal(document.querySelector("textarea")?.value, excerpt.data.text);
+  await edit("Source", "installed");
+  assert.ok(!!button("Fill archive URL and directory digest"));
+  await click("Fill archive URL and directory digest");
+  assert.equal([...document.querySelectorAll("input")].filter(input => input.value === archive_sha256).length, 1);
+  assert.deepEqual(calls, [{ action: "extend_read", ...localRead }, { action: "prepare",
+    bindings: [{ kind: "text", text: excerpt.data.text }] }, { action: "edit_addition" }]);
+
+  for (const patch of [{ epoch: "11" }, { extension: { ...extension, tool: "different" } },
+    { extension: { ...extension, server: "different" } }]) {
+    await previewExcerpt();
+    await click("Edit sources", {});
+    await render({ ...view, addition: { ...view.addition, ...patch } }, hint);
+    assert.ok(!document.body.textContent.includes(archive_url));
+    await render(view, hint);
+    assert.ok(!document.body.textContent.includes(archive_url));
+  }
+  await previewExcerpt();
+  await render(reviewing, { ...hint, registryLead: { ...bundle, archive_sha256: "5".repeat(64) } });
+  await click("Edit sources", {});
+  await render(view, hint);
+  await edit("Source", "installed");
+  assert.ok(!button("Fill archive URL and directory digest"));
 });
 
 test("editing a pending source keeps the new read and its draft and allows a replacement package inspection", async t => {

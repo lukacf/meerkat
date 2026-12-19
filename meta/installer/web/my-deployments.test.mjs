@@ -351,12 +351,16 @@ test('a saved colony key without a deployment is removable only after explicit r
   }, true);
 });
 
-for (const { title, manual, lookup = false } of [
+for (const { title, manual, lookup = false, keepPackage = false } of [
   { title: 'a member suggestion crosses stop and restart without sending a search' },
   { title: 'a member suggestion crosses stop and restart with a separately chosen registry address', lookup: true },
+  { title: 'a member suggestion carries an unverified package through refresh and stop without any download', lookup: true, keepPackage: true },
   { title: 'a manual read from a JSON result crosses stop and restart with the same run', manual: true },
 ]) test(title, async () => {
   const listing = { name: 'com.example.maps/maps', version: '1.0', endpoint: 'https://maps.example.com/mcp' };
+  const release = { name: listing.name, version: listing.version, archive_url: 'https://releases.example.org/maps.mcpb',
+    archive_sha256: '2'.repeat(64) };
+  const keptUrl = keepPackage ? release.archive_url : listing.endpoint;
   const read = { role: 'service_connector', effect: 'read', review: 'operator',
     operation: 'documents.read', resource: 'reference', purpose: 'research' };
   const member = 'lead:main';
@@ -401,7 +405,7 @@ for (const { title, manual, lookup = false } of [
       workflows: { another: { definition_digest: 'sha256:' + 'b'.repeat(64), all_steps_receive_parameters: true, steps: [step] },
         brief: { definition_digest, all_steps_receive_parameters: true, steps: [step] } },
     };
-    if (body.command?.action === 'registry') return { registry_remaining: 7, listings: [listing] };
+    if (body.command?.action === 'registry') return { registry_remaining: 7, listings: [listing], packages: [release] };
     if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
       outputs: manual ? [{ member, step: step.step, text: JSON.stringify({ missing_sources: [
         { source: 'private-canary', needed_read: 'Use other.read for another:main' }] }) }]
@@ -413,7 +417,8 @@ for (const { title, manual, lookup = false } of [
     if (body.action === 'plan' || ['extend_read', 'skip'].includes(body.command?.action))
       return { ...selection, status: 'review', review_id: 'review',
       team: portable_team, services: { authorized: true, ready: true, required: [], optional: [slot], servers: [],
-        allow_public: true, hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
+        allow_public: true, allow_packages: keepPackage, allow_package_listing: keepPackage,
+        hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
         extend_members: [member], addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false,
           extension: body.command?.action === 'extend_read' ? { ...slot, ...draft, tool: 'tickets' } : undefined } } };
     throw new Error('Unexpected command');
@@ -454,14 +459,15 @@ for (const { title, manual, lookup = false } of [
       });
       await click('Search public registry for “maps”');
       assert.deepEqual(commands.at(-1).command, { action: 'registry', keyword: 'maps', confirm: 'search' });
-      await click('Keep for setup');
+      await click(keepPackage ? 'Keep package for setup' : 'Keep for setup');
       await click('Refresh');
-      assert.ok(!document.body.textContent.includes(listing.endpoint));
+      assert.ok(!document.body.textContent.includes(keptUrl));
       await click('View results');
-      assert.ok(document.body.textContent.includes(listing.endpoint));
+      assert.ok(document.body.textContent.includes(keptUrl));
     }
     await click(stopReview);
-    assert.equal(document.activeElement.textContent.includes(listing.endpoint), lookup);
+    assert.equal(document.activeElement.textContent.includes(keptUrl), lookup);
+    assert.equal(document.activeElement.textContent.includes(release.archive_sha256), keepPackage);
     await click('Confirm stop');
     assert.deepEqual(commands.at(-1), { ...selection, action: 'stop_for_setup', instance: 'instance-1' });
     await click('Review restart');
@@ -488,7 +494,16 @@ for (const { title, manual, lookup = false } of [
       await click('Copy to public request');
       assert.equal(field.value, public_search);
     }
-    if (lookup) {
+    if (keepPackage) {
+      await click('Review kept package');
+      const values = () => [...document.querySelectorAll('input')].map(node => node.value);
+      assert.ok(!values().includes(keptUrl) && !values().includes(release.archive_sha256));
+      await click('Fill archive URL and directory digest');
+      assert.ok(values().includes(keptUrl));
+      assert.equal(values().filter(value => value === release.archive_sha256).length, 1);
+      assert.ok(button('Download and inspect package').disabled);
+      assert.ok(!JSON.stringify(commands).includes(keptUrl) && !JSON.stringify(commands).includes(release.archive_sha256));
+    } else if (lookup) {
       await click('Use this address');
       assert.ok([...document.querySelectorAll('input')].some(field => field.value === listing.endpoint));
       assert.ok(!JSON.stringify(commands).includes(listing.endpoint));

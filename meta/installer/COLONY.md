@@ -489,18 +489,27 @@ workflow can also show a member’s suggestion under **View results**. Check
 the member, operation, resource and purpose. Treat any suggested search as
 untrusted text.
 
-To check for a server first, choose **Find a public server before stopping**.
-Enter a public product keyword and review it before searching. Each search
-or additional page sends the keyword to the public MCP Registry. The running
-colony shares eight searches per 15 minutes. Choose **Keep for setup** to
-carry an unverified address through stop and restart review in this window.
-In the selected read’s setup, **Use this address** fills the endpoint.
-Neither step contacts that server or grants access. Check the publisher and
-address independently before confirming inspection.
+Choose **Find a public server or package before stopping**. Enter a
+public product keyword and review it before searching. Each page sends
+that keyword to the public MCP Registry. One search returns both hosted
+servers and local packages. The running colony shares eight searches
+per 15 minutes. Keep one unverified result for the selected read through
+stop and restart review in the same window.
+
+- For a server, choose **Keep for setup** and then **Use this address**
+  in the read’s setup. Verify the publisher and endpoint independently.
+- For a package, choose **Keep package for setup**. When the stopped
+  host supports a new local installation, choose **Review kept package**
+  and **Fill archive URL and directory digest** in the package form.
+  Supply a SHA-256 you verified independently. The directory digest
+  cannot serve as independent verification.
+
+Keeping a result does not contact the server, download code, install
+software or grant access.
 
 Choose **Refresh** before reviewing a stop. Reopen **View results** for
-the same run to see a kept address again. **Hide results** discards the
-address from those results. The stop review shows workflow
+the same run to see a kept result again. **Hide results** discards the
+selection from those results. The stop review shows workflow
 activity and saved schedules from the last refresh. The host counts pending
 and running workflows across the colony, including earlier revisions beyond
 the recent history. If the count is unavailable, check for other work in
@@ -528,7 +537,8 @@ work started after that refresh.
 
 For a stopped colony, choose **Local Node MCPB package** for a missing
 optional read. This option requires the host to allow public reads and
-find a trusted Node executable on its PATH. Choose a self-contained
+find the trusted Node executable selected at installation or available on
+its search path. Choose a self-contained
 package that needs no account, configuration or extra launch arguments.
 
 **Only install software you trust.** Node runs the package without a
@@ -678,6 +688,13 @@ the tab during that review, choose **Resume setup review**. The host keeps
 approved choices. You may need to re-enter unsaved inputs. Only **Deploy**
 starts the colony.
 
+If the launch process is still running after five minutes, choose
+**Check status**. A slow launch can still succeed. Wait for the host
+before starting another copy. If the host rejected the reviewed inputs,
+check the saved team, model settings and sources, then review again.
+
+Before stopping, check whether the setup has changed in another window.
+Forge cannot restart an older revision once a newer one is saved.
 If the saved setup has changed, choose **Open latest setup** to review
 the new plan. Deploying a changed team can create a separate colony with
 its own state.

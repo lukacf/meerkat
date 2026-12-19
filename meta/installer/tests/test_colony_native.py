@@ -78,6 +78,31 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
     await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True)
 
 
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+def test_browser_host_reports_only_the_rejected_launch_phase(tmp_path):
+    home = tmp_path.resolve()
+    team = _team()
+    path = home / "private-team.json"
+    state = home / "state"
+    receipt = {"launch": str(uuid4()), "team": team.digest, "inputs": "0" * 64, "destination": None}
+    args = [os.environ["MEERKAT_TEST_COLONY_HOST"], "browser-host", "--project", team.project,
+            "--team", path, "--approved-sha256", team.digest, "--state-dir", state]
+
+    def reject(data, code):
+        result = subprocess.run(args, input=json.dumps(data) + "\n", text=True, capture_output=True,
+                                env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")},
+                                timeout=30)
+        assert result.returncode == code
+        assert not result.stdout and str(home) not in result.stderr
+
+    reject({"unexpected": "invalid"}, 41)
+    reject(receipt, 42)  # The reviewed file is no longer available.
+    path.write_bytes(team.content)
+    path.chmod(0o600)
+    reject({**receipt, "team": "1" * 64}, 44)
+    reject({**receipt, "destination": "2" * 64}, 43)  # No corresponding startup selection.
+
+
 def _package_request(home, numbers):
     fixtures = home / "fixtures"
     fixtures.mkdir(mode=0o700)

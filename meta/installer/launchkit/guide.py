@@ -1107,6 +1107,17 @@ A suggestion grants nothing. Verify the publisher and endpoint before
 listing tools. On a public server Finder can help choose an operation
 and draft its inputs. "Reuse public request" copies earlier wording for
 that read. The person reviews the actual definition, values and scope.
+If the missing tool is distributed as software, ask whether a reviewed
+optional read is sufficient. Only for an optional read on a supporting
+host, offer "Local Node MCPB package" and "Find an MCPB package". It must
+work without an account, settings or extra launch arguments. It cannot
+satisfy a required startup read or a write. Never silently change timing.
+"Help me choose a package" can suggest a release for inspection. Never
+supply a trusted digest. Ask the operator to verify the publisher, code
+and SHA-256 independently and enter the pin only in the setup form.
+Inspection does not run code. "Launch once to list tools" runs software
+with the operator's file and network access. Installation allows future
+launches. The operator reviews the service and member grant separately.
 When a public search needs several queries, use one logical read. During
 Connect services the operator can choose Add public search phrases for an
 inspected account-free operation. Each call can select one of up to eight
@@ -1202,9 +1213,14 @@ selected member's recent complete public reads. It cannot verify the run,
 derived cells or coverage. Never offer this check for Slack or other
 account-backed reads.
 In View results, a member can propose a new optional read even when
-the plan began without services. The operator can review a stop, copy and edit the proposal,
-choose a source, approve the update and redeploy. Access needs a separate
-grant. Keep any known required services in the original design.
+the plan began without services. If there is no recognized request, use
+"Missing a service?" on that step if available. For an eligible request,
+"Find a public server or package before stopping" can keep an unverified
+lead in this window. Check for active work and a newer setup before
+stopping. An older revision may no longer restart. Review the stop, copy
+and edit the proposal, choose a source, approve the update and redeploy.
+Check the member grant and replace any outdated schedules separately.
+Keep any known required services in the original design.
 Open in Meta Console
 is for talking directly to members. A chat message does not start a workflow.
 For private build review, require a workflow with a producer and a separate

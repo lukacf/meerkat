@@ -8,14 +8,13 @@ from dataclasses import dataclass
 import json
 import re
 import sqlite3
-from threading import Event
 import time
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 
 from .blueprint import ID, parse_blueprint_json
-from .colony_client import ColonyClient, ColonyError, ColonyPlan
+from .colony_client import ColonyClient, ColonyError, ColonyPlan, LaunchExit
 from .local_team import SelectedTeam, selected_team
 from .projects import DraftConflict
 
@@ -262,7 +261,7 @@ class _Review:
 @dataclass
 class _Starting:
     launch: str
-    exited: Event
+    exited: LaunchExit
     deadline: float
 
     def pending(self):
@@ -312,10 +311,16 @@ class BrowserColony:
             return {"status": "unavailable"}
         state = host.get("status")
         if state == "absent":
-            if start and start.pending():
-                return {"status": "starting" if start.launch in launches else "unavailable"}
+            if start and not start.exited.is_set():
+                if start.launch not in launches:
+                    return {"status": "unavailable"}
+                if start.pending():
+                    return {"status": "starting"}
+                # A late host can still come up. Never infer exit from the polling deadline.
+                return {"status": "unavailable", "detail": "The launch process is still running. "
+                        "Check status again before trying to deploy another copy."}
             if start and start.launch in launches:
-                return {"status": "failed", "detail": "The host did not confirm startup. Check again before retrying."}
+                return {"status": "failed", "detail": start.exited.detail()}
             if not launches:
                 return {"status": "idle"}
             # Launches are newest first. A previous clean stop says nothing
@@ -325,7 +330,7 @@ class BrowserColony:
             return {"status": "unconfirmed", "detail": "No host is responding. Forge could not confirm a clean "
                     "shutdown. Check again or review the team before restarting."}
         if (state not in ("running", "stopping") or host.get("launch") not in launches
-                or (start and start.pending() and host["launch"] != start.launch)
+                or (start and not start.exited.is_set() and host["launch"] != start.launch)
                 or not _uuid(host.get("instance"))):
             return {"status": "unavailable"}
         self._starting.pop(digest, None)

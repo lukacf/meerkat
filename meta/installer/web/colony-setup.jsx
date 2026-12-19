@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { providerNames } from "./colony-session.mjs";
+import { request } from "./state.mjs";
 import { PortableTeamReview } from "./capability-requirements.jsx";
 import { ColonyServices } from "./colony-services.jsx";
+import { RegistryPackage } from "./colony-package.jsx";
 import { ColonyReviews } from "./colony-reviews.jsx";
 import { stopActivity } from "./colony-reviews.mjs";
 import { colonyRequest, checkColonyStatus, checkColonyProviders, openColonyConsole, reviewRestart } from "./colony-setup.mjs";
@@ -133,12 +135,31 @@ function StopActivity({ controls }) {
   </section>;
 }
 
-function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop, canPrepare, returnRun, clearReturnRun }) {
+function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop, canPrepare, revisionWarning,
+  guideId, version, onNewRevision, returnRun, clearReturnRun }) {
   const [stop, setStop] = useState(null);
   const question = useRef(null);
+  const reviewingStop = !!stop;
   useLayoutEffect(() => {
-    if (stop) question.current?.focus();
-  }, [stop]);
+    if (reviewingStop) question.current?.focus();
+  }, [reviewingStop]);
+  // Ordinary stop remains available even after the Guide advances. The
+  // separate stop_for_setup command already checks the saved team on the host.
+  useEffect(() => {
+    if (!stop?.checking) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    request(`/api/guide/${encodeURIComponent(guideId)}`, { signal, cache: "no-store", timeoutMs: 5000 })
+      .then(state => {
+        if (signal.aborted) return;
+        const valid = state?.id === guideId && Number.isSafeInteger(state.version) && state.version >= version;
+        if (valid && state.version > version) onNewRevision(state.version);
+        setStop({ unverified: !valid });
+      }, () => {
+        if (!signal.aborted) setStop({ unverified: true });
+      });
+    return () => controller.abort();
+  }, [stop, guideId, version, onNewRevision]);
   return <>
     <ForgeWelcomeOrientation colony phase="console" />
     <section className="colony-decision">
@@ -153,11 +174,19 @@ function RunningColony({ instance, teamSha256, detail, control, busy, onConsole,
     <ColonyReviews deploymentId={instance} teamSha256={teamSha256} request={control} busy={busy || !!stop}
       returnRun={returnRun} clearReturnRun={clearReturnRun} onPrepareRead={canPrepare ? (read, source) => setStop({ read, source }) : undefined}
       renderBackground={controls => <Background controls={controls} stop={stop} setStop={setStop}
-        question={question} busy={busy} onStop={onStop} />} />
+        question={question} busy={busy} onStop={onStop} revisionWarning={revisionWarning} />} />
   </>;
 }
 
-function Background({ controls, stop, setStop, question, busy, onStop }) {
+function StopRevision({ stop, warning }) {
+  if (warning || stop.read) return warning || null;
+  if (stop.checking) return <p role="status">Checking the saved setup revision…</p>;
+  if (stop.unverified) return <p role="alert">Forge could not check the saved revision. If the setup changed,
+    Forge may be unable to restart this colony. Check the latest setup before stopping.</p>;
+  return <p>Changing the saved setup after this check can prevent Forge from restarting this revision.</p>;
+}
+
+function Background({ controls, stop, setStop, question, busy, onStop, revisionWarning }) {
   return (
     <section className="colony-decision">
       <h3>Background operation</h3>
@@ -165,6 +194,7 @@ function Background({ controls, stop, setStop, question, busy, onStop }) {
       {stop ? <>
         <div ref={question} tabIndex={-1} role="group" aria-label="Review colony stop">
           <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
+          <StopRevision stop={stop} warning={revisionWarning} />
           <StopActivity controls={controls} />
           {stop.read && <>
             <p>{stop.read.manual ? "Your new optional read"
@@ -175,7 +205,11 @@ function Background({ controls, stop, setStop, question, busy, onStop }) {
               ? <p>After stopping, review the team and choose Copy to new read. The host checks the scope
                   before you choose a source. Adding the read requires a separate review for this deployment.</p>
               : <p>After stopping, review the team and choose Add optional services.</p>}
-            {stop.read.registryLead && <p>Unverified address kept for setup · <code>{stop.read.registryLead.endpoint}</code>.
+            {stop.read.registryLead?.archive_url && <>
+              <p>Unverified MCPB package kept for setup. Nothing has been downloaded or installed.</p>
+              <RegistryPackage item={stop.read.registryLead} />
+            </>}
+            {stop.read.registryLead?.endpoint && <p>Unverified address kept for setup · <code>{stop.read.registryLead.endpoint}</code>.
               You can review it after stopping. The service has not been contacted by this search.</p>}
             <p>{stop.read.manual ? "Your draft" : "The suggestion"} stays in this window. Nothing is sent to Finder or granted by stopping.</p>
             <p>If you add a service, replace the old daily schedules after deployment.</p>
@@ -183,9 +217,9 @@ function Background({ controls, stop, setStop, question, busy, onStop }) {
         </div>
         <div className="portable-export-actions">
           <button type="button" className="setup-action" disabled={busy} onClick={() => setStop(null)}>Keep running</button>
-          <button type="button" className="setup-action" disabled={busy} onClick={() => onStop(stop.read, stop.source)}>Confirm stop</button>
+          <button type="button" className="setup-action" disabled={busy || !!stop.checking} onClick={() => onStop(stop.read, stop.source)}>Confirm stop</button>
         </div>
-      </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setStop({})}>Stop colony</button>}
+      </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setStop({ checking: !revisionWarning })}>Stop colony</button>}
     </section>
   );
 }
@@ -204,7 +238,15 @@ const messages = {
 // one request at a time, including service edits, operator decisions and polls.
 export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, onRestart, onOpenLatest }) {
   const { file, ownsSelection } = review;
-  const management = !plan;
+  const [currentVersion, setCurrentVersion] = useState(plan ? version : review.currentVersion);
+  const historical = currentVersion !== version;
+  // A Guide that advanced in another tab no longer owns this deployment's
+  // provider settings. Observe its previous launch just like My deployments.
+  const management = !plan || historical;
+  const revisionWarning = historical && <p role="alert">
+    <strong>Forge cannot restart revision {version}.</strong> The saved setup is now at revision {currentVersion}.
+    Deploying the latest setup may start a different colony with separate state.
+  </p>;
   // Keep the read draft local to this selected team. The host receives
   // the ordinary stop request and must confirm every subsequent decision.
   const [requestedRead, setRequestedRead] = useState(review.requestedRead);
@@ -337,7 +379,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
     }
   };
   const reviewing = status?.status === "review";
-  return <LocalColonyReview title={management ? review.title : plan.project.name} sending={busy} cancelSetup={reviewing}
+  return <LocalColonyReview title={plan ? plan.project.name : review.title} sending={busy} cancelSetup={reviewing}
     onDismiss={reviewing ? () => update({ action: "cancel", review_id: reviewId }) : onDismiss}>
     <div className="colony-setup" ref={content}>
       {error && <div role="alert">
@@ -350,7 +392,8 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
         busy={busy} setup={setup} requestedRead={requestedRead} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
         : status?.status === "running"
           ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
-            onConsole={openConsole} canPrepare={!status.setup_pending && (!management || review.currentVersion === version)}
+            guideId={guideId} version={version} onNewRevision={setCurrentVersion}
+            onConsole={openConsole} canPrepare={!status.setup_pending && !historical} revisionWarning={revisionWarning}
             returnRun={returnRun} clearReturnRun={() => setReturnRun(null)} onStop={(read, source) => {
               setRequestedRead(read);
               setReturnRun(source);
@@ -364,7 +407,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
                 ? <button type="button" className="setup-action" disabled={busy} onClick={() => update()}>Check status</button> : null}
             {!following && status.status !== "unavailable" && (management
               ? <section className="colony-decision">
-                  {review.currentVersion === version ? <>
+                  {historical ? revisionWarning : <>
                     <p>{status.setup_pending === true
                       ? "You have an unfinished setup review for this deployment."
                       : "Check this team’s model access and services before restarting it."} Only Deploy starts the colony.</p>
@@ -372,9 +415,8 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
                       {operation === "restart" ? "Verifying saved team…" : status.setup_pending === true
                         ? "Resume setup review" : "Review restart"}
                     </button>
-                  </> : <p>This deployment uses revision {version}. The saved setup is now at revision {review.currentVersion}.
-                    A changed team can start a different colony with separate state. Check the latest setup before deploying.</p>}
-                  <button type="button" className="setup-action" disabled={busy} onClick={onOpenLatest}>Open latest setup</button>
+                  </>}
+                  {onOpenLatest && <button type="button" className="setup-action" disabled={busy} onClick={onOpenLatest}>Open latest setup</button>}
                 </section>
               : providers && <ModelAccess view={providers} busy={busy} save={edit => update(edit, true)}
                   onReview={() => update({ action: "plan" })} />)}

@@ -6,7 +6,7 @@ import {
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
-import { PackageRead } from "./colony-package.jsx";
+import { PackageRead, RegistryPackage } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validManualRead, validProposedRead, validReadHint, validReadLabel, validReadNames, validReadOperation } from "./colony-reviews.mjs";
@@ -89,6 +89,10 @@ function packageKey({ name, version, archive_url, archive_sha256 }) {
   return JSON.stringify([name, version, archive_url, archive_sha256]);
 }
 
+function registryKey(item) {
+  return item.archive_url ? packageKey(item) : listingKey(item);
+}
+
 // Match IDs before filtering or deduplicating records. A missing or ambiguous
 // association disables Finder for this search without hiding manual choices.
 function packageIds(previous, ids, result) {
@@ -138,8 +142,11 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     if (finder) setSearchNumber(value => value + 1);
     run({ action: "registry", keyword, confirm: "search", ...(after && { after }) }, result => {
       if (result.registry_failed) throw new Error("The last public registry search failed.");
-      const results = packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
-      const unique = new Map([...previous, ...results].map(item => [packageSearch ? packageKey(item) : listingKey(item), item]));
+      // Both kinds share one running request and its continuation. Stopped
+      // setup searches within the source type the operator already chose.
+      const results = running ? [...result.listings, ...(result.packages ?? [])]
+        : packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
+      const unique = new Map([...previous, ...results].map(item => [registryKey(item), item]));
       const token = result.next_after;
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
@@ -150,8 +157,9 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   }
 
   return <details ref={details}>
-    <summary>{packageSearch ? "Find an MCPB package" : running ? "Find a public server before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
-    {running && <p>Choosing an address does not contact the server or stop the colony.</p>}
+    <summary>{packageSearch ? "Find an MCPB package" : running ? "Find a public server or package before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    {running && <p>Keeping a result does not contact a server, download a package or stop the colony.
+      The host checks whether it can run Node MCPB packages during setup.</p>}
     {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
       Choosing an address won’t contact the service or sign you in.</p>}
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
@@ -174,18 +182,20 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
           packageSearch={{ tool: packageSearch.tool, listings, ids: registry.packageIds, finderRequest: registry.finderRequest }}
           change={choose} />}
     </>}
-    {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
+    {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and {running ? "each address or release" : "endpoint"} independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
-    {listings?.map(item => packageSearch ? <div key={packageKey(item)}>
-      <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
-      <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
-      <Action disabled={!packageSearch.clean} onClick={() => choose(item)}>Fill archive URL and directory digest</Action>
+    {listings?.map(item => packageSearch || (running && item.archive_url) ? <div key={packageKey(item)}>
+      {running && <strong>MCPB package</strong>}
+      <RegistryPackage item={item} />
+      {running ? <Action onClick={() => choose(item)}>Keep package for setup</Action>
+        : <Action disabled={!packageSearch.clean} onClick={() => choose(item)}>Fill archive URL and directory digest</Action>}
     </div> : <div key={listingKey(item)}>
+      {running && <strong>Public server</strong>}
       <RegistryListing item={item} />
       <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)}
         onClick={() => choose(running ? item : item.endpoint)}>{running ? "Keep for setup" : "Use this address"}</Action>
     </div>)}
-    {emptyPage && <p role="status">No new eligible {packageSearch ? "packages" : "servers"} on this page.{!next && !exhausted && " Try another keyword."}</p>}
+    {emptyPage && <p role="status">No new eligible {packageSearch ? "packages" : running ? "servers or packages" : "servers"} on this page.{!next && !exhausted && " Try another keyword."}</p>}
     {canFind && !url && emptyPage && !listings.length &&
       <p>For a public server address, try “Help me find a service” above and choose “Research with web search”.</p>}
     {next && <>
@@ -415,6 +425,7 @@ function SlackRead({ draft, change, optional, scope }) {
 
 function Source({ scope, services, draft, replace, optional, selected, registryLead, ...actions }) {
   const { kind, hosted } = draft;
+  const keptPackage = registryLead?.archive_url && packageAllowed(services, optional) ? registryLead : undefined;
   const stalePackage = draft.installed && !currentInstallation(services, scope.tool, draft.installed);
   const savedSlack = hasSavedSlack(services);
   const lookupUrl = hosted ? draft.endpoint : draft.url;
@@ -443,7 +454,12 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
   return <section className="portable-workflows" aria-label={`${scope.member} · ${scope.resource}`}>
     <h4>{selected && <><mark>Selected read</mark>{" "}</>}{scope.member} · {scope.resource}</h4>
     <p>{scope.operation} · {scope.purpose}</p>
-    {registryLead && <div>
+    {keptPackage && !kind && <div>
+      <p><strong>Unverified package kept before stopping</strong></p>
+      <RegistryPackage item={keptPackage} />
+      <Action onClick={() => choose("installed")}>Review kept package</Action>
+    </div>}
+    {registryLead?.endpoint && <div>
       <p><strong>Unverified registry lead</strong> · You chose this address before stopping the colony.
         Check the publisher and endpoint independently before connecting.</p>
       <RegistryListing item={registryLead} />
@@ -464,7 +480,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       <option value="text">Fixed excerpt</option>
       {!optional && services.allow_report && <option value="report">Local JSON report</option>}
     </Field>
-    {kind === "installed" && packageAllowed(services, optional) && <PackageRead draft={draft} change={change}
+    {kind === "installed" && packageAllowed(services, optional) && <PackageRead draft={draft} change={change} keptPackage={keptPackage}
       stale={stalePackage} services={services} scope={scope} run={actions.run} Registry={Registry} finderReview={actions.finderReview}
       review={actions.packageReview} setReview={actions.setPackageReview} />}
     {kind === "text" && <>
@@ -793,13 +809,13 @@ function newReadKey(hint, services, addition, registryLead) {
   // object. Only carry a draft across a verifiable host epoch.
   const epoch = addition === null ? services.extend_epoch : addition?.epoch;
   if (typeof epoch !== "string" || !/^[1-9][0-9]*$/.test(epoch) ||
-      addition?.pending || addition?.retry_sha256 || services.interrupted ||
+      addition?.retry_sha256 || services.interrupted ||
       (!validProposedRead(hint) && !validManualRead(hint)) || !services.extend_members?.includes(hint.identity)) return null;
   // A change of purpose cannot create another read for an existing target.
   if ([...services.required, ...(services.optional ?? [])].some(row => row.member === hint.identity &&
       row.operation === hint.operation && row.resource === hint.resource)) return null;
   return JSON.stringify([epoch, hint.manual, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search,
-    registryLead && listingKey(registryLead)]);
+    registryLead && registryKey(registryLead)]);
 }
 
 // The stopped host can allocate a different tool. Match the declared read
@@ -818,6 +834,9 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const [inventory, setInventory] = useState(null);
   const [packageReview, setPackageReview] = useState(null);
   const [prepared, setPrepared] = useState(null);
+  // A verified preview temporarily hides the copied proposal. Remember its
+  // key with this editor's drafts so changing the extension retires both.
+  const [reviewedProposal, setReviewedProposal] = useState(null);
   const [finderReview, setFinderReview] = useState(null);
   const [editing, setEditing] = useState(!!services.addition?.pending);
   const [creating, setCreating] = useState(null);
@@ -834,16 +853,20 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   // Only the browser carries a directory result. Keep it separate from the
   // member's wire scope and Finder text, even on a copied proposal.
   const { registryLead, ...requestedRead } = handoff ?? {};
-  const lead = services.allow_public === true && validRegistryLead(registryLead) ? registryLead : undefined;
-  const newRead = newReadKey(requestedRead, services, addition, lead);
+  const lead = services.allow_public === true && (validRegistryLead(registryLead) ||
+    (services.allow_packages === true && services.package_node_missing !== true && validRegistryPackage(registryLead)))
+    ? registryLead : undefined;
+  const proposalKey = newReadKey(requestedRead, services, addition, lead);
+  const newRead = !addition?.pending && proposalKey;
   const copied = newRead && creating === newRead;
   const selected = extension
-    ? newRead && chosenProposal === newRead && sameRead(requestedRead, extension) && extension
+    ? newRead && (chosenProposal ?? reviewedProposal) === newRead && sameRead(requestedRead, extension) && extension
     : authorized === true && !interrupted && requestedScope(requestedRead, services.optional ?? [], addition);
   useLayoutEffect(() => {
     if (creating && creating !== "manual" && !copied) setCreating(null);
     if (chosenProposal && !copied && !(extension && selected)) setChosenProposal(null);
-  }, [creating, copied, chosenProposal, extension, selected, setChosenProposal]);
+    if (reviewedProposal && reviewedProposal !== proposalKey) setReviewedProposal(null);
+  }, [creating, copied, chosenProposal, extension, selected, setChosenProposal, reviewedProposal, proposalKey]);
   const adding = !!(authorized && addition && (extension || editing || addition.pending || addition.retry_sha256));
   const choices = adding ? { ...services, required: [], optional: extension ? [extension] : addition.missing } : services;
   const { required, optional = [] } = choices;
@@ -871,6 +894,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
         setFinderReview(result?.finder);
       if (command.action === "authorize" || command.action === "skip") {
         setChosenProposal(null);
+        setReviewedProposal(null);
         setPrepared(null);
         setInventory(null);
         setDrafts({});
@@ -896,7 +920,13 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
       if (skip && !interrupted && !adding) return run({ action: "skip" });
       const draftsInOrder = [...required, ...optional].map(scope => drafts[scopeKey(scope)] ?? {});
       const command = prepareReads(choices, draftsInOrder);
-      run(command, result => setPrepared(checkPreview(result, choices, command.bindings, project)));
+      run(command, result => {
+        setPrepared(checkPreview(result, choices, command.bindings, project));
+        if (extension && selected) {
+          setReviewedProposal(newRead);
+          setChosenProposal(null);
+        }
+      });
     } catch (failure) { setError(failure.message); }
   }
 

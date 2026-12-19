@@ -762,10 +762,17 @@ async fn serve(
     Ok(change)
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
     // A workflow can overflow a default Tokio worker after admission. Run
     // both the main future and its workers on Core's host stack budget.
-    meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?
+    let result = meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?;
+    #[cfg(unix)]
+    if let Err(err) = &result
+        && let Some(failure) = err.downcast_ref::<browser::LaunchFailure>()
+    {
+        return Ok(std::process::ExitCode::from(*failure as u8));
+    }
+    result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 fn colony_command() -> clap::Command {

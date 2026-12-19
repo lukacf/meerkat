@@ -140,6 +140,22 @@ fn send(value: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+// Only browser-host maps these startup phases to process exit codes. No
+// diagnostics, paths or credentials cross the detached process boundary.
+// The browser client still needs a matching control reply for success.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[repr(u8)]
+pub(super) enum LaunchFailure {
+    #[error("invalid colony launch receipt")]
+    Receipt = 41,
+    #[error("unable to reopen reviewed team or model settings")]
+    Inputs = 42,
+    #[error("unable to bind the reviewed destination")]
+    Destination = 43,
+    #[error("host inputs changed after review")]
+    Changed = 44,
+}
+
 impl Target {
     fn load(&self) -> Result<(Options, meerkat_core::Config, PortableTeam, Vec<u8>)> {
         if !self.state_dir.is_absolute() || !self.team.is_absolute() {
@@ -273,17 +289,23 @@ impl Target {
     }
 
     async fn start(&self) -> Result<()> {
-        let line = stdio::read_line(&mut io::stdin().lock())?.ok_or("Missing launch selection")?;
-        let receipt: Receipt = decode(&line)?;
-        let (mut options, config, _, bytes) = self.load()?;
-        if receipt.launch.is_nil() || receipt.team != ContentDigest::of_bytes(&bytes) {
-            return Err("Launch selection changed".into());
+        let line = stdio::read_line(&mut io::stdin().lock())
+            .map_err(|_| LaunchFailure::Receipt)?
+            .ok_or(LaunchFailure::Receipt)?;
+        let receipt: Receipt = decode(&line).map_err(|_| LaunchFailure::Receipt)?;
+        if receipt.launch.is_nil() {
+            return Err(LaunchFailure::Receipt.into());
+        }
+        let (mut options, config, _, bytes) = self.load().map_err(|_| LaunchFailure::Inputs)?;
+        if receipt.team != ContentDigest::of_bytes(&bytes) {
+            return Err(LaunchFailure::Changed.into());
         }
         let (inputs, selection) = self
             .bind(&mut options, receipt.destination.as_ref())
-            .await?;
+            .await
+            .map_err(|_| LaunchFailure::Destination)?;
         if receipt.inputs != inputs {
-            return Err("Host inputs changed after review".into());
+            return Err(LaunchFailure::Changed.into());
         }
         if Box::pin(super::run_team(
             &options,

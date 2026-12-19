@@ -88,40 +88,145 @@ test("the host can offer roster members and return the exact requested read befo
   assert.throws(() => check({ addition: { extension: { ...read, resource: "other" } } }, command));
 });
 
-test("a stopped team with no original reads offers setup and pauses deployment while adding one", async t => {
+async function withSetup(t, props, fetch, check) {
   const window = browser(t);
   window.sessionStorage.setItem("forge.colony.session", "y".repeat(43));
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const { BrowserColonySetup } = await loadTestModule("colony-setup.jsx", { loader: { ".css": "empty" } });
   const { createRoot } = await import("react-dom/client");
-  const member = "writer:main";
-  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { project: "trails", needs: [], may_request: [] } });
-  const file = { portable_team: team, portable_team_sha256: "a".repeat(64) };
-  const calls = [];
-  globalThis.fetch = async (url, options) => {
-    calls.push(options.method ?? "GET");
-    return Response.json({ version: 1, status: "review", review_id: "stopped", team, sha256: file.portable_team_sha256,
-      services: { authorized: true, ready: true, required: [], optional: [], saved_sources: [], servers: [],
-        extend_members: [member], addition: null } });
-  };
+  globalThis.fetch = fetch;
   const root = createRoot(document.querySelector("main"));
   const previous = globalThis.IS_REACT_ACT_ENVIRONMENT;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   try {
-    await act(async () => root.render(React.createElement(BrowserColonySetup, { guideId: "example", version: 1,
-      plan: { project: { name: "Trails", slug: "trails" } }, review: { file, ownsSelection: () => true } })));
+    await act(async () => root.render(React.createElement(BrowserColonySetup, { guideId: "example", ...props })));
     const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
-    assert.equal(button("Deploy").disabled, false);
-    await act(async () => button("Add a read").click());
-    assert.ok(button("Deploy").disabled);
-    await act(async () => button("Cancel new read").click());
-    assert.equal(button("Deploy").disabled, false);
-    assert.deepEqual(calls, ["GET"]);
+    await check(button, label => act(async () => button(label).click()));
   } finally {
     await act(async () => root.unmount());
     globalThis.IS_REACT_ACT_ENVIRONMENT = previous;
   }
+}
+
+test("a stopped team with no original reads offers setup and pauses deployment while adding one", async t => {
+  const member = "writer:main";
+  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { project: "trails", needs: [], may_request: [] } });
+  const file = { portable_team: team, portable_team_sha256: "a".repeat(64) };
+  const calls = [];
+  await withSetup(t, { version: 1, plan: { project: { name: "Trails", slug: "trails" } },
+    review: { file, ownsSelection: () => true } }, async (url, options) => {
+    calls.push(options.method ?? "GET");
+    return Response.json({ version: 1, status: "review", review_id: "stopped", team, sha256: file.portable_team_sha256,
+      services: { authorized: true, ready: true, required: [], optional: [], saved_sources: [], servers: [],
+        extend_members: [member], addition: null } });
+  }, async (button, click) => {
+    assert.equal(button("Deploy").disabled, false);
+    await click("Add a read");
+    assert.ok(button("Deploy").disabled);
+    await click("Cancel new read");
+    assert.equal(button("Deploy").disabled, false);
+    assert.deepEqual(calls, ["GET"]);
+  });
+});
+
+for (const [currentVersion, historical] of [[7, true], [2, false]]) {
+  test(`stop review ${historical ? "warns before stopping a historical deployment" : "keeps restart available for the current deployment"}`, async t => {
+    const selection = { version: 2, sha256: "a".repeat(64) };
+    const review = { title: "Trails", file: { portable_team_sha256: selection.sha256 }, currentVersion, ownsSelection: () => true };
+    const calls = [];
+    await withSetup(t, { version: selection.version, review, onOpenLatest() {} }, async (url, options) => {
+      if (url === "/api/guide/example") return Response.json({ id: "example", version: currentVersion });
+      if (!options.body) return Response.json({ ...selection, status: "running", instance: "host-2" });
+      const body = JSON.parse(options.body);
+      calls.push(body);
+      if (body.action === "stop") return Response.json({ ...selection, status: "stopped" });
+      return Response.json({ reads: [], schedules: [], workflows: {}, workflow_activity: { pending: 0, running: 1 } });
+    }, async (button, click) => {
+      await click("Stop colony");
+      const question = document.querySelector('[aria-label="Review colony stop"]');
+      assert.equal(document.activeElement === question, true);
+      assert.match(question.textContent, /1 running/);
+      if (historical) {
+        assert.match(question.querySelector('[role="alert"]').textContent, /cannot restart revision 2.*revision 7.*separate state/);
+      } else {
+        assert.doesNotMatch(question.textContent, /cannot restart|could not check/);
+        assert.match(question.textContent, /after this check/);
+      }
+      await click("Keep running");
+      assert.ok(button("Stop colony") && !button("Confirm stop"));
+      await click("Stop colony");
+      assert.deepEqual(calls, [{ ...selection, action: "control", instance: "host-2", command: { action: "controls" } }]);
+      await click("Confirm stop");
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[1], { ...selection, action: "stop", instance: "host-2" });
+      assert.ok(button("Open latest setup"));
+      assert.equal(!!button("Review restart"), !historical);
+      if (historical) assert.match(document.body.textContent, /cannot restart revision 2/);
+    });
+  });
+}
+
+for (const fromGuide of [false, true]) {
+  test(`a Guide edit in another tab is visible before stopping from ${fromGuide ? "the Guide" : "My deployments"}`, async t => {
+    const selection = { version: 2, sha256: "b".repeat(64) };
+    const review = { title: "Trails", file: { portable_team_sha256: selection.sha256 }, currentVersion: 2, ownsSelection: () => true };
+    const calls = [];
+    let edit;
+    const source = fromGuide ? { plan: { project: { name: "Trails" } } } : { onOpenLatest() {} };
+    await withSetup(t, { version: 2, review, ...source }, async (url, options) => {
+      if (url === "/api/guide/example") {
+        calls.push(options.cache);
+        return new Promise(resolve => { edit = () => resolve(Response.json({ id: "example", version: 3 })); });
+      }
+      if (!options.body) return Response.json({ ...selection, status: "running", instance: "host-2" });
+      const body = JSON.parse(options.body);
+      calls.push(body.command?.action ?? body.action);
+      if (body.action === "stop") return Response.json({ ...selection, status: "stopped" });
+      return Response.json({ reads: [], schedules: [], workflows: {} });
+    }, async (button, click) => {
+      await click("Stop colony");
+      assert.ok(button("Confirm stop").disabled);
+      await click("Confirm stop");
+      assert.deepEqual(calls, ["controls", "no-store"]);
+      await act(async () => edit());
+      assert.match(document.activeElement.textContent, /cannot restart revision 2.*revision 3.*separate state/);
+      assert.equal(button("Confirm stop").disabled, false);
+      await click("Confirm stop");
+      assert.deepEqual(calls, ["controls", "no-store", "stop"]);
+      assert.ok(!button("Review restart") && !button("Review team and services"));
+      assert.equal(!!button("Open latest setup"), !fromGuide);
+      assert.match(document.body.textContent, /cannot restart revision 2/);
+    });
+  });
+}
+
+test("cancelled checks cannot change a later review and unverified revisions still allow an explicit stop", async t => {
+  const selection = { version: 2, sha256: "c".repeat(64) };
+  const review = { title: "Trails", file: { portable_team_sha256: selection.sha256 }, currentVersion: 2, ownsSelection: () => true };
+  const calls = [];
+  let late;
+  await withSetup(t, { version: 2, review }, async (url, options) => {
+    if (url === "/api/guide/example") {
+      if (late) return Response.json({ id: "other", version: 5 });
+      return new Promise(resolve => { late = () => resolve(Response.json({ id: "example", version: 4 })); });
+    }
+    if (!options.body) return Response.json({ ...selection, status: "running", instance: "host-2" });
+    const body = JSON.parse(options.body);
+    calls.push(body.command?.action ?? body.action);
+    if (body.action === "stop") return Response.json({ ...selection, status: "stopped" });
+    return Response.json({ reads: [], schedules: [], workflows: {} });
+  }, async (button, click) => {
+    await click("Stop colony");
+    await click("Keep running");
+    await click("Stop colony");
+    await act(async () => late());
+    assert.match(document.activeElement.textContent, /could not check the saved revision/);
+    assert.doesNotMatch(document.activeElement.textContent, /revision [45]/);
+    assert.deepEqual(calls, ["controls"]);
+    await click("Confirm stop");
+    assert.deepEqual(calls, ["controls", "stop"]);
+  });
 });
 
 test("committed local reads require ordered distinct updates, optional saved sources and the original declarations", () => {

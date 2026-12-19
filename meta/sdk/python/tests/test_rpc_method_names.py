@@ -667,6 +667,26 @@ async def test_agent_memory_verdicts_rpc_name_params_and_result():
         ("dream-1", "dead_weight")
     ]
     assert under.verdicts[0].rationale == "no reply depended on it"
+    assert under.usage.status is None
+    for status in ("unreadable", "unmeasured"):
+        record["usage"] = {"status": status, "turn_injections": 2}
+        page = await handle.list_agent_memory_verdicts("identity:desk")
+        (under,) = page.records
+        assert under.usage.status == status
+        assert under.usage.turn_injections == 2
+        assert under.usage.injected_count is None
+        assert under.usage.explicit_recall_count is None
+        assert under.usage.judged_useful_count is None
+
+    for bad in (
+        {"status": "later", "turn_injections": 2},
+        {"status": "unmeasured", "injected_count": 0, "turn_injections": 2},
+        {"status": "unreadable"},
+        {"turn_injections": 2},
+    ):
+        record["usage"] = bad
+        with pytest.raises(ValueError, match="agent_memory_record_usage"):
+            await handle.list_agent_memory_verdicts("identity:desk")
 
 
 @pytest.mark.asyncio

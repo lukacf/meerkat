@@ -1918,6 +1918,52 @@ describe("long-term agents in the console", () => {
     expect(await record("warden")).toContain("As its profile says");
   }, 60_000);
 
+  it.each(["completed", "superseded"])("keeps the schedule retry across a receipt until the archive is %s", async (next) => {
+    const family = createScriptedIdentityFamily();
+    family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
+    family.setSchedules("scout", [
+      { schedule_id: "sched-01", name: "Morning report" },
+      { schedule_id: "sched-02", name: "Weekly digest" },
+    ]);
+    const { view } = await openRoster(family);
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:archive"));
+    const confirm = await find(view, "identity-confirm:scout:archive");
+    family.failSchedulesAfter("scout", 1);
+    fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));
+    const words = () => noticeWords(view.getByTestId("identity-notice"));
+    const retry = await find(view, "identity-retry");
+    expect(words()).toContain("Morning report");
+    expect(words()).toContain("Not every schedule could be changed.");
+
+    family.scriptNext("meta/identity/archive", { refuse: { kind: "changes_held" } });
+    fireEvent.click(retry);
+    await waitFor(() => expect(words()).toContain("The retry was refused. Try again to finish changing its schedules."));
+    const [first] = calls(family, "meta/identity/archive");
+    expect(calls(family, "meta/identity/operation")).toEqual([{ request_id: first!.request_id }]);
+    expect(words()).toContain("Scout is archived");
+    expect(words()).not.toContain("Morning report");
+    expect(family.schedulesOf("scout")[1].state).toBe("active");
+
+    if (next === "superseded") {
+      const digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+      expect(family.handle("meta/identity/unarchive", {
+        request_id: "another-change", name: "scout", expected_spec_digest: digest,
+      }).result.outcome).toBe("done");
+    }
+    fireEvent.click(view.getByTestId("identity-retry"));
+    await gone(view, "identity-retry");
+    expect(calls(family, "meta/identity/archive")).toEqual([first, first, first]);
+    expect(words()).not.toContain("The retry was refused.");
+    if (next === "superseded") {
+      expect(words()).not.toContain("schedule");
+      expect(family.schedulesOf("scout")[0].state).toBe("active");
+    } else {
+      expect(words()).toContain("Morning report, Weekly digest");
+      expect(family.schedulesOf("scout")[1].state).toBe("paused_for_target");
+    }
+  });
+
   it("an_archive_an_unarchive_and_a_removal_say_what_became_of_the_agents_schedules", async () => {
     const family = createScriptedIdentityFamily();
     family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
@@ -1966,9 +2012,7 @@ describe("long-term agents in the console", () => {
     await find(view, "roster-row:scout");
     fireEvent.click(view.getByTestId("identity-confirm-cancel"));
 
-    // An archive whose answer is lost: trying again is answered with the
-    // agent's state and nothing of its schedules, which only a first answer
-    // states. The console says what it was told and no more.
+    // A retry after a lost response still gets the current schedule report.
     await selectAgent(view, "scout");
     fireEvent.click(view.getByTestId("roster-action:scout:archive"));
     confirm = await find(view, "identity-confirm:scout:archive");
@@ -1978,7 +2022,7 @@ describe("long-term agents in the console", () => {
     expect(notice.querySelector("[data-outcome='failed']") === null).toBe(false);
     fireEvent.click(within(notice).getByTestId("identity-retry"));
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Scout is archived"), { timeout: 5_000 });
-    expect(noticeWords(view.getByTestId("identity-notice"))).not.toMatch(/schedule/i);
+    expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its 3 schedules are paused until it is unarchived");
     expect(states()).toEqual(["paused_for_target", "paused_for_target", "paused_for_target"]);
     fireEvent.click(view.getByTestId("identity-confirm-cancel"));
 
@@ -1999,19 +2043,26 @@ describe("long-term agents in the console", () => {
     expect(noticeWords(notice)).toContain("Its 2 schedules are ended: Morning report, Weekly digest.");
     expect(noticeWords(notice)).toContain("Not every schedule could be changed. Try again to follow the rest.");
     expect(states()).toHaveLength(1);
-    // Trying again sends the same request. Its answer states nothing of the
-    // schedules: what the first answer said stays, and the console says
-    // that the team was asked again.
+    // A second partial attempt keeps the retry available, with fresh counts.
+    family.failSchedulesAfter("scout", 0);
     fireEvent.click(within(notice).getByTestId("identity-retry"));
-    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("The team was asked again to follow the rest."), { timeout: 5_000 });
+    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its schedules could not be changed."), { timeout: 5_000 });
+    notice = view.getByTestId("identity-notice");
+    expect(noticeWords(notice)).not.toContain("Morning report");
+    expect(states()).toHaveLength(1);
+    const retry = within(notice).getByTestId("identity-retry");
+    retry.focus();
+    expect(retry.ownerDocument.activeElement).toBe(retry);
+    fireEvent.click(retry);
+    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its schedule is ended."), { timeout: 5_000 });
     notice = view.getByTestId("identity-notice");
     expect(noticeWords(notice)).toContain("Scout is removed");
-    expect(noticeWords(notice)).toContain("Its 2 schedules are ended: Morning report, Weekly digest.");
-    expect(noticeWords(notice)).not.toContain("Try again to follow the rest");
-    expect(within(notice).queryByTestId("identity-retry") === null).toBe(true);
+    expect(within(notice).queryByTestId("identity-retry")).toBeNull();
+    expect(notice.ownerDocument.activeElement).toBe(within(confirm).getByTestId("identity-confirm-cancel"));
     const removed = calls(family, "meta/identity/remove");
-    expect(removed).toHaveLength(2);
+    expect(removed).toHaveLength(3);
     expect(removed[1]).toEqual(removed[0]);
+    expect(removed[2]).toEqual(removed[0]);
     expect(states()).toEqual([]);
     view.unmount();
   }, 60_000);

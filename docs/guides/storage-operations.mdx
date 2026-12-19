@@ -230,6 +230,12 @@ rkat --realm home storage doctor \
   --json
 ```
 
+Check that each copy has a readable manifest for the selected realm and a
+supported disk backend. Meerkat checks all the copies before archiving any
+of them and confirms their manifests again while the fences are held. A
+misplaced or unreadable copy can prevent reconciliation even when the
+other two copies agree.
+
 Choose the root whose copy should remain authoritative, then apply explicitly:
 
 ```bash
@@ -245,6 +251,12 @@ held. The selected copy remains where it lies. Other copies are archived
 read-only with the registered `*.pre-<version>-<timestamp>` naming scheme.
 Meerkat does not synthesize or merge divergent WorkGraph event streams,
 schedule aggregates, or session histories.
+
+The comparison covers the SQLite inventory and its companion files, JSONL
+sessions, blobs and artifacts. A failed directory scan or file read makes
+the comparison inconclusive. The command keeps every copy in place and
+reports the path it could not inspect. Resolve the reported storage fault,
+then rerun the dry run before adopting a copy.
 
 `--adopt-root` requires `--apply` and must name one of the swept roots that
 actually contains the realm.
@@ -313,7 +325,14 @@ Only `*.pre-<version>-<timestamp>` backups and
 The command never deletes a live realm or an unregistered filename. Use
 `rkat realm delete` or `rkat realm prune` for realm lifecycle.
 
-Exit status is `1` only when deletion/reporting errors occur.
+A scoped prune checks the stored realm ID. For example, `a.b` and `a_b`
+both use the directory name `a_b`. A directory name alone cannot identify
+which of these realms owns an archive. Unattributed root-level file
+backups stay out of a scoped plan.
+
+If the command cannot establish the selected inventory, it reports the
+error before deleting anything. Enumeration, reporting and deletion errors
+return exit status `1`.
 
 ## Recover From A Durable Projection Halt
 

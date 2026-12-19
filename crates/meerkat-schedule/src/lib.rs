@@ -54,18 +54,20 @@ pub use runnable::{
     HostRunnableRegistry, HostRunnableRegistryError, RunnableProbe, ScheduleRunnableHost,
 };
 pub use service::{
-    ReservedHostRunnable, ScheduleService, WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE,
+    ReservedHostRunnable, ScheduleService, SelectedSchedule, WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+    WORKGRAPH_WAIT_RUNNABLE,
 };
 pub use store::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, ClaimDueRequest, ClaimDueResult, DisabledScheduleStore,
-    LaterDueOccurrence, MemoryScheduleStore, NewestDueIndex, OccurrenceFilter, PendingSupersession,
-    RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest, RenewOccurrenceLeaseResult,
-    RenewScheduleExecutorLeaseOutcome, RenewScheduleExecutorLeaseRequest, ScheduleExecutorLease,
-    ScheduleExecutorLeaseObservation, ScheduleFilter, ScheduleMutationCommit, ScheduleRefillBatch,
-    ScheduleRefillCandidate, ScheduleStore, ScheduleStoreActionTime, ScheduleStoreKind,
-    ScheduleStoreRowFault, ScheduleStoreRowFaultKind, ScheduleStoreWakeMode,
-    apply_supersession_feedback, older_never_claimed, replaced_due_times,
+    LaterDueOccurrence, MemoryScheduleStore, NewestDueIndex, OccurrenceFilter, OccurrencePageKey,
+    PendingSupersession, RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest,
+    RenewOccurrenceLeaseResult, RenewScheduleExecutorLeaseOutcome,
+    RenewScheduleExecutorLeaseRequest, ScheduleExecutorLease, ScheduleExecutorLeaseObservation,
+    ScheduleFilter, ScheduleMutationCommit, ScheduleRefillBatch, ScheduleRefillCandidate,
+    ScheduleStore, ScheduleStoreActionTime, ScheduleStoreKind, ScheduleStoreRowFault,
+    ScheduleStoreRowFaultKind, ScheduleStoreWakeMode, apply_supersession_feedback,
+    older_never_claimed, replaced_due_times,
 };
 pub use succession::{ScheduleExpiryHost, ScheduleExpiryNotTold, ScheduleSuccessorChange};
 pub use surface::wire_schedule_tools;
@@ -88,12 +90,13 @@ pub use types::{
     FlowParams, FlowParamsError, ForkContextSpec, HelperOptionsSpec, HostRunnableName,
     HostRunnableNameError, HostRunnableParams, HostRunnableParamsError, HostRunnableTargetBinding,
     IdentityTargetBinding, IntervalTriggerSpec, MOB_MEMBER_IDENTITY_TARGET_PREFIX, MisfirePolicy,
-    MissingTargetPolicy, MobTargetBinding, Occurrence, OccurrenceFailureClass, OccurrenceId,
-    OccurrenceOrdinal, OccurrencePhase, OccurrenceTargetProbeOutcome, OverdueCatchUp,
-    OverlapPolicy, ResolvedSpawnSnapshot, RuntimeCompletionOutcome, RuntimeDeliveryOutcome,
-    Schedule, ScheduleConfig, ScheduleDefinitionOptions, ScheduleEndReason, ScheduleEnded,
-    ScheduleExpiryChange, ScheduleId, SchedulePhase, ScheduleRevision, ScheduleSpawnTooling,
-    ScheduledMobAction, ScheduledMobBackendKind, ScheduledMobRuntimeMode, ScheduledSessionAction,
+    MissingTargetPolicy, MobTargetBinding, Occurrence, OccurrenceActionClock,
+    OccurrenceFailureClass, OccurrenceId, OccurrenceOrdinal, OccurrencePhase,
+    OccurrenceTargetProbeOutcome, OverdueCatchUp, OverlapPolicy, ResolvedSpawnSnapshot,
+    RuntimeCompletionOutcome, RuntimeDeliveryOutcome, Schedule, ScheduleConfig,
+    ScheduleDefinitionOptions, ScheduleEndReason, ScheduleEnded, ScheduleExpiryChange, ScheduleId,
+    SchedulePhase, ScheduleRevision, ScheduleSpawnTooling, ScheduledMobAction,
+    ScheduledMobBackendKind, ScheduledMobRuntimeMode, ScheduledSessionAction,
     SessionMaterializationSpec, SessionSpecRefusal, SessionTargetBinding, TargetBinding,
     TriggerSpec, UpdateScheduleRequest, direct_reasoning_effort_refusal,
 };

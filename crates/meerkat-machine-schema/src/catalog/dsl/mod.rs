@@ -32,6 +32,7 @@ impl<T: Clone + Default> OptionValueExt<T> for Option<&T> {
     }
 }
 
+pub mod actor_materialization;
 pub mod approval_lifecycle;
 pub mod auth_machine;
 pub mod detached_job;
@@ -1422,6 +1423,72 @@ pub fn dsl_session_persistence_version_authority_machine_production_schema() -> 
     )
 }
 
+fn registration_phase_binding() -> NamedTypeBinding {
+    NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"])
+}
+
+/// A registration-scoped handoff, outside the durable machine registry.
+/// Its private runtime expansion is checked against this catalog schema.
+pub fn actor_materialization_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::type_path(
+                "ClaimId",
+                "crate::catalog::dsl::actor_materialization::ClaimId",
+            ),
+            NamedTypeBinding::type_path_enum(
+                "MeerkatPhase",
+                "crate::catalog::dsl::meerkat_machine::MeerkatPhase",
+                &meerkat_machine::MeerkatMachineState::schema()
+                    .state
+                    .phase
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.as_str())
+                    .collect::<Vec<_>>(),
+            ),
+            registration_phase_binding(),
+        ],
+        Vec::new(),
+    )
+    .with_tlc_model(crate::MachineTlcModel {
+        ci: actor_slot_profile(),
+        deep: actor_slot_profile(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 10,
+            seq_limit: 1,
+            set_limit: 2,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    })
+}
+
+// A returning builder and a different claimant must both be in the model.
+// No claim ID would make almost every transition unreachable.
+fn actor_slot_profile() -> crate::MachineTlcProfile {
+    crate::MachineTlcProfile {
+        named_values: [(
+            crate::identity::NamedTypeId::from_trusted_catalog_literal("ClaimId"),
+            vec![
+                crate::TlcValue::String("red".into()),
+                crate::TlcValue::String("green".into()),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+pub fn actor_materialization_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        actor_materialization_schema_metadata()
+            .attach_to(actor_materialization::ActorMaterializationState::schema()),
+        "meerkat-runtime",
+        "actor_materialization",
+    )
+}
+
 pub fn session_persistence_version_authority_schema_metadata() -> MachineSchemaMetadata {
     machine_schema_metadata(
         vec![NamedTypeBinding::string_enum(
@@ -2764,7 +2831,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "Provider",
                 &["Anthropic", "OpenAI", "Gemini", "SelfHosted", "Other"],
             ),
-            NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"]),
+            registration_phase_binding(),
             NamedTypeBinding::string_enum(
                 "RoutingApprovalParentKind",
                 &["SwitchTurn", "ImageOperation"],
@@ -3986,6 +4053,9 @@ runtime_internal_inputs!(
         // of the registration it replaces, an operation that the
         // registration in its place does not hold. No caller can ask for it.
         RecordOperationLeftAtOwnerReload,
+        // The turn driver delivers commands and receives the hook plan.
+        ObserveBoundaryCancellation,
+        PlanBoundaryCompletion,
     ]
 );
 

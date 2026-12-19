@@ -14,7 +14,7 @@ import type {
   MemoryScopeOverview,
   MemoryTrust,
 } from "../../types";
-import { normalizeDreamRunDetail, scopeGroupKey } from "./model";
+import { normalizeDreamRunDetail, recordUtility, scopeGroupKey } from "./model";
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -290,9 +290,9 @@ export function supersedeLinks(records: ReadonlyArray<MemoryPanelRecord>): Array
 }
 
 /** How often a record was used: given to agents, recalled, judged useful. */
-export function recordUses(record: Pick<MemoryPanelRecord, "usage">): number {
-  const usage = record.usage;
-  return (usage?.injected_count ?? 0) + (usage?.explicit_recall_count ?? 0) + (usage?.judged_useful_count ?? 0);
+export function recordUses(record: Pick<MemoryPanelRecord, "usage">): number | null {
+  const utility = recordUtility(record);
+  return utility.available ? utility.injected + utility.recalled + utility.useful : null;
 }
 
 export interface KindCluster {
@@ -314,14 +314,16 @@ export function kindClusters(records: ReadonlyArray<MemoryPanelRecord>): KindClu
       const level = trustLevel(record.trust);
       if (level >= 1) trust[level - 1] += 1;
     }
-    const top = [...members]
-      .sort((a, b) => recordUses(b) - recordUses(a) || (recordChangedAt(b) ?? 0) - (recordChangedAt(a) ?? 0))
+    const top = members
+      .map((record) => ({ record, uses: recordUses(record) }))
+      .filter((entry): entry is { record: MemoryPanelRecord; uses: number } => entry.uses !== null)
+      .sort((a, b) => b.uses - a.uses || (recordChangedAt(b.record) ?? 0) - (recordChangedAt(a.record) ?? 0))
       .slice(0, 3)
-      .map((record) => ({
+      .map(({ record, uses }) => ({
         id: record.id,
         realm: record.scope.realm,
         title: record.title || "Untitled record",
-        uses: recordUses(record),
+        uses,
       }));
     return {
       kind,

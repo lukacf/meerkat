@@ -438,6 +438,102 @@ impl LatestOnlyPlanning {
 /// occurrences may have fired.
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
+/// A named operation follows the id through concurrent edits. A change
+/// that follows an agent instead depends on the target and the routing
+/// labels observed when the schedule was selected. A decision made on
+/// the whole row must still match it, even for an edit that leaves the
+/// schedule revision unchanged.
+#[derive(Clone, Copy)]
+enum ScheduleSelection<'a> {
+    ById(&'a ScheduleId),
+    ForTarget(&'a Schedule),
+    AsRead(&'a Schedule),
+}
+
+impl<'a> ScheduleSelection<'a> {
+    fn id(self) -> &'a ScheduleId {
+        match self {
+            Self::ById(id) => id,
+            Self::ForTarget(observed) | Self::AsRead(observed) => &observed.schedule_id,
+        }
+    }
+
+    fn check(self, current: &Schedule) -> Result<(), ScheduleStoreError> {
+        let matches = match self {
+            Self::ById(_) => true,
+            Self::ForTarget(observed) => {
+                observed.target == current.target && observed.config.labels == current.config.labels
+            }
+            Self::AsRead(observed) => observed == current,
+        };
+        if !matches {
+            return Err(ScheduleStoreError::Concurrency(format!(
+                "schedule {} no longer matches the selection",
+                current.schedule_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A schedule operation with a precondition on the row read by the
+/// caller. Every attempt rechecks it, including after a lost commit race.
+/// On [`ScheduleStoreError::Concurrency`] the caller can select again.
+#[derive(Clone, Copy)]
+pub struct SelectedSchedule<'a> {
+    service: &'a ScheduleService,
+    selection: ScheduleSelection<'a>,
+}
+
+impl SelectedSchedule<'_> {
+    /// [`ScheduleService::pause_for_target`] with the selection precondition.
+    pub async fn pause_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service.pause_for_target_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume_for_target`] with the selection precondition.
+    pub async fn resume_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service
+            .resume_for_target_selected(self.selection)
+            .await
+    }
+
+    /// [`ScheduleService::delete`] with the selection precondition.
+    pub async fn delete(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.delete_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume`] with the selection precondition.
+    pub async fn resume(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.resume_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::update`] with the selection precondition.
+    pub async fn update(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_through(
+                self.selection,
+                request,
+                &crate::ScheduleDefinitionOptions::default(),
+                false,
+            )
+            .await
+    }
+
+    /// [`ScheduleService::update_and_resume`] with the selection precondition.
+    pub async fn update_and_resume(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_and_resume_selected(self.selection, request)
+            .await
+    }
+}
+
 /// What an attempt of [`ScheduleService::act_on_the_schedule_as_it_is`]
 /// reads from the store before it applies its operation.
 #[derive(Clone, Copy)]
@@ -1343,13 +1439,18 @@ impl ScheduleService {
     }
 
     pub async fn get(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        self.store
-            .get_schedule(schedule_id)
-            .await?
-            .ok_or_else(|| ScheduleStoreError::ScheduleNotFound {
+        let schedule = self.store.get_schedule(schedule_id).await?.ok_or_else(|| {
+            ScheduleStoreError::ScheduleNotFound {
                 schedule_id: schedule_id.clone(),
-            })
-            .map_err(Into::into)
+            }
+        })?;
+        if &schedule.schedule_id != schedule_id {
+            return Err(ScheduleStoreError::Internal(
+                "schedule store returned a different schedule".into(),
+            )
+            .into());
+        }
+        Ok(schedule)
     }
 
     pub async fn list(&self) -> Result<Vec<Schedule>, ScheduleDomainError> {
@@ -1383,6 +1484,24 @@ impl ScheduleService {
         self.store.list_schedules(filter).await.map_err(Into::into)
     }
 
+    /// Follow the target and labels the caller selected. A rename or
+    /// planning progress alone does not invalidate this selection.
+    pub fn selected_by_target<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::ForTarget(observed),
+        }
+    }
+
+    /// Select only the exact row observed by the caller. Use this when
+    /// fields beyond target and labels (e.g. cadence or phase) matter.
+    pub fn as_observed<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::AsRead(observed),
+        }
+    }
+
     /// Update the schedule. An update whose commit another writer overtook
     /// (the store refuses it as a concurrent write) is applied again from a
     /// new read of the schedule, a small bounded number of times, and the
@@ -1399,7 +1518,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             false,
@@ -1420,8 +1539,13 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, false)
-            .await
+        self.update_through(
+            ScheduleSelection::ById(schedule_id),
+            request,
+            options,
+            false,
+        )
+        .await
     }
 
     /// [`Self::update`] as a caller's door asks it: a schedule the host
@@ -1440,7 +1564,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             true,
@@ -1462,17 +1586,18 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, true)
+        self.update_through(ScheduleSelection::ById(schedule_id), request, options, true)
             .await
     }
 
     async fn update_through(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
         callers_door: bool,
     ) -> Result<Schedule, ScheduleDomainError> {
+        let schedule_id = selected.id();
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
@@ -1486,7 +1611,7 @@ impl ScheduleService {
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| {
@@ -1571,6 +1696,15 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_and_resume_selected(ScheduleSelection::ById(schedule_id), request)
+            .await
+    }
+
+    async fn update_and_resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
@@ -1580,7 +1714,7 @@ impl ScheduleService {
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update and resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.update_and_resume_once(read.schedule, read.pending, request.clone()),
@@ -1647,8 +1781,10 @@ impl ScheduleService {
 
     /// Run an operation that acts on the schedule as it is: a pause, a
     /// resume or a delete, by name or for the schedule's target. Such an
-    /// operation names no revision, so it has no state of the schedule to
-    /// lose. Its commit carries the state the schedule had when the
+    /// operation by id follows edits. A selection made from a prior read
+    /// must still hold on each attempt, before the lifecycle runs. A
+    /// failed selection returns directly to the caller for reselection.
+    /// The commit carries the state the schedule had when the
     /// operation read it, and a store that finds another writer's commit in
     /// between refuses the write ([`ScheduleStoreError::Concurrency`]). The
     /// refusal is then not the caller's answer: `attempt` runs again, from
@@ -1715,7 +1851,7 @@ impl ScheduleService {
     /// repeat of the call would cure.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         operation: &'static str,
         reads: AttemptReads,
         mut attempt: Attempt,
@@ -1724,7 +1860,7 @@ impl ScheduleService {
         Attempt: FnMut(ReadForAnAttempt) -> Running,
         Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
     {
-        let mut read = self.read_for_an_attempt(schedule_id, reads).await?;
+        let mut read = self.read_for_an_attempt(selected, reads).await?;
         let mut overtaken = 0usize;
         loop {
             let refusal = match attempt(read.clone()).await {
@@ -1733,7 +1869,7 @@ impl ScheduleService {
                 }
                 answer => return answer,
             };
-            let left_by_others = self.read_for_an_attempt(schedule_id, reads).await?;
+            let left_by_others = self.read_for_an_attempt(selected, reads).await?;
             if left_by_others == read {
                 return Err(ScheduleDomainError::Internal(format!(
                     "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
@@ -1744,7 +1880,7 @@ impl ScheduleService {
             }
             overtaken += 1;
             tracing::debug!(
-                schedule_id = %schedule_id,
+                schedule_id = %selected.id(),
                 operation,
                 overtaken,
                 refusal = %refusal,
@@ -1757,10 +1893,14 @@ impl ScheduleService {
     /// Read what an attempt applies its operation to.
     async fn read_for_an_attempt(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         reads: AttemptReads,
     ) -> Result<ReadForAnAttempt, ScheduleDomainError> {
+        let schedule_id = selected.id();
         let schedule = self.get(schedule_id).await?;
+        // A changed row can invalidate the selection itself. Return the
+        // precondition failure directly, outside the commit retry loop.
+        selected.check(&schedule)?;
         let pending = match reads {
             AttemptReads::TheSchedule => Vec::new(),
             AttemptReads::TheScheduleAndItsPendingOccurrences => {
@@ -1777,9 +1917,12 @@ impl ScheduleService {
     /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(schedule_id, "pause", AttemptReads::TheSchedule, |read| {
-            self.pause_once(read.schedule)
-        })
+        self.act_on_the_schedule_as_it_is(
+            ScheduleSelection::ById(schedule_id),
+            "pause",
+            AttemptReads::TheSchedule,
+            |read| self.pause_once(read.schedule),
+        )
         .await
     }
 
@@ -1806,9 +1949,17 @@ impl ScheduleService {
     /// a small bounded number of times, for the schedule that writer left.
     /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.resume_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_once(read.schedule, read.pending),
@@ -1874,9 +2025,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.pause_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn pause_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "pause for target",
             AttemptReads::TheSchedule,
             |read| self.pause_for_target_once(read.schedule),
@@ -1923,9 +2082,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.resume_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume for target",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_for_target_once(read.schedule, read.pending),
@@ -1977,13 +2144,18 @@ impl ScheduleService {
     /// left; a schedule that writer deleted answers as a delete of a
     /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.delete_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn delete_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(
-            schedule_id,
-            "delete",
-            AttemptReads::TheSchedule,
-            |read| self.delete_once(read.schedule),
-        )
+        self.act_on_the_schedule_as_it_is(selected, "delete", AttemptReads::TheSchedule, |read| {
+            self.delete_once(read.schedule)
+        })
         .await
     }
 
@@ -2015,14 +2187,14 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         include_terminal: bool,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 include_terminal,
-                ..OccurrenceFilter::default()
-            })
-            .await
-            .map_err(Into::into)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// List one schedule's occurrences under an explicit store filter (phase,
@@ -2032,15 +2204,12 @@ impl ScheduleService {
     pub async fn list_occurrences_matching(
         &self,
         schedule_id: &ScheduleId,
-        filter: OccurrenceFilter,
+        mut filter: OccurrenceFilter,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                ..filter
-            })
-            .await
-            .map_err(Into::into)
+        filter.schedule_id = Some(schedule_id.clone());
+        let rows = self.store.list_occurrences(filter.clone()).await?;
+        filter.validate_page(&rows)?;
+        Ok(rows)
     }
 
     /// Read one occurrence of `schedule_id`. An occurrence that belongs to a
@@ -2051,6 +2220,16 @@ impl ScheduleService {
         occurrence_id: &OccurrenceId,
     ) -> Result<Option<Occurrence>, ScheduleDomainError> {
         let occurrence = self.store.get_occurrence(occurrence_id).await?;
+        if let Some(row) = &occurrence {
+            crate::types::validate_occurrence_index_projection(row)
+                .map_err(ScheduleStoreError::Internal)?;
+            if &row.occurrence_id != occurrence_id {
+                return Err(ScheduleStoreError::Internal(
+                    "occurrence store returned a different occurrence".into(),
+                )
+                .into());
+            }
+        }
         Ok(occurrence.filter(|occurrence| &occurrence.schedule_id == schedule_id))
     }
 
@@ -2298,12 +2477,7 @@ impl ScheduleService {
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<bool, ScheduleDomainError> {
         let unfinished = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_filtered(&schedule.schedule_id, false)
             .await?;
         if unfinished
             .iter()
@@ -2398,25 +2572,18 @@ impl ScheduleService {
     {
         let schedule = self.get(schedule_id).await?;
         let store_now_utc = self.store.get_store_time_utc().await?;
-        let mut held = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let mut held = self.pending_occurrences(&schedule.schedule_id).await?;
         let walk_start_utc = newest_planned_due_utc(&schedule, &held)
             .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(walk_start_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(walk_start_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         held.extend(
             from_the_walk_start
@@ -2494,15 +2661,7 @@ impl ScheduleService {
             self.notify_mutation();
         }
 
-        let pending = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(occurrence.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let pending = self.pending_occurrences(&occurrence.schedule_id).await?;
 
         let mut updated_pending = Vec::new();
         for pending_occurrence in pending {
@@ -2583,15 +2742,14 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        Ok(self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                include_terminal: false,
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// The plan for `schedule` over pending occurrences its caller already
@@ -2671,13 +2829,14 @@ impl ScheduleService {
             Some(_) => return Ok(BTreeSet::new()),
         };
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(read_from_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(read_from_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         Ok(from_the_walk_start
             .into_iter()
@@ -3001,6 +3160,9 @@ mod tests {
 
     struct AtomicMutationProbeStore {
         inner: Arc<dyn ScheduleStore>,
+        rewrite_read: Option<fn(&mut [Occurrence])>,
+        substitute_schedule_id: Option<ScheduleId>,
+        schedule_reads: AtomicUsize,
         atomic_calls: AtomicUsize,
         standalone_schedule_commits: AtomicUsize,
         /// Every schedule a write handed this store, in order.
@@ -3011,6 +3173,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: Arc::new(MemoryScheduleStore::new()),
+                rewrite_read: None,
+                substitute_schedule_id: None,
+                schedule_reads: AtomicUsize::new(0),
                 atomic_calls: AtomicUsize::new(0),
                 standalone_schedule_commits: AtomicUsize::new(0),
                 written_schedules: std::sync::Mutex::new(Vec::new()),
@@ -3081,6 +3246,8 @@ mod tests {
             &self,
             schedule_id: &ScheduleId,
         ) -> Result<Option<Schedule>, ScheduleStoreError> {
+            self.schedule_reads.fetch_add(1, Ordering::SeqCst);
+            let schedule_id = self.substitute_schedule_id.as_ref().unwrap_or(schedule_id);
             self.inner.get_schedule(schedule_id).await
         }
 
@@ -3151,14 +3318,22 @@ mod tests {
             &self,
             occurrence_id: &OccurrenceId,
         ) -> Result<Option<Occurrence>, ScheduleStoreError> {
-            self.inner.get_occurrence(occurrence_id).await
+            let mut row = self.inner.get_occurrence(occurrence_id).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(row.as_mut_slice());
+            }
+            Ok(row)
         }
 
         async fn list_occurrences(
             &self,
             filter: OccurrenceFilter,
         ) -> Result<Vec<Occurrence>, ScheduleStoreError> {
-            self.inner.list_occurrences(filter).await
+            let mut rows = self.inner.list_occurrences(filter).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(&mut rows);
+            }
+            Ok(rows)
         }
 
         async fn list_receipts(
@@ -3347,6 +3522,226 @@ mod tests {
         assert!(!changed);
         assert_eq!(deleted.phase, SchedulePhase::Deleted);
         assert_eq!(written(), before);
+    }
+
+    fn changed_member_target() -> TargetBinding {
+        identity_create_request(
+            &MOB_MEMBER_FIXTURE_IDENTITY.replace("watcher", "planner"),
+            plain_prompt_action(),
+        )
+        .target
+    }
+
+    #[tokio::test]
+    async fn a_different_schedule_with_the_same_target_is_refused_without_writes_or_retries()
+    -> Result<(), ScheduleDomainError> {
+        let mut probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let request =
+            || identity_create_request(MOB_MEMBER_FIXTURE_IDENTITY, plain_prompt_action());
+        let selected = base.create(request()).await?;
+        let other = base.create(request()).await?;
+        assert_ne!(selected.schedule_id, other.schedule_id);
+        assert_eq!(selected.target, other.target);
+        assert_eq!(selected.config.labels, other.config.labels);
+
+        probe.substitute_schedule_id = Some(other.schedule_id.clone());
+        let probe = Arc::new(probe);
+        let service = ScheduleService::new(probe.clone());
+        for result in [
+            service.get(&selected.schedule_id).await,
+            service
+                .selected_by_target(&selected)
+                .pause_for_target()
+                .await
+                .map(|(schedule, _)| schedule),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Internal(_)))
+            ));
+        }
+        assert_eq!(probe.schedule_reads.load(Ordering::SeqCst), 2);
+        assert!(probe.written(&selected.schedule_id).is_empty());
+        assert!(probe.written(&other.schedule_id).is_empty());
+        assert_eq!(base.get(&selected.schedule_id).await?, selected);
+        assert_eq!(base.get(&other.schedule_id).await?, other);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_target_follow_rechecks_selection_but_tolerates_a_rename() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &observed.schedule_id;
+        service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    name: Some("new name".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("rename");
+        let (paused, changed) = service
+            .selected_by_target(&observed)
+            .pause_for_target()
+            .await
+            .expect("pause");
+        assert!(changed);
+        assert!(paused.paused_for_target());
+        assert_eq!(paused.config.name.as_deref(), Some("new name"));
+        let moved = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    target: Some(changed_member_target()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("move to another member");
+        for attempt in [
+            service
+                .selected_by_target(&observed)
+                .pause_for_target()
+                .await
+                .map(|p| p.0),
+            service
+                .selected_by_target(&paused)
+                .resume_for_target()
+                .await
+                .map(|p| p.0),
+            service.selected_by_target(&paused).delete().await,
+        ] {
+            assert!(matches!(
+                attempt,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), moved);
+        let ended = service
+            .selected_by_target(&moved)
+            .delete()
+            .await
+            .expect("fresh selection");
+        assert_eq!(ended.phase, SchedulePhase::Deleted);
+    }
+
+    #[tokio::test]
+    async fn selections_check_the_observed_labels_and_state_before_runner_writes() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let created = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &created.schedule_id;
+        let paused = service.pause(id).await.expect("pause");
+        let by_target = service.selected_by_target(&paused);
+        let as_read = service.as_observed(&paused);
+        let changed = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "kind".into(),
+                        "other".into(),
+                    )])),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("change labels");
+        let request = UpdateScheduleRequest {
+            name: Some("retimed".into()),
+            ..UpdateScheduleRequest::default()
+        };
+        for result in [
+            by_target.delete().await,
+            by_target.resume_for_target().await.map(|p| p.0),
+            as_read.resume().await,
+            as_read.update(request.clone()).await,
+            as_read.update_and_resume(request.clone()).await,
+            as_read.delete().await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), changed);
+        let resumed = service
+            .as_observed(&changed)
+            .update_and_resume(request)
+            .await
+            .expect("fresh selection");
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+        assert_eq!(resumed.config.name.as_deref(), Some("retimed"));
+    }
+
+    #[tokio::test]
+    async fn a_target_move_during_commit_stops_the_automatic_retry() {
+        let store = Arc::new(MemoryScheduleStore::new());
+        let service = &ScheduleService::new(store.clone());
+        let other = &ScheduleService::new(store);
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let attempts = AtomicUsize::new(0);
+        // Interleave a second service between the first read and a real
+        // store commit. A retry must check the new target before writing.
+        let result = service
+            .act_on_the_schedule_as_it_is(
+                ScheduleSelection::ForTarget(&observed),
+                "pause for target",
+                AttemptReads::TheSchedule,
+                |read| {
+                    let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            other
+                                .update(
+                                    &read.schedule.schedule_id,
+                                    UpdateScheduleRequest {
+                                        target: Some(changed_member_target()),
+                                        ..UpdateScheduleRequest::default()
+                                    },
+                                )
+                                .await?;
+                        }
+                        service.pause_for_target_once(read.schedule).await
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                _
+            )))
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let current = service.get(&observed.schedule_id).await.expect("schedule");
+        assert_eq!(current.target, changed_member_target());
+        assert_eq!(current.phase, SchedulePhase::Active);
     }
 
     /// A resume for the target plans the schedule's occurrences, as a
@@ -3804,6 +4199,84 @@ mod tests {
             planning_horizon_days: Some(1),
             planning_horizon_occurrences: Some(planning_horizon_occurrences),
         }
+    }
+
+    #[tokio::test]
+    async fn a_store_cannot_choose_a_different_page_order_for_listing_or_refill()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore {
+            rewrite_read: Some(<[Occurrence]>::reverse),
+            ..AtomicMutationProbeStore::new()
+        };
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "ordered",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        assert_eq!(base.list_occurrences(&id).await?.len(), 3);
+        let service = ScheduleService::new(Arc::new(probe));
+        for result in [
+            service.list_occurrences(&id).await.map(|_| ()),
+            service.plan_refill_from_store(&id).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(ScheduleDomainError::Store(
+                ScheduleStoreError::Internal(ref reason)
+            )) if reason.contains("invalid page order")),
+                "{result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_matching_store_row_cannot_rewrite_the_occurrence_index()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "projection",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        let key = base.list_occurrences(&id).await?[0].occurrence_id.clone();
+        let changes: [fn(&mut [Occurrence]); 7] = [
+            |rows| rows[0].phase = OccurrencePhase::Completed,
+            |rows| rows[0].due_at_utc += Duration::milliseconds(1),
+            |rows| rows[0].lease_expires_at_utc = Some(rows[0].due_at_utc),
+            |rows| rows[0].occurrence_ordinal.0 += 1,
+            |rows| rows[0].schedule_revision.0 += 1,
+            |rows| rows[0].occurrence_id = OccurrenceId::new(),
+            |rows| rows[0].schedule_id = ScheduleId::new(),
+        ];
+        for change in changes {
+            let service = ScheduleService::new(Arc::new(AtomicMutationProbeStore {
+                inner: Arc::clone(&probe.inner),
+                rewrite_read: Some(change),
+                ..AtomicMutationProbeStore::new()
+            }));
+            for result in [
+                service.list_occurrences(&id).await.map(|_| ()),
+                service.get_schedule_occurrence(&id, &key).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(ScheduleDomainError::Store(
+                        ScheduleStoreError::Internal(ref reason)
+                    )) if reason.contains("projection does not match machine_state")),
+                    "{result:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn planned_due_times(planned: &PlannedScheduleOccurrences) -> Vec<chrono::DateTime<Utc>> {

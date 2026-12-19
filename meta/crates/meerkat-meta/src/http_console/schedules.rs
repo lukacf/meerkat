@@ -520,7 +520,8 @@ async fn paused_if_archived_since(
     }
     match schedules
         .service
-        .pause_for_target(&schedule.schedule_id)
+        .selected_by_target(&schedule)
+        .pause_for_target()
         .await
     {
         Ok((paused, _)) => paused,

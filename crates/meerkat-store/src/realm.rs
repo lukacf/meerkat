@@ -70,7 +70,7 @@ impl RealmOrigin {
 /// manifests on disk remain readable byte-identical — the retype is
 /// purely a domain-side typing improvement; the serialization
 /// contract is unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RealmManifest {
     #[serde(rename = "realm_id")]
     pub realm: meerkat_core::RealmId,

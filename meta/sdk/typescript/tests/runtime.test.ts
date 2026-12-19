@@ -2680,6 +2680,34 @@ describe("MobHandle.listAgentMemoryVerdicts()", () => {
     ]);
   });
 
+  it("preserves turn counts when a revision has no readable lifetime counters", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const status of ["unmeasured", "unreadable"]) {
+      const usage = { status, turn_injections: 2 };
+      setResponse(() => ({ records: [{ ...record, usage }], next_cursor: null }));
+      const page = await handle.listAgentMemoryVerdicts("identity:desk");
+      assert.deepEqual(page.records[0].usage, {
+        status,
+        turnInjections: 2,
+        injectedCount: null,
+        explicitRecallCount: null,
+        judgedUsefulCount: null,
+        lastInjectedAtMs: null,
+        lastRecalledAtMs: null,
+        lastUsefulAtMs: null,
+      });
+    }
+    for (const usage of [
+      { status: "later", turn_injections: 2 },
+      { status: "unmeasured", turn_injections: 2, injected_count: 0 },
+      { status: "unreadable" },
+      { turn_injections: 2 },
+    ]) {
+      setResponse(() => ({ records: [{ ...record, usage }], next_cursor: null }));
+      await assert.rejects(handle.listAgentMemoryVerdicts("identity:desk"), /agent_memory_record_usage/);
+    }
+  });
+
   it("reads a last page without a cursor and refuses a page that is none", async () => {
     const { handle, setResponse } = createMockRuntime();
     setResponse(() => ({ records: [], next_cursor: null }));

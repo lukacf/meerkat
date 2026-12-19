@@ -2866,6 +2866,14 @@ machine! {
     }
 }
 
+impl OccurrenceLifecycleState {
+    /// A phase-only projection of the generated predicate used by
+    /// live_claim_requires_owner. It needs no recovery or synthetic row.
+    pub fn is_live_claim_phase(self) -> bool {
+        OccurrenceLifecycleMachineAuthority::is_live_claim_phase(&self)
+    }
+}
+
 // Stub types for compilation — in the real port these would come from meerkat-schedule
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OccurrenceId(pub String);

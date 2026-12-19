@@ -20,7 +20,7 @@ use meerkat_llm_core::{
 use meerkat_llm_core::{http, streaming};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1087,7 +1087,7 @@ impl OpenAiCompatibleClient {
                     };
                     let mut stream = stream_result?;
                     let mut lines = meerkat_llm_core::streaming::Utf8LineBuffer::with_capacity(512);
-                    let mut tool_buffers: HashMap<usize, ToolCallBuffer> = HashMap::new();
+                    let mut tool_buffers = ChatToolBuffers::default();
                     let mut reasoning_text = String::new();
                     // `finish_reason` and the `stream_options.include_usage`
                     // accounting are not required to share one SSE event. vLLM
@@ -1100,17 +1100,10 @@ impl OpenAiCompatibleClient {
                     // `finish_reason` would discard the very accounting this
                     // request asked for. The latch is spent exactly once, by
                     // the terminal emission below.
-                    let mut latched_stop: Option<StopReason> = None;
-                    // The provider's account of a latched refusal or filter.
-                    let mut latched_detail: Option<ProviderStopDetail> = None;
+                    let mut latched_stop: Option<LatchedChatStop> = None;
                     // A refusal the model streams in `delta.refusal`: never
                     // answer text, it ends the response as a refusal.
                     let mut refusal_text = String::new();
-                    // The instant the latch was taken, which is where the
-                    // post-finish trailer window starts. `time_compat::Instant`
-                    // is the browser-safe monotonic clock; this path is compiled
-                    // for wasm32, where `tokio::time::Instant` does not exist.
-                    let mut latched_at: Option<meerkat_core::time_compat::Instant> = None;
                     let mut saw_done_sentinel = false;
                     let trailer_window = self.post_finish_trailer_window;
 
@@ -1135,11 +1128,11 @@ impl OpenAiCompatibleClient {
                         // ONE budget measured from the latch, not a per-chunk
                         // idle window: keepalive bytes are not progress toward
                         // the trailer, so they must not buy more time.
-                        let next = match latched_at {
+                        let next = match &latched_stop {
                             None => stream.next().await,
-                            Some(latched_at) => {
+                            Some(finished) => {
                                 let remaining =
-                                    trailer_window.saturating_sub(latched_at.elapsed());
+                                    trailer_window.saturating_sub(finished.at.elapsed());
                                 match tokio::time::timeout(remaining, stream.next()).await {
                                     Ok(next) => next,
                                     // EXPIRY IS END OF STREAM, NOT TURN FAILURE
@@ -1286,11 +1279,17 @@ impl OpenAiCompatibleClient {
                                 };
                             }
 
+                            // We ask for one completion. Tool indices have
+                            // meaning only within that choice. Never combine
+                            // the name from one alternative with another's
+                            // arguments, even if both omit their index.
+                            if latched_stop.is_none() && event.choices.len() > 1 {
+                                Err::<(), _>(LlmError::IncompleteResponse {
+                                    message: "chat stream carried multiple choices for a single completion".into(),
+                                })?;
+                            }
                             for choice in event.choices {
-                                // On Copilot only choice 0 (or a choice
-                                // without an index) is read, before and
-                                // after its finish reason: another one is
-                                // a shape this adapter does not merge.
+                                // Copilot also checks indices after finish.
                                 if self.copilot_chat_stream
                                     && let Some(index) = choice.index.filter(|index| *index != 0)
                                 {
@@ -1310,6 +1309,11 @@ impl OpenAiCompatibleClient {
                                 // must not start admitting it.
                                 if latched_stop.is_some() {
                                     continue;
+                                }
+                                if choice.index.is_some_and(|index| index != 0) {
+                                    Err::<(), _>(LlmError::IncompleteResponse {
+                                        message: "chat stream carried a choice other than choice 0".into(),
+                                    })?;
                                 }
                                 if let Some(delta) = choice.delta {
                                     // REASONING BEFORE CONTENT, and the order is load-bearing.
@@ -1348,36 +1352,15 @@ impl OpenAiCompatibleClient {
                                         refusal_text.push_str(&refusal);
                                     }
                                     if let Some(tool_calls) = delta.tool_calls {
+                                        if tool_calls.len() > 1 && tool_calls.iter().any(|call| call.index.is_none()) {
+                                            Err::<(), _>(LlmError::StreamParseError {
+                                                message: "chat stream omitted an index among parallel tool calls".into(),
+                                            })?;
+                                        }
                                         for tool_call in tool_calls {
-                                            let index = tool_call.index.unwrap_or(0);
-                                            let buffer = tool_buffers.entry(index).or_insert_with(|| {
-                                                ToolCallBuffer::new(
-                                                    tool_call
-                                                        .id
-                                                        .clone()
-                                                        .unwrap_or_else(|| format!("tool_call_{index}")),
-                                                )
-                                            });
-                                            if let Some(id) = tool_call.id
-                                                && buffer.id.starts_with("tool_call_")
-                                            {
-                                                buffer.id = id;
-                                            }
-                                            if let Some(function) = tool_call.function {
-                                                if let Some(name) = function.name {
-                                                    buffer.name = Some(name);
-                                                }
-                                                if let Some(arguments) = function.arguments
-                                                    && !arguments.is_empty()
-                                                {
-                                                    buffer.push_args(&arguments);
-                                                    chunk_yielded.set(true);
-                                                    yield LlmEvent::ToolCallDelta {
-                                                        id: buffer.id.clone(),
-                                                        name: buffer.name.clone(),
-                                                        args_delta: arguments,
-                                                    };
-                                                }
+                                            if let Some(delta) = tool_buffers.push(tool_call)? {
+                                                chunk_yielded.set(true);
+                                                yield delta;
                                             }
                                         }
                                     }
@@ -1388,20 +1371,19 @@ impl OpenAiCompatibleClient {
                                         finish_reason.as_str(),
                                         std::mem::take(&mut refusal_text),
                                     )?;
-                                    let mut completed_a_call = false;
-                                    for buffer in tool_buffers.values() {
-                                        if let Some(tool_call) =
-                                            chat_finish_completed_call(stop_reason, buffer)?
-                                        {
-                                            completed_a_call = true;
-                                            chunk_yielded.set(true);
-                                            yield LlmEvent::ToolCallComplete {
-                                                id: tool_call.id,
-                                                name: tool_call.name,
-                                                args: tool_call.args,
-                                                meta: None,
-                                            };
+                                    let calls = std::mem::take(&mut tool_buffers).finish(stop_reason)?;
+                                    let completed_a_call = !calls.is_empty();
+                                    for CompletedChatToolCall { tool_call, deferred_delta } in calls {
+                                        chunk_yielded.set(true);
+                                        if let Some(delta) = deferred_delta {
+                                            yield delta;
                                         }
+                                        yield LlmEvent::ToolCallComplete {
+                                            id: tool_call.id,
+                                            name: tool_call.name,
+                                            args: tool_call.args,
+                                            meta: None,
+                                        };
                                     }
                                     // A natural stop beside a call it
                                     // completed is a tool round, as the same
@@ -1423,10 +1405,11 @@ impl OpenAiCompatibleClient {
                                     // first, so a usage-only event that
                                     // follows this finish event is still
                                     // read. The trailer window starts here.
-                                    latched_stop = Some(stop_reason);
-                                    latched_detail = stop_detail;
-                                    latched_at =
-                                        Some(meerkat_core::time_compat::Instant::now());
+                                    latched_stop = Some(LatchedChatStop {
+                                        reason: stop_reason,
+                                        detail: stop_detail,
+                                        at: meerkat_core::time_compat::Instant::now(),
+                                    });
                                 }
                             }
                         }
@@ -1468,38 +1451,43 @@ impl OpenAiCompatibleClient {
                             })?;
                         }
                     }
-                    // On Copilot a turn completes only with a finish reason (a
-                    // streamed refusal ends it too): an upstream cut or idle
-                    // close, at a line boundary or at `[DONE]`, would otherwise
-                    // commit truncated text or drop a pending tool call.
-                    if self.copilot_chat_stream
-                        && latched_stop.is_none()
-                        && refusal_text.is_empty()
-                    {
-                        Err::<(), _>(LlmError::IncompleteResponse {
+                    // A clean HTTP close, even at an SSE boundary or after
+                    // accounting, says nothing about whether a choice finished.
+                    // Plain compatible routes also support a bare [DONE] for
+                    // text. Only a choice finish settles buffered tool calls.
+                    let (stop_reason, detail) = if let Some(finish) = latched_stop {
+                        (finish.reason, finish.detail)
+                    } else if !refusal_text.is_empty() {
+                        (
+                            StopReason::Refusal,
+                            Some(ProviderStopDetail::openai("refusal", Some(refusal_text))),
+                        )
+                    } else if self.copilot_chat_stream {
+                        Err(LlmError::IncompleteResponse {
                             message: "GitHub Copilot chat stream ended without a finish reason"
                                 .to_string(),
-                        })?;
-                    }
+                        })?
+                    } else if !saw_done_sentinel {
+                        Err(LlmError::IncompleteResponse {
+                            message: "chat completions stream ended before a finish reason or [DONE]"
+                                .to_string(),
+                        })?
+                    } else if !tool_buffers.is_empty() {
+                        Err(LlmError::IncompleteResponse {
+                            message: "chat completions stream ended before a tool call finish reason"
+                                .to_string(),
+                        })?
+                    } else {
+                        (StopReason::EndTurn, None)
+                    };
                     if !reasoning_text.is_empty() {
                         yield LlmEvent::ReasoningComplete {
                             text: reasoning_text,
                             meta: None,
                         };
                     }
-                    // The single terminal emission, after every usage event the
-                    // server chose to send. A refusal streamed without a
-                    // finish reason still ends the response as a refusal.
-                    if latched_stop.is_none() && !refusal_text.is_empty() {
-                        latched_stop = Some(StopReason::Refusal);
-                        latched_detail = Some(ProviderStopDetail::openai(
-                            "refusal",
-                            Some(std::mem::take(&mut refusal_text)),
-                        ));
-                    }
-                    let stop_reason = latched_stop.unwrap_or(StopReason::EndTurn);
                     yield LlmEvent::Done {
-                        outcome: match latched_detail {
+                        outcome: match detail {
                             Some(detail) => LlmDoneOutcome::success_with_detail(stop_reason, detail),
                             None => LlmDoneOutcome::success(stop_reason),
                         },
@@ -1819,6 +1807,14 @@ impl ChatCompletionsErrorEnvelope {
     }
 }
 
+/// A choice that reached its provider-defined finish. Its reason,
+/// optional detail and trailer deadline always originate in one event.
+struct LatchedChatStop {
+    reason: StopReason,
+    detail: Option<ProviderStopDetail>,
+    at: meerkat_core::time_compat::Instant,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionsChunk {
     // A usage-only or metadata-only event may omit `choices` entirely rather
@@ -1876,6 +1872,141 @@ struct ChatFunctionDelta {
     name: Option<String>,
     #[serde(default)]
     arguments: Option<String>,
+}
+
+/// Chat Completions addresses fragments by index. The endpoint may
+/// supply a call id late or omit it altogether. Keep that absence
+/// explicit until completion. A real id can have any prefix.
+#[derive(Default)]
+struct ChatToolBuffer {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ChatToolBuffers {
+    calls: BTreeMap<usize, ChatToolBuffer>,
+    ids: HashSet<String>,
+    used_implicit_index: bool,
+}
+
+struct CompletedChatToolCall {
+    tool_call: meerkat_core::ToolCall,
+    deferred_delta: Option<LlmEvent>,
+}
+
+impl ChatToolBuffers {
+    fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    fn push(&mut self, delta: ChatToolCallDelta) -> Result<Option<LlmEvent>, LlmError> {
+        let invalid = |message: &str| LlmError::StreamParseError {
+            message: message.to_owned(),
+        };
+        // A missing index identifies the single call on endpoints
+        // without parallel calls. It cannot disambiguate parallel ones.
+        let index = match delta.index {
+            Some(index) if index == 0 || !self.used_implicit_index => index,
+            None if self.is_empty() || (self.calls.len() == 1 && self.calls.contains_key(&0)) => {
+                self.used_implicit_index = true;
+                0
+            }
+            _ => {
+                return Err(invalid(
+                    "chat stream omitted an index among parallel tool calls",
+                ));
+            }
+        };
+        let call = self.calls.entry(index).or_default();
+        let previously_identified = call.id.is_some();
+        if let Some(id) = delta.id {
+            if id.trim().is_empty() || call.id.as_ref().is_some_and(|prior| prior != &id) {
+                return Err(invalid(
+                    "chat stream supplied an empty or conflicting tool call id",
+                ));
+            }
+            if !previously_identified {
+                if !self.ids.insert(id.clone()) {
+                    return Err(invalid(
+                        "chat stream assigned one tool call id to multiple indices",
+                    ));
+                }
+                call.id = Some(id);
+            }
+        }
+        let mut arguments = String::new();
+        if let Some(function) = delta.function {
+            if let Some(name) = function.name {
+                if name.trim().is_empty() || call.name.as_ref().is_some_and(|prior| prior != &name)
+                {
+                    return Err(invalid(
+                        "chat stream supplied an empty or conflicting tool name",
+                    ));
+                }
+                call.name = Some(name);
+            }
+            arguments = function.arguments.unwrap_or_default();
+            call.arguments.push_str(&arguments);
+        }
+        let Some(id) = &call.id else {
+            return Ok(None);
+        };
+        // Flush the buffered prefix once, under the first observed id.
+        // Thereafter forward each fragment as received.
+        if !previously_identified && call.arguments.len() > arguments.len() {
+            arguments.clone_from(&call.arguments);
+        }
+        Ok((!arguments.is_empty()).then(|| LlmEvent::ToolCallDelta {
+            id: id.clone(),
+            name: call.name.clone(),
+            args_delta: arguments,
+        }))
+    }
+
+    /// Validate every synthesized identity before publishing any complete
+    /// call. Emit calls in the provider's index order, even when interleaved.
+    fn finish(self, reason: StopReason) -> Result<Vec<CompletedChatToolCall>, LlmError> {
+        let expected = self.calls.len();
+        let mut completed = Vec::with_capacity(expected);
+        for (index, call) in self.calls {
+            let deferred = call.id.is_none();
+            let id = call.id.unwrap_or_else(|| format!("tool_call_{index}"));
+            if deferred && self.ids.contains(&id) {
+                return Err(LlmError::StreamParseError {
+                    message: "chat stream omitted a tool call id whose fallback is already in use"
+                        .into(),
+                });
+            }
+            let buffer = ToolCallBuffer {
+                id,
+                name: call.name,
+                args_json: call.arguments,
+            };
+            if let Some(tool) = chat_finish_completed_call(reason, &buffer)? {
+                let delta =
+                    (deferred && !buffer.args_json.is_empty()).then_some(LlmEvent::ToolCallDelta {
+                        id: buffer.id,
+                        name: buffer.name,
+                        args_delta: buffer.args_json,
+                    });
+                completed.push(CompletedChatToolCall {
+                    tool_call: tool,
+                    deferred_delta: delta,
+                });
+            }
+        }
+        // An explicit tool finish promises at least one call. A buffer
+        // without a name yields None, so check the whole batch before
+        // publishing even the calls that did complete.
+        if reason == StopReason::ToolUse && (expected == 0 || completed.len() != expected) {
+            return Err(LlmError::IncompleteResponse {
+                message: "chat stream finished with an empty or incomplete tool call batch".into(),
+            });
+        }
+        Ok(completed)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1941,16 +2072,14 @@ fn chat_finish_reason_stop(finish_reason: &str) -> Result<StopReason, LlmError> 
 /// The tool call one buffer holds once the response has finished with
 /// `stop_reason`, if that finish completes it.
 ///
-/// `tool_calls` completes every buffered call, as it always did: arguments
-/// that do not parse are a typed fault there.
+/// An explicit `tool_calls` finish requires every buffered call to complete.
+/// Malformed arguments fail here. The batch check rejects missing names.
 ///
 /// A natural stop completes exactly the calls `tool_calls` would complete: a
 /// call with a name whose arguments parse, and a call with a name and no
 /// argument byte, whose arguments are the empty object as there (the
 /// response is whole, so that is a call of a tool without parameters). A
-/// call `tool_calls` would fail, one whose arguments do not parse, is left
-/// out of the response and fails nothing, as every buffered call was under a
-/// natural stop before.
+/// call with no name or malformed arguments is left out on a natural stop.
 ///
 /// Every other finish completes nothing, as before. A response cut by
 /// `length` or a stop sequence hands on no call, whole or not, and a
@@ -4735,6 +4864,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_close_on_a_line_boundary_needs_terminal_evidence() {
+        for stream in [
+            "",
+            ": keepalive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+        ] {
+            let events = collect_chat_stream_events(stream).await;
+            assert_eq!(done_count(&events), 1);
+            let Some(LlmDoneOutcome::Error { error }) = observed_done_outcome(&events) else {
+                panic!("body ended before any finish: {events:?}");
+            };
+            assert!(matches!(error, LlmError::IncompleteResponse { .. }));
+            assert!(error.is_retryable());
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_only_usage_after_text_keeps_accounting_and_fails_the_turn() {
+        let events = collect_chat_stream_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
+        )).await;
+        assert_eq!(done_count(&events), 1);
+        assert!(usage_update_index(&events).expect("usage") < done_index(&events).expect("done"));
+        assert!(matches!(
+            observed_done_outcome(&events),
+            Some(LlmDoneOutcome::Error {
+                error: LlmError::IncompleteResponse { .. }
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_pending_calls_cannot_silently_discard_them() {
+        // A syntactically complete argument object is still a delta.
+        for arguments in ["{", "{}"] {
+            let chunk = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0, "id":"a", "function":{"name":"list", "arguments":arguments}
+            }]}}]});
+            for end in ["", "data: [DONE]\n\n"] {
+                let events = collect_chat_stream_events(&format!("data: {chunk}\n\n{end}")).await;
+                assert_eq!(done_count(&events), 1);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, LlmEvent::ToolCallComplete { .. }))
+                );
+                assert!(
+                    matches!(
+                        observed_done_outcome(&events),
+                        Some(LlmDoneOutcome::Error {
+                            error: LlmError::IncompleteResponse { .. }
+                        })
+                    ),
+                    "{events:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_an_explicit_sentinel_still_completes_plain_text() {
+        let events = collect_chat_stream_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        assert_eq!(done_count(&events), 1);
+        assert!(matches!(
+            observed_done_outcome(&events),
+            Some(LlmDoneOutcome::Success {
+                stop_reason: StopReason::EndTurn,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn chat_completions_stream_without_usage_or_sentinel_still_terminates() {
         // Neither usage nor `[DONE]`: only the end of the body closes this turn.
         let events = collect_chat_stream_events(
@@ -5128,6 +5336,167 @@ mod tests {
             "expected terminal StreamParseError, got {terminal_error:?}"
         );
         handle.abort();
+    }
+
+    fn chat_tool_frames(frames: &[Value]) -> String {
+        let mut payload = String::new();
+        for calls in frames {
+            let frame = serde_json::json!({"choices":[{"delta":{"tool_calls": calls}}]});
+            payload.push_str(&format!("data: {frame}\n\n"));
+        }
+        payload + &chat_finish_chunk("tool_calls")
+    }
+
+    #[tokio::test]
+    async fn chat_tool_fragments_have_one_identity_through_completion() {
+        use serde_json::json;
+        // A genuine provider id can look like the id we generate. The
+        // other call's id arrives after the first argument fragment.
+        let payload = chat_tool_frames(&[
+            json!([{"index":1, "id":"tool_call_real", "function":{"name":"second", "arguments":"{}"}}]),
+            json!([{"index":0, "function":{"name":"first", "arguments":"{"}}]),
+            json!([{"index":1, "id":"tool_call_real", "function":{"name":"second"}}]),
+            json!([{"index":0, "id":"late", "function":{"arguments":"}"}}]),
+        ]);
+        let events = collect_chat_stream_events(&payload).await;
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ToolCallDelta { id, args_delta, .. } => {
+                    Some((id.as_str(), args_delta.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, [("tool_call_real", "{}"), ("late", "{}")]);
+        // The adapter publishes completions in provider index order.
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::ToolCallComplete { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, ["late", "tool_call_real"]);
+        // The shared BlockAssembler preserves the order in which the
+        // identified deltas started, even if they complete in reverse.
+        assert_eq!(
+            handed_tool_calls(&chat_stream_adapter_result(&payload).await),
+            [
+                ("tool_call_real".into(), "second".into(), json!({})),
+                ("late".into(), "first".into(), json!({})),
+            ]
+        );
+        // A single call from an endpoint with neither field keeps its
+        // deterministic local id across the delta and the completed call.
+        let implicit = chat_tool_frames(&[
+            json!([{"function":{"name":"list","arguments":"{"}}]),
+            json!([{"function":{"arguments":"}"}}]),
+        ]);
+        let events = collect_chat_stream_events(&implicit).await;
+        assert!(events.iter().any(|e| matches!(e, LlmEvent::ToolCallDelta { id, args_delta, .. } if id == "tool_call_0" && args_delta == "{}")));
+        assert_eq!(
+            handed_tool_calls(&chat_stream_adapter_result(&implicit).await),
+            [("tool_call_0".into(), "list".into(), json!({})),]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_tool_calls_finish_rejects_an_empty_or_incomplete_batch() {
+        use serde_json::json;
+        for payload in [
+            chat_tool_frames(&[]),
+            chat_tool_frames(&[json!([{"index":0,"id":"a","function":{"arguments":"{}"}}])]),
+            chat_tool_frames(&[
+                json!([{"index":0,"id":"a","function":{"name":"list","arguments":"{}"}}]),
+                json!([{"index":1,"id":"b","function":{"arguments":"{}"}}]),
+            ]),
+            chat_tool_frames(&[
+                json!([{"index":0,"id":"a","function":{"arguments":"{}"}}]),
+                json!([{"index":1,"id":"b","function":{"name":"list","arguments":"{}"}}]),
+            ]),
+        ] {
+            let events = collect_chat_stream_events(&payload).await;
+            assert_eq!(done_count(&events), 1);
+            assert!(matches!(
+                observed_done_outcome(&events),
+                Some(LlmDoneOutcome::Error {
+                    error: LlmError::IncompleteResponse { .. }
+                })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_conflicting_tool_fragments_never_complete_a_call() {
+        use serde_json::json;
+        for (initial, other) in [
+            ("tool_call_real", json!({"index":0,"id":"replacement"})),
+            ("real", json!({"index":0,"id":"replacement"})),
+            ("real", json!({"index":0,"id":""})),
+            ("real", json!({"index":0,"function":{"name":"different"}})),
+            (
+                "real",
+                json!({"index":1,"id":"real","function":{"name":"second"}}),
+            ),
+            (
+                "tool_call_1",
+                json!({"index":1,"function":{"name":"second"}}),
+            ),
+        ] {
+            let payload = chat_tool_frames(&[
+                json!([{"index":0,"id":initial,"function":{"name":"first","arguments":"{\"value\":\"fragment_body\"}"}}]),
+                json!([other]),
+            ]);
+            let events = collect_chat_stream_events(&payload).await;
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. }))
+            );
+            assert!(
+                matches!(events.last(), Some(LlmEvent::Done { outcome: LlmDoneOutcome::Error {
+                error: LlmError::StreamParseError { message },
+            }}) if !message.contains("fragment_body")),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_never_merges_fragments_from_distinct_choices_or_ambiguous_indices() {
+        use serde_json::json;
+        let fragment = json!({"tool_calls":[{"index":0,"id":"real","function":{"name":"first"}}]});
+        for choices in [
+            json!([{"index":1,"delta":fragment}]),
+            json!([{"delta":fragment},{"delta":fragment}]),
+            json!([{"delta":{"tool_calls":[{"index":1,"id":"other"},{"function":{"arguments":"{}"}}]}}]),
+            json!([{"delta":{"tool_calls":[{"function":{"name":"first"}},{"function":{"name":"first"}}]}}]),
+        ] {
+            let payload = format!(
+                "data: {}\n\n{}",
+                json!({"choices":choices}),
+                chat_finish_chunk("tool_calls")
+            );
+            let events = collect_chat_stream_events(&payload).await;
+            assert!(matches!(
+                events.last(),
+                Some(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::Error { .. }
+                })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. }))
+            );
+        }
     }
 
     /// One `read_file` call streamed in two argument deltas, whole once both

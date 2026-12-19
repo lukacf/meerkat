@@ -2365,6 +2365,50 @@ fn work_declared_release_requires_both_checked_successors() {
     }
 }
 
+/// This handoff is registration-scoped. The registry sweep does not run its
+/// companion. Require generated successors for every transition, including
+/// the return paths that need an actual claimant.
+#[cfg(feature = "machine-authority")]
+#[test]
+fn actor_materialization_tlc_controls() {
+    let schema = meerkat_machine_schema::catalog::dsl::actor_materialization_production_schema();
+    let artifacts = render_machine_verification_artifacts(&schema).expect("actor slot");
+    let config = artifacts.exclusivity_ci_cfg;
+    let empty = config.replace("ClaimIdValues <- ClaimIdValuesCi", "ClaimIdValues = {}");
+    assert_ne!(config, empty, "the control must remove the claimants");
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("actor slot controls");
+    fs::write(dir.path().join("model.tla"), artifacts.model).expect("model");
+    fs::write(
+        dir.path().join("exclusivity.tla"),
+        artifacts.exclusivity_model,
+    )
+    .expect("companion");
+    let budget = TlcRunBudget::resolve(Some(1), Some(120)).expect("budget");
+    let check = |cfg: &str| {
+        let name = "exclusivity-ci.cfg";
+        fs::write(dir.path().join(name), cfg).expect("config");
+        let mut coverage = run_tlc_capture(
+            dir.path(),
+            "actor-materialization",
+            name,
+            VerifyProfile::Ci,
+            budget,
+            true,
+        )
+        .result
+        .expect("slot invariants and exclusivity must hold")
+        .expect("coverage");
+        credit_machine_exclusivity_coverage(&schema, &mut coverage).expect("checked actions");
+        ensure_machine_transition_coverage(&schema, &coverage)
+    };
+    check(&config).expect("every slot transition must generate a successor");
+    let error = check(&empty).expect_err("an empty claim domain must lose coverage");
+    assert!(error.to_string().contains("BeginPrepared"), "{error:#}");
+}
+
 #[cfg(feature = "machine-authority")]
 #[test]
 fn work_declared_release_tlc_controls() {

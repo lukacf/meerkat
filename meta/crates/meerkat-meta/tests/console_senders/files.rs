@@ -61,6 +61,15 @@ async fn call(
     value
 }
 
+fn chunk_route(upload: &Value) -> String {
+    format!(
+        "chunks/{}/{}/{}",
+        upload["upload_id"].as_str().unwrap(),
+        upload["attempt"],
+        upload["offset"]
+    )
+}
+
 async fn chunk(
     app: &axum::Router,
     bearer: &str,
@@ -68,16 +77,10 @@ async fn chunk(
     bytes: Vec<u8>,
     expected: StatusCode,
 ) -> Value {
-    let route = format!(
-        "chunks/{}/{}/{}",
-        upload["upload_id"].as_str().unwrap(),
-        upload["attempt"],
-        upload["offset"]
-    );
     let response = app
         .clone()
         .oneshot(
-            post_file(&route, bearer)
+            post_file(&chunk_route(upload), bearer)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(Body::from(bytes))
                 .unwrap(),
@@ -183,6 +186,20 @@ async fn login_scope_body_limits_and_read_only() {
         "read_only"
     );
     let upload = call(&app, &alice, "begin", begin(1), StatusCode::OK).await;
+    // A valid upload cannot be addressed to another mob. The successful
+    // write at the original offset below proves the refusal consumed no bytes.
+    let other = format!("{}?mob_id=other", chunk_route(&upload));
+    let response = app
+        .clone()
+        .oneshot(
+            post_file(&other, &alice)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(vec![2_u8]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     chunk(&read_only, &alice, &upload, vec![0], StatusCode::FORBIDDEN).await;
     chunk(&app, &alice, &upload, vec![1], StatusCode::OK).await;
     let attempt = |u: &Value| json!({"upload_id":u["upload_id"],"attempt":u["attempt"]});

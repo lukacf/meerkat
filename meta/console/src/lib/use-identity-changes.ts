@@ -16,6 +16,7 @@ import {
   parseIdentityDirectory,
   parseIdentityOutcome,
   readAllPages,
+  schedulesOweRetry,
   type AgentRecord,
   type AgentSummary,
   type ChangePlan,
@@ -70,7 +71,7 @@ const CHANGE_COMMANDS: Readonly<Record<IdentityChangeKind, IdentityCommand>> = {
 
 /** What sending a change came to. */
 export type IdentityChangeResult =
-  | { kind: "outcome"; outcome: IdentityOutcome }
+  | { kind: "outcome"; outcome: IdentityOutcome; receiptAfterIncompleteFollow?: true }
   | { kind: "refused"; refusal: IdentityRefusal }
   /** No answer the console can read: the change may or may not have been
    * made. Sending the same request again under the same id is safe. */
@@ -236,9 +237,9 @@ export function useIdentityChanges({
   // request that waits for a decision is read again and withdrawn by its
   // id alone, and still goes where its agent is.
   const aboutRef = React.useRef(new Map<string, string>());
-  // The request ids this page has sent a change under: one that is sent
-  // under such an id is the same request sent again.
-  const sentRef = React.useRef(new Set<string>());
+  // A receipt confirms the identity change alone. Remember whether the
+  // last change reply left schedules outstanding, without keeping its list.
+  const sentRef = React.useRef(new Map<string, "sent" | "schedules_incomplete">());
   const api = React.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
@@ -278,7 +279,7 @@ export function useIdentityChanges({
       const about = agentOf(request);
       if (about) aboutRef.current.set(requestId, about);
       const sentAgain = sentRef.current.has(requestId);
-      sentRef.current.add(requestId);
+      if (!sentAgain) sentRef.current.set(requestId, "sent");
       const waits = (outcome: Extract<IdentityOutcome, { outcome: "pending_decision" }>): IdentityChangeResult => {
         setPending((current) => [
           ...current.filter((entry) => entry.requestId !== requestId),
@@ -288,9 +289,18 @@ export function useIdentityChanges({
       };
       // The change was made (or is committed with its host's preparation
       // pending): the request waits for nothing, and the roster is read again.
-      const made = (outcome: Extract<IdentityOutcome, { outcome: "done" | "pending_preparation" }>): IdentityChangeResult => {
+      const made = (
+        outcome: Extract<IdentityOutcome, { outcome: "done" | "pending_preparation" }>,
+        source: "change" | "receipt",
+      ): IdentityChangeResult => {
         setPending((current) => current.filter((entry) => entry.requestId !== requestId));
         changed();
+        if (source === "change") {
+          // A superseded change also answers directly, with no work left.
+          sentRef.current.set(requestId, schedulesOweRetry(outcome) ? "schedules_incomplete" : "sent");
+        } else if (sentRef.current.get(requestId) === "schedules_incomplete") {
+          return { kind: "outcome", outcome, receiptAfterIncompleteFollow: true };
+        }
         return { kind: "outcome", outcome };
       };
       try {
@@ -319,7 +329,7 @@ export function useIdentityChanges({
             answered = false;
           }
           if (read?.outcome === "pending_decision") return waits(read);
-          if (read?.outcome === "done" || read?.outcome === "pending_preparation") return made(read);
+          if (read?.outcome === "done" || read?.outcome === "pending_preparation") return made(read, "receipt");
           // The read gave no answer: a request this page already shows as
           // waiting is still said to wait, by what the page holds of it.
           const shown = answered ? undefined : pendingRef.current.find((entry) => entry.requestId === requestId);
@@ -334,7 +344,7 @@ export function useIdentityChanges({
       }
       if (outcome.outcome === "refused") return { kind: "refused", refusal: outcome.refusal };
       if (outcome.outcome === "pending_decision") return waits(outcome);
-      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome);
+      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome, "change");
       setPending((current) => current.filter((entry) => entry.requestId !== requestId));
       changed();
       return { kind: "outcome", outcome };

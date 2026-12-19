@@ -438,7 +438,8 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
 
 // ── Recall utility (§5 RECALL) ────────────────────────────────────────────
 
-export interface RecordUtility {
+export type RecordUtility = {
+  available: true;
   injected: number;
   recalled: number;
   useful: number;
@@ -447,6 +448,31 @@ export interface RecordUtility {
   /// Estimated cumulative bytes from injection count and record size.
   bytesSpent: number;
   dead: boolean;
+} | {
+  available: false;
+  injected: null;
+  recalled: null;
+  useful: null;
+  ratio: null;
+  bytesSpent: null;
+  dead: null;
+};
+
+const UNKNOWN_UTILITY: RecordUtility = Object.freeze({
+  available: false, injected: null, recalled: null, useful: null,
+  ratio: null, bytesSpent: null, dead: null,
+});
+
+/** Older responses can provide individual counts. A missing count
+ * contributes no evidence to a ranking or a judgment. */
+export function usageCount(
+  usage: MemoryPanelRecord["usage"],
+  field: "injected_count" | "explicit_recall_count" | "judged_useful_count",
+): number | null {
+  const count = usage?.[field];
+  return usage?.status === undefined && typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+    ? count
+    : null;
 }
 
 /// A record is DEAD weight when it keeps getting injected but has never been
@@ -456,10 +482,12 @@ export const DEAD_INJECTION_THRESHOLD = 3;
 export function recordUtility(
   record: Pick<MemoryPanelRecord, "usage" | "body_bytes">,
 ): RecordUtility {
-  const injected = record.usage?.injected_count ?? 0;
-  const recalled = record.usage?.explicit_recall_count ?? 0;
-  const useful = record.usage?.judged_useful_count ?? 0;
+  const injected = usageCount(record.usage, "injected_count");
+  const recalled = usageCount(record.usage, "explicit_recall_count");
+  const useful = usageCount(record.usage, "judged_useful_count");
+  if (injected === null || recalled === null || useful === null) return UNKNOWN_UTILITY;
   return {
+    available: true,
     injected,
     recalled,
     useful,
@@ -472,19 +500,21 @@ export function recordUtility(
 /// Utility ordering: dead weight first (most bytes wasted at the top), then
 /// ascending usefulness ratio: the rows most likely to need demotion lead.
 export function sortRecordsByUtility(records: MemoryPanelRecord[]): MemoryPanelRecord[] {
-  return [...records].sort((a, b) => {
-    const ua = recordUtility(a);
-    const ub = recordUtility(b);
-    if (ua.dead !== ub.dead) return ua.dead ? -1 : 1;
-    const ra = ua.ratio ?? Number.POSITIVE_INFINITY;
-    const rb = ub.ratio ?? Number.POSITIVE_INFINITY;
-    if (ra !== rb) return ra - rb;
-    return ub.bytesSpent - ua.bytesSpent;
-  });
+  return records.map((record) => ({ record, utility: recordUtility(record) }))
+    .sort(({ utility: a }, { utility: b }) => {
+      if (!a.available || !b.available) return Number(b.available) - Number(a.available);
+      if (a.dead !== b.dead) return a.dead ? -1 : 1;
+      const ra = a.ratio ?? Number.POSITIVE_INFINITY;
+      const rb = b.ratio ?? Number.POSITIVE_INFINITY;
+      if (ra !== rb) return ra - rb;
+      return b.bytesSpent - a.bytesSpent;
+    })
+    .map(({ record }) => record);
 }
 
 export function utilityLine(record: Pick<MemoryPanelRecord, "usage" | "body_bytes">): string {
   const u = recordUtility(record);
+  if (!u.available) return "Usage unavailable";
   const ratio = u.ratio === null ? "-" : u.ratio.toFixed(2);
   return `inj ${u.injected} · recall ${u.recalled} · useful ${u.useful} · ratio ${ratio} · ~${formatBytes(u.bytesSpent)} spent`;
 }
@@ -499,6 +529,7 @@ export function formatBytes(bytes: number): string {
 /// A record's usefulness in words, for the least-useful-first list.
 export function utilityDisplay(record: Pick<MemoryPanelRecord, "usage" | "body_bytes">): string {
   const utility = recordUtility(record);
+  if (!utility.available) return "Usage unavailable";
   if (utility.injected === 0 && utility.recalled === 0) return "Never given to agents or recalled";
   return joinMeta(
     `Given to agents ${plural(utility.injected, "time")}`,
@@ -903,21 +934,34 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
       targetTab: "records",
     });
   } else {
-    const dead = inputs.records.filter((record) => recordUtility(record).dead);
-    const deadBytes = dead.reduce((sum, record) => sum + recordUtility(record).bytesSpent, 0);
-    const loaded = inputs.records.length;
+    let missing = 0;
+    let dead = 0;
+    let deadBytes = 0;
+    for (const record of inputs.records) {
+      const utility = recordUtility(record);
+      if (!utility.available) {
+        missing++;
+      } else if (utility.dead) {
+        dead++;
+        deadBytes += utility.bytesSpent;
+      }
+    }
+    const measured = inputs.records.length - missing;
+    const unavailable = `Usage unavailable for ${plural(missing, "record")}`;
     tiles.push({
       id: "recall",
       label: "Usefulness",
-      status: dead.length > 0 ? "degraded" : "holding",
-      summary:
-        dead.length > 0
-          ? `${dead.length} of ${plural(loaded, "record")} never ${dead.length === 1 ? "helps" : "help"}`
-          : "No record is given to agents without helping",
+      status: dead > 0 ? "degraded" : missing > 0 ? "unverifiable" : "holding",
+      summary: dead > 0
+        ? `${dead} of ${plural(measured, missing > 0 ? "measured record" : "record")} never ${dead === 1 ? "helps" : "help"}`
+        : missing > 0 ? unavailable : "No record is given to agents without helping",
       lines: [
         recallScope,
-        `${dead.length} of ${plural(loaded, "loaded record")} ${dead.length === 1 ? "is" : "are"} never useful.`,
-        ...(dead.length > 0 ? [`About ${formatSize(deadBytes)} spent giving them to agents.`] : []),
+        ...(measured > 0 ? [
+          `${dead} of ${plural(measured, missing > 0 ? "measured record" : "loaded record")} ${dead === 1 ? "is" : "are"} never useful.`,
+        ] : []),
+        ...(missing > 0 ? [`${unavailable}.`] : []),
+        ...(dead > 0 ? [`About ${formatSize(deadBytes)} spent giving them to agents.`] : []),
       ],
       targetTab: "records",
     });

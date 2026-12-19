@@ -85555,12 +85555,27 @@ function createMemoryRecordsPager(deps) {
   };
   return pager;
 }
+var UNKNOWN_UTILITY = Object.freeze({
+  available: false,
+  injected: null,
+  recalled: null,
+  useful: null,
+  ratio: null,
+  bytesSpent: null,
+  dead: null
+});
+function usageCount(usage2, field) {
+  const count6 = usage2?.[field];
+  return usage2?.status === void 0 && typeof count6 === "number" && Number.isSafeInteger(count6) && count6 >= 0 ? count6 : null;
+}
 var DEAD_INJECTION_THRESHOLD = 3;
 function recordUtility(record15) {
-  const injected = record15.usage?.injected_count ?? 0;
-  const recalled = record15.usage?.explicit_recall_count ?? 0;
-  const useful = record15.usage?.judged_useful_count ?? 0;
+  const injected = usageCount(record15.usage, "injected_count");
+  const recalled = usageCount(record15.usage, "explicit_recall_count");
+  const useful = usageCount(record15.usage, "judged_useful_count");
+  if (injected === null || recalled === null || useful === null) return UNKNOWN_UTILITY;
   return {
+    available: true,
     injected,
     recalled,
     useful,
@@ -85570,18 +85585,18 @@ function recordUtility(record15) {
   };
 }
 function sortRecordsByUtility(records) {
-  return [...records].sort((a2, b2) => {
-    const ua = recordUtility(a2);
-    const ub = recordUtility(b2);
-    if (ua.dead !== ub.dead) return ua.dead ? -1 : 1;
-    const ra = ua.ratio ?? Number.POSITIVE_INFINITY;
-    const rb = ub.ratio ?? Number.POSITIVE_INFINITY;
+  return records.map((record15) => ({ record: record15, utility: recordUtility(record15) })).sort(({ utility: a2 }, { utility: b2 }) => {
+    if (!a2.available || !b2.available) return Number(b2.available) - Number(a2.available);
+    if (a2.dead !== b2.dead) return a2.dead ? -1 : 1;
+    const ra = a2.ratio ?? Number.POSITIVE_INFINITY;
+    const rb = b2.ratio ?? Number.POSITIVE_INFINITY;
     if (ra !== rb) return ra - rb;
-    return ub.bytesSpent - ua.bytesSpent;
-  });
+    return b2.bytesSpent - a2.bytesSpent;
+  }).map(({ record: record15 }) => record15);
 }
 function utilityDisplay(record15) {
   const utility = recordUtility(record15);
+  if (!utility.available) return "Usage unavailable";
   if (utility.injected === 0 && utility.recalled === 0) return "Never given to agents or recalled";
   return joinMeta(
     "Given to agents ".concat(plural(utility.injected, "time")),
@@ -85801,18 +85816,32 @@ function computeVerdictTiles(inputs) {
       targetTab: "records"
     });
   } else {
-    const dead = inputs.records.filter((record15) => recordUtility(record15).dead);
-    const deadBytes = dead.reduce((sum, record15) => sum + recordUtility(record15).bytesSpent, 0);
-    const loaded2 = inputs.records.length;
+    let missing = 0;
+    let dead = 0;
+    let deadBytes = 0;
+    for (const record15 of inputs.records) {
+      const utility = recordUtility(record15);
+      if (!utility.available) {
+        missing++;
+      } else if (utility.dead) {
+        dead++;
+        deadBytes += utility.bytesSpent;
+      }
+    }
+    const measured3 = inputs.records.length - missing;
+    const unavailable2 = "Usage unavailable for ".concat(plural(missing, "record"));
     tiles.push({
       id: "recall",
       label: "Usefulness",
-      status: dead.length > 0 ? "degraded" : "holding",
-      summary: dead.length > 0 ? "".concat(dead.length, " of ").concat(plural(loaded2, "record"), " never ").concat(dead.length === 1 ? "helps" : "help") : "No record is given to agents without helping",
+      status: dead > 0 ? "degraded" : missing > 0 ? "unverifiable" : "holding",
+      summary: dead > 0 ? "".concat(dead, " of ").concat(plural(measured3, missing > 0 ? "measured record" : "record"), " never ").concat(dead === 1 ? "helps" : "help") : missing > 0 ? unavailable2 : "No record is given to agents without helping",
       lines: [
         recallScope,
-        "".concat(dead.length, " of ").concat(plural(loaded2, "loaded record"), " ").concat(dead.length === 1 ? "is" : "are", " never useful."),
-        ...dead.length > 0 ? ["About ".concat(formatSize(deadBytes), " spent giving them to agents.")] : []
+        ...measured3 > 0 ? [
+          "".concat(dead, " of ").concat(plural(measured3, missing > 0 ? "measured record" : "loaded record"), " ").concat(dead === 1 ? "is" : "are", " never useful.")
+        ] : [],
+        ...missing > 0 ? ["".concat(unavailable2, ".")] : [],
+        ...dead > 0 ? ["About ".concat(formatSize(deadBytes), " spent giving them to agents.")] : []
       ],
       targetTab: "records"
     });
@@ -86468,8 +86497,8 @@ function supersedeLinks(records) {
   return links;
 }
 function recordUses(record15) {
-  const usage2 = record15.usage;
-  return (usage2?.injected_count ?? 0) + (usage2?.explicit_recall_count ?? 0) + (usage2?.judged_useful_count ?? 0);
+  const utility = recordUtility(record15);
+  return utility.available ? utility.injected + utility.recalled + utility.useful : null;
 }
 function kindClusters(records) {
   return MEMORY_KINDS.map((kind) => {
@@ -86479,11 +86508,11 @@ function kindClusters(records) {
       const level = trustLevel(record15.trust);
       if (level >= 1) trust[level - 1] += 1;
     }
-    const top = [...members].sort((a2, b2) => recordUses(b2) - recordUses(a2) || (recordChangedAt(b2) ?? 0) - (recordChangedAt(a2) ?? 0)).slice(0, 3).map((record15) => ({
+    const top = members.map((record15) => ({ record: record15, uses: recordUses(record15) })).filter((entry) => entry.uses !== null).sort((a2, b2) => b2.uses - a2.uses || (recordChangedAt(b2.record) ?? 0) - (recordChangedAt(a2.record) ?? 0)).slice(0, 3).map(({ record: record15, uses }) => ({
       id: record15.id,
       realm: record15.scope.realm,
       title: record15.title || "Untitled record",
-      uses: recordUses(record15)
+      uses
     }));
     return {
       kind,
@@ -86856,7 +86885,7 @@ function MemoryRecordRow({
   const descriptionHit = Boolean(needle && record15.description && record15.description.toLowerCase().includes(needle));
   const figures = [];
   if (utilityMode && utility.dead) figures.push(/* @__PURE__ */ (0, import_jsx_runtime113.jsx)(Chip, { tone: "warn", children: "Never useful" }));
-  if (utility.injected > 0 || utility.useful > 0) {
+  if (utility.available && (utility.injected > 0 || utility.useful > 0)) {
     figures.push(
       /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)("span", { className: "memory-uses", title: "Given to agents, judged useful", children: [
         "given ".concat(utility.injected),
@@ -87217,7 +87246,8 @@ function Biography({
   const author = provenance?.author;
   const evidence = provenance?.evidence || [];
   const verification = provenance?.verification;
-  const usage2 = record15.usage;
+  const recalled = usageCount(record15.usage, "explicit_recall_count");
+  const useful = usageCount(record15.usage, "judged_useful_count");
   const lane = import_react88.default.useMemo(() => lineageLane(chain, record15.id), [chain, record15.id]);
   const currentVersion = lane.findIndex((entry) => entry.current);
   const [versionPage, setVersionPage] = import_react88.default.useState(() => Math.floor(Math.max(currentVersion, 0) / 8));
@@ -87494,11 +87524,11 @@ function Biography({
                       /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__unit", children: "given" })
                     ] }),
                     /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)("span", { className: "memory-use__figure", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__value", children: usage2?.explicit_recall_count ?? 0 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__value", children: recalled ?? "\u2014" }),
                       /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__unit", children: "recalled" })
                     ] }),
                     /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)("span", { className: "memory-use__figure", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__value", children: usage2?.judged_useful_count ?? 0 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__value", children: useful ?? "\u2014" }),
                       /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-use__unit", children: "useful" })
                     ] })
                   ] }),
@@ -87522,18 +87552,15 @@ function Biography({
                     ] })
                   ] })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("p", { className: "memory-usage", children: usage2 || injections.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_jsx_runtime115.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)("p", { className: "memory-usage", children: [
                   "given to agents ",
                   givenText,
-                  " \xB7 recalled ",
-                  usage2?.explicit_recall_count ?? 0,
-                  " \xB7 judged useful ",
-                  usage2?.judged_useful_count ?? 0,
+                  recalled === null && useful === null ? " \xB7 Recall and usefulness counts unavailable" : " \xB7 recalled ".concat(recalled ?? "\u2014", " \xB7 judged useful ").concat(useful ?? "\u2014"),
                   lastGivenAt ? /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_jsx_runtime115.Fragment, { children: [
                     " \xB7 last given ",
                     /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(RelativeTime, { value: lastGivenAt })
                   ] }) : null
-                ] }) : "No usage recorded yet." }),
+                ] }),
                 injections.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(
                   MemoryRows,
                   {
@@ -92635,17 +92662,6 @@ function agentOutcomeOf(value) {
     ...schedules ? { schedules } : {}
   };
 }
-function keepFirstSchedules(first, again) {
-  if (!("agents" in first) || !("agents" in again)) return again;
-  let kept = false;
-  const agents = again.agents.map((agent) => {
-    const said = first.agents.find((known) => known.name === agent.name)?.schedules;
-    if (agent.schedules || !said) return agent;
-    kept = true;
-    return { ...agent, schedules: { ...said, askedAgain: true } };
-  });
-  return kept ? { ...again, agents } : again;
-}
 function parseIdentityOutcome(value) {
   const raw = rawOf2(value);
   const operationId = textOf7(raw?.operation_id) ?? "";
@@ -92955,11 +92971,7 @@ function schedulesWords(followed) {
   const sentence3 = schedulesSentence(followed, done);
   if (sentence3) lines.push(sentence3);
   if (followed.incomplete) {
-    if (followed.askedAgain) {
-      lines.push("Not every schedule could be changed at first. The team was asked again to follow the rest.");
-    } else {
-      lines.push(sentence3 ? "Not every schedule could be changed. Try again to follow the rest." : "Its schedules could not be changed. Try again to follow them.");
-    }
+    lines.push(sentence3 ? "Not every schedule could be changed. Try again to follow the rest." : "Its schedules could not be changed. Try again to follow them.");
   }
   return lines;
 }
@@ -92977,7 +92989,7 @@ function plannedSchedulesWords(planned) {
   }
 }
 function schedulesOweRetry(outcome) {
-  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true && !agent.schedules.askedAgain);
+  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true);
 }
 var ROSTER_LISTING_SUPERSEDED_NOTE = "The host's configuration lists an agent of this name too. That entry is not applied: this agent runs from its own record, and a change made here changes that record.";
 function outcomeWords2(change, outcome, name2) {
@@ -93041,7 +93053,7 @@ function outcomeWords2(change, outcome, name2) {
   lines.push(...schedulesWords(agent?.schedules));
   const instructions = instructionOutcomeWords(agent?.instructions);
   if (instructions) lines.push(instructions);
-  return { tone: "ok", title, lines };
+  return { tone: schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
 }
 var REFUSAL_SENTENCES2 = {
   profile_unknown: "This team has no such profile. Pick one of the team's profiles.",
@@ -94760,15 +94772,15 @@ function IdentityResultNotice({
       }
     );
   }
-  const { outcome } = result;
+  const { outcome, receiptAfterIncompleteFollow } = result;
   const words4 = outcomeWords2(change, outcome, name2);
   const pending = outcome.outcome === "pending_decision";
-  const followAgain = schedulesOweRetry(outcome) && onRetry;
+  const followAgain = (receiptAfterIncompleteFollow || schedulesOweRetry(outcome)) && onRetry;
   const scheduleIds = "agents" in outcome ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId) : [];
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
     Notice,
     {
-      tone: VERDICT_TONE[words4.tone],
+      tone: receiptAfterIncompleteFollow ? "warn" : VERDICT_TONE[words4.tone],
       role: "status",
       testId: "identity-notice",
       className: "identity-notice",
@@ -94776,6 +94788,7 @@ function IdentityResultNotice({
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words4.title }),
         words4.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
+        receiptAfterIncompleteFollow ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", children: "The retry was refused. Try again to finish changing its schedules." }) : null,
         outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
         outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
         pending ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
@@ -94802,7 +94815,6 @@ function IdentityResultNotice({
 }
 function useChangeSender(api, change, name2) {
   const slot = import_react107.default.useRef(null);
-  const first = import_react107.default.useRef(null);
   const [busy, setBusy] = import_react107.default.useState(false);
   const [result, setResult] = import_react107.default.useState(null);
   const alive = import_react107.default.useRef(true);
@@ -94816,14 +94828,7 @@ function useChangeSender(api, change, name2) {
     slot.current = requestIdFor(slot.current, change, request, api.mintRequestId);
     const requestId2 = slot.current.requestId;
     setBusy(true);
-    let answer = await api.change(change, request, requestId2, name2);
-    if (answer.kind === "outcome") {
-      if (first.current?.requestId === requestId2) {
-        answer = { kind: "outcome", outcome: keepFirstSchedules(first.current.outcome, answer.outcome) };
-      } else {
-        first.current = { requestId: requestId2, outcome: answer.outcome };
-      }
-    }
+    const answer = await api.change(change, request, requestId2, name2);
     if (alive.current) {
       setBusy(false);
       setResult(answer);
@@ -95680,9 +95685,12 @@ function AgentChangeConfirm({
   const busy = reading || sender2.busy;
   const open = keepsForm(sender2.result);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onClose, busy);
-  import_react107.default.useEffect(() => {
-    if (!open) cancelRef.current?.focus({ preventScroll: true });
-  }, [open, cancelRef]);
+  import_react107.default.useLayoutEffect(() => {
+    const root4 = rootRef.current;
+    if (!open && root4 && !root4.contains(root4.ownerDocument.activeElement)) {
+      cancelRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, busy, sender2.result, rootRef, cancelRef]);
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
     "div",
     {
@@ -97020,7 +97028,7 @@ function useIdentityChanges({
   const pendingRef = import_react109.default.useRef(pending);
   pendingRef.current = pending;
   const aboutRef = import_react109.default.useRef(/* @__PURE__ */ new Map());
-  const sentRef = import_react109.default.useRef(/* @__PURE__ */ new Set());
+  const sentRef = import_react109.default.useRef(/* @__PURE__ */ new Map());
   const api = import_react109.default.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
@@ -97051,7 +97059,7 @@ function useIdentityChanges({
       const about = agentOf(request);
       if (about) aboutRef.current.set(requestId, about);
       const sentAgain = sentRef.current.has(requestId);
-      sentRef.current.add(requestId);
+      if (!sentAgain) sentRef.current.set(requestId, "sent");
       const waits = (outcome2) => {
         setPending((current) => [
           ...current.filter((entry) => entry.requestId !== requestId),
@@ -97059,9 +97067,14 @@ function useIdentityChanges({
         ]);
         return { kind: "outcome", outcome: outcome2 };
       };
-      const made = (outcome2) => {
+      const made = (outcome2, source) => {
         setPending((current) => current.filter((entry) => entry.requestId !== requestId));
         changed();
+        if (source === "change") {
+          sentRef.current.set(requestId, schedulesOweRetry(outcome2) ? "schedules_incomplete" : "sent");
+        } else if (sentRef.current.get(requestId) === "schedules_incomplete") {
+          return { kind: "outcome", outcome: outcome2, receiptAfterIncompleteFollow: true };
+        }
         return { kind: "outcome", outcome: outcome2 };
       };
       try {
@@ -97078,7 +97091,7 @@ function useIdentityChanges({
             answered = false;
           }
           if (read2?.outcome === "pending_decision") return waits(read2);
-          if (read2?.outcome === "done" || read2?.outcome === "pending_preparation") return made(read2);
+          if (read2?.outcome === "done" || read2?.outcome === "pending_preparation") return made(read2, "receipt");
           const shown = answered ? void 0 : pendingRef.current.find((entry) => entry.requestId === requestId);
           if (shown) return { kind: "outcome", outcome: { outcome: "pending_decision", operationId: "", decisionId: shown.decisionId, deadlineMs: shown.deadlineMs } };
         }
@@ -97091,7 +97104,7 @@ function useIdentityChanges({
       }
       if (outcome.outcome === "refused") return { kind: "refused", refusal: outcome.refusal };
       if (outcome.outcome === "pending_decision") return waits(outcome);
-      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome);
+      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome, "change");
       setPending((current) => current.filter((entry) => entry.requestId !== requestId));
       changed();
       return { kind: "outcome", outcome };
@@ -123876,7 +123889,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3fe2cf796e5d".trim() : "";
+  const named = true ? "fbf4b3994b12".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

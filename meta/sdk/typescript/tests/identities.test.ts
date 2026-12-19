@@ -1646,8 +1646,7 @@ describe("identity family: who reaches an agent, its schedules, host preparation
         incomplete: true,
       });
 
-      // A replay of the request states none: it is the first answer without
-      // the schedules, so a retry is compared agent by agent, not whole.
+      // A superseded request can return an outcome without a new schedule report.
       const replay = await identities[change]("scout", options);
       assert.ok(replay.outcome === "done");
       assert.equal(replay.agents[0].schedules, null);

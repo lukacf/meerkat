@@ -458,6 +458,8 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PeerSendRecorded " \o IF ((0..2)
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PeerSendStateObserved " \o IF ((PeerCorrelationIdValues) # {} /\ (PeerIdValues) # {} /\ (PeerSendStateValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordRecoveryDiscardedCursorInput " \o IF ((RunIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordOperationLeftAtOwnerReload " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveBoundaryCancellation " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PlanBoundaryCompletion " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:Initialize " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BoundaryApplied " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:DrainQueuedRun " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -3402,25 +3404,25 @@ GuardEnabled_CancelAfterBoundaryAlreadyPending ==
 GuardEnabled_CancelAfterBoundaryForRunRunning(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = FALSE)
 
 GuardEnabled_CancelAfterBoundaryForRunRetired(run_id) ==
     /\ phase = "Retired"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = FALSE)
 
 GuardEnabled_CancelAfterBoundaryForRunRunningAlreadyPending(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = TRUE)
 
 GuardEnabled_CancelAfterBoundaryForRunRetiredAlreadyPending(run_id) ==
     /\ phase = "Retired"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
     /\ (boundary_cancel_dispatch_pending = TRUE)
 
 GuardEnabled_AbortCancelAfterBoundaryDispatchInitializing(dispatch_generation) ==
@@ -7071,6 +7073,7 @@ GuardEnabled_EnterExtraction(run_id) ==
     /\ (current_run_id = Some(run_id))
     /\ (turn_phase = "DrainingBoundary")
     /\ (turn_no_action_reason = None)
+    /\ (cancel_after_boundary = FALSE)
 
 GuardEnabled_ExtractionStart(run_id) ==
     /\ phase = "Running"
@@ -7123,12 +7126,12 @@ GuardEnabled_RetryRequested(run_id, retry_attempt) ==
 GuardEnabled_CancelNow(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
 
 GuardEnabled_RequestCancelAfterBoundary(run_id) ==
     /\ phase = "Running"
     /\ (current_run_id = Some(run_id))
-    /\ ((turn_phase # "Ready") /\ (turn_phase # "Completed") /\ (turn_phase # "Failed") /\ (turn_phase # "Cancelled"))
+    /\ turn_cancellable(turn_phase)
 
 GuardEnabled_CancellationObserved(run_id) ==
     /\ phase = "Running"
@@ -20861,6 +20864,39 @@ GuardEnabled_RecordOperationLeftAtOwnerReloadStopped(operation_id) ==
     /\ phase = "Stopped"
     /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
 
+GuardEnabled_ObserveBoundaryCancellation ==
+    /\ phase = "Running"
+
+GuardEnabled_ObserveBoundaryCancellationInertInitializing ==
+    /\ phase = "Initializing"
+
+GuardEnabled_ObserveBoundaryCancellationInertIdle ==
+    /\ phase = "Idle"
+
+GuardEnabled_ObserveBoundaryCancellationInertAttached ==
+    /\ phase = "Attached"
+
+GuardEnabled_ObserveBoundaryCancellationInertRetired ==
+    /\ phase = "Retired"
+
+GuardEnabled_ObserveBoundaryCancellationInertStopped ==
+    /\ phase = "Stopped"
+
+GuardEnabled_ObserveBoundaryCancellationInertDestroyed ==
+    /\ phase = "Destroyed"
+
+GuardEnabled_PlanBoundaryCompletion(run_id) ==
+    /\ phase = "Running"
+    /\ (current_run_id = Some(run_id))
+    /\ (turn_phase = "DrainingBoundary")
+
+GuardEnabled_EnterExtractionCancelled(run_id) ==
+    /\ phase = "Running"
+    /\ (current_run_id = Some(run_id))
+    /\ (turn_phase = "DrainingBoundary")
+    /\ (turn_no_action_reason = None)
+    /\ (cancel_after_boundary = TRUE)
+
 Checked_Initialize ==
     /\ Initialize
     /\ ambiguous_transition' = FALSE
@@ -28218,8 +28254,12 @@ Checked_BoundaryCompleteCancelled(run_id) ==
             /\ ambiguous_transition' = FALSE
 
 Checked_EnterExtraction(run_id, arg_max_extraction_retries) ==
-    /\ EnterExtraction(run_id, arg_max_extraction_retries)
-    /\ ambiguous_transition' = FALSE
+    /\ GuardEnabled_EnterExtraction(run_id)
+    /\ IF ((GuardEnabled_EnterExtractionCancelled(run_id)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ EnterExtraction(run_id, arg_max_extraction_retries)
+            /\ ambiguous_transition' = FALSE
 
 Checked_ExtractionStart(run_id) ==
     /\ ExtractionStart(run_id)
@@ -42413,6 +42453,46 @@ Checked_RecordOperationLeftAtOwnerReloadStopped(operation_id) ==
     /\ RecordOperationLeftAtOwnerReloadStopped(operation_id)
     /\ ambiguous_transition' = FALSE
 
+Checked_ObserveBoundaryCancellation(run_id) ==
+    /\ ObserveBoundaryCancellation(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertInitializing(run_id) ==
+    /\ ObserveBoundaryCancellationInertInitializing(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertIdle(run_id) ==
+    /\ ObserveBoundaryCancellationInertIdle(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertAttached(run_id) ==
+    /\ ObserveBoundaryCancellationInertAttached(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertRetired(run_id) ==
+    /\ ObserveBoundaryCancellationInertRetired(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertStopped(run_id) ==
+    /\ ObserveBoundaryCancellationInertStopped(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ObserveBoundaryCancellationInertDestroyed(run_id) ==
+    /\ ObserveBoundaryCancellationInertDestroyed(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_PlanBoundaryCompletion(run_id) ==
+    /\ PlanBoundaryCompletion(run_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_EnterExtractionCancelled(run_id, arg_max_extraction_retries) ==
+    /\ GuardEnabled_EnterExtractionCancelled(run_id)
+    /\ IF ((GuardEnabled_EnterExtraction(run_id)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ EnterExtractionCancelled(run_id, arg_max_extraction_retries)
+            /\ ambiguous_transition' = FALSE
+
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
@@ -45694,6 +45774,15 @@ ExclusivityNext ==
     \/ (phase = "Running") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadRunning(operation_id)
     \/ (phase = "Retired") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadRetired(operation_id)
     \/ (phase = "Stopped") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadStopped(operation_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellation(run_id)
+    \/ (phase = "Initializing") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertInitializing(run_id)
+    \/ (phase = "Idle") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertIdle(run_id)
+    \/ (phase = "Attached") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertAttached(run_id)
+    \/ (phase = "Retired") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertRetired(run_id)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertStopped(run_id)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : Checked_ObserveBoundaryCancellationInertDestroyed(run_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : Checked_PlanBoundaryCompletion(run_id)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E arg_max_extraction_retries \in 0..2 : Checked_EnterExtractionCancelled(run_id, arg_max_extraction_retries)
     \/ ExclusivityTerminalStutter
 
 \* Every explored input is checked against its sibling guards.

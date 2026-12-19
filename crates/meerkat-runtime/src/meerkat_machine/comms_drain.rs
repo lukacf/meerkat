@@ -1568,19 +1568,18 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> bool {
-        let sessions = self.sessions.read().await;
-        let Some(entry) = sessions.get(session_id) else {
-            return false;
-        };
-        let authority = entry
-            .dsl_authority
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = authority.state();
-        state.supervisor_binding_kind == crate::meerkat_machine::dsl::SupervisorBindingKind::Bound
-            || state.supervisor_revoke_pending_peer_id.is_some()
-            || state.supervisor_revoked_peer_id.is_some()
-            || state.supervisor_rotation_phase.is_some()
+        // The callers first observe the published Destroyed phase. Preview
+        // the actual cleanup input on that cold path. The live registration
+        // still has to accept it at commit, even if the preview succeeded.
+        self.preview_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::PrepareTerminalSupervisorCleanupBindings {
+                session_id: dsl::SessionId::from_domain(session_id),
+            },
+            "PrepareTerminalSupervisorCleanupBindings",
+        )
+        .await
+        .is_ok_and(|effects| effects.is_empty())
     }
 
     /// Mob-owned variant of [`MeerkatMachine::maybe_spawn_comms_drain`]

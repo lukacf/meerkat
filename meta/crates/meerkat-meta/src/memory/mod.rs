@@ -71,8 +71,8 @@ pub use promotion_read::{
 pub use records::{
     AGENT_MEMORY_TARGET_OWNER, CalibrationRef, EvidenceRef, InjectionLogEntry, InjectionSurface,
     ManifestTier, MemoryAuthor, MemoryId, MemoryKind, MemoryProvenance, MemoryRecord, MemoryScope,
-    NewMemoryRecord, ProposalId, RecordMeta, RecordStatus, TrustTier, UsageEvent, UsageStats,
-    VerificationClaim, content_hash,
+    NewMemoryRecord, ProposalId, RecordMeta, RecordStatus, RecordUsage, TrustTier, UsageEvent,
+    UsageStats, UsageUnavailable, VerificationClaim, content_hash,
 };
 pub use review::{
     QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRefusal,

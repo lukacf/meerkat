@@ -169,7 +169,7 @@ const CONFIGURED_AGENT: &str = "An agent that the host's configuration declares 
 const READ_BACK_ONLY: &str = "`addressability` and `runtime_mode_override` are read back only: \
     the host sets them, and identity_create and identity_update do not take them.";
 
-const SCHEDULES_ANSWER: &str = "The first `done` answer says how they stand in \
+const SCHEDULES_ANSWER: &str = "Each `done` answer that checks schedules reports that attempt in \
     `agents[0].schedules`: `effect` and `count` (how many), never which schedules they are. \
     `incomplete: true` there means one could not be read or changed yet: the identical call \
     with the same `request_id` follows the rest. Where the host connects no schedules to \

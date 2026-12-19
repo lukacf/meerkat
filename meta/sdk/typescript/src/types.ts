@@ -882,7 +882,8 @@ export interface AgentMemoryVerdict {
  * `explicitRecallCount` counts recalls an agent made on purpose and
  * `judgedUsefulCount` the usage audits that judged the record load-bearing.
  */
-export interface AgentMemoryRecordUsage {
+export type AgentMemoryRecordUsage = {
+  readonly status?: never;
   readonly injectedCount: number;
   readonly turnInjections: number;
   readonly explicitRecallCount: number;
@@ -890,7 +891,17 @@ export interface AgentMemoryRecordUsage {
   readonly lastInjectedAtMs: number | null;
   readonly lastRecalledAtMs: number | null;
   readonly lastUsefulAtMs: number | null;
-}
+} | {
+  /** The independent turn ledger is available even when lifetime counts are absent. */
+  readonly status: "unmeasured" | "unreadable";
+  readonly turnInjections: number;
+  readonly injectedCount: null;
+  readonly explicitRecallCount: null;
+  readonly judgedUsefulCount: null;
+  readonly lastInjectedAtMs: null;
+  readonly lastRecalledAtMs: null;
+  readonly lastUsefulAtMs: null;
+};
 
 /**
  * A memory record that an open usage-audit verdict stands against.
@@ -998,6 +1009,24 @@ function parseAgentMemoryRecordUsage(raw: unknown): AgentMemoryRecordUsage {
   }
   const d = asRecord(raw);
   const label = "agent_memory_record_usage";
+  if ("status" in d) {
+    if (d.status !== "unmeasured" && d.status !== "unreadable") {
+      throw new Error("agent_memory_record_usage.status must be unreadable or unmeasured");
+    }
+    if (Object.keys(d).some((field) => field !== "status" && field !== "turn_injections")) {
+      throw new Error("agent_memory_record_usage cannot report unavailable counters");
+    }
+    return {
+      status: d.status,
+      turnInjections: countField(d, "turn_injections", label),
+      injectedCount: null,
+      explicitRecallCount: null,
+      judgedUsefulCount: null,
+      lastInjectedAtMs: null,
+      lastRecalledAtMs: null,
+      lastUsefulAtMs: null,
+    };
+  }
   return {
     injectedCount: countField(d, "injected_count", label),
     turnInjections: countField(d, "turn_injections", label),

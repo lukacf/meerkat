@@ -2003,6 +2003,13 @@ unrecoverable audio connection loss ends voice.
 
 #### Voice acceptance tests
 
+To check GPT Live 1.2 with real audio and video, use the separate
+[Instant Connect test](https://github.com/lukacf/meerkat/blob/main/meta/console/voice-instant-connect-live.md).
+It uses the Console peer helper, automatic startup, synthetic speech and
+a random four-digit card. The model must read the card and respond to a
+second spoken request after video stops. This costs one provider session.
+Verify the private gateway startup and signed webhook separately.
+
 The offline browser lane uses real local WebRTC peers without paid provider
 calls. The opt-in live lane starts a separate authenticated console and uses
 real `gpt-live-1.1`, real `gpt-5.5` background/peer calls, and original synthetic

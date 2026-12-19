@@ -81,7 +81,7 @@ function Registry({ run, select, registry = {}, update, url, remaining, signIn =
       const token = result.next_after;
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
-      update({ keyword, listings: [...unique.values()], next, emptyPage: unique.size === previous.length });
+      update({ keyword, finderRequest: registry.finderRequest, listings: [...unique.values()], next, emptyPage: unique.size === previous.length });
     });
   }
 
@@ -159,10 +159,10 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
   return <>
     {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
       <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
-      <Registry run={run} select={selectUrl} registry={draft.registry} url={url} remaining={services.registry_remaining}
+      <Registry run={run} select={url => selectUrl(url, draft.registry?.finderRequest)} registry={draft.registry} url={url} remaining={services.registry_remaining}
         canFind={finderAvailable(services)}
         update={registry => change({ registry, confirmed: draft.confirmed })} />
-      <Field ref={endpoint} label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
+      <Field ref={endpoint} label="Public HTTPS MCP endpoint" value={url} onChange={url => selectUrl(url)} maxLength={2048} />
     </>}
     {draft.fromFinderEndpoint && !inspection
       ? <p role="status">Unverified Finder address. Check it with the publisher before listing tools.</p>
@@ -385,7 +385,8 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
     </>}
     {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services} switchToSlack={switchToSlack}
       useSignIn={() => replace({ kind: "oauth", source: "oauth", url: draft.url })}
-      selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
+      selectUrl={(url, finderRequest) => replace({ kind, source: "public", url, finderRequest,
+        registry: draft.registry && { ...draft.registry, finderRequest: undefined }, finderLead: draft.finderLead })} />}
     {kind === "slack" && <SlackRead draft={draft} change={change} optional={optional} scope={scope} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>

@@ -295,6 +295,12 @@ the endpoint and operation names the model will receive. Check them before
 you choose **Send to model**. **Copy operation name** selects the suggestion
 for review.
 
+After you copy a public address or operation from Finder, **Reuse public
+request** copies your earlier wording into the empty request field for that
+read. It also works when you use an address from a Finder keyword search.
+You can edit the text before choosing a model and reviewing the next send.
+Changing the address or source clears the shortcut.
+
 Choose **Review tool definition**. For help filling in the inputs, choose
 **Help me draft arguments** before entering values. Include only the exact
 public values the read should use. For example, ask to search Microsoft

@@ -1100,6 +1100,8 @@ test("a Finder keyword opens just the selected read’s registry review and keep
   await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
   await click("List tools at maps.example", { url: endpoint, operations: [operation] });
   assert.deepEqual(calls.at(-1), { action: "discover", url: endpoint, confirm: "inspect maps.example" });
+  await click("Help me choose an operation");
+  assert.ok(!button("Reuse public request"), "editing the keyword dropped the original request");
   await edit("Public HTTPS MCP endpoint", "");
   await edit("Public HTTPS MCP endpoint", endpoint);
   assert.ok(!button("Review tool definition"));
@@ -2691,4 +2693,96 @@ test("malformed input hints withhold the entire lookup and limits apply across a
   await click("Discard lookup");
   assert.ok(!button(fillRequired));
   assert.doesNotMatch(document.body.textContent, /verified-subject|field0/);
+});
+
+const reuseRequest = "Reuse public request";
+
+test("public address and operation suggestions offer only the operator’s last reviewed words for this read", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, button, document, calls } = ui;
+  await openFinder(ui, "web");
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { hosted: webAddress });
+  await click(copyAddress);
+  await edit("Public request", "Unsent changes");
+  await click("Close Finder");
+  const url = webAddress.endpoint;
+  await edit("Type inspect rail.example.org to allow this connection", "inspect rail.example.org");
+  await click("List tools at rail.example.org", { ...listed, url });
+  await click(chooseOperation);
+  assert.equal(document.querySelector('[aria-label="' + chooseOperation + '"] pre').textContent, needText);
+  await edit("Public request", "Other words");
+  assert.ok(!button(reuseRequest));
+  await edit("Public request", "");
+  await click(reuseRequest);
+  assert.equal(document.activeElement.value, needText);
+  assert.ok(button("Review Finder request").disabled && !button("Send to model"));
+  assert.deepEqual(calls.map(c => c.action), ["finder_preview", "finder_query", "discover"]);
+
+  const need = "Zurich station map";
+  await edit("Public request", need);
+  await edit("Finder model", finderModel);
+  await click("Review Finder request", { finder: { ...selectionReview, need, url } });
+  assert.deepEqual(calls.at(-1), { action: "finder_select", url, model: finderModel, need });
+  await click("Send to model", { lead: suggestion, finderRequest: "provider text" });
+  await click("Copy operation name");
+  await click("Review tool definition", { ...inspected, url });
+  await click(draftArguments);
+  await click(reuseRequest);
+  assert.equal(document.activeElement.value, need);
+  assert.equal(calls.length, 6);
+  assert.ok(button("Review Finder request").disabled);
+  await edit("Finder model", finderModel);
+  await click("Review Finder request", { finder: { ...argumentsReview, need } });
+  assert.deepEqual(calls.at(-1), { action: "finder_draft", url, operation, definition_sha256, model: finderModel, need });
+  assert.ok(button("Send to model"));
+  await edit("Public request", "Updated");
+  assert.ok(!button("Send to model"));
+});
+
+test("public request reuse follows the chosen registry keyword and is discarded on address edit", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, button, document, calls } = ui;
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", finderReview("keywords"));
+  await click("Send to model", { keywords: ["maps"] });
+  await click("Review search for “maps”");
+  await click("Close Finder");
+  await click("Search public registry for “maps”", { listings: [], next_after: "b".repeat(64) });
+  await click("Load more", { listings: [{ name: "Maps", version: "1", endpoint }] });
+  await click("Use this address");
+  const list = async () => {
+    await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+    await click("List tools at maps.example", listed);
+    await click(chooseOperation);
+  };
+  await list();
+  await click(reuseRequest);
+  assert.equal(document.activeElement.value, needText);
+  await edit("Public HTTPS MCP endpoint", "");
+  await click("Use this address");
+  await list();
+  assert.ok(!button(reuseRequest));
+  assert.doesNotMatch(document.body.textContent, /Find public train times/);
+  assert.deepEqual(calls.slice(2).map(c => c.action), ["registry", "registry", "discover", "discover"]);
+});
+
+test("a second read of the same public endpoint cannot reuse the first read’s request", async t => {
+  const optional = { ...scope, resource: "train-times", tool: "trains", server: "connect-2" };
+  const ui = await mount(t, { ...finderServices, optional: [optional] });
+  const { click, edit, button, document } = ui;
+  await openFinder(ui, "web");
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { hosted: webAddress });
+  await edit("Team read", scopeKey(optional));
+  await click(copyAddress);
+  await click("Close Finder");
+  await edit("Source", "public", 0);
+  await edit("Public HTTPS MCP endpoint", webAddress.endpoint, 0);
+  await edit("Type inspect rail.example.org to allow this connection", "inspect rail.example.org", 0);
+  await click("List tools at rail.example.org", { ...listed, url: webAddress.endpoint });
+  await click(chooseOperation);
+  assert.ok(document.querySelector('[aria-label="writer:main · trail-map"] [aria-label="' + chooseOperation + '"] input'));
+  assert.ok(!button(reuseRequest));
+  assert.doesNotMatch(document.body.textContent, /Find public train times/);
 });

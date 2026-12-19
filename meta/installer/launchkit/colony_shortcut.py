@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import platform
 import plistlib
 import shlex
 import stat
@@ -78,6 +79,10 @@ def _mac(command):
     # click can reopen the same host. Keep launcher arguments out of code.
     dispatch = [sys.executable, "-I", "-B", "-S", "-c",
                 "import subprocess, sys\nsubprocess.Popen(sys.argv[1:], start_new_session=True)"]
+    # A script-only .app can open via Rosetta. A universal Python must
+    # load the same native wheels as the interpreter that installed them.
+    if platform.machine() == "arm64":
+        dispatch = ["/usr/bin/arch", "-arm64", *dispatch]
     script = "exec " + shlex.join([*dispatch, *command]) + " </dev/null >/dev/null 2>&1\n"
     if app.exists() or app.is_symlink():
         for directory in (app, app / "Contents", app / "Contents/MacOS"):

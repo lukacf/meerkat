@@ -81,3 +81,14 @@ def test_shortcut_cannot_replace_an_unrelated_application(installation, tmp_path
 def test_refuse_desktop_file_control_characters(installation, tmp_path):
     with pytest.raises(ValueError):
         install_shortcut(installation, [sys.executable, "launch.py"], tmp_path / "bad\nExec=another")
+
+
+def test_mac_launch_preserves_apple_silicon_wheel_architecture(installation, tmp_path, monkeypatch):
+    import platform
+    import shlex
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    path = install_shortcut(installation, [sys.executable, "launch.py"], tmp_path)
+    script = (path / "Contents/MacOS/forge").read_text()
+    assert shlex.split(script, comments=True)[:4] == ["exec", "/usr/bin/arch", "-arm64", sys.executable]

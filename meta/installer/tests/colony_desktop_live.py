@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import os
 from pathlib import Path
+import platform
 import socket
 import subprocess
 import sys
@@ -19,6 +20,8 @@ import traceback
 
 async def serve(home: Path, port: int):
     (home / "started").touch()
+    if platform.machine() != (home / "machine").read_text():
+        raise RuntimeError("Launcher architecture differs from installer")
     from launchkit.colony_browser_session import reopen_colony_browser
     if reopen_colony_browser(home):
         return
@@ -77,6 +80,7 @@ def launch(directory: Path):
     from launchkit.colony_shortcut import install_shortcut
     home = directory / "Forge test home"
     home.mkdir(mode=0o700)
+    (home / "machine").write_text(platform.machine())
     os.environ.update(HOME=str(directory), XDG_DATA_HOME=str(directory / "data"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -106,7 +110,10 @@ if __name__ == "__main__":
             frames = traceback.extract_tb(error.__traceback__)
             location = " ".join(f"{Path(f.filename).name}:{f.lineno}" for f in frames)
             report = root / "failure.tmp"
-            report.write_text(f"{type(error).__name__} {location}")
+            category = next((term for term in ("incompatible architecture", "code signature",
+                "symbol not found", "library not loaded", "permission denied", "no such file")
+                if term in str(error).lower()), "unspecified")
+            report.write_text(f"{platform.machine()} {type(error).__name__} ({category}) {location}")
             report.replace(root / "failed")
             raise
     else:

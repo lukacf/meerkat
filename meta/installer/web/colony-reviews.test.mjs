@@ -1357,6 +1357,57 @@ test("conflicting, ambiguous and unverified proposals leave the step text intact
   assert.equal(checkedRunResults(withProposal(hint, { text: "" }), run, snapshot).outputs[0].proposed_read, undefined);
 });
 
+test("manual reads stay with the observed step and cannot duplicate a configured or planned read", async t => {
+  const selections = [];
+  let snapshot = { ...runs, missing_reads: [missing] };
+  const { click, edit, document, button, render, calls } = await mount(t, command =>
+    command.action === "controls" ? snapshot : results, false, scope => selections.push(scope));
+  const action = "Review stop for new read";
+  await click("View results");
+  const draft = button(action).closest("details");
+  assert.ok(!draft.open && !draft.querySelector("select"));
+  assert.match(draft.textContent, /analyst:main.*host must check.*grant access separately/);
+  await act(async () => draft.querySelector("summary").click());
+  const field = placeholder => `details[open] input[placeholder="${placeholder}"]`;
+  await edit(field("fact-check"), "other");
+  await edit(field("documents.read"), read.operation);
+  await edit(field("learn-docs"), read.resource);
+  assert.ok(button(action).disabled && draft.textContent.includes("Check Service access"));
+  await edit(field("documents.read"), missing.operation);
+  await edit(field("learn-docs"), missing.resource);
+  assert.ok(button(action).disabled && draft.textContent.includes("Optional reads awaiting setup"));
+  await edit(field("learn-docs"), "bad name");
+  assert.ok(button(action).disabled);
+  await edit(field("learn-docs"), "report");
+  await render("one", true);
+  assert.ok(button(action).disabled);
+  await render("one");
+  await click(action);
+  assert.deepEqual(selections, [{ manual: true, identity: outputs[0].member,
+    operation: missing.operation, resource: "report", purpose: "other" }]);
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results"]);
+  await click("Hide results");
+  await click("View results");
+  assert.ok(button(action).disabled);
+  snapshot = { ...runs, missing_reads: [hint] };
+  await click("Refresh");
+  await click("View results");
+  assert.ok(!button(action) && button("Copy result"));
+});
+
+test("a structured read occupies only its own step alongside the manual fallback", async t => {
+  let reply = withHint(hint);
+  const { click, button, text } = await mount(t, command =>
+    command.action === "controls" ? { ...runs, missing_reads: [missing] } : reply, false, () => {});
+  for (reply of [withHint(hint), withProposal({ ...hint, resource: "report" })]) {
+    await click("View results");
+    assert.ok(button(reply.outputs[0].missing_read ? "Review stop for suggested read" : "Review stop for proposed read"));
+    assert.equal(text().split("Missing a service?").length - 1, 1);
+    assert.match(button("Review stop for new read").closest("details").textContent, /editor:main/);
+    await click("Hide results");
+  }
+});
+
 test("a new read is an untrusted proposal with only an explicit stop review handoff", async t => {
   const selections = [];
   let snapshot = { ...runs, missing_reads: [] };
@@ -1458,6 +1509,7 @@ test("missing or malformed service inventory and absent setup callbacks leave no
   const { click, text, button } = await mount(t, command => command.action === "controls" ? snapshot : withHint(hint));
   await click("View results");
   assert.ok(text().includes(hint.public_search));
+  assert.ok(!text().includes("Missing a service?"));
   assert.ok(!button("Review stop for setup") && !button("Review stop for suggested read"));
   for (snapshot of [{ ...runs, missing_reads: [hint] }, runs]) {
     await click("Refresh");
@@ -1663,6 +1715,63 @@ test("a completed run can supply inputs only for its current definition, recipie
     assert.throws(() => checkedRunInputs(reply, source, { workflows: { briefing: { ...sourceWorkflow, ...change } } }));
   for (const status of ["failed", "pending", "running", "canceled"])
     assert.equal(runSource({ ...run, status }, inputControls), null);
+});
+
+test("copying a message after service setup keeps it editable as plain text until a new review", async t => {
+  const message = "  Read \"launch\" 📨\nMake a table.  ";
+  const params_json = JSON.stringify({ text: message });
+  const previous = runSource(run, inputControls);
+  const { calls, click, edit, document, text } = await mount(t, command => {
+    if (command.action === "controls") return inputControls;
+    if (command.action === "run_results") return results;
+    if (command.action === "run_inputs") return { ...inputSelection, params_json };
+    if (command.action === "run_once") {
+      const offer = oneTimeOffer(command);
+      return { ...offer, details: { ...offer.details, ...sourceWorkflow } };
+    }
+    throw new Error("Unexpected decision");
+  });
+  await click("View results");
+  await click("Copy inputs to new run");
+  assert.equal(document.querySelector(onceForm + " textarea").value, message);
+  assert.equal(calls.at(-1).action, "run_inputs");
+  const edited = message + "\nInclude a total.";
+  await edit(onceForm + " textarea", edited);
+  await click("Review one-time run");
+  assert.deepEqual(calls.at(-1), { action: "run_once", flow: previous.flow, params_json: JSON.stringify({ text: edited }) });
+  assert.match(text(), /Plain text sent to every step/);
+  assert.ok(!calls.some(command => command.action === "confirm"));
+});
+
+test("inputs that cannot round trip as one plain message stay byte-for-byte JSON", () => {
+  const source = runSource(run, inputControls);
+  for (const params_json of ['{"text":"x","text":"y"}', '{"text":"x","id":18446744073709551615}',
+    '{"text":"\\r\\nhello"}', '{"text":""}', '{"text":" "}', '{"text":3}', '{"text": "x"}', '{}']) {
+    const draft = checkedRunInputs({ ...inputSelection, params_json }, source, inputControls);
+    assert.equal(draft.format, "json");
+    assert.deepEqual(draft.drafts, { json: params_json });
+  }
+});
+
+test("preparing a replacement schedule restores its plain message without scheduling anything", async t => {
+  let schedules = [staleSchedule];
+  const params_json = JSON.stringify({ text: "Weekly summary" });
+  const { calls, click, document } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, schedules };
+    if (command.action === "unschedule") return { ...removal, details: {
+      ...removal.details, replacement: { ...replacement, params_json },
+    } };
+    if (command.action === "confirm") {
+      schedules = [];
+      return { message: "Removed." };
+    }
+    throw new Error("Unexpected decision");
+  });
+  await click("Review removal");
+  await click(prepareReplacement);
+  assert.equal(document.querySelector(dailyForm + " textarea").value, "Weekly summary");
+  assert.equal(document.querySelector(onceForm + " textarea").value, "");
+  assert.deepEqual(calls.map(c => c.action), ["controls", "unschedule", "confirm", "controls"]);
 });
 
 test("a fresh reviewed run uses exact editable JSON from the selected run, never schedule inputs", async t => {

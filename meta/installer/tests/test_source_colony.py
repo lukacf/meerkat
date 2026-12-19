@@ -68,6 +68,9 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert LOCAL_COLONY_GUIDANCE in captured[-1]
     assert "Open in Meta Console" in " ".join(captured[-1].split())
     assert "Connect services" in captured[-1]
+    assert "missing_sources" in captured[-1]
+    assert "Set needed_read to the host's exact request line alone" in captured[-1]
+    assert r"JSON escape \n" in captured[-1]
     assert all(command not in captured[-1] for command in commands)
     assert "browser cannot approve chat-only builds" in captured[-1]
 

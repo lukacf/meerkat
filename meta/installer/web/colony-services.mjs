@@ -104,6 +104,27 @@ export function matchesInputs(schema, values, { hostChecked = false } = {}) {
 
 const argumentName = value => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value);
 
+// Only the host decides which schemas are eligible. Match its complete
+// projection to this inspected schema before copying any names or types.
+export function requiredArgumentRows(schema, fields) {
+  if (schema?.type !== "object" || !Array.isArray(fields) || !fields.length || fields.length > 16) return null;
+  const { required, properties } = schema;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties) ||
+      Object.keys(properties).length !== fields.length || !Array.isArray(required) ||
+      !required.length || required.length > fields.length || new Set(required).size !== required.length ||
+      !required.every(name => typeof name === "string" && Object.hasOwn(properties, name))) return null;
+  const names = new Set(Object.keys(properties));
+  const rows = [];
+  for (const field of fields) {
+    if (!field || Object.keys(field).length !== 3) return null;
+    const { name, type, required: needed } = field;
+    if (!argumentName(name) || !names.delete(name) || !["string", "integer", "boolean"].includes(type) ||
+        type !== properties[name]?.type || needed !== required.includes(name)) return null;
+    if (needed) rows.push({ name, type: type === "string" ? "identifier" : type, value: "" });
+  }
+  return rows;
+}
+
 export function fixedArguments(rows = []) {
   if (rows.length > 16) throw new Error("Use at most 16 arguments.");
   const result = {};

@@ -123,6 +123,11 @@ async fn offline_review_binds_the_unchanged_file_and_runtime_to_one_approval() -
     assert_eq!(review["review_sha256"], remote_review["review_sha256"]);
     assert_eq!(review["files"], json!(["manifest.json", "server.mjs"]));
     assert_eq!(review["input_schema_json"], SCHEMA);
+    assert_eq!(
+        review["fields"],
+        json!([{"name":"channel", "type":"string", "required":true}])
+    );
+    assert_eq!(review["fields"], remote_review["fields"]);
     assert_eq!(review["software"]["archive_sha256"], json!(pin));
     assert_eq!(review["software"]["node_sha256"], json!(runtime.digest()));
     assert_eq!(review["software"]["raw_operation"], "channel_history");
@@ -176,6 +181,7 @@ async fn offline_review_binds_the_unchanged_file_and_runtime_to_one_approval() -
         review["input_schema_json"].as_str()
     );
     let installed = installed.view;
+    assert!(installed.get("fields").is_none());
     assert_eq!(installed["tool"], "read_launch");
     assert_eq!(installed["software"], review["software"]);
     let receipt = serde_json::from_value(installed["receipt_sha256"].clone())?;

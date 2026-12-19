@@ -237,7 +237,7 @@ impl Request {
             .map(|entry| &entry.path)
             .collect::<Vec<_>>();
         let review_id = Uuid::new_v4();
-        let result = json!({
+        let mut result = json!({
             "review_id": review_id, "review_sha256": digest,
             "software": runtime.review(&software), "tool": recipe.tool,
             "local_mirror": local_mirror,
@@ -245,8 +245,17 @@ impl Request {
             "license": recipe.license, "description": recipe.description, "files": files,
         });
         // Never truncate the inventory or schema to fit a browser review.
-        if serde_json::to_vec(&result)?.len() > MAX_REVIEW {
+        let size = serde_json::to_vec(&result)?.len();
+        if size > MAX_REVIEW {
             return Err("The complete software review is too large to display.".into());
+        }
+        // Optional hints never change the reviewed bytes or displace required
+        // evidence when the full review is near the browser's size limit.
+        if let Some(schema) = preview.evidence().input_schema()
+            && let Some(fields) = crate::http::input_fields(&schema)
+            && size + r#","fields":"#.len() + serde_json::to_vec(&fields)?.len() <= MAX_REVIEW
+        {
+            result["fields"] = Value::Array(fields);
         }
         Ok((
             Pending {

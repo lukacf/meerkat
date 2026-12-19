@@ -5,7 +5,7 @@ mod lookup;
 mod prompt;
 
 #[cfg(unix)]
-pub(super) use lookup::lookup_account;
+pub(super) use lookup::{inputs::fields as input_fields, lookup_account};
 
 use super::{DestinationReads, Id, Result};
 use meerkat::{

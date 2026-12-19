@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, currentInstallation, endpointHost, hostedSource, matchesOptionalReads,
-  matchesInputs, packageAllowed, prepareReads, publicResultLimit, registryKeyword, validRegistryLead,
+  matchesInputs, packageAllowed, prepareReads, publicResultLimit, registryKeyword, requiredArgumentRows, validRegistryLead,
   validRegistryPackage, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
@@ -9,14 +9,35 @@ import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-servi
 import { PackageRead } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
-import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
+import { validManualRead, validProposedRead, validReadHint, validReadLabel, validReadNames, validReadOperation } from "./colony-reviews.mjs";
 
-function Arguments({ rows = [], searching, change }) {
+function inspectedFields(draft, services) {
+  if (draft.confirmed || draft.args?.length || draft.publicSearch || services.allow_public !== true ||
+      services.interrupted || services.addition?.retry_sha256) return null;
+  const { kind, inspection, operation, url, packageSchema } = draft;
+  if (kind === "public" && endpointHost(url) && operation && inspection?.url === url &&
+      inspection.operation === operation && typeof inspection.definition_sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(inspection.definition_sha256)) {
+    return requiredArgumentRows(inspection.input_schema, inspection.fields);
+  }
+  // The caller checks the current installation receipt. Only a fresh
+  // installation keeps the reviewed schema, never a reselected receipt.
+  if (kind === "installed" && draft.installed && packageSchema && draft.packageFields) {
+    return requiredArgumentRows(JSON.parse(packageSchema), draft.packageFields);
+  }
+  return null;
+}
+
+function Arguments({ rows = [], searching, required, change }) {
   const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
   return <>
     <h4>Fixed public arguments</h4>
     <p>Members and models can see these values. Keep secrets, account details and private data out.
       Leave this empty if the operation needs no fixed arguments.</p>
+    {required && <>
+      <p>Copy the required names and types from the reviewed schema. You supply the values.</p>
+      <Action onClick={() => change(required)}>Fill required fields</Action>
+    </>}
     {rows.map(({ name, type, value }, index) => <div key={index} className="portable-daily-fields">
       <Field label="Name" value={name} maxLength={64} onChange={name => edit(index, { name })} />
       <Field label="Type" value={type} onChange={type => edit(index, { type, value: "" })}>
@@ -489,7 +510,8 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       </>}
     </>}
     {!switchToSlack && !stalePackage && (kind === "oauth" || kind === "hosted" || draft.inspection || draft.installed) && <>
-      <Arguments rows={draft.args} searching={!!draft.publicSearch} change={args => change({ args })} />
+      <Arguments rows={draft.args} searching={!!draft.publicSearch} required={inspectedFields(draft, services)}
+        change={args => change({ args })} />
       {kind === "public" && <>
         <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
           change={publicSearch => change({ publicSearch })} />
@@ -709,34 +731,39 @@ function Account({ server, services, run, step }) {
   </section>;
 }
 
+export function ReadNames({ names, change }) {
+  const { operation, resource, purpose } = names;
+  return <>
+    <p>Use public names without secrets. Name the read here, then choose the service and its operation
+      after the host checks these names.</p>
+    <Field label="Operation" placeholder="documents.read" value={operation} onChange={operation => change({ ...names, operation })} />
+    {operation && !validReadOperation(operation) && <p role="alert">Use a dotted operation such as documents.read, up to 192 characters.</p>}
+    <Field label="Resource" placeholder="learn-docs" value={resource} onChange={resource => change({ ...names, resource })} />
+    {resource && !validReadLabel(resource) && <p role="alert">Use a resource such as learn-docs, up to 80 characters.</p>}
+    <Field label="Purpose" placeholder="fact-check" value={purpose} onChange={purpose => change({ ...names, purpose })} />
+    {purpose && !validReadLabel(purpose) && <p role="alert">Use a purpose such as fact-check, up to 80 characters.</p>}
+  </>;
+}
+
 function NewRead({ members, initial, cancel, choose }) {
   const [member, setMember] = useState(initial?.identity ?? "");
-  const [operation, setOperation] = useState(initial?.operation ?? "");
-  const [resource, setResource] = useState(initial?.resource ?? "");
-  const [purpose, setPurpose] = useState(initial?.purpose ?? "");
-  const validOperation = validReadOperation(operation);
-  const complete = members.includes(member) && validOperation && validReadLabel(resource) && validReadLabel(purpose);
+  const [names, setNames] = useState({ operation: initial?.operation ?? "", resource: initial?.resource ?? "",
+    purpose: initial?.purpose ?? "" });
+  const complete = members.includes(member) && validReadNames(names);
   return <section className="portable-workflows" aria-label="Add a read">
     <h3>Add a read</h3>
     <p>This adds an optional read only to this deployment on this computer. The portable team and startup access
       stay the same. You’ll review a source here and grant access separately after deployment.</p>
     <p>If you apply the update, replace existing daily schedules after deployment.</p>
-    {initial && <p>Copied from an untrusted member proposal. Check or edit each field before choosing a source.</p>}
-    <Field label="Member" value={member} onChange={setMember}>
+    {initial?.proposal && <p>Copied from an untrusted member proposal. Check or edit each field before choosing a source.</p>}
+    {initial?.manual ? <p>Member · <strong><bdi>{member}</bdi></strong></p> : <Field label="Member" value={member} onChange={setMember}>
       <option value="">Choose a member…</option>
       {members.map(id => <option key={id} value={id}>{id}</option>)}
-    </Field>
-    <p>Use public names without secrets. Name the read here, then choose the service and its operation
-      after the host checks these names.</p>
-    <Field label="Operation" placeholder="documents.read" value={operation} onChange={setOperation} />
-    {operation && !validOperation && <p role="alert">Use a dotted operation such as documents.read, up to 192 characters.</p>}
-    <Field label="Resource" placeholder="learn-docs" value={resource} onChange={setResource} />
-    {resource && !validReadLabel(resource) && <p role="alert">Use a resource such as learn-docs, up to 80 characters.</p>}
-    <Field label="Purpose" placeholder="fact-check" value={purpose} onChange={setPurpose} />
-    {purpose && !validReadLabel(purpose) && <p role="alert">Use a purpose such as fact-check, up to 80 characters.</p>}
+    </Field>}
+    <ReadNames names={names} change={setNames} />
     <div className="portable-export-actions">
       <Action onClick={cancel}>Cancel new read</Action>
-      <Action primary disabled={!complete} onClick={() => choose({ member, operation, resource, purpose })}>
+      <Action primary disabled={!complete} onClick={() => choose({ member, ...names })}>
         Choose a source
       </Action>
     </div>
@@ -761,17 +788,17 @@ function sameRead(hint, row) {
     row.resource === hint.resource && row.purpose === hint.purpose;
 }
 
-function proposalKey(hint, services, addition, registryLead) {
+function newReadKey(hint, services, addition, registryLead) {
   // Older hosts and teams without unresolved slots can have no addition
-  // object. Only carry a suggestion across a verifiable host epoch.
+  // object. Only carry a draft across a verifiable host epoch.
   const epoch = addition === null ? services.extend_epoch : addition?.epoch;
   if (typeof epoch !== "string" || !/^[1-9][0-9]*$/.test(epoch) ||
       addition?.pending || addition?.retry_sha256 || services.interrupted ||
-      !validProposedRead(hint) || !services.extend_members?.includes(hint.identity)) return null;
+      (!validProposedRead(hint) && !validManualRead(hint)) || !services.extend_members?.includes(hint.identity)) return null;
   // A change of purpose cannot create another read for an existing target.
   if ([...services.required, ...(services.optional ?? [])].some(row => row.member === hint.identity &&
       row.operation === hint.operation && row.resource === hint.resource)) return null;
-  return JSON.stringify([epoch, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search,
+  return JSON.stringify([epoch, hint.manual, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search,
     registryLead && listingKey(registryLead)]);
 }
 
@@ -808,10 +835,10 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   // member's wire scope and Finder text, even on a copied proposal.
   const { registryLead, ...requestedRead } = handoff ?? {};
   const lead = services.allow_public === true && validRegistryLead(registryLead) ? registryLead : undefined;
-  const proposal = proposalKey(requestedRead, services, addition, lead);
-  const copied = proposal && creating === proposal;
+  const newRead = newReadKey(requestedRead, services, addition, lead);
+  const copied = newRead && creating === newRead;
   const selected = extension
-    ? proposal && chosenProposal === proposal && sameRead(requestedRead, extension) && extension
+    ? newRead && chosenProposal === newRead && sameRead(requestedRead, extension) && extension
     : authorized === true && !interrupted && requestedScope(requestedRead, services.optional ?? [], addition);
   useLayoutEffect(() => {
     if (creating && creating !== "manual" && !copied) setCreating(null);
@@ -952,6 +979,9 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
             <p>Choose sources for reads you may grant later. Each needs a separate approval after deployment.
               You can add skipped sources while the colony is stopped.</p>
           </>}
+          {adding && services.package_node_missing === true && optional.every(scope => !drafts[scopeKey(scope)]?.source) &&
+            <p>New local MCPB packages need Node.js. The host couldn’t find it. Choose another source,
+              or install a trusted Node.js runtime and reinstall the Forge shortcut before reopening Forge.</p>}
           {optional.map(scope => source(scope, true))}
         </>}
         <Action primary disabled={skip && (interrupted || adding)} onClick={prepare}>
@@ -965,7 +995,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
       {authorized && !adding && creating && <NewRead members={services.extend_members ?? []}
         initial={copied ? requestedRead : undefined} cancel={() => startRead(null)}
         choose={scope => run({ action: "extend_read", ...scope }, () =>
-          setChosenProposal(copied && sameRead(requestedRead, scope) ? proposal : null))} />}
+          setChosenProposal(copied && requestedRead.proposal && sameRead(requestedRead, scope) ? newRead : null))} />}
       {authorized && !adding && !creating && <>
         <h3>Service setup</h3>
         {destination_sha256 && <p>Approved destination SHA-256 <code>{destination_sha256}</code></p>}
@@ -979,12 +1009,12 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
             {" on "}<bdi>{selected.resource}</bdi> for <bdi>{selected.purpose}</bdi></p>}
           <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
         </>}
-        {proposal && <section className="portable-workflows" aria-label="Proposed new read">
-          <h4>Untrusted member proposal</h4>
+        {newRead && <section className="portable-workflows" aria-label={requestedRead.manual ? "Your new read" : "Proposed new read"}>
+          <h4>{requestedRead.manual ? "Your draft from the previous run" : "Untrusted member proposal"}</h4>
           <p><bdi>{requestedRead.identity}</bdi> · <bdi>{requestedRead.operation}</bdi>
             {" on "}<bdi>{requestedRead.resource}</bdi> for <bdi>{requestedRead.purpose}</bdi></p>
-          <p>Copy these fields to an editable draft. You’ll review the source and grant access separately.</p>
-          <Action onClick={() => startRead(proposal)}>Copy to new read</Action>
+          <p>Copy these fields to check or edit them. You’ll review the source and grant access separately.</p>
+          <Action onClick={() => startRead(newRead)}>Copy to new read</Action>
         </section>}
         {services.extend_members?.length > 0 &&
           <Action onClick={() => startRead("manual")}>Add a read</Action>}
@@ -995,8 +1025,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
         </>}
         {accounts.map(({ server, step }) =>
           <Account key={JSON.stringify([server, step])} server={server} step={step} services={services} run={run} />)}
-        {ready && <p role="status">{proposal
-          ? "Deploy now to keep the existing setup without adding the proposed read."
+        {ready && <p role="status">{newRead
+          ? <>Deploy now to keep the existing setup without adding {requestedRead.manual ? "your read" : "the proposed read"}.</>
           : "Access setup is complete. The host checks live operations when you deploy."}</p>}
         {uncertain && <p>Check the account again before deploying.</p>}
       </>}

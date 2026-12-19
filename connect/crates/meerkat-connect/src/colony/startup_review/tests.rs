@@ -4,6 +4,33 @@ mod slack;
 const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";
 
+#[test]
+fn desktop_node_selection_survives_a_different_path_without_silent_substitution() {
+    let root = tempfile::tempdir().unwrap();
+    let selected = root.path().join("node-from-installer");
+    let other = root.path().join("node");
+    fs::write(&selected, b"installer").unwrap();
+    fs::write(&other, b"desktop").unwrap();
+    let selected = selected.canonicalize().unwrap();
+    let search = Some(root.path().as_os_str());
+    assert_eq!(
+        select_node(None, search),
+        Some(other.canonicalize().unwrap())
+    );
+    assert_eq!(
+        select_node(Some(selected.as_os_str()), None).as_ref(),
+        Some(&selected)
+    );
+    assert_eq!(
+        select_node(Some(selected.as_os_str()), search).as_ref(),
+        Some(&selected)
+    );
+    fs::remove_file(&selected).unwrap();
+    assert_eq!(select_node(Some(selected.as_os_str()), search), None);
+    assert_eq!(select_node(Some("node".as_ref()), search), None);
+    assert_eq!(select_node(Some(root.path().as_os_str()), search), None);
+}
+
 fn prepare() -> Action {
     Action::Prepare {
         bindings: vec![

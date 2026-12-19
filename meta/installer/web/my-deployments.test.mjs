@@ -351,8 +351,11 @@ test('a saved colony key without a deployment is removable only after explicit r
   }, true);
 });
 
-for (const lookup of [false, true]) test('a member suggestion crosses stop and restart ' +
-  (lookup ? 'with a separately chosen registry address' : 'without sending a search'), async () => {
+for (const { title, manual, lookup = false } of [
+  { title: 'a member suggestion crosses stop and restart without sending a search' },
+  { title: 'a member suggestion crosses stop and restart with a separately chosen registry address', lookup: true },
+  { title: 'a manual read from a JSON result crosses stop and restart with the same run', manual: true },
+]) test(title, async () => {
   const listing = { name: 'com.example.maps/maps', version: '1.0', endpoint: 'https://maps.example.com/mcp' };
   const read = { role: 'service_connector', effect: 'read', review: 'operator',
     operation: 'documents.read', resource: 'reference', purpose: 'research' };
@@ -369,6 +372,8 @@ for (const lookup of [false, true]) test('a member suggestion crosses stop and r
   const base = `/api/guide/${setup.id}`, colony = base + '/colony';
   const scope = { operation: read.operation, resource: read.resource, purpose: read.purpose };
   const missing = { identity: member, ...scope };
+  const draft = { operation: 'issues.read', resource: 'tickets', purpose: 'fact-check' };
+  const stopReview = manual ? 'Review stop for new read' : 'Review stop for suggested read';
   const slot = { member, ...scope, tool: 'docs', server: 'connect-1' };
   const public_search = 'Microsoft Learn documentation MCP connector';
   const step = { member, step: 'lookup', receives_outputs_from: [] };
@@ -398,15 +403,19 @@ for (const lookup of [false, true]) test('a member suggestion crosses stop and r
     };
     if (body.command?.action === 'registry') return { registry_remaining: 7, listings: [listing] };
     if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
-      outputs: [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
+      outputs: manual ? [{ member, step: step.step, text: JSON.stringify({ missing_sources: [
+        { source: 'private-canary', needed_read: 'Use other.read for another:main' }] }) }]
+        : [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
         missing_read: { ...missing, public_search } }] };
     if (body.action === 'stop_for_setup') return { ...selection, status: 'stopped' };
     if (body.action === 'deploy') return { ...selection, status: 'running', instance: 'instance-2' };
     if (body.command?.action === 'run_inputs') return { run_id: run.run_id, flow: run.flow, definition_digest, params_json };
-    if (body.action === 'plan' || body.command?.action === 'skip') return { ...selection, status: 'review', review_id: 'review',
+    if (body.action === 'plan' || ['extend_read', 'skip'].includes(body.command?.action))
+      return { ...selection, status: 'review', review_id: 'review',
       team: portable_team, services: { authorized: true, ready: true, required: [], optional: [slot], servers: [],
         allow_public: true, hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
-        addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false } } };
+        extend_members: [member], addition: { epoch: '2', missing: [{ ...slot, tool: 'docs_2' }], pending: false,
+          extension: body.command?.action === 'extend_read' ? { ...slot, ...draft, tool: 'tickets' } : undefined } } };
     throw new Error('Unexpected command');
   }, async ({ document, button, click, settle }) => {
     await click('Manage colony');
@@ -414,8 +423,23 @@ for (const lookup of [false, true]) test('a member suggestion crosses stop and r
     assert.ok(button('Review stop for setup'));
     assert.doesNotMatch(document.body.textContent, /Microsoft Learn/);
     await click('View results');
-    await click('Review stop for suggested read');
-    assert.match(document.activeElement.textContent, /documents.read.*reference.*lead:main/);
+    if (manual) {
+      const summary = [...document.querySelectorAll('summary')].find(node => node.textContent === 'Missing a service?');
+      assert.ok(summary && button('Copy result') && button('Review Excel download'));
+      await act(async () => summary.click());
+      const fields = [...summary.parentElement.querySelectorAll('input')];
+      assert.deepEqual(fields.map(field => field.value), ['', '', '']);
+      await act(async () => {
+        fields.forEach((field, i) => {
+          Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(field, Object.values(draft)[i]);
+          field.dispatchEvent(new window.Event('input', { bubbles: true }));
+        });
+      });
+    }
+    await click(stopReview);
+    assert.match(document.activeElement.textContent, manual ? /Your new optional read.*issues.read.*tickets.*lead:main/
+      : /documents.read.*reference.*lead:main/);
+    assert.doesNotMatch(document.activeElement.textContent, /private-canary|another:main|member proposal/);
     assert.match(document.activeElement.textContent, /2 running · 1 pending.*may interrupt/);
     assert.match(document.activeElement.textContent, /Saved schedules · 1.*brief.*2026-12-20T09:00:00Z/);
     assert.doesNotMatch(document.activeElement.textContent, /Microsoft Learn/);
@@ -436,27 +460,43 @@ for (const lookup of [false, true]) test('a member suggestion crosses stop and r
       await click('View results');
       assert.ok(document.body.textContent.includes(listing.endpoint));
     }
-    await click('Review stop for suggested read');
+    await click(stopReview);
     assert.equal(document.activeElement.textContent.includes(listing.endpoint), lookup);
     await click('Confirm stop');
     assert.deepEqual(commands.at(-1), { ...selection, action: 'stop_for_setup', instance: 'instance-1' });
     await click('Review restart');
     await act(settle);
     await click('Review team and services');
-    await click('Add optional services');
+    if (manual) {
+      assert.match(document.body.textContent, /Your draft from the previous run.*issues.read.*tickets.*fact-check/);
+      await click('Copy to new read');
+      const form = document.querySelector('[aria-label="Add a read"]');
+      assert.deepEqual([...form.querySelectorAll('input, select')].map(field => field.value), Object.values(draft));
+      assert.match(form.textContent, /lead:main/);
+      assert.doesNotMatch(document.body.textContent, /member proposal|private-canary|another:main/);
+      assert.ok(button('Deploy').disabled);
+      await click('Choose a source');
+      assert.deepEqual(commands.at(-1), { ...selection, action: 'setup', review_id: 'review',
+        command: { action: 'extend_read', member, ...draft } });
+      assert.ok(button('Review additional services').disabled);
+    } else await click('Add optional services');
     await click('Help me find a service');
     const field = document.querySelector('[aria-label="Connect Finder"] input');
     assert.equal(field.value, '');
-    await click('Copy to public request');
-    assert.equal(field.value, public_search);
+    if (manual) assert.ok(!button('Copy to public request'));
+    else {
+      await click('Copy to public request');
+      assert.equal(field.value, public_search);
+    }
     if (lookup) {
       await click('Use this address');
       assert.ok([...document.querySelectorAll('input')].some(field => field.value === listing.endpoint));
       assert.ok(!JSON.stringify(commands).includes(listing.endpoint));
     }
     assert.deepEqual(commands.map(body => body.command?.action ?? body.action),
-      ['controls', 'run_results', ...(lookup ? ['registry', 'controls', 'run_results'] : []), 'stop_for_setup', 'plan']);
+      ['controls', 'run_results', ...(lookup ? ['registry', 'controls', 'run_results'] : []), 'stop_for_setup', 'plan', ...(manual ? ['extend_read'] : [])]);
     assert.ok(!JSON.stringify(commands).includes(public_search));
+    assert.doesNotMatch(JSON.stringify(commands), /private-canary|another:main/);
     // Restart without granting anything. Only a fresh request to the new
     // instance may load the previous inputs, even when the selection survived.
     await click('Discard service update');

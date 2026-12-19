@@ -70,9 +70,24 @@ export const validReadOperation = value => typeof value === "string" && value.le
   value.includes(".") && value.split(".").every(readName);
 export const validReadLabel = value => readName(value) && value.length <= 80;
 
+export function validReadNames({ operation, resource, purpose }) {
+  return validReadOperation(operation) && validReadLabel(resource) && validReadLabel(purpose);
+}
+
 function proposalScope(scope) {
-  return validReadHint(scope) && validReadOperation(scope.operation) && scope.operation.endsWith(".read") &&
-    validReadLabel(scope.resource) && validReadLabel(scope.purpose);
+  return validReadHint(scope) && validReadNames(scope) && scope.operation.endsWith(".read");
+}
+
+// A manual draft can only carry the operator's names and the observed member.
+export function validManualRead(hint) {
+  return exactFields(hint, ["manual", ...readFields]) && hint.manual === true &&
+    readId(hint.identity) && validReadNames(hint);
+}
+
+export function readConflict({ identity, operation, resource }, reads, missing) {
+  const matches = row => row.identity === identity && row.operation === operation && row.resource === resource;
+  if (reads.some(matches)) return "This member already has this read. Check Service access.";
+  if (missing.some(matches)) return "This read is already in the plan. Check Optional reads awaiting setup.";
 }
 
 // Only the browser attaches this marker when the operator opens stop review.
@@ -152,8 +167,7 @@ function suggestedRead(output, member, missing, controls) {
     if (Object.hasOwn(output, "missing_read") || !proposalScope(hint) || hint.identity !== member) return;
     // The host treats the same operation on the same resource as a conflict
     // for this member, even with a different purpose.
-    const conflicts = row => row.identity === member && row.operation === hint.operation && row.resource === hint.resource;
-    if (controls.reads.some(conflicts) || missing.some(conflicts)) return;
+    if (readConflict(hint, controls.reads, missing)) return;
     return { proposed_read: hint };
   }
   const hint = output.missing_read;
@@ -441,13 +455,23 @@ export function sameRunWorkflow(source, controls) {
     sameWorkflow(controls.workflows[source.flow], source);
 }
 
+// Only restore the message editor when it can reproduce the host's exact
+// input. A textarea normalizes CR and the form omits blank messages. Keep
+// all other JSON verbatim, including duplicate keys and large integers.
+export function workflowInputDraft(params) {
+  const { text: message } = JSON.parse(params);
+  if (text(message) && !message.includes("\r") && JSON.stringify({ text: message }) === params)
+    return { format: "text", drafts: { text: message } };
+  return { format: "json", drafts: { json: params } };
+}
+
 export function checkedRunInputs(reply, source, controls) {
   if (!sameRunWorkflow(source, controls) ||
       !exactFields(reply, ["run_id", "flow", "definition_digest", "params_json"]) ||
       reply.run_id !== source.run_id || reply.flow !== source.flow ||
       reply.definition_digest !== source.definition_digest || !validInputText(reply.params_json))
     throw new Error("The host could not verify these inputs for the current workflow.");
-  return { ...source, format: "json", drafts: { json: reply.params_json } };
+  return { ...source, ...workflowInputDraft(reply.params_json) };
 }
 
 // Only a stale schedule selected in this calendar can supply a draft. An

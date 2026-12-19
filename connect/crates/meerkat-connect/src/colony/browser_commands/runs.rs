@@ -4,7 +4,7 @@ use super::{Host, Result, missing_read_view, operator};
 use crate::{operator::Review, release_run};
 use meerkat_mob::{MobRun, MobRunStatus, RunId, StepId, StepRunStatus};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{collections::HashSet, time::Duration};
 
 const UNAVAILABLE: &str =
@@ -178,6 +178,48 @@ pub(super) async fn results(host: &Host<'_>, id: RunId) -> Result<Value> {
     outputs(host.review, &id, &record, &statuses)
 }
 
+// A JSON handoff must remain usable by the next workflow step. Inspect only
+// the single explicit request field. Never infer scope from prose describing
+// the source, copied messages, partial matches or other JSON strings.
+fn read_request(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct Report<'a> {
+        #[serde(borrow)]
+        missing_sources: [&'a RawValue; 1],
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Missing {
+        #[serde(rename = "source")]
+        _source: String,
+        needed_read: String,
+    }
+    // Like the workbook viewer, accept a single whole-response Markdown
+    // fence. Never search prose, other languages or a second block for JSON.
+    let report = if let Some(block) = text.trim().strip_prefix("```") {
+        let (language, body) = block.split_once('\n')?;
+        let language = language.trim_end_matches([' ', '\t', '\r']);
+        if !language.is_empty() && !language.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        body.strip_suffix("\n```")?
+    } else if text.trim_start().starts_with('{') {
+        text
+    } else {
+        return Some(text.into());
+    };
+    // Serde also accepts positional arrays for structs. Check the original
+    // entry so only named fields count and duplicate keys remain visible.
+    let [entry] = serde_json::from_str::<Report<'_>>(report)
+        .ok()?
+        .missing_sources;
+    if !entry.get().starts_with('{') {
+        return None;
+    }
+    let missing = serde_json::from_str::<Missing>(entry.get()).ok()?;
+    Some(missing.needed_read.into())
+}
+
 fn outputs(
     review: &Review,
     id: &RunId,
@@ -204,14 +246,16 @@ fn outputs(
             .checked_sub(text.len())
             .ok_or("These results are too large to display in Forge.")?;
         let mut output = json!({"step":step.step,"member":step.member,"text":text});
-        if let Some(hint) = operator::find_hint(&review.missing, &step.member, text) {
-            let mut scope = missing_read_view(&review.missing[hint.index]);
-            if let Some(phrase) = hint.public_search {
-                scope["public_search"] = json!(phrase);
+        if let Some(request) = read_request(text) {
+            if let Some(hint) = operator::find_hint(&review.missing, &step.member, &request) {
+                let mut scope = missing_read_view(&review.missing[hint.index]);
+                if let Some(phrase) = hint.public_search {
+                    scope["public_search"] = json!(phrase);
+                }
+                output["missing_read"] = scope;
+            } else if let Some(scope) = operator::proposed_read(review, &step.member, &request) {
+                output["proposed_read"] = scope;
             }
-            output["missing_read"] = scope;
-        } else if let Some(scope) = operator::proposed_read(review, &step.member, text) {
-            output["proposed_read"] = scope;
         }
         outputs.push(output);
     }
@@ -498,9 +542,19 @@ mod tests {
         let mut suggested = scope.clone();
         suggested["public_search"] = json!("Calendar MCP");
         review.missing.push(row.clone());
+        let report =
+            json!({"missing_sources":[{"source":"minutes","needed_read":end}]}).to_string();
         for (text, expected) in [
-            (end.clone(), scope),
-            (format!("Public search Calendar MCP\n\n{end}"), suggested),
+            (end.clone(), scope.clone()),
+            (report.clone(), scope.clone()),
+            (format!("```json\n{report}\n```"), scope.clone()),
+            (format!(" \r\n```JSON \r\n{report}\r\n```\n"), scope.clone()),
+            (format!("```\n{report}\n```"), scope),
+            (format!("Public search Calendar MCP\n\n{end}"), suggested.clone()),
+            (
+                json!({"missing_sources":[{"source":"minutes","needed_read":format!("Public search Calendar MCP\n{end}")}]}).to_string(),
+                suggested,
+            ),
         ] {
             // The producer copied the tester's line. Only the tester may
             // suggest this scope, even when both outputs match their ledgers.
@@ -520,6 +574,47 @@ mod tests {
             review.missing = missing;
             let view = outputs(&review, &id, &record, &statuses).unwrap();
             assert!(view["outputs"][1].get("missing_read").is_none());
+        }
+    }
+
+    #[test]
+    fn a_structured_report_must_identify_one_unambiguous_read() {
+        let line = "Please add read issues.read on studio-ideas for fact-check.";
+        let missing = json!({"source":"issues","needed_read":line});
+        for value in [
+            json!({"observations":[line]}),
+            json!({"missing_sources":[]}),
+            json!({"missing_sources":[["issues",line]]}),
+            json!({"missing_sources":[missing,missing]}),
+            json!({"missing_sources":[{"source":line}]}),
+            json!({"missing_sources":[{"source":"issues","needed_read":line,"member":"tester:main"}]}),
+            json!({"missing_sources":[{"source":"issues","needed_read":[line]}]}),
+        ] {
+            assert!(read_request(&value.to_string()).is_none());
+        }
+        for bad in [
+            r#"{"missing_sources":[],"missing_sources":[{"source":"x","needed_read":"a"}]}"#,
+            r#"{"missing_sources":[{"source":"x","needed_read":"a","needed_read":"b"}]}"#,
+        ] {
+            assert!(read_request(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn fenced_requests_must_be_a_single_complete_json_document() {
+        let line = "Please add read issues.read on studio-ideas for fact-check.";
+        let report = json!({"missing_sources":[{"source":"issues","needed_read":line}]});
+        let block = format!("```json\n{report}\n```");
+        assert_eq!(read_request(&block).as_deref(), Some(line));
+        for bad in [
+            format!("{block}\nAnother thought"),
+            format!("{block}\n{block}"),
+            format!("```rust\n{report}\n```"),
+            format!("```json\n{line}\n```"),
+            format!("```json\n{report}"),
+            format!("```json\n{report}\n{report}\n```"),
+        ] {
+            assert!(read_request(&bad).is_none());
         }
     }
 
@@ -559,6 +654,16 @@ mod tests {
             })
         );
         assert!(view["outputs"][1].get("missing_read").is_none());
+        let handoff = json!({"observations":[],"gaps":[],"missing_sources":[{"source":"studio","needed_read":text}]}).to_string();
+        let structured = json!({"mk--tester_cmain":handoff});
+        record["root_step_outputs"]["review"] = structured.clone();
+        record["step_ledger"][2]["output"] = structured;
+        let actual = outputs(&review, &id, &record, &statuses).unwrap();
+        assert_eq!(
+            actual["outputs"][1]["proposed_read"],
+            view["outputs"][1]["proposed_read"]
+        );
+        assert_eq!(actual["outputs"][1]["text"], handoff);
         assert!(operator::proposed_read(&review, "other:main", end).is_none());
         assert!(
             operator::proposed_read(&review, "tester:main", end)
@@ -568,6 +673,7 @@ mod tests {
         );
         for bad in [
             format!("{end}\n{end}"),
+            format!("Missing evidence. {end}"),
             format!("Please find something\n{end}"),
             format!("Public search a\u{202e}b\n{end}"),
             format!("Public search {}\n{end}", "x".repeat(257)),

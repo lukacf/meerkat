@@ -2,7 +2,7 @@
 //! Core owns the temporary login. The reviewed read will have a separate
 //! Known account login, even if the operator picks the same subject.
 
-mod inputs;
+pub(crate) mod inputs;
 
 use super::Accounts;
 use meerkat::{

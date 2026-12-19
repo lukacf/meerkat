@@ -59,6 +59,32 @@ test("console voice reuses strict public binding validation", () => {
   );
 });
 
+test("continuous playback is an explicit stdio host option", () => {
+  const playbackPolicy = "provider_managed_unmeasured";
+  const builder = Meta.builder().openaiLive({ ...registration, playbackPolicy, webrtcCamera: true });
+  const options = runtimeOptions(builder);
+  assert.ok("openai_live" in options);
+  const defaults = runtimeOptions(Meta.builder().openaiLive(registration));
+  assert.ok("openai_live" in defaults && defaults.openai_live && typeof defaults.openai_live === "object");
+  assert.equal("playback_policy" in defaults.openai_live, false);
+  assert.deepEqual(options.openai_live, {
+    ...defaults.openai_live,
+    playback_policy: playbackPolicy,
+    webrtc_camera: true,
+  });
+  assert.deepEqual(runtimeOptions(builder.openaiLive(registration)), runtimeOptions(
+    Meta.builder().openaiLive({ ...registration, playbackPolicy: "caller_confirmed_snapshots" }),
+  ));
+  for (const invalid of [false, null, "unmeasured", 1]) {
+    assert.throws(() => runtimeOptions(builder.openaiLive({
+      ...registration, playbackPolicy: invalid,
+    } as never)), /playbackPolicy/);
+  }
+  assert.throws(() => runtimeOptions(Meta.builder().consoleVoice(
+    Object.assign({}, registration, { playbackPolicy }),
+  )), /unknown field playbackPolicy/);
+});
+
 for (const route of ["openaiLive", "consoleVoice"] as const) {
   test(`${route} opts in to WebRTC camera independently`, () => {
     const builder = Meta.builder().openaiLive(registration).consoleVoice(registration);

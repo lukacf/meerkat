@@ -6,7 +6,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
 from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
@@ -122,6 +122,9 @@ class MetaBuilderConfig:
     # Each host registration opts in independently.
     console_voice_webrtc_camera: bool = False
     openai_live_webrtc_camera: bool = False
+    openai_live_playback_policy: Literal[
+        "caller_confirmed_snapshots", "provider_managed_unmeasured"
+    ] = "caller_confirmed_snapshots"
 
 
 class MetaBuilder:
@@ -513,12 +516,21 @@ class MetaBuilder:
         return self
 
     def openai_live(
-        self, config: OpenAiLiveGatewayConfig, *, webrtc_camera: bool = False
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        playback_policy: Literal[
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ] = "caller_confirmed_snapshots",
     ) -> MetaBuilder:
         """Install the public OpenAI Live stdio registration.
 
         Set ``webrtc_camera=True`` to use GPT Live 1.2 for a WebRTC peer
         with optional video. Voice alone defaults to GPT Live 1.1.
+        Set ``playback_policy="provider_managed_unmeasured"`` for continuous
+        media without exact speaker receipts. Transcript rows retain explicit
+        unmeasured provenance. Owner registration and activation still apply.
 
         Serialized as ``runtime_options.openai_live``. Disabled by default and
         requires a gateway binary compiled with ``openai-live``. It exposes
@@ -528,6 +540,11 @@ class MetaBuilder:
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("openai_live requires OpenAiLiveGatewayConfig")
         config.to_dict(webrtc_camera=webrtc_camera)
+        if playback_policy not in (
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ):
+            raise ValueError("invalid openai_live playback_policy")
+        self._config.openai_live_playback_policy = playback_policy
         self._config.openai_live_config = config
         self._config.openai_live_webrtc_camera = webrtc_camera
         return self

@@ -2180,6 +2180,9 @@ class MetaRuntime:
             runtime_options["openai_live"] = self._config.openai_live_config.to_dict(
                 webrtc_camera=self._config.openai_live_webrtc_camera
             )
+            policy = self._config.openai_live_playback_policy
+            if policy != "caller_confirmed_snapshots":
+                runtime_options["openai_live"]["playback_policy"] = policy
         if self._config.console_voice_config is not None:
             runtime_options["console_voice"] = self._config.console_voice_config.to_dict(
                 webrtc_camera=self._config.console_voice_webrtc_camera

@@ -19,9 +19,16 @@ PYTHONPATH=../.. uv run --no-project --python 3.12 \
 
 ## Connect the existing playback owner
 
-Opt in with `Meta.builder().openai_live(config, webrtc_camera=True)` on a
-gateway built with `openai-live`. This selects GPT Live 1.2. The application
-still decides whether to allow camera sharing.
+On a gateway built with `openai-live`, select GPT Live 1.2. A continuous
+speaker without exact per-output measurements should use the unmeasured
+transcript policy. Keep speaker activation gated. Never acknowledge playback
+based on elapsed time. The application still decides when to share.
+
+```python
+builder = Meta.builder().openai_live(
+    config, webrtc_camera=True, playback_policy="provider_managed_unmeasured"
+)
+```
 
 ```python
 from meerkat_meta import (

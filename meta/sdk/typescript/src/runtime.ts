@@ -2573,6 +2573,7 @@ export class MetaRuntime {
     if (this._config.consoleVoiceConfig != null) {
       runtimeOptions.console_voice = openAiLiveGatewayConfigToWire(
         this._config.consoleVoiceConfig,
+        "console_voice",
       );
     }
     const expectedRevision = this._config.declareSpecUpdateExpectedRevision;

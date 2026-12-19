@@ -472,6 +472,16 @@ Keep it idle until activation and explicit authorization for this call.
 The ordinary WebSocket channel does not accept a WebRTC track. Changing
 an existing voice session to this transport requires opening a new call.
 
+A continuous WebRTC speaker may have no way to measure the exact portion
+of each output played. In that case set `playback_policy="provider_managed_unmeasured"`
+on Python's `openai_live` call or `playbackPolicy: "provider_managed_unmeasured"`
+in TypeScript's `openaiLive` config. This selects the existing unmeasured
+transcript lifecycle. The gateway publishes no actionable playback handles
+and waits for no playback confirmation. The transcript does not prove what
+a listener heard. Owner registration, activation and interruption still apply.
+The stdio default is `caller_confirmed_snapshots`. Console manages its own
+policy and rejects this option. Neither setting starts a camera.
+
 For a robot, keep capture in the process that owns its media connection.
 Pull only fresh frames from that connection. The host binds selection to
 the authenticated caller, the active channel, its generation and its lease.

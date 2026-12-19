@@ -80,6 +80,7 @@ export type {
   ExperimentalLiveExecutionProfileConfig,
   ExperimentalLiveGatewayConfig,
   OpenAiLiveGatewayConfig,
+  OpenAiLiveStdioConfig,
   OpenAiLiveSummaryConfig,
   LiveAuthBindingRef,
   LiveAssistantOutputAddress,

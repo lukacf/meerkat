@@ -202,7 +202,7 @@ struct GatewayRuntimeOptions {
     /// Authenticated HTTP voice uses the shared summary/existing-member owner.
     /// Exclusive with the independently composed stdin/legacy live owners.
     #[cfg(feature = "openai-live")]
-    console_voice: Option<GatewayOpenAiLiveOption>,
+    console_voice: Option<crate::public_live_config::PublicLiveRegistration>,
     /// SDK-registered deterministic schedule targets
     /// (`runtime_options.host_runnables`): each name registers a schedule
     /// host runnable whose fire forwards over the callback bridge as
@@ -383,10 +383,14 @@ struct GatewayExperimentalLiveOption {
 
 /// `runtime_options.openai_live`: the public Live host registration.
 /// The gateway fixes the provider, binding and model at composition.
-/// Hosts can opt in to 1.2 for WebRTC camera input. The default is 1.1. There is no factory identity, Gate0 qualification, or named
-/// execution profile catalogue on this path.
+/// Only this stdio host can select how it accounts for speaker playback.
+/// Console owns its own unmeasured playback lifecycle.
 #[cfg(feature = "openai-live")]
-type GatewayOpenAiLiveOption = crate::public_live_config::PublicLiveRegistration;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayOpenAiLiveOption {
+    registration: crate::public_live_config::PublicLiveRegistration,
+    playback_policy: meerkat::experimental_gpt_live::PublicGptLivePlaybackPolicy,
+}
 
 /// `runtime_options.workgraph` wire forms. Booleans keep the original
 /// semantics (on with defaulted store placement / off). A string is an
@@ -10067,7 +10071,14 @@ comms = true
         for (flag, model) in [(false, "gpt-live-1.1"), (true, "gpt-live-1.2")] {
             registration["webrtc_camera"] = json!(flag);
             let options = parse(&registration).expect("host-selected model");
-            assert_eq!(options.openai_live.expect("external").live_model(), model);
+            assert_eq!(
+                options
+                    .openai_live
+                    .expect("external")
+                    .registration
+                    .live_model(),
+                model
+            );
             assert!(options.console_voice.is_none());
         }
         registration["webrtc_camera"] = json!("true");
@@ -10075,6 +10086,48 @@ comms = true
         registration["webrtc_camera"] = json!(true);
         registration["model"] = json!("gpt-live-1.2");
         assert!(parse(&registration).is_err());
+    }
+
+    #[cfg(feature = "openai-live")]
+    #[test]
+    fn gateway_openai_live_registration_controls_unmeasured_playback_independently() {
+        use meerkat::experimental_gpt_live::PublicGptLivePlaybackPolicy;
+        let mut registration = json!({
+            "principal":"voice@example.com", "realm":"voice",
+            "auth_binding":{"realm":"voice","binding":"openai"}, "voice":"marin"
+        });
+        let parse = |value: &Value| {
+            parse_gateway_runtime_options(&json!({"runtime_options":{"openai_live":value}}), None)
+        };
+        for camera in [false, true] {
+            registration["webrtc_camera"] = json!(camera);
+            for (name, policy) in [
+                (
+                    "caller_confirmed_snapshots",
+                    PublicGptLivePlaybackPolicy::CallerConfirmedSnapshots,
+                ),
+                (
+                    "provider_managed_unmeasured",
+                    PublicGptLivePlaybackPolicy::ProviderManagedUnmeasured,
+                ),
+            ] {
+                registration["playback_policy"] = json!(name);
+                let host = parse(&registration)
+                    .expect("registration")
+                    .openai_live
+                    .expect("host");
+                assert_eq!(host.playback_policy, policy);
+                assert_eq!(host.registration.webrtc_camera, camera);
+                assert!(
+                    crate::public_live_config::PublicLiveRegistration::parse(&registration)
+                        .is_err()
+                );
+            }
+        }
+        for invalid in [json!(null), json!(false), json!("measured"), json!(0)] {
+            registration["playback_policy"] = invalid;
+            assert!(parse(&registration).is_err());
+        }
     }
 
     #[cfg(feature = "openai-live")]
@@ -10105,8 +10158,8 @@ comms = true
         .expect("public registration");
         let realm = meerkat_core::RealmId::parse("team").expect("realm");
         assert_eq!(
-            options.openai_live,
-            Some(GatewayOpenAiLiveOption {
+            options.openai_live.map(|host| host.registration),
+            Some(crate::public_live_config::PublicLiveRegistration {
                 principal: "user:luka".to_string(),
                 realm: realm.clone(),
                 binding: meerkat_core::AuthBindingRef {
@@ -10141,8 +10194,12 @@ comms = true
         )
         .expect("minimal public registration");
         let minimal = minimal.openai_live.expect("registered");
-        assert_eq!(minimal.binding.profile, None);
-        assert_eq!(minimal.session_instructions, None);
+        assert_eq!(minimal.registration.binding.profile, None);
+        assert_eq!(minimal.registration.session_instructions, None);
+        assert_eq!(
+            minimal.playback_policy,
+            meerkat::experimental_gpt_live::PublicGptLivePlaybackPolicy::CallerConfirmedSnapshots
+        );
 
         for invalid in [
             json!("gpt-live-1"),
@@ -12182,8 +12239,28 @@ fn parse_gateway_live_auth_binding(
 
 #[cfg(feature = "openai-live")]
 fn parse_gateway_openai_live_option(value: &Value) -> Result<GatewayOpenAiLiveOption, String> {
-    GatewayOpenAiLiveOption::parse(value)
-        .map_err(|error| format!("runtime_options.openai_live: {error}"))
+    use meerkat::experimental_gpt_live::PublicGptLivePlaybackPolicy;
+    let mut registration = value.clone();
+    let playback_policy = match registration
+        .as_object_mut()
+        .and_then(|fields| fields.remove("playback_policy"))
+    {
+        None => PublicGptLivePlaybackPolicy::default(),
+        Some(Value::String(name)) if name == "caller_confirmed_snapshots" => {
+            PublicGptLivePlaybackPolicy::CallerConfirmedSnapshots
+        }
+        Some(Value::String(name)) if name == "provider_managed_unmeasured" => {
+            PublicGptLivePlaybackPolicy::ProviderManagedUnmeasured
+        }
+        Some(_) => {
+            return Err("runtime_options.openai_live.playback_policy must be caller_confirmed_snapshots or provider_managed_unmeasured".to_string());
+        }
+    };
+    Ok(GatewayOpenAiLiveOption {
+        registration: crate::public_live_config::PublicLiveRegistration::parse(&registration)
+            .map_err(|error| format!("runtime_options.openai_live: {error}"))?,
+        playback_policy,
+    })
 }
 
 #[cfg(feature = "experimental-gpt-live")]
@@ -12775,7 +12852,7 @@ fn parse_gateway_runtime_options(
     #[cfg(feature = "openai-live")]
     if let Some(value) = runtime_options.get("console_voice") {
         parsed.console_voice = Some(
-            GatewayOpenAiLiveOption::parse(value)
+            crate::public_live_config::PublicLiveRegistration::parse(value)
                 .map_err(|error| format!("runtime_options.console_voice: {error}"))?,
         );
         if parsed.openai_live.is_some() {
@@ -25806,7 +25883,8 @@ external_addressable = true
                 }
                 // Parsing rejects both registrations at once, so this never
                 // overrides an experimental provider.
-                if let Some(public) = gateway_options.openai_live.as_ref() {
+                if let Some(host) = gateway_options.openai_live.as_ref() {
+                    let public = &host.registration;
                     let (mob_mcp_state, binding_authority, transport, publisher) =
                         strict_live_inputs("openai_live", &public.principal, &public.binding)?;
                     let open_authority = Arc::new(
@@ -25832,6 +25910,9 @@ external_addressable = true
                             session_instructions_preface: None,
                         },
                     )
+                    .and_then(|authority| {
+                        authority.with_public_playback_policy(host.playback_policy)
+                    })
                     .map_err(|error| {
                         fail_init(
                             &request_id,

@@ -29,7 +29,7 @@ import {
 } from "./models.js";
 import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
-import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
+import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig, OpenAiLiveStdioConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
 import { checkedInitProgressHandler } from "./transport.js";
 import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
@@ -250,7 +250,7 @@ export interface MetaBuilderConfig {
   topologyProvider: TopologyProvider | null;
   jobCredentialResolver: JobCredentialResolver | null;
   experimentalLiveConfig: ExperimentalLiveGatewayConfig | null;
-  openaiLiveConfig: OpenAiLiveGatewayConfig | null;
+  openaiLiveConfig: OpenAiLiveStdioConfig | null;
   consoleVoiceConfig?: OpenAiLiveGatewayConfig | null;
 }
 
@@ -646,7 +646,7 @@ export class MetaBuilder {
    * The gateway remains disabled when omitted. The selected binary must be
    * compiled with `openai-live`. Mutually exclusive with `experimentalLive`.
    */
-  openaiLive(config: OpenAiLiveGatewayConfig): this {
+  openaiLive(config: OpenAiLiveStdioConfig): this {
     this._config.openaiLiveConfig = config;
     return this;
   }

@@ -181,6 +181,30 @@ class TestBuilderChain:
             with pytest.raises(TypeError, match="webrtc_camera"):
                 register(config, webrtc_camera=invalid)
 
+    def test_continuous_playback_is_an_explicit_stdio_host_option(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        policy = "provider_managed_unmeasured"
+        builder = Meta.builder().openai_live(
+            config, webrtc_camera=True, playback_policy=policy
+        )
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["openai_live"] == {
+            **config.to_dict(), "webrtc_camera": True, "playback_policy": policy
+        }
+        for invalid in (False, None, "unmeasured", 1):
+            with pytest.raises(ValueError, match="playback_policy"):
+                builder.openai_live(config, playback_policy=invalid)
+        builder.openai_live(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["openai_live"] == config.to_dict()
+        with pytest.raises(TypeError):
+            builder.console_voice(config, playback_policy=policy)
+
     def test_openai_live_reaches_public_runtime_option(self):
         b = Meta.builder().openai_live(
             OpenAiLiveGatewayConfig(

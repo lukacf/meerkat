@@ -98,12 +98,20 @@ function liveAuthBindingToWire(
   return wire;
 }
 
+/** A continuous stdio peer may lack exact per-output playback receipts. */
+export interface OpenAiLiveStdioConfig extends OpenAiLiveGatewayConfig {
+  readonly playbackPolicy?: "caller_confirmed_snapshots" | "provider_managed_unmeasured";
+}
+
 export function openAiLiveGatewayConfigToWire(
-  config: OpenAiLiveGatewayConfig,
+  config: OpenAiLiveStdioConfig,
+  route: "openai_live" | "console_voice" = "openai_live",
 ): Record<string, unknown> {
+  const keys = ["principal", "realm", "authBinding", "voice", "sessionInstructions", "summary", "webrtcCamera"];
+  if (route === "openai_live") keys.push("playbackPolicy");
   assertExactKeys(
     asRecord(config, "openai live config"),
-    ["principal", "realm", "authBinding", "voice", "sessionInstructions", "summary", "webrtcCamera"],
+    keys,
     "openai live config",
   );
   const principal = requireString(config.principal, "openai live principal");
@@ -129,6 +137,13 @@ export function openAiLiveGatewayConfigToWire(
     requireBoolean(config.webrtcCamera, "openai live webrtcCamera")
   ) {
     result.webrtc_camera = true;
+  }
+  if (route === "openai_live" && config.playbackPolicy !== undefined) {
+    if (config.playbackPolicy === "provider_managed_unmeasured") {
+      result.playback_policy = config.playbackPolicy;
+    } else if (config.playbackPolicy !== "caller_confirmed_snapshots") {
+      throw new TypeError("invalid openaiLive playbackPolicy");
+    }
   }
   return result;
 }

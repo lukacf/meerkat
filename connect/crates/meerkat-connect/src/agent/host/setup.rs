@@ -1,7 +1,9 @@
 //! Guided selection of an untrusted discovery result. Only the existing
 //! preparation handlers can publish an offer. Grant review stays separate.
 use super::{Catalog, LocalSetup, Result, Session, Terminal, prepare, remote, slack};
-use meerkat_connect::provisioning::{Id, proposal::Proposal, research::registry::Listing};
+use meerkat_connect::provisioning::{
+    Id, lead::HostedLead, proposal::Proposal, research::registry::Listing,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,16 +19,35 @@ pub(super) enum Route {
 #[derive(Debug, PartialEq, Eq)]
 enum Choice {
     Suggestion(usize, Route, Box<Proposal>),
-    Registry(usize, Listing),
+    Registry(usize, Listing, Vec<String>),
+    Web(String, HostedLead),
+}
+
+pub(super) fn web_description(need: &str, lead: &HostedLead) -> String {
+    format!(
+        "Untrusted web suggestion · {:?} for {need:?} at {:?} · Citation {:?} · Rationale {:?}",
+        lead.provider(),
+        lead.endpoint(),
+        lead.source(),
+        lead.rationale()
+    )
 }
 
 impl Choice {
     fn description(&self) -> String {
         match self {
-            Self::Registry(_, item) => format!(
-                "Public registry · {:?} version {:?} at {:?}",
-                item.name, item.version, item.endpoint
-            ),
+            Self::Web(need, lead) => web_description(need, lead),
+            Self::Registry(_, item, notes) => {
+                let mut row = format!(
+                    "Public registry · {:?} version {:?} at {:?}",
+                    item.name, item.version, item.endpoint
+                );
+                for note in notes {
+                    row.push_str("\n    Agent recommends this server ");
+                    row.push_str(note);
+                }
+                row
+            }
             Self::Suggestion(i, route, proposal) => {
                 let label = match route {
                     Route::Workbook => "Built-in Excel writer",
@@ -108,7 +129,30 @@ fn recheck<'a>(index: usize, choice: &'a Choice, current: &[Choice]) -> Result<&
 pub(super) fn public_listing(item: &Listing) -> bool {
     // Directory listings only support public inspection. A Slack registration
     // requires a separate operator review tied to the official citation.
-    item.endpoint != slack::ENDPOINT
+    !slack::requires_registration(&item.endpoint)
+}
+
+pub(super) fn public_server(lead: &HostedLead) -> bool {
+    !slack::requires_registration(lead.endpoint())
+}
+
+fn append_public_choices(
+    choices: &mut Vec<Choice>,
+    listings: Vec<(Listing, Vec<String>)>,
+    servers: Vec<(String, HostedLead)>,
+) {
+    for (i, (item, notes)) in listings.into_iter().enumerate() {
+        if public_listing(&item) {
+            choices.push(Choice::Registry(i, item, notes));
+        }
+    }
+    // Web suggestions have no /explore number. Keep the full snapshot so
+    // even a change to the citation or rationale invalidates selection.
+    for (need, lead) in servers {
+        if public_server(&lead) {
+            choices.push(Choice::Web(need, lead));
+        }
+    }
 }
 
 pub(super) fn node_executable(path: &Path) -> Result<PathBuf> {
@@ -224,11 +268,11 @@ impl Session<'_> {
                 choices.push(Choice::Suggestion(i, route, Box::new(proposal)));
             }
         }
-        for (i, item) in self.inbox.listings()?.into_iter().enumerate() {
-            if public_listing(&item) {
-                choices.push(Choice::Registry(i, item));
-            }
-        }
+        append_public_choices(
+            &mut choices,
+            self.inbox.registry_review()?,
+            self.inbox.servers()?,
+        );
         Ok(choices)
     }
 
@@ -255,9 +299,16 @@ impl Session<'_> {
             return Ok(None);
         };
         let choice = recheck(index, &choices[index], &self.choices()?)?;
-        use Choice::{Registry, Suggestion};
+        use Choice::{Registry, Suggestion, Web};
         let action = match choice {
-            Registry(i, _) => self.explore(terminal, Some(*i)).await?,
+            Registry(_, item, _) => {
+                self.explore_public(terminal, remote::PublicSource::Registry(item))
+                    .await?
+            }
+            Web(need, lead) => {
+                self.explore_public(terminal, remote::PublicSource::Web(need, lead))
+                    .await?
+            }
             Suggestion(_, Route::Workbook, _) => self.offer_recipe(terminal, "/workbook").await?,
             Suggestion(i, Route::Slack, _) => self.add_slack(*i, terminal).await?,
             Suggestion(i, Route::Bundle, _) => self.prepare(*i, terminal).await?,
@@ -317,7 +368,7 @@ mod tests {
         }));
         let menu = [
             Choice::Suggestion(0, Route::Workbook, Box::new(proposal(&writer))),
-            Choice::Registry(0, item.clone()),
+            Choice::Registry(0, item.clone(), vec![]),
         ];
         assert_eq!(selected("1", &menu), Some(0));
         assert_eq!(selected("2", &menu), Some(1));
@@ -326,7 +377,11 @@ mod tests {
             ..item
         };
         assert!(recheck(1, &menu[1], &menu).is_ok());
-        assert!(recheck(1, &Choice::Registry(0, changed), &menu).is_err());
+        let noted = Choice::Registry(0, changed.clone(), vec!["for a news search".into()]);
+        let description = noted.description();
+        assert!(description.contains("Agent recommends this server for a news search"));
+        assert!(recheck(0, &Choice::Registry(0, changed.clone(), vec![]), &[noted]).is_err());
+        assert!(recheck(1, &Choice::Registry(0, changed, vec![]), &menu).is_err());
         assert!(recheck(1, &menu[1], &menu[..1]).is_err());
         assert!(recheck(0, &menu[1], &menu).is_err());
         for answer in [
@@ -341,6 +396,75 @@ mod tests {
             "18446744073709551616",
         ] {
             assert!(selected(answer, &menu).is_none());
+        }
+    }
+
+    #[test]
+    fn setup_appends_only_public_web_leads_and_rechecks_the_whole_selection() {
+        let need = "Public holidays";
+        let endpoint = "https://calendar.example.org/mcp";
+        let web = |address, reason| {
+            let raw = serde_json::json!({
+                "provider":"Calendar", "source":"https://publisher.example.org/docs",
+                "rationale":reason, "keywords":["calendar"], "endpoint":address
+            });
+            HostedLead::parse(need, &raw.to_string()).unwrap()
+        };
+        let listing = Listing {
+            name: "org.example/news".into(),
+            version: "1".into(),
+            endpoint: "https://example.org/mcp".into(),
+            website: None,
+        };
+        let writer = workbook::setup().unwrap();
+        let lead = web(endpoint, "Check dates");
+        let mut menu = vec![Choice::Suggestion(
+            0,
+            Route::Workbook,
+            Box::new(proposal(&writer)),
+        )];
+        append_public_choices(
+            &mut menu,
+            vec![
+                (
+                    Listing {
+                        endpoint: slack::ENDPOINT.into(),
+                        ..listing.clone()
+                    },
+                    vec![],
+                ),
+                (listing.clone(), vec![]),
+            ],
+            vec![
+                (need.into(), web(slack::ENDPOINT, "Requires sign-in")),
+                (need.into(), lead.clone()),
+            ],
+        );
+        assert_eq!(menu.len(), 3);
+        assert_eq!(menu[1], Choice::Registry(1, listing, vec![]));
+        assert_eq!(selected("3", &menu), Some(2));
+        let selected = Choice::Web(need.into(), lead.clone());
+        assert!(recheck(2, &selected, &menu).is_ok());
+        let description = selected.description();
+        assert!(description.contains("Untrusted"));
+        for field in [
+            need,
+            lead.provider(),
+            endpoint,
+            lead.source(),
+            lead.rationale(),
+        ] {
+            assert!(description.contains(&format!("{field:?}")));
+        }
+        for changed in [
+            Choice::Web("Other need".into(), lead),
+            Choice::Web(need.into(), web(endpoint, "Changed evidence")),
+            Choice::Web(
+                need.into(),
+                web("https://other.example.org/mcp", "Check dates"),
+            ),
+        ] {
+            assert!(recheck(2, &changed, &menu).is_err());
         }
     }
 

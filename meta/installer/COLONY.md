@@ -199,12 +199,22 @@ For example, `5-10` gives 5 and -10, and `1,000` gives 1 and 0. Use a
 different table layout for other conventions. A leading decimal point,
 Unicode minus sign or exponent prevents this check.
 
-For an automatic comparison, have the workflow pass a reader’s JSON
-extract directly to the writer. Keep the exact number strings in order.
+A single reader can also supply the rows. Ask it to return a JSON extract
+like this, keeping the number strings in order and reporting any gaps.
 
 ```json
 {"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
 ```
+
+On the reader’s result, choose **Review Excel download** and then **Review
+number table**. Forge builds the rows locally from that extract alone.
+The number table is unavailable if the reader reports gaps or the numbers
+disagree with the message text. Check against the originals before saving.
+A Slack page can omit older messages and thread replies.
+
+If you have a separate writer, pass the reader’s extract directly to it.
+Forge compares the writer’s **ID**, **Original** and **Value** rows with
+that input when you open the writer’s Excel preview.
 
 Agreement with the reader cannot establish that the reader copied every
 message. The pasted lines take precedence. If the rows differ, Forge
@@ -645,6 +655,12 @@ arguments, then use `/review` for access. When the last connection prompt
 offers it, type `connect NAME and continue` with the displayed server name
 to resume the task. This sends a model turn that can use available tools
 and incur charges. Type `/quit` to exit.
+
+If the registry has no match, ask the agent to find the publisher’s
+public MCP address with web search. For an account-free service, choose
+the web suggestion from `/setup`. Verify the citation and address yourself.
+Confirm the hostname to inspect the server. Check the tool names before
+sharing them with the model. This leaves access pending separate review.
 
 If a task later needs the Excel writer, choose it from `/setup` or type
 `/workbook`. When prompted, supply the absolute path of your own trusted

@@ -7,6 +7,7 @@ use meerkat_connect::provisioning::{
         preview::{Release, ReviewInputs},
     },
     proposal::{BundleLead, Proposal},
+    research::registry::PackageListing,
 };
 use std::{
     collections::BTreeMap,
@@ -49,6 +50,68 @@ fn read_schema(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+pub(super) fn show_packages(packages: &[PackageListing]) {
+    if packages.is_empty() {
+        return;
+    }
+    eprintln!(
+        "Unverified MCPB releases. The registry cannot verify the publisher, Node compatibility or available tools. No archive has been fetched by this search."
+    );
+    for (i, package) in packages.iter().enumerate() {
+        eprintln!(
+            "Package lead {}   {:?} version {:?} at {:?}",
+            i + 1,
+            package.name,
+            package.version,
+            package.archive_url
+        );
+        if packages.iter().any(|other| {
+            other.archive_url == package.archive_url
+                && other.archive_sha256 != package.archive_sha256
+        }) {
+            eprintln!(
+                "Conflicting registry digests for this URL. This listing starts with {}… Verify independently before selecting.",
+                &package.archive_sha256.as_str()[..12]
+            );
+        }
+    }
+    eprintln!(
+        "During /prepare of a matching operation citation, enter package N at the archive prompt. Verify its URL, contents and SHA-256 independently."
+    );
+}
+
+// An exact menu choice selects a URL and an additional consistency check.
+// Only the operator supplies the trusted digest and the operation schema.
+fn archive_choice(
+    answer: String,
+    packages: &[PackageListing],
+) -> Result<(String, Option<ContentDigest>)> {
+    if matches!(answer.as_str(), "" | "cancel") {
+        return Err("Cancelled".into());
+    }
+    if let Some(number) = answer.strip_prefix("package ") {
+        let package = number
+            .parse::<usize>()
+            .ok()
+            .filter(|n| n.to_string() == number)
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|index| packages.get(index))
+            .ok_or("Unknown package number. Check /list.")?;
+        eprintln!(
+            "Check that {:?} version {:?} supplies this exact operation and needs no account.",
+            package.name, package.version
+        );
+        return Ok((
+            package.archive_url.clone(),
+            Some(package.archive_sha256.clone()),
+        ));
+    }
+    if !answer.starts_with("https://") {
+        return Err("Expected a verified HTTPS URL or package number".into());
+    }
+    Ok((answer, None))
+}
+
 fn checked_release<'a>(
     proposal: &'a Proposal,
     digest: &ContentDigest,
@@ -56,7 +119,11 @@ fn checked_release<'a>(
 ) -> Result<Release<'a>> {
     Ok(match supplied {
         Some(lead) if &lead.archive_sha256 == digest => Release::from_citation(proposal, lead)?,
-        Some(_) => return Err("Archive pin changed during review".into()),
+        Some(_) => {
+            return Err(
+                "Archive digest differs from the independent SHA-256. Inspection cancelled.".into(),
+            );
+        }
         None => Release::checked(proposal, digest)?,
     })
 }
@@ -197,8 +264,8 @@ impl Session<'_> {
         eprintln!(
             "Verify the publisher, release URL and archive independently. Do not copy a checksum from the agent."
         );
-        let (url, schema) = if let Some(lead) = &proposal.bundle {
-            (lead.archive_url.clone(), None)
+        let (url, schema, registry_pin) = if let Some(lead) = &proposal.bundle {
+            (lead.archive_url.clone(), None, None)
         } else {
             let route = {
                 let catalog = self.catalog.read().map_err(|_| "Catalog unavailable")?;
@@ -214,16 +281,16 @@ impl Session<'_> {
             eprintln!(
                 "Use an HTTPS URL without a query or fragment. Downloads require a direct 200 response. For redirects, start with --mirror DIR and place the verified archive at DIR/<sha256>.mcpb."
             );
-            let url = terminal.ask("Verified HTTPS archive URL").await?;
-            if matches!(url.as_str(), "" | "cancel") {
-                return Err("Cancelled".into());
-            }
+            let packages = self.inbox.packages()?;
+            show_packages(&packages);
+            let (url, registry_pin) =
+                archive_choice(terminal.ask("Verified HTTPS archive URL").await?, &packages)?;
             let path = terminal.ask("Public input schema JSON file").await?;
             if matches!(path.as_str(), "" | "cancel") {
                 return Err("Cancelled".into());
             }
             let schema = read_schema(Path::new(&path))?;
-            (url, Some(schema))
+            (url, Some(schema), registry_pin)
         };
         eprintln!("Archive {url:?}");
         self.select_node(terminal).await?;
@@ -240,7 +307,7 @@ impl Session<'_> {
         let digest = ContentDigest::parse(terminal.ask("Verified archive SHA-256").await?)?;
         let supplied = schema.map(|input_schema_json| BundleLead {
             archive_url: url,
-            archive_sha256: digest.clone(),
+            archive_sha256: registry_pin.unwrap_or_else(|| digest.clone()),
             input_schema_json,
         });
         let release = checked_release(proposal, &digest, supplied.as_ref())?;
@@ -335,6 +402,76 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_a_package_preserves_the_observed_url_and_digest_together() {
+        let package = PackageListing {
+            name: "org.example/report".to_owned(),
+            version: "1.0".to_owned(),
+            archive_url: "https://example.org/report.mcpb".to_owned(),
+            archive_sha256: ContentDigest::of_bytes(b"first"),
+        };
+        let changed = PackageListing {
+            archive_sha256: ContentDigest::of_bytes(b"second"),
+            ..package.clone()
+        };
+        let packages = [package.clone(), changed.clone()];
+        for invalid in [
+            "",
+            "cancel",
+            "0",
+            "1",
+            "package 0",
+            "package 01",
+            "package 3",
+            "package +1",
+            "package 1 ",
+        ] {
+            assert!(archive_choice(invalid.to_owned(), &packages).is_err());
+        }
+        assert!(archive_choice("package 1".to_owned(), &[]).is_err());
+        for (i, item) in packages.iter().enumerate() {
+            assert_eq!(
+                archive_choice(format!("package {}", i + 1), &packages).unwrap(),
+                (item.archive_url.clone(), Some(item.archive_sha256.clone()))
+            );
+        }
+        assert_eq!(
+            archive_choice(package.archive_url.clone(), &packages).unwrap(),
+            (package.archive_url, None)
+        );
+    }
+
+    #[test]
+    fn registry_choice_must_match_the_independent_pin_before_inspection() {
+        let proposal = Proposal {
+            provider: "Reports".into(),
+            need: "Create a workbook".into(),
+            operation: "create_workbook".into(),
+            rationale: "Export numbers".into(),
+            source: "https://example.org/releases".into(),
+            public_read: None,
+            bundle: None,
+        };
+        let package = PackageListing {
+            name: "org.example/report".into(),
+            version: "1.0".into(),
+            archive_url: "https://example.org/releases/report-v1+build.123.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"listed"),
+        };
+        let (archive_url, pin) = archive_choice("package 1".into(), &[package]).unwrap();
+        let supplied = BundleLead {
+            archive_url,
+            archive_sha256: pin.unwrap(),
+            input_schema_json: r#"{"type":"object","properties":{}}"#.into(),
+        };
+        let verify = |bytes: &[u8]| {
+            checked_release(&proposal, &ContentDigest::of_bytes(bytes), Some(&supplied)).is_ok()
+        };
+        assert!(!verify(b"different"));
+        assert!(verify(b"listed"));
+        assert!(proposal.bundle.is_none());
+    }
 
     #[test]
     fn catalog_update_points_to_the_published_alias_without_relaying_the_description() {

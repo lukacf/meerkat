@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[cfg(feature = "agent-host")]
+pub(super) mod server;
+#[cfg(feature = "agent-host")]
+pub use server::PublicServerSink;
+
 pub(super) const NAME: &str = "propose_connector";
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 
@@ -303,6 +308,15 @@ pub(super) fn valid(proposal: &Proposal) -> bool {
     }
 }
 
+fn receipt_error(name: &str, error: ProposalError) -> ToolError {
+    match error {
+        ProposalError::Refused => ToolError::access_denied(name),
+        ProposalError::OutcomeUnknown => ToolError::execution_failed(
+            "Proposal receipt is uncertain. Check with the host before submitting again.",
+        ),
+    }
+}
+
 pub(super) async fn dispatch(
     sink: &dyn ProposalSink,
     call: ToolCallView<'_>,
@@ -316,12 +330,7 @@ pub(super) async fn dispatch(
     let reference = sink.review_reference(&proposal);
     sink.submit(session, run, call.id, proposal)
         .await
-        .map_err(|e| match e {
-            ProposalError::Refused => denied(),
-            ProposalError::OutcomeUnknown => ToolError::execution_failed(
-                "Proposal receipt is uncertain. Check with the host before submitting again.",
-            ),
-        })?;
+        .map_err(|error| receipt_error(NAME, error))?;
     if let Some(reference) = reference {
         return Ok(json!({
             "status":"submitted_for_review",

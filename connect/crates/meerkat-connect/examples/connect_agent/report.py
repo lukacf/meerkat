@@ -13,8 +13,10 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
-BUILTIN_ARCHIVE = "a04c9b93e819ab6bb1c27504301d84846b8efd6462121e384e4fd9177e6bf408"
-CHECKED_ARCHIVE = "13c6d0ead1706cee2bd9befbc7acd7ba03436941592213aa4ea2dc9b30802644"
+# Reviewed independently of the operator's runtime and destination.
+WRITER_PINS = json.loads(Path(__file__).with_name("writer-pins.json").read_bytes())
+BUILTIN_ARCHIVE = WRITER_PINS["plain"]
+CHECKED_ARCHIVE = WRITER_PINS["checked"]
 DIRECTORY = b"Private directory for a new report.xlsx > "
 RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
 CONFIRM_NODE = b"Type use node > "

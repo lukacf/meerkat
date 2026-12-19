@@ -274,6 +274,14 @@ mod tests {
         let (second, other) = package_with_source(&root, &root, Some(&b)).unwrap();
         assert_eq!(bytes, other);
         assert_ne!(plain.archive_digest, first.archive_digest);
+        // The live exercises approve only the reviewed archives. Detect drift
+        // in either writer before any network or model calls are required.
+        let pins: BTreeMap<String, ContentDigest> = serde_json::from_str(include_str!(
+            "../../examples/connect_agent/writer-pins.json"
+        ))
+        .unwrap();
+        assert_eq!(plain.archive_digest, pins["plain"]);
+        assert_eq!(first.archive_digest, pins["checked"]);
         assert_eq!(first.configuration["source_sha256"], a.to_string());
         assert_eq!(first.arguments[1], a.to_string());
         assert_ne!(

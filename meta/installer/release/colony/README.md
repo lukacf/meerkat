@@ -218,12 +218,22 @@ For example, `5-10` gives 5 and -10, and `1,000` gives 1 and 0. Use a
 different table layout for other conventions. A leading decimal point,
 Unicode minus sign or exponent prevents this check.
 
-For an automatic comparison, have the workflow pass a reader’s JSON
-extract directly to the writer. Keep the exact number strings in order.
+A single reader can also supply the rows. Ask it to return a JSON extract
+like this, keeping the number strings in order and reporting any gaps.
 
 ```json
 {"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
 ```
+
+On the reader’s result, choose **Review Excel download** and then **Review
+number table**. Forge builds the rows locally from that extract alone.
+The number table is unavailable if the reader reports gaps or the numbers
+disagree with the message text. Check against the originals before saving.
+A Slack page can omit older messages and thread replies.
+
+If you have a separate writer, pass the reader’s extract directly to it.
+Forge compares the writer’s **ID**, **Original** and **Value** rows with
+that input when you open the writer’s Excel preview.
 
 Agreement with the reader cannot establish that the reader copied every
 message. The pasted lines take precedence. If the rows differ, Forge
@@ -545,8 +555,11 @@ For a public task that needs a missing hosted tool, start a separate
 session with `--registry-search` for the MCP Registry or `--exa-search`
 for web research. Model-selected queries leave your computer. Keep
 private details out of search sessions. Type `/setup` to choose a discovery
-result, or press Enter at the number prompt to cancel. For a registry lead,
-verify the publisher, HTTPS address and account-free access independently.
+result, or press Enter at the number prompt to cancel. Web research can
+suggest a server even if it has no registry entry. For either source, verify
+the publisher, HTTPS address and account-free access independently.
+Confirm the hostname for inspection and review the tool names before
+sharing them with the model.
 Use `/review` for the separate access request. Inspect the operation
 and exact arguments before granting access. Check any spreadsheet against
 the source data, especially when the model copied text or numbers.

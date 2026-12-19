@@ -27,8 +27,9 @@ operation and destination independently.
   and channel scope. A registry listing alone cannot start a Slack sign-in.
 - For a hosted read without a known profile, select `public` or `account`
   when prompted. Public drafts stay account-free. Check the exact inputs.
-- For a registry lead, confirm the hostname before inspection. Review the
-  operation the agent proposes before it becomes a candidate.
+- For a registry lead, look for **Agent recommends this server** and read
+  the reason. You can choose any listed server or cancel. Confirm the
+  hostname before inspection. Review the proposed operation separately.
 
 The setup choice grants no access. Where offered, append `and continue` to
 the named offer or acceptance to have the agent request the tool now.
@@ -444,6 +445,30 @@ and page size for every call during the ten-minute grant. It can read
 the latest page repeatedly. It cannot page back or follow threads.
 Do not use a single page as evidence of a complete channel export.
 
+### Review a server found on the web
+
+With `--exa-search` or `--web-search`, the agent can suggest a public MCP
+address from a publisher's documentation even when the directory has no
+entry and the operation names are unknown. This is for services that
+require no account. Use `/list` to see the citation, address and reason.
+Check them independently. Neither URL is opened when the suggestion arrives.
+
+Use `/setup` to select the suggestion. Check the destination before typing
+`inspect NAME at HOST` to fetch the tool list. Review the names before
+typing `choose NAME` to share them and the public suggestion with the model.
+Review the proposed operation, exact arguments and access separately.
+For Slack use the signed-in setup instead.
+
+To exercise this path with live Exa search and Microsoft Learn, run the
+following from the workspace root. The exercise checks the address against
+a fixed expectation, cancels at each inspection step, then approves one
+reviewed documentation query. It sends requests to the configured model.
+
+```sh
+python3 connect/crates/meerkat-connect/examples/connect_agent/live_public_read.py \
+  "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL" --web-server
+```
+
 ### Discover a hosted server
 
 Ask the agent to find a hosted MCP server for the service you need.
@@ -456,8 +481,9 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
   --registry-search --exa-search --continue-after-approval
 ```
 
-1. Look for **Registry lead** in the terminal or use `/list`. Check the
-   publisher and full HTTPS address independently. Confirm that it is a
+1. Look for **Agent recommends registry lead** in the terminal or use
+   `/list`. Read the reason alongside the server name, version and address.
+   Check the publisher and full HTTPS address independently. Confirm that it is a
    public service you trust and it needs no sign-in. Directory metadata
    cannot establish any of this. No listed server has been contacted yet.
 2. Enter `/explore N` with the registry lead number. Review the address
@@ -479,7 +505,14 @@ request another page. Each request counts toward the session limit of
 eight, including failed requests. You can ask the agent to check another
 page before you choose a server from `/list`.
 
-Only active, latest listings qualify. Each must have a single Streamable HTTP remote with a
+The agent can use `recommend_registry_server` to explain which result
+best fits a public need. Connect checks the name, version and endpoint
+against the session's results and rejects an ambiguous match. The reason
+is the agent's judgment. You can still inspect other results, even when
+the agent recommends none. Recommendations leave the order unchanged
+and grant no access.
+
+Only active, latest listings qualify. Hosted leads must have a single Streamable HTTP remote with a
 plain HTTPS URL, no supplied headers and a hostname matching the reversed
 publisher namespace or a subdomain. For example, `com.microsoft` matches
 `learn.microsoft.com`. If the listing gives a simple website URL on
@@ -492,7 +525,7 @@ independently verified address, use `/explore` without a number.
 
 To check the complete path, run the following from the repository root.
 The exercise supplies no server address, registry identifier or operation
-to the model. It checks the listing against the expected name and URL,
+to the model. It checks the agent's recommendation against the expected name and URL,
 tries a confirmation without the hostname, cancels sharing once and
 verifies the final read against an independent definition digest. Add
 `--workbook --builtin-writer` to check the Excel step with Node 22.2+.
@@ -528,8 +561,10 @@ One request asks for the complete Bern departure board in Excel. The
 approved read specifies a limit of four. The service sometimes returns
 more departures. Every returned line must be present in the same order.
 The agent starts without either tool. It looks up a public transport service
-in the MCP Registry, chooses the operation from the inspected listing and
-requests access. Each reply must have request records for the chosen model
+in the MCP Registry and recommends a listing. The exercise stops before
+inspection unless the agent recommends the expected Swiss transport server
+and no other. The agent chooses an operation from the inspected listing
+and requests access. Each reply must have request records for the chosen model
 with positive input and output counts from one provider. The exercise
 rejects host-declared usage. It checks the expected directory entry, endpoint,
 citation, live definition and exact read before approving. The writer needs
@@ -759,6 +794,34 @@ The generic HTTP route requires Core's browser OAuth flow, dynamic client
 registration and account identification. For a registered Slack client,
 use the [Slack route](#review-a-slack-channel). Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
+
+### Find a local bundle in the registry
+
+In standalone Connect, start the agent with `--registry-search`. Ask for a
+local MCP bundle for a named public service. Use `/list` to see **Package
+lead** entries separately from hosted servers. A server can have both.
+Connect accepts an unambiguous MCPB entry with a plain HTTPS archive URL,
+a SHA-256 and the stdio transport. It skips entries that supply arguments
+or environment settings. The archive can be on another domain. No archive
+is downloaded during search.
+
+Check the publisher, release, supported operations and runtime yourself.
+The directory cannot establish whether the package uses Node or needs
+an account. Ask the agent to cite an independently documented operation.
+For a citation without a complete bundle, enter `/prepare` with the
+**suggestion** number. At the archive prompt enter `package N` with the
+**package lead** number. Check the displayed URL and provide the exact
+public schema and an independently verified SHA-256 as described below.
+A mismatch stops review before Connect opens a mirror file or downloads
+anything. If different digests were listed for the same URL, investigate
+the release before continuing.
+
+To exercise this boundary with a live provider, add `--registry` to
+`live_citation.py`. It searches the public directory for a UK air quality
+bundle, deliberately selects it for an unrelated workbook citation, and
+checks that Connect rejects the mismatch. The example runs only the
+generated workbook package from its local mirror. It depends on the
+public registry still listing the example.
 
 ### Prepare a suggested release
 

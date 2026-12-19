@@ -7,7 +7,7 @@ import re
 import tempfile
 
 from agent_terminal import CONNECT, terminal
-from live_public_read import require
+from live_public_read import recommended_listing, require
 from report import Report, verify_departures, workbook_cells
 
 
@@ -36,10 +36,8 @@ def select(send, first):
     for suggestion in re.findall(r"^Unverified suggestion (.+)$", first, re.M):
         if not re.match(r'[1-9][0-9]*   "meerkat" for "excel" via "save_workbook" ', suggestion):
             raise AssertionError("Unexpected operation proposed before inspection")
-    lead = require(
-        r'^Registry lead ([1-9][0-9]*)   ("ch\.opendata/transport" version "[^"\r\n]+" at "'
-        + re.escape(ENDPOINT) + r'")\. Use /explore \1 to review\.\r?$', first)
-    print("Found the independent registry entry for Swiss transport.", flush=True)
+    lead, _ = recommended_listing(first, "ch.opendata/transport", ENDPOINT)
+    print("Matched the agent recommendation to the independent Swiss transport listing.", flush=True)
     review = send("/explore " + lead[1], b"Server name > ")
     require(r"^Unverified registry listing   " + re.escape(lead[2]) + r"\r?$", review)
     require(r'^Unverified website   "https://transport\.opendata\.ch/docs\.html" \(not visited\)\r?$', review)

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { downloadWorkbook, reviewWorkbook, workbookSourceText } from "./colony-workbook.mjs";
+import { readerNumbers } from "./colony-numbers.mjs";
 import { NumberCheck, numberTable } from "./colony-number-check.jsx";
 
 const pageSize = 10;
@@ -56,13 +57,18 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
   const { text, member, step } = output;
   function review() {
     const report = reviewWorkbook(text);
-    setPreview({ text, report, inputs, source: history ? workbookSourceText(report) : null });
+    const extract = report?.structured ? null : readerNumbers(text, { direct: true });
+    setPreview({ text, report, inputs, extract, source: history ? workbookSourceText(report) : null });
   }
   if (preview?.text !== text) return <button type="button" className="setup-action" disabled={disabled}
     onClick={review}>Review Excel download</button>;
-  const { report } = preview;
+  const { report, extract } = preview;
+  const choose = extract?.report && !preview.format;
+  const direct = preview.format === "numbers";
+  const table = direct ? extract.report : report;
   const close = <button type="button" className="setup-action" onClick={() => setPreview(null)}>Close preview</button>;
-  if (!report) return <div>
+  if (!report && !extract?.report) return <div>
+    {extract?.error && <p role="alert">{extract.error}</p>}
     <p role="status">This result cannot fit safely in a workbook. Copy the original or request a smaller table.</p>
     {close}
   </div>;
@@ -70,17 +76,31 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
     <h4>report.xlsx · {member} · {step}</h4>
     <p>Review the member’s reply against your source. This download stays in your browser.
       No services are called and no access is granted.</p>
-    {history && preview.source === null && report.structured && report.table[0].includes("Source") &&
+    {extract?.error && <p role="alert">Cannot build a number table. {extract.error}</p>}
+    {choose && <>
+      <p>Forge found {extract.report.rows} {extract.report.rows === 1 ? "number" : "numbers"} in this extract.
+        Review one row per number with the full message and its ID.</p>
+      <div className="portable-export-actions">
+        <button type="button" className="setup-action primary" disabled={disabled}
+          onClick={() => setPreview({ ...preview, format: "numbers" })}>Review number table</button>
+        {report ? <button type="button" className="setup-action" disabled={disabled}
+          onClick={() => setPreview({ ...preview, format: "text" })}>Review reply as text</button> :
+          <p>The raw reply is too large for a text workbook.</p>}
+        {close}
+      </div>
+    </>}
+    {history && preview.source === null && report?.structured && report.table[0].includes("Source") &&
       <p>To compare with a public read, use one line of text per Source cell. If you include Heading,
         repeat the same single line of text in every row.</p>}
     {history && preview.source !== null && <SourceComparison source={preview.source} history={history} disabled={disabled} />}
-    {numberTable(report) ? <NumberCheck report={report} inputs={preview.inputs} disabled={disabled}>
+    {!choose && (numberTable(table) ? <NumberCheck report={table} direct={direct}
+      inputs={preview.inputs} disabled={disabled}>
       {(selected, blocked, origin) => <WorkbookTable key={origin} report={selected} disabled={disabled || blocked} close={close} />}
-    </NumberCheck> : <WorkbookTable report={report} disabled={disabled} close={close} />}
+    </NumberCheck> : <WorkbookTable report={table} disabled={disabled} close={close} rawExtract={!!extract} />)}
   </section>;
 }
 
-function WorkbookTable({ report, disabled, close }) {
+function WorkbookTable({ report, disabled, close, rawExtract }) {
   const [start, setStart] = useState(0);
   const [failed, setFailed] = useState(false);
   function save() {
@@ -92,6 +112,7 @@ function WorkbookTable({ report, disabled, close }) {
   return <>
     {report.structured ? <p>{report.rows} data rows · {headers.length} columns
       {report.totals.length > 0 && " · Final row contains calculated totals"}</p> :
+      rawExtract ? <p>Text only. Each line of the original reply goes into the Source column.</p> :
       <p>Text only. Each line goes into the Source column. To get separate columns and numeric cells,
         ask the member for a JSON object like <code>{'{"headers":["Day","Count"],"rows":[["Mon",12]],"sum_columns":["Count"]}'}</code>.</p>}
     <div className="workbook-preview" tabIndex={0}>

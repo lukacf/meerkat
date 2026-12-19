@@ -147,6 +147,13 @@ until stopped or the computer shuts down. Reopen Forge and use
 If a stop is unconfirmed, check the host status before trying to start
 another copy.
 
+Under **Saved sources**, check which member can use each source at startup,
+which sources require a separate grant, and which reads still need a source.
+The host shows the installed tool name, the service origin for a remote
+read, or the maximum age of a local report. It keeps file paths, excerpts,
+account details and call arguments out of this summary. Check current grants
+in **Manage colony** after deployment.
+
 After a stop or reboot, choose **Manage colony** → **Review restart**.
 Check model access and choose **Review team and services**. If you closed
 the tab during that review, choose **Resume setup review**. The host keeps

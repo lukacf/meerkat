@@ -95,6 +95,14 @@ async fn authorization_is_single_use_and_only_exact_bytes_recover() -> Result<()
     let restored = Review::open(&team, TEAM, &config, &root).await?;
     assert!(restored.ready());
     assert_eq!(restored.destination_sha256(), review.destination_sha256());
+    let expected = json!([{"kind":"excerpt", "member":"researcher:main",
+        "operation":"messages.history", "resource":"launch-channel", "purpose":"weekly-summary",
+        "tool":"launch_channel", "operator_reviewed":false}]);
+    for saved in [&review, &restored] {
+        let view = saved.view(&team, &config)?;
+        assert_eq!(view["saved_sources"], expected);
+        assert!(!view.to_string().contains("private excerpt"));
+    }
     let prior = &review.observed.as_ref().unwrap().0;
     restored.verify_selection(Some(prior), &[])?;
     assert!(restored.verify_selection(None, &[]).is_err());
@@ -208,6 +216,15 @@ async fn account_access_is_bound_to_the_exact_authorized_startup_server() -> Res
     );
     assert_eq!(view["accounts"]["connect-1"], "authorization_required");
     assert!(!view.to_string().contains("verified-subject"));
+    let saved = view["saved_sources"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    let source = saved.iter().find(|row| row["kind"] == "account").unwrap();
+    assert_eq!(source["member"], "editor:main");
+    assert_eq!(source["origin"], "https://calendar.example.invalid");
+    assert_eq!(source["operator_reviewed"], false);
+    for private in ["/mcp", "get_date", "Thursday", "public_arguments"] {
+        assert!(!view["saved_sources"].to_string().contains(private));
+    }
     for (server, confirm) in [("connect-2", "connect-2"), ("connect-1", "connect-2")] {
         let action = Action::Account {
             server: Id::new(server)?,
@@ -290,6 +307,12 @@ async fn optional_only_team_can_skip_or_configure_without_granting() -> Result<(
         .await?;
     let restored = Review::open(&team, &bytes, &config, &root).await?;
     assert_eq!(restored.view(&team, &config)?["servers"], json!([]));
+    let view = restored.view(&team, &config)?;
+    let saved = &view["saved_sources"][0];
+    assert_eq!(saved["kind"], "account");
+    assert_eq!(saved["origin"], "https://docs.example.invalid");
+    assert_eq!(saved["operator_reviewed"], true);
+    assert!(!saved.to_string().contains("subject"));
     assert!(restored.ready() && restored.destination_sha256().is_some());
     Ok(())
 }
@@ -364,6 +387,7 @@ async fn interrupted_setup_requires_exact_fresh_review_without_disclosing_the_or
     let mut restored = Review::open(&team, TEAM, &config, root).await?;
     let view = restored.view(&team, &config)?;
     assert_eq!(view["interrupted"], true);
+    assert_eq!(view["saved_sources"], json!([]));
     assert!(!view.to_string().contains("private excerpt"));
     assert!(!restored.ready());
     assert!(
@@ -515,6 +539,13 @@ async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> R
         json!([preview["destination_sha256"]])
     );
     assert!(current["addition"].is_null());
+    assert_eq!(
+        current["saved_sources"],
+        json!([{"kind":"excerpt", "member":"researcher:main",
+        "operation":"documents.read", "resource":"project-documents", "purpose":"decision-context",
+        "tool":preview["review"]["snapshots"][0]["tool"], "operator_reviewed":true}])
+    );
+    assert!(!current.to_string().contains("optional evidence"));
     assert!(
         stopped
             .act(&team, &bytes, &config, root, choose())
@@ -531,5 +562,48 @@ async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> R
     assert_eq!(next.prepared.optional_reads.len(), 1);
     assert!(next.prepared.unconfigured_reads.is_empty());
     assert!(next.update.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_report_and_public_service_inventory_omits_private_details() -> Result<()> {
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let destination = serde_json::to_vec(&json!({
+        "project": PROJECT,
+        "startup_reports": [{
+            "member": "researcher:main", "operation": "messages.history",
+            "purpose": "weekly-summary", "resource": "launch-channel",
+            "path": "/private/never-read.json", "max_age_seconds": 120, "tool": "report_source"
+        }],
+        "http_reads": [{
+            "member": "researcher:main", "operation": "documents.read",
+            "purpose": "decision-context", "resource": "project-documents",
+            "server": "connect-2", "tool": "actual_installed_tool",
+            "url": "https://learn.microsoft.com/private/path", "raw_operation": "fetch",
+            "public_definition_sha256": ContentDigest::of_bytes(b"test"),
+            "public_arguments": {"query": "launch-notes"}
+        }]
+    }))?;
+    let records = crate::catalog(&team, Some(&destination))?;
+    let rows = serde_json::to_value(sources::inventory(&team, &records)?)?;
+    let saved = rows.as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    let report = saved.iter().find(|row| row["kind"] == "report").unwrap();
+    assert_eq!(report["max_age_seconds"], 120);
+    assert_eq!(report["operator_reviewed"], false);
+    let public = saved.iter().find(|row| row["kind"] == "public").unwrap();
+    assert_eq!(public["origin"], "https://learn.microsoft.com");
+    assert_eq!(public["tool"], "actual_installed_tool");
+    assert_eq!(public["operator_reviewed"], true);
+    for private in [
+        "/private",
+        "public_arguments",
+        "query",
+        "fetch",
+        "connect-2",
+    ] {
+        assert!(!rows.to_string().contains(private));
+    }
     Ok(())
 }

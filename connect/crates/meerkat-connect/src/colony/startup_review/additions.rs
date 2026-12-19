@@ -186,6 +186,11 @@ impl Review {
             None
         };
         let prior = files.catalog(team, config)?;
+        // A deployment that started without a base file can have committed
+        // optional reads. Never describe an interrupted append as installed.
+        if self.destination_sha256().is_none() || retry.is_some() {
+            self.saved_sources = super::sources::inventory(team, &prior)?;
+        }
         let mut names = files.reserve()?;
         let mut slots = BTreeMap::new();
         for (i, (scope, _, _)) in requirements(team)?.enumerate() {

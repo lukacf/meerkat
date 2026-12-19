@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
-import { checkPreview, endpointHost, fixedArguments, prepareReads, scopeKey, suggestedRows } from "./colony-services.mjs";
+import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, suggestedRows } from "./colony-services.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -658,4 +658,141 @@ test("removing a no-argument lead restores an untouched optional read and keeps 
   assert.ok(!button(fill));
   await click("Remove suggestion");
   assert.ok(button("Choose again"));
+});
+
+const savedExcerpt = { ...need, tool: "map", operator_reviewed: false, kind: "excerpt" };
+const savedReport = { ...need, member: "researcher:main", resource: "alerts", tool: "alerts",
+  operator_reviewed: false, kind: "report", max_age_seconds: 3600 };
+const savedAccount = { ...need, resource: "routes", tool: "routes_2",
+  operator_reviewed: true, kind: "account", origin: "https://maps.example:8443" };
+const savedPublic = { ...need, resource: "weather", tool: "forecast",
+  operator_reviewed: true, kind: "public", origin: "https://weather.example" };
+
+test("saved sources show only committed scopes, actual tools and safe source metadata", async t => {
+  const { render, document, ready, calls } = await mount(t, stopped);
+  const summary = () => document.querySelector('[aria-label="Saved service sources"]');
+  assert.ok(!summary(), "legacy hosts omit the summary");
+  await render({ ...services, saved_sources: [] });
+  assert.ok(!summary());
+  assert.ok(!document.querySelector('[role="alert"]'), "new plans have no saved sources");
+  await render({ ...stopped, required: [scope, { ...need, member: "researcher:main", resource: "alerts" }],
+    optional: [skipped, later, { ...need, resource: "weather" }],
+    addition: { ...stopped.addition, missing: [later] },
+    saved_sources: [savedAccount, savedExcerpt, savedPublic, savedReport] });
+  const groups = [...summary().querySelectorAll("details")].map(node => node.textContent);
+  assert.equal(groups.length, 3);
+  assert.match(groups[0], /Available at startup \(2\).*writer:main.*map.read.*trail-map.*Purpose update.*Fixed excerpt.*Tool map/);
+  assert.match(groups[0], /researcher:main.*alerts.*Local JSON report.*Maximum age 3600 seconds.*Tool alerts/);
+  assert.match(groups[1], /Optional sources \(2\).*Service with sign-in.*https:\/\/maps.example:8443.*Tool routes_2/);
+  assert.match(groups[1], /Public service.*https:\/\/weather.example.*Tool forecast/);
+  assert.match(groups[2], /Skipped optional reads \(1\).*writer:main.*map.read.*traffic.*update/);
+  assert.doesNotMatch(groups[2], /Tool/);
+  assert.match(summary().textContent, /grants no access.*Earlier grants may still be active/);
+  assert.equal(ready.at(-1), true);
+  assert.deepEqual(calls, []);
+});
+
+test("malformed, incomplete or mismatched saved sources withhold readiness and expose no private fields", async t => {
+  const valid = { ...stopped, saved_sources: [savedExcerpt] };
+  const { render, ready, document, button } = await mount(t, valid);
+  assert.equal(ready.at(-1), true);
+  const invalidRows = [
+    null, undefined, {}, [], [null], [savedExcerpt, savedExcerpt],
+    [savedExcerpt, { ...savedExcerpt, tool: "other" }], [savedExcerpt, { ...savedAccount, tool: "map" }],
+    [savedExcerpt, { ...savedAccount, operator_reviewed: false }],
+    [savedExcerpt, { ...savedAccount, kind: "report", origin: undefined, max_age_seconds: 1 }],
+    ...[{ member: "other" }, { resource: "routes" }, { purpose: "other" }, { operation: "map.write" },
+      { operator_reviewed: true }, { operator_reviewed: 0 }, { tool: "private/value" }, { tool: "" },
+      { kind: "private-value" }, { kind: "report" }, { kind: "report", max_age_seconds: 0 },
+      { kind: "report", max_age_seconds: 1.5 }, { kind: "report", max_age_seconds: 604801 },
+      { max_age_seconds: 1 }, { origin: "https://maps.example" }, { kind: "account" },
+      { label: "private-value" }, { text: "private-value" }, { path: "/private/value" },
+      { account: "private-value" }, { public_arguments: { id: "private-value" } },
+    ].map(patch => [{ ...savedExcerpt, ...patch }]),
+    ...["https://maps.example/private/value", "https://maps.example?private-value",
+      "https://private-value@maps.example", "https://maps.example#private-value",
+      "file:///private/value", "ftp://private-value", "private-value", null]
+      .map(origin => [savedExcerpt, { ...savedAccount, origin }]),
+  ];
+  for (const saved_sources of invalidRows) {
+    await render({ ...valid, saved_sources });
+    assert.equal(ready.at(-1), false);
+    assert.match(document.body.textContent, /could not verify the saved sources/);
+    assert.doesNotMatch(document.body.innerHTML, /private[-/]value|Fixed excerpt/);
+    assert.ok(!button("Add optional services"));
+  }
+  await render(valid);
+  assert.equal(ready.at(-1), true);
+});
+
+test("saved account scopes agree with host sign-in targets and public origins require HTTPS", () => {
+  const view = { ...stopped, addition: null, optional: [], servers: ["server"] };
+  const account = { ...savedExcerpt, kind: "account", origin: "https://example.com" };
+  const check = (saved, target = saved) => savedSourceSummary({
+    ...view, saved_sources: [saved], account_targets: { server: target },
+  });
+  assert.ok(check(account));
+  for (const origin of ["http://127.0.0.1:8080", "http://[::1]"]) {
+    assert.ok(check({ ...account, origin }));
+    assert.equal(savedSourceSummary({ ...view, servers: [],
+      saved_sources: [{ ...account, kind: "public", origin }] }), null);
+  }
+  assert.equal(check({ ...account, origin: "http://example.com" }), null);
+  for (const change of [{ origin: "https://other.example" }, { tool: "another" }, { member: "other" }])
+    assert.equal(check(account, { ...account, ...change }), null);
+  assert.equal(check(savedExcerpt), null);
+  assert.ok(savedSourceSummary({ ...stopped, ready: false, saved_sources: [account],
+    addition: { ...stopped.addition, retry_sha256: update.destination_sha256 } }));
+});
+
+test("declared missing reads must agree with saved optional sources", async t => {
+  const view = { ...stopped, saved_sources: [savedExcerpt, savedAccount],
+    addition: { ...stopped.addition, missing: [later] } };
+  const { render, ready, document } = await mount(t, view);
+  assert.equal(ready.at(-1), true);
+  for (const broken of [
+    { ...view, saved_sources: [savedExcerpt] },
+    { ...view, addition: null, additions_sha256: [update.destination_sha256] },
+    { ...view, addition: null, saved_sources: [savedExcerpt], additions_sha256: [update.destination_sha256] },
+    { ...view, addition: { ...stopped.addition, missing: [skipped] } },
+  ]) {
+    await render(broken);
+    assert.equal(ready.at(-1), false);
+    assert.ok(!document.querySelector('[aria-label="Saved service sources"]'));
+  }
+});
+
+test("a stopped addition shows the new tool only after the host confirms the saved selection", async t => {
+  const view = { ...stopped, saved_sources: [savedExcerpt] };
+  const { click, edit, document, render, ready } = await mount(t, view);
+  const saved = () => document.querySelector('[aria-label="Saved service sources"]');
+  assert.match(saved().textContent, /Skipped optional reads \(2\)/);
+  await click("Add optional services");
+  assert.ok(!saved());
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Alternative route");
+  await click("Review additional services", update);
+  await render({ ...pending, saved_sources: [savedExcerpt] });
+  assert.ok(!saved());
+  assert.equal(ready.at(-1), false);
+  await edit(`Type apply ${epoch} to approve this service setup`, "apply " + epoch);
+  await click("Apply additional services", {});
+  await render({ ...view, additions_sha256: [update.destination_sha256],
+    addition: { ...stopped.addition, epoch: "9007199254740994", missing: [later] },
+    saved_sources: [savedExcerpt, { ...savedExcerpt, resource: "routes", tool: "routes", operator_reviewed: true }] });
+  assert.match(saved().textContent, /Optional sources \(1\).*Tool routes.*Skipped optional reads \(1\).*traffic/);
+  assert.doesNotMatch(document.body.textContent, /Alternative route/);
+  assert.equal(ready.at(-1), true);
+});
+
+test("large saved inventories collapse by timing while preserving every read and the grant warning", async t => {
+  const required = Array.from({ length: 8 }, (_, i) => ({ ...need, resource: "map-" + i, tool: "map_" + i }));
+  const view = { ...services, authorized: true, ready: true, required, optional: [skipped],
+    saved_sources: [...required.map(row => ({ ...row, operator_reviewed: false, kind: "excerpt" })), savedAccount] };
+  const { document } = await mount(t, view);
+  const section = document.querySelector('[aria-label="Saved service sources"]');
+  assert.equal(section.querySelectorAll("details[open]").length, 0);
+  assert.equal(section.querySelectorAll("li").length, 9);
+  assert.match(section.querySelector("p").textContent, /Earlier grants/);
+  assert.equal(savedSourceSummary(view).required.length, 8);
 });

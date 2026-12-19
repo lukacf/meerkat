@@ -128,13 +128,86 @@ export function scopeKey({ member, operation, resource, purpose, tool }) {
 
 // The host can allocate new tool names to avoid conflicts with a previous
 // deployment. The member and declared scope must still match this team.
+function readScope({ member, operation, resource, purpose }) {
+  return JSON.stringify([member, operation, resource, purpose]);
+}
+
 export function matchesOptionalReads({ addition, optional, authorized }) {
   if (!addition) return true;
   if (!authorized || typeof addition.epoch !== "string" || !/^[1-9][0-9]*$/.test(addition.epoch) ||
       !Array.isArray(addition.missing) || !addition.missing.length) return false;
-  const scope = ({ member, operation, resource, purpose }) => JSON.stringify([member, operation, resource, purpose]);
-  const available = new Set((optional ?? []).map(scope));
-  return addition.missing.every(row => row?.tool && available.delete(scope(row)));
+  const available = new Set((optional ?? []).map(readScope));
+  return addition.missing.every(row => row?.tool && available.delete(readScope(row)));
+}
+
+const savedFields = new Set(["member", "operation", "resource", "purpose", "tool", "operator_reviewed", "kind",
+  "origin", "max_age_seconds"]);
+
+function validSavedSource(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row) ||
+      !Object.keys(row).every(key => savedFields.has(key)) ||
+      ![row.member, row.operation, row.resource, row.purpose].every(value => typeof value === "string" && value.trim()) ||
+      typeof row.tool !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.tool) ||
+      typeof row.operator_reviewed !== "boolean") return false;
+  const remote = row.kind === "account" || row.kind === "public";
+  if (Object.hasOwn(row, "origin") !== remote ||
+      Object.hasOwn(row, "max_age_seconds") !== (row.kind === "report")) return false;
+  if (remote) {
+    if (typeof row.origin !== "string") return false;
+    try {
+      const url = new URL(row.origin);
+      if (url.origin !== row.origin) return false;
+      const loopback = url.hostname === "[::1]" || /^127(?:\.\d+){3}$/.test(url.hostname);
+      return url.protocol === "https:" || (row.kind === "account" && url.protocol === "http:" && loopback);
+    } catch { return false; }
+  }
+  if (row.kind === "report") return !row.operator_reviewed && Number.isInteger(row.max_age_seconds) &&
+    row.max_age_seconds >= 1 && row.max_age_seconds <= 604800;
+  return row.kind === "excerpt";
+}
+
+// Each startup sign-in must describe the same tool and origin as the saved
+// source. An interrupted update has no account controls until it is recovered.
+function matchesSignIns({ servers, account_targets, addition }, required) {
+  if (!Array.isArray(servers)) return false;
+  if (addition?.retry_sha256) return servers.length === 0;
+  const accounts = new Map(required.filter(row => row.kind === "account").map(row => [row.tool, row]));
+  return servers.length === accounts.size && servers.every(server => {
+    const target = account_targets?.[server];
+    const row = target && accounts.get(target.tool);
+    return row && row.origin === target.origin && readScope(row) === readScope(target) && accounts.delete(row.tool);
+  });
+}
+
+// An absent projection is a legacy host. A malformed or incomplete projection
+// must block deployment, even if the host independently reports readiness.
+export function savedSourceSummary(services) {
+  if (!Object.hasOwn(services, "saved_sources")) return undefined;
+  const { saved_sources: rows, required, optional = [], authorized } = services;
+  if (!Array.isArray(rows)) return null;
+  if (!authorized) return rows.length ? null : undefined;
+  const startup = new Set(required.map(readScope));
+  const remaining = new Map(optional.map(row => [readScope(row), row]));
+  const tools = new Set();
+  const summary = { required: [], optional: [], skipped: [] };
+  for (const row of rows) {
+    if (!validSavedSource(row) || tools.has(row.tool)) return null;
+    const expected = row.operator_reviewed ? remaining : startup;
+    if (!expected.delete(readScope(row))) return null;
+    tools.add(row.tool);
+    (row.operator_reviewed ? summary.optional : summary.required).push(row);
+  }
+  if (startup.size || !matchesSignIns(services, summary.required)) return null;
+  const pins = services.additions_sha256 ?? [];
+  if (!Array.isArray(pins) || pins.length > summary.optional.length ||
+      (pins.length && remaining.size && !services.addition)) return null;
+  // A stopped team can offer only the unconfigured optional scopes for
+  // addition. Tool names can change when the host allocates these slots.
+  for (const { member, operation, resource, purpose } of remaining.values())
+    summary.skipped.push({ member, operation, resource, purpose });
+  if (services.addition && (services.addition.missing?.length !== remaining.size ||
+      !matchesOptionalReads({ ...services, optional: summary.skipped }))) return null;
+  return summary;
 }
 
 export function reviewGroups(review) {

@@ -151,6 +151,10 @@ async def _exercise(home, binary, config):
         assert current["destination_sha256"] == first["destination_sha256"]
         await plan.setup({**approve, "review_id": current["review_id"]})
         assert plan.services["ready"]
+        expected_sources = [{"kind": "excerpt", "member": "research:main", "operation": "messages.history",
+                             "resource": "launch-channel", "purpose": "collect-updates",
+                             "tool": "launch_channel", "operator_reviewed": False}]
+        assert plan.services["saved_sources"] == expected_sources
         assert await client.control(team.digest, status) == {"status": "absent"}
 
         launch = str(uuid4())
@@ -234,6 +238,8 @@ async def _exercise(home, binary, config):
         restored = await reopened.plan(team)
         try:
             assert restored.services["ready"]
+            assert restored.services["saved_sources"] == expected_sources
+            assert "Launch on Friday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
         finally:
             await restored.close()

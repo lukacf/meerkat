@@ -2,6 +2,7 @@
 //! never a destination document, state path, member scope or grant.
 mod additions;
 mod finder;
+mod sources;
 use additions::Addition;
 
 use super::{
@@ -141,6 +142,7 @@ enum State {
 pub(super) struct Review {
     team_digest: ContentDigest,
     state: State,
+    saved_sources: Vec<sources::SavedSource>,
     addition: Option<Addition>,
     observed: Option<(TeamSelection, Vec<ContentDigest>)>,
     interrupted: bool,
@@ -287,6 +289,7 @@ impl Review {
         let mut review = Self {
             team_digest,
             state,
+            saved_sources: Vec::new(),
             observed: None,
             addition: None,
             interrupted: location == Directory::Interrupted,
@@ -418,6 +421,7 @@ impl Review {
         Ok(json!({
             "finder_models":providers.keys().collect::<Vec<_>>(), "finder_providers":providers,
             "addition":addition,"additions_sha256":pins,
+            "saved_sources":self.saved_sources,
             "ready":self.ready(), "authorized":!matches!(self.state, State::Choosing(_)),
             "destination_sha256":self.destination_sha256(), "required":required, "optional":optional, "servers":servers,
             "interrupted":self.interrupted,
@@ -808,6 +812,7 @@ impl Review {
                 );
             }
         }
+        self.saved_sources = sources::inventory(team, &prepared.destination)?;
         self.state = State::Authorized {
             digest,
             accounts: phases,

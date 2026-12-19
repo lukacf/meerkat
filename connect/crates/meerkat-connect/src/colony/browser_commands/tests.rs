@@ -19,7 +19,14 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         json!({"action":"review","operation":"grant","identity":"research:main","tool":"minutes"});
     let decision = json!({"action":"confirm","review_id":Uuid::new_v4()});
     let daily = json!({"action":"daily","flow":"briefing","time":"09:00","timezone":"UTC"});
-    for valid in [&review, &decision, &daily, &json!({"action":"controls"})] {
+    let results = json!({"action":"run_results","run_id":Uuid::new_v4()});
+    for valid in [
+        &results,
+        &review,
+        &decision,
+        &daily,
+        &json!({"action":"controls"}),
+    ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [
             "duration_ms",
@@ -43,6 +50,7 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         json!({"action":"review","operation":"grant","tool":"minutes"}),
         json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
         json!({"action":"confirm"}),
+        json!({"action":"run_results","run_id":"unknown"}),
         json!({"action":"grant","tool":"minutes"}),
         json!({"action":"unschedule","id":"not-an-id"}),
     ] {

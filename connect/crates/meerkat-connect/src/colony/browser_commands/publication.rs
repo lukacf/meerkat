@@ -6,7 +6,7 @@ use meerkat_mob::RunId;
 use meerkat_mobkit::UnifiedRuntime;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
 
 pub(super) const UNCONFIRMED: &str = "Meta could not confirm the build decision. Check the private file before requesting another review.";
@@ -122,16 +122,14 @@ impl Holding {
 
 // Offer only selectors and digests. Re-read the original run on both
 // actions. A failed lookup must leave access and calendar controls usable.
-pub(super) async fn recent(host: &Host<'_>) -> (Vec<Value>, bool) {
+pub(super) fn recent(
+    host: &Host<'_>,
+    runs: Option<Vec<meerkat_mob::MobRun>>,
+) -> (Vec<Value>, bool) {
     if host.review.publications.is_empty() {
         return (vec![], true);
     }
-    let Ok(Ok(mut runs)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        host.runtime.mob_handle().list_runs(None),
-    )
-    .await
-    else {
+    let Some(mut runs) = runs else {
         return (vec![], false);
     };
     runs.retain(|run| run.completed_at.is_some());

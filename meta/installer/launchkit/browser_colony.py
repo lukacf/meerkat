@@ -45,6 +45,7 @@ _COMMANDS = {
     },
     "control": {
         "controls": set(),
+        "run_results": {"run_id"},
         "review": {"operation", "identity", "tool"},
         "daily": {"time", "timezone", "flow"},
         "unschedule": {"id"},

@@ -4,6 +4,7 @@
 //! the original pending approval that Meta holds for its exact bytes.
 
 mod publication;
+mod runs;
 
 use super::{
     daily,
@@ -34,6 +35,9 @@ const UNCONFIRMED: &str =
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Controls {},
+    RunResults {
+        run_id: meerkat_mob::RunId,
+    },
     Delivery(publication::Selection),
     Publish(publication::Selection),
     Review {
@@ -157,6 +161,10 @@ impl Commands {
 
     pub(super) async fn execute(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
         match request {
+            Request::RunResults { run_id } => {
+                host.check()?;
+                runs::results(host, run_id).await
+            }
             Request::Delivery(selection) => {
                 host.check()?;
                 Box::pin(selection.delivery(host)).await
@@ -338,9 +346,13 @@ impl<'a> Host<'a> {
                 schedules.push(view);
             }
         }
-        let (builds, complete) = publication::recent(self).await;
+        let mut history = runs::list(self).await;
+        let (runs, runs_complete) = runs::recent(self.review, history.as_deref_mut());
+        let (builds, complete) = publication::recent(self, history);
+        self.check()?;
         Ok(json!({
             "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
+            "runs":runs, "runs_complete":runs_complete,
             "publications":self.review.publications, "builds":builds, "builds_complete":complete
         }))
     }

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { downloadWorkbook, reviewWorkbook, workbookSourceText } from "./colony-workbook.mjs";
+import { downloadWorkbook, reviewPipeTable, reviewWorkbook, workbookSourceText } from "./colony-workbook.mjs";
 import { readerNumbers } from "./colony-numbers.mjs";
 import { NumberCheck, numberTable } from "./colony-number-check.jsx";
 
@@ -58,16 +58,17 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
   function review() {
     const report = reviewWorkbook(text);
     const extract = report?.structured ? null : readerNumbers(text, { direct: true });
-    setPreview({ text, report, inputs, extract, source: history ? workbookSourceText(report) : null });
+    const columns = report?.structured || extract ? null : reviewPipeTable(text);
+    setPreview({ text, report, inputs, extract, columns, source: history ? workbookSourceText(report) : null });
   }
   if (preview?.text !== text) return <button type="button" className="setup-action" disabled={disabled}
     onClick={review}>Review Excel download</button>;
-  const { report, extract } = preview;
-  const choose = extract?.report && !preview.format;
+  const { report, extract, columns } = preview;
+  const choose = (columns || extract?.report) && !preview.format;
   const direct = preview.format === "numbers";
-  const table = direct ? extract.report : report;
+  const table = direct ? extract.report : preview.format === "columns" ? columns : report;
   const close = <button type="button" className="setup-action" onClick={() => setPreview(null)}>Close preview</button>;
-  if (!report && !extract?.report) return <div>
+  if (!report && !columns && !extract?.report) return <div>
     {extract?.error && <p role="alert">{extract.error}</p>}
     <p role="status">This result cannot fit safely in a workbook. Copy the original or request a smaller table.</p>
     {close}
@@ -78,11 +79,17 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
       No services are called and no access is granted.</p>
     {extract?.error && <p role="alert">Cannot build a number table. {extract.error}</p>}
     {choose && <>
+      {columns ? <p>Review this Markdown table as separate columns or keep the original lines.
+        Column view removes surrounding spaces and the separator line.
+        {columns.numeric.length ? <> Numeric columns · <bdi>{columns.numeric.join(", ")}</bdi>. Check identifiers before downloading.</>
+          : " All cells stay as text."}</p> :
       <p>Forge found {extract.report.rows} {extract.report.rows === 1 ? "number" : "numbers"} in this extract.
-        Review one row per number with the full message and its ID.</p>
+        Review one row per number with the full message and its ID.</p>}
       <div className="portable-export-actions">
         <button type="button" className="setup-action primary" disabled={disabled}
-          onClick={() => setPreview({ ...preview, format: "numbers" })}>Review number table</button>
+          onClick={() => setPreview({ ...preview, format: columns ? "columns" : "numbers" })}>
+          {columns ? "Review table columns" : "Review number table"}
+        </button>
         {report ? <button type="button" className="setup-action" disabled={disabled}
           onClick={() => setPreview({ ...preview, format: "text" })}>Review reply as text</button> :
           <p>The raw reply is too large for a text workbook.</p>}
@@ -96,7 +103,7 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
     {!choose && (numberTable(table) ? <NumberCheck report={table} direct={direct}
       inputs={preview.inputs} disabled={disabled}>
       {(selected, blocked, origin) => <WorkbookTable key={origin} report={selected} disabled={disabled || blocked} close={close} />}
-    </NumberCheck> : <WorkbookTable report={table} disabled={disabled} close={close} rawExtract={!!extract} />)}
+    </NumberCheck> : <WorkbookTable report={table} disabled={disabled} close={close} rawExtract={!!extract || !!columns} />)}
   </section>;
 }
 

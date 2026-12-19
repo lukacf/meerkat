@@ -2942,6 +2942,55 @@ async function reviewExtract(t, text) {
   return ui;
 }
 
+const markdownSequence = "| Sequence | Value |\n|---|---|\n| 1 | 307 |\n| 2 | 215 |\n| 3 | -11 |\n| 4 | 307 |";
+
+test("Excel requires a format choice and keeps Markdown numbers in their original row order", async t => {
+  const { click, button, document, calls } = await reviewExtract(t, markdownSequence);
+  assert.ok(!button("Download Excel workbook"));
+  await click("Review table columns");
+  const table = document.querySelector(".workbook-preview table");
+  assert.deepEqual([...table.querySelectorAll("th")].map(cell => cell.textContent), ["Sequence", "Value"]);
+  const values = ["307", "215", "-11", "307"];
+  assert.deepEqual([...table.querySelectorAll("tbody tr")].map(row =>
+    [...row.querySelectorAll('td[data-numeric="true"]')].map(cell => cell.textContent)),
+    values.map((value, i) => [String(i + 1), value]));
+  let url;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () { url = this.href; };
+  await click("Download Excel workbook");
+  const bytes = new TextDecoder().decode(await (await fetch(url)).arrayBuffer());
+  values.forEach((value, i) => assert.ok(bytes.includes(`<c r="B${i + 2}"><v>${value}</v></c>`)));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+});
+
+test("Excel can keep the original Markdown lines as text and forgets the choice on close", async t => {
+  const { click, button, document } = await reviewExtract(t, markdownSequence);
+  await click("Review reply as text");
+  const table = document.querySelector(".workbook-preview table");
+  assert.deepEqual([...table.querySelectorAll("th")].map(cell => cell.textContent), ["Source"]);
+  assert.deepEqual([...table.querySelectorAll('td[data-numeric="false"]')].map(cell => cell.textContent),
+    markdownSequence.split("\n"));
+  await click("Close preview");
+  assert.ok(!document.querySelector('[aria-label="Excel preview"]'));
+  await click("Review Excel download");
+  assert.ok(button("Review reply as text") && button("Review table columns"));
+  assert.ok(!button("Download Excel workbook"));
+});
+
+test("Excel checks a parsed Markdown number table against pasted messages before downloading", async t => {
+  const reply = "| ID | Original | Value |\n|---|---|---|\n| 035 | Count 9 | 7 |";
+  const { click, button, document, edit, text } = await reviewExtract(t, reply);
+  await click("Review table columns");
+  await edit('[aria-label="Check number table"] textarea', "035\tCount 9");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Check pasted messages");
+  assert.match(text(), /First difference at row 1 in Value/);
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  assert.deepEqual([...document.querySelectorAll(".workbook-preview td")].map(cell => cell.textContent),
+    ["035", "Count 9", "9"]);
+  assert.ok(!button("Download Excel workbook").disabled);
+});
+
 test("a reader alone can supply Excel rows without certifying its own extract", async t => {
   const { click, button, document, calls, text, edit } = await reviewExtract(t, JSON.stringify(extraction));
   const cells = () => [...document.querySelectorAll(".workbook-preview td")].map(td => td.textContent);

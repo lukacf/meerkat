@@ -30,6 +30,39 @@ function structured(text) {
   }
 }
 
+// Accept only a whole, rectangular pipe table. Keep the original text
+// available as a separate choice. Do not evaluate Markdown or HTML in cells.
+export function reviewPipeTable(text) {
+  if (typeof text !== "string" || text.length > maximum ||
+      new TextEncoder().encode(text).length > maximum) return null;
+  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/, 1003);
+  if (lines.length < 3 || lines.length > 1002) return null;
+  const parsed = [];
+  for (const line of lines) {
+    const row = line.trim();
+    if (!row.startsWith("|") || !row.endsWith("|") || row.includes("\\|") ||
+        row.includes("`") || line.includes("\r")) return null;
+    const cells = row.slice(1, -1).split("|", 27).map(value => value.trim());
+    if (cells.length < 2 || cells.length > 26 || (parsed.length && cells.length !== parsed[0].length)) return null;
+    parsed.push(cells);
+  }
+  const [headers, separators, ...rows] = parsed;
+  const divider = cells => cells.every(value => /^:?-{3,}:?$/.test(value));
+  if (!divider(separators) || rows.some(divider)) return null;
+  // Only whole columns of canonical, exactly round-tripping decimals.
+  // The shared writer applies the final precision and size checks.
+  const numeric = [];
+  for (const [index, name] of headers.entries()) {
+    if (/(?:^|[\s_-])ids?$/i.test(name) || /^(original|source|heading)$/i.test(name)) continue;
+    if (!rows.every(row => /^-?(?:0|[1-9]\d{0,14})(?:\.\d{1,6})?$/.test(row[index]) &&
+        String(Number(row[index])) === row[index])) continue;
+    numeric.push(name);
+    for (const row of rows) row[index] = Number(row[index]);
+  }
+  const result = workbookTable({ headers, rows });
+  return result && { ...result, rows: rows.length, structured: true, numeric };
+}
+
 export function reviewWorkbook(text) {
   if (typeof text !== "string" || !text.trim() || new TextEncoder().encode(text).length > maximum) return null;
   const report = structured(text);
@@ -44,7 +77,8 @@ export function reviewWorkbook(text) {
 // Match Connect's verify-source.mjs. Only explicit Source cells can reproduce
 // a snapshot. The prose fallback also has a Source column, but it is synthetic.
 export function workbookSourceText(report) {
-  if (report?.structured !== true || !Array.isArray(report.table) || !Array.isArray(report.totals) ||
+  // Pipe-table padding and separators have been removed during review.
+  if (report?.numeric || report?.structured !== true || !Array.isArray(report.table) || !Array.isArray(report.totals) ||
       !Number.isInteger(report.rows) || report.rows < 1 || report.rows > 1000 ||
       report.table.length !== 1 + report.rows + (report.totals.length ? 1 : 0)) return null;
   const headers = report.table[0];

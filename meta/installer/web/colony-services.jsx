@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
+  approvalCommand, approvalText, checkPreview, currentInstallation, endpointHost, hostedSource, matchesOptionalReads,
   matchesInputs, packageAllowed, prepareReads, publicResultLimit, registryKeyword, validRegistryLead,
   validRegistryPackage, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
@@ -8,7 +8,7 @@ import {
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { PackageRead } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
-import { ColonyFinder, emptyPublicEndpoint, finderAvailable, visibleJson } from "./colony-finder.jsx";
+import { ColonyFinder, emptyPublicEndpoint, finderAvailable, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
 
 function Arguments({ rows = [], searching, change }) {
@@ -68,6 +68,24 @@ function packageKey({ name, version, archive_url, archive_sha256 }) {
   return JSON.stringify([name, version, archive_url, archive_sha256]);
 }
 
+// Match IDs before filtering or deduplicating records. A missing or ambiguous
+// association disables Finder for this search without hiding manual choices.
+function packageIds(previous, ids, result) {
+  const records = result.packages ?? [];
+  const incoming = result.package_ids ?? [];
+  if (!Array.isArray(ids) || ids.length !== previous.length ||
+      !Array.isArray(incoming) || incoming.length !== records.length) return;
+  const indexed = new Map(previous.map((item, i) => [packageKey(item), ids[i]]));
+  for (const [i, item] of records.entries()) {
+    if (!validRegistryPackage(item)) continue;
+    const id = incoming[i];
+    const key = packageKey(item);
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || (indexed.has(key) && indexed.get(key) !== id)) return;
+    indexed.set(key, id);
+  }
+  if (new Set(indexed.values()).size === indexed.size) return [...indexed.values()];
+}
+
 function RegistryListing({ item }) {
   return <>
     <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.endpoint}</code></p>
@@ -77,6 +95,8 @@ function RegistryListing({ item }) {
 
 export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, running = false, packageSearch = false }) {
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
+  const [searchNumber, setSearchNumber] = useState(0);
+  const finder = packageSearch && packageFinderAvailable(packageSearch.services);
   const exhausted = remaining === 0;
   const details = useRef(null);
   useEffect(() => {
@@ -86,14 +106,15 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     }
   }, [fromFinder]);
 
-  function choose(value) {
-    select(value);
+  function choose(value, finderRequest) {
+    select(value, finderRequest);
     details.current.open = false;
     details.current.querySelector("summary").focus();
   }
 
   function search(after) {
     const previous = after ? listings : [];
+    if (finder) setSearchNumber(value => value + 1);
     run({ action: "registry", keyword, confirm: "search", ...(after && { after }) }, result => {
       if (result.registry_failed) throw new Error("The last public registry search failed.");
       const results = packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
@@ -101,7 +122,9 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       const token = result.next_after;
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
-      update({ keyword, finderRequest: registry.finderRequest, listings: [...unique.values()], next, emptyPage: unique.size === previous.length });
+      update({ keyword, finderRequest: registry.finderRequest, listings: [...unique.values()], next,
+        ...(finder && { packageIds: packageIds(previous, after ? registry.packageIds : [], result) }),
+        emptyPage: unique.size === previous.length });
     });
   }
 
@@ -121,14 +144,21 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     <Action disabled={exhausted || !registryKeyword(keyword)} onClick={() => search()}>
       Search public registry{keyword && ` for “${keyword}”`}
     </Action>
-    {packageSearch && !!listings?.length && <p>Unverified releases. Choosing a package replaces the package details
-      with only the archive URL and directory digest. Verify the release independently before inspection.</p>}
+    {packageSearch && !!listings?.length && <>
+      <p>Unverified releases. Choosing a package fills only the archive URL and directory digest.
+        Verify the release independently before inspection.</p>
+      {!packageSearch.clean && <p role="status">Clear your package details and choose the download option before copying a release.</p>}
+      {finder && packageSearch.clean && registry.packageIds?.length > 0 &&
+        <ColonyFinder key={searchNumber} services={packageSearch.services} run={run} finderReview={packageSearch.finderReview}
+          packageSearch={{ tool: packageSearch.tool, listings, ids: registry.packageIds, finderRequest: registry.finderRequest }}
+          change={choose} />}
+    </>}
     {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
     {listings?.map(item => packageSearch ? <div key={packageKey(item)}>
       <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
       <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
-      <Action onClick={() => choose(item)}>Fill archive URL and directory digest</Action>
+      <Action disabled={!packageSearch.clean} onClick={() => choose(item)}>Fill archive URL and directory digest</Action>
     </div> : <div key={listingKey(item)}>
       <RegistryListing item={item} />
       <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)}
@@ -172,7 +202,7 @@ function LinkedSuggestion({ draft, change }) {
   </section>;
 }
 
-function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderId, switchToSlack }) {
+function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderReview, switchToSlack }) {
   const { url, profile, operation, inspection } = draft;
   const endpoint = useRef(null);
   useEffect(() => {
@@ -233,7 +263,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
         publicSearch: undefined, resultKib: 16 })}>Choose again</Action>
     </>}
     {!switchToSlack && !draft.publicSearch &&
-      <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
+      <ColonyFinder services={services} run={run} finderReview={finderReview} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
 }
@@ -364,6 +394,7 @@ function SlackRead({ draft, change, optional, scope }) {
 
 function Source({ scope, services, draft, replace, optional, selected, registryLead, ...actions }) {
   const { kind, hosted } = draft;
+  const stalePackage = draft.installed && !currentInstallation(services, scope.tool, draft.installed);
   const savedSlack = hasSavedSlack(services);
   const lookupUrl = hosted ? draft.endpoint : draft.url;
   const allowLookup = services.allow_public === true && !services.interrupted && !services.addition?.retry_sha256 &&
@@ -413,7 +444,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       {!optional && services.allow_report && <option value="report">Local JSON report</option>}
     </Field>
     {kind === "installed" && packageAllowed(services, optional) && <PackageRead draft={draft} change={change}
-      services={services} scope={scope} run={actions.run} Registry={Registry}
+      stale={stalePackage} services={services} scope={scope} run={actions.run} Registry={Registry} finderReview={actions.finderReview}
       review={actions.packageReview} setReview={actions.setPackageReview} />}
     {kind === "text" && <>
       <p>This text keeps line breaks, tabs and spaces. It never refreshes. The member and its model
@@ -457,7 +488,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
         <Field label="Verified account subject ID" value={draft.account} onChange={account => editPair({ account })} />
       </>}
     </>}
-    {!switchToSlack && (kind === "oauth" || kind === "hosted" || draft.inspection || draft.installed) && <>
+    {!switchToSlack && !stalePackage && (kind === "oauth" || kind === "hosted" || draft.inspection || draft.installed) && <>
       <Arguments rows={draft.args} searching={!!draft.publicSearch} change={args => change({ args })} />
       {kind === "public" && <>
         <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
@@ -718,7 +749,7 @@ export function ColonyServices(props) {
   const { epoch, extension, retry_sha256 } = props.services.addition ?? {};
   // A catalog change retires any draft or review referencing its old pins and addresses.
   const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256,
-    props.services.hosted, props.services.allow_packages]);
+    props.services.hosted, props.services.allow_packages, props.services.allow_package_listing === true]);
   // An explicit choice can carry a search suggestion across the host's
   // transition into source setup. Drafts and approvals never cross it.
   const [chosenProposal, setChosenProposal] = useState(null);
@@ -760,7 +791,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const [inventory, setInventory] = useState(null);
   const [packageReview, setPackageReview] = useState(null);
   const [prepared, setPrepared] = useState(null);
-  const [finderId, setFinderId] = useState(null);
+  const [finderReview, setFinderReview] = useState(null);
   const [editing, setEditing] = useState(!!services.addition?.pending);
   const [creating, setCreating] = useState(null);
   const [error, setError] = useState("");
@@ -804,13 +835,13 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     setChecking(true);
     // The host only retains an inspection or Finder question for the next action.
     setPackageReview(null);
-    setFinderId(null);
+    setFinderReview(null);
     if (["inspect", "discover"].includes(command.action)) setInventory(null);
     try {
       const result = await request(command);
       accept?.(result);
-      if (["finder_preview", "finder_select", "finder_draft"].includes(command.action))
-        setFinderId(result?.finder?.review_id);
+      if (["finder_preview", "finder_select", "finder_draft", "finder_packages", "finder_installed_draft"].includes(command.action))
+        setFinderReview(result?.finder);
       if (command.action === "authorize" || command.action === "skip") {
         setChosenProposal(null);
         setPrepared(null);
@@ -860,7 +891,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
 
   function source(scope, optional) {
     const key = scopeKey(scope);
-    return <Source key={key} scope={scope} services={choices} optional={optional} finderId={finderId}
+    return <Source key={key} scope={scope} services={choices} optional={optional} finderReview={finderReview}
       selected={scope === selected} registryLead={scope === selected ? lead : undefined}
       draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
       packageReview={packageReview?.key === key ? packageReview.review : null}
@@ -890,11 +921,16 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
         {interrupted && <p role="alert">The last setup stopped before the host saved its selection.
           Re-enter and approve the same choices to continue.</p>}
         {(required.length > 0 || optional.length > 0) &&
-          <ColonyFinder services={choices} run={run} finderId={finderId} drafts={drafts}
+          <ColonyFinder services={choices} run={run} finderReview={finderReview} drafts={drafts}
             requestedRead={selected && services.allow_public === true ? requestedRead : undefined}
             transfer={(key, suggestion) => {
               setError("");
               setDrafts(current => {
+                if (suggestion.kind === "installed") {
+                  if (current[key]?.kind || !packageFinderAvailable(choices) ||
+                      !optional.some(row => scopeKey(row) === key)) return current;
+                  return { ...current, [key]: suggestion };
+                }
                 if (suggestion.url && !emptyPublicEndpoint(current[key])) return current;
                 const draft = current[key]?.kind ? current[key] : {
                   kind: "public", source: "public", fromLink: !!suggestion.finderLead,

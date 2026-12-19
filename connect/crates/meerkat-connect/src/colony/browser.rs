@@ -229,11 +229,28 @@ impl Target {
             };
             match request {
                 Request::Setup { command } => {
+                    let listing =
+                        matches!(&command, startup_review::Action::ListPackageTools { .. });
                     match Box::pin(review.act(&team, &bytes, &config, &self.state_dir, command))
                         .await
                     {
                         Ok(result) => {
                             send(json!({"services":review.view(&team,&config)?,"result":result}))?
+                        }
+                        Err(error) if listing => {
+                            use meerkat_connect::provisioning::acquisition::InstalledReadError;
+                            let message = match error.downcast_ref::<InstalledReadError>() {
+                                Some(InstalledReadError::Close) => {
+                                    "The package may have run. The host could not confirm shutdown. Check the host before launching it again."
+                                }
+                                Some(InstalledReadError::Schema) => {
+                                    "The package ran and closed without a usable tool list. Check the publisher’s operation and input schema."
+                                }
+                                _ => {
+                                    "The host could not complete the tool listing. The package may have run. Check the host before a new review."
+                                }
+                            };
+                            send(json!({"error":message}))?;
                         }
                         Err(_) => send(
                             json!({"error":"The host could not confirm this service choice. Check the reviewed details and refresh before trying again."}),

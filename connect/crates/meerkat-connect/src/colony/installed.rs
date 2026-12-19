@@ -90,6 +90,10 @@ impl Runtime {
         Ok(ContentDigest::parse(format!("{:x}", hash.finalize()))?)
     }
 
+    pub(super) fn node(&self) -> &Path {
+        &self.node
+    }
+
     pub(super) fn digest(&self) -> &ContentDigest {
         &self.sha256
     }
@@ -110,7 +114,7 @@ impl Runtime {
         })
     }
 
-    fn recheck(&self) -> Result<()> {
+    pub(super) fn recheck(&self) -> Result<()> {
         if Self::checked(&self.node, &self.version)? != *self {
             return Err("The approved Node runtime changed".into());
         }
@@ -188,7 +192,7 @@ fn private_dir(path: &Path) -> Result<()> {
 
 // Toolkit seals its directories read-only. Allow TempDir to discard an
 // unpublished attempt, including a duplicate of an existing installation.
-fn unseal_attempt(path: &Path) -> io::Result<()> {
+pub(super) fn unseal_attempt(path: &Path) -> io::Result<()> {
     File::options()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)

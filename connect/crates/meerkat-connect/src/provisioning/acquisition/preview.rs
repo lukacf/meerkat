@@ -82,22 +82,50 @@ impl<'a> Release<'a> {
     /// the whole ZIP and read its manifest without extracting to disk. Staging
     /// always checks the archive pin again, including for the same file.
     pub fn inspect(self, archive: &mut File) -> Result<Preview, PreviewError> {
+        let contents = ArchiveContents::read(archive, &self.lead.archive_sha256)?;
+        Ok(Preview {
+            proposal: self.proposal.clone(),
+            evidence: self.lead.clone(),
+            imported: contents.imported,
+            inventory: contents.inventory,
+            minimum_node: contents.minimum_node,
+        })
+    }
+}
+
+// The same ZIP, manifest and runtime checks apply before the operation
+// contract is known and when producing the final installation review.
+pub(super) struct ArchiveContents {
+    pub(super) imported: ImportedMcpbManifest,
+    pub(super) inventory: Vec<InspectedZipEntry>,
+    pub(super) minimum_node: [u32; 3],
+}
+
+pub(super) fn pinned_bytes(
+    archive: &mut File,
+    pin: &ContentDigest,
+) -> Result<Vec<u8>, PreviewError> {
+    let limits = PreparationLimits::default();
+    let meta = archive.metadata().map_err(|_| PreviewError::File)?;
+    if !meta.is_file() || meta.len() > limits.maximum_raw_bytes {
+        return Err(PreviewError::File);
+    }
+    archive.rewind().map_err(|_| PreviewError::File)?;
+    let mut raw = Vec::new();
+    archive
+        .take(limits.maximum_raw_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| PreviewError::File)?;
+    if raw.len() as u64 > limits.maximum_raw_bytes || ContentDigest::of_bytes(&raw) != *pin {
+        return Err(PreviewError::Pin);
+    }
+    Ok(raw)
+}
+
+impl ArchiveContents {
+    pub(super) fn read(archive: &mut File, pin: &ContentDigest) -> Result<Self, PreviewError> {
         let limits = PreparationLimits::default();
-        let meta = archive.metadata().map_err(|_| PreviewError::File)?;
-        if !meta.is_file() || meta.len() > limits.maximum_raw_bytes {
-            return Err(PreviewError::File);
-        }
-        archive.rewind().map_err(|_| PreviewError::File)?;
-        let mut raw = Vec::new();
-        archive
-            .take(limits.maximum_raw_bytes + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| PreviewError::File)?;
-        if raw.len() as u64 > limits.maximum_raw_bytes
-            || ContentDigest::of_bytes(&raw) != self.lead.archive_sha256
-        {
-            return Err(PreviewError::Pin);
-        }
+        let raw = pinned_bytes(archive, pin)?;
         let bound = ReviewedBundle::MAX_REVIEW_BYTES as u64;
         let zip = inspect_zip_selection(
             &raw,
@@ -117,9 +145,7 @@ impl<'a> Release<'a> {
         }) {
             return Err(PreviewError::Bundle);
         }
-        Ok(Preview {
-            proposal: self.proposal.clone(),
-            evidence: self.lead.clone(),
+        Ok(Self {
             imported,
             inventory: zip.inventory,
             minimum_node,

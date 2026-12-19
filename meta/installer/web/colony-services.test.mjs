@@ -4,7 +4,7 @@ import { test } from "node:test";
 import React, { act } from "react";
 import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
-import { packageError } from "./colony-package.mjs";
+import { checkPackageReview, checkPackageTools, checkSelectedPackage, packageError } from "./colony-package.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -3003,7 +3003,7 @@ const inspectPackage = { action: "inspect_package", tool: extension.tool, publis
 const software = { publisher: inspectPackage.publisher, name: "docs", version: bundle.version, source: inspectPackage.source,
   archive_url, archive_sha256, entrypoint: "lib/main.js", node_sha256: "a".repeat(64),
   node_version: "v22.2.0", raw_operation: inspectPackage.operation, schema_sha256: "b".repeat(64) };
-const packageReview = { review_id: "package-1", review_sha256: "3".repeat(64), software,
+const packageReview = { review_id: "a1351926-a539-458e-af48-09c7636fa894", review_sha256: "3".repeat(64), software,
   local_mirror: false, tool: extension.tool, input_schema_json: inspectPackage.input_schema_json, license: "MIT",
   description: "<b>Look up documents</b>", files: ["manifest.json", software.entrypoint] };
 const installed = { tool: extension.tool, receipt_sha256: "4".repeat(64), software };
@@ -3018,7 +3018,7 @@ const installPhrase = "install and allow launch";
 const installConfirm = "Type install and allow launch to approve this installation";
 const downloadConfirm = "Type releases.example.org to confirm the download host";
 
-async function fillPackage({ edit }, manual = true) {
+async function fillRelease({ edit }, manual = true) {
   if (manual) {
     await edit("HTTPS release archive URL", archive_url);
     await edit("Directory or release SHA-256", archive_sha256);
@@ -3026,6 +3026,11 @@ async function fillPackage({ edit }, manual = true) {
   await edit("Publisher ID", inspectPackage.publisher);
   await edit("License", inspectPackage.license);
   await edit("HTTPS publisher citation", inspectPackage.source);
+}
+
+async function fillPackage(ui, manual) {
+  const { edit } = ui;
+  await fillRelease(ui, manual);
   await edit("Raw read operation", inspectPackage.operation);
   await edit("Public input schema JSON", inspectPackage.input_schema_json);
 }
@@ -3060,7 +3065,8 @@ test("a package search, inspection, launch approval and new read update each req
   assert.ok(button(installLabel).disabled);
   await edit(installConfirm, installPhrase);
   await click(installLabel, installed);
-  assert.deepEqual(calls.at(-1), { action: "install_package", review_id: "package-1",
+  await ui.render({ ...packageServices, installed: [installed] });
+  assert.deepEqual(calls.at(-1), { action: "install_package", review_id: packageReview.review_id,
     review_sha256: packageReview.review_sha256, confirm: installPhrase });
   assert.equal(calls.length, 4);
   assert.ok(document.body.textContent.includes(inspectPackage.input_schema_json));
@@ -3121,6 +3127,16 @@ test("a refreshed pending update can release its review for package inspection w
   assert.ok(!ready.includes(true));
 });
 
+async function selectArchive({ document, window }, bytes) {
+  const input = document.querySelector('input[type="file"]');
+  Object.defineProperty(input, "files", { configurable: true, value: [new window.File([bytes], "private-name.mcpb")] });
+  await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+  // jsdom FileReader completes on the next task after loadstart.
+  await act(async () => {
+    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+  });
+}
+
 test("a local copy never falls back to a download or sends a file path, even after changing release", async t => {
   const ui = await mount(t, packageServices);
   const { edit, click, button, document, window, calls } = ui;
@@ -3129,15 +3145,7 @@ test("a local copy never falls back to a download or sends a file path, even aft
   await edit("Independent SHA-256 pin", archive_sha256);
   await edit("Archive source", "local");
   const label = "Inspect local copy", confirm = "Type releases.example.org to confirm the provenance host";
-  const select = async bytes => {
-    const input = document.querySelector('input[type="file"]');
-    Object.defineProperty(input, "files", { configurable: true, value: [new window.File([bytes], "private-name.mcpb")] });
-    await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
-    // jsdom FileReader completes on the next task after loadstart.
-    await act(async () => {
-      await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
-    });
-  };
+  const select = bytes => selectArchive(ui, bytes);
   await edit(confirm, inspectPackage.confirm);
   assert.ok(button(label).disabled && !button(inspectLabel));
   await select(new Uint8Array(512 * 1024 + 1));
@@ -3285,4 +3293,521 @@ test("an interrupted update reuses only the staged receipt and cannot inspect an
   await click("Use installed package");
   assert.ok(!button(installLabel));
   assert.deepEqual(calls, []);
+});
+
+const listingServices = { ...packageServices, allow_package_listing: true };
+const listingCommand = { action: "preview_package_listing", tool: extension.tool, archive_url, archive_sha256,
+  publisher: "example", license: "MIT", source: inspectPackage.source, pin: archive_sha256, confirm: inspectPackage.confirm };
+const launchReview = { review_id: "8c0115e0-423a-4d23-a9b8-3ea6a5432f1b", review_sha256: "1".repeat(64),
+  tool: extension.tool, local_mirror: false, license: "MIT", description: packageReview.description, files: packageReview.files,
+  software: { publisher: "example", name: "docs", version: bundle.version, source: inspectPackage.source,
+    archive_url, archive_sha256, entrypoint: software.entrypoint, node_sha256: software.node_sha256, node_version: software.node_version } };
+const packageTools = { review_id: "85ea26b9-5a14-47a2-b31f-e9c33c809629", review_sha256: "2".repeat(64), tool: extension.tool,
+  operations: [{ operation: "other", input_schema_json: '{"type":"object","description":"<img>\\u202e"}' },
+    { operation: software.raw_operation, input_schema_json: inspectPackage.input_schema_json }] };
+const launchLabel = "Launch once to list tools", launchPhrase = "launch once to list tools";
+const launchConfirm = "Type launch once to list tools to approve this launch";
+const operationLabel = "Operation reported by the package", selectLabel = "Review installation";
+
+for (const local_mirror of [false, true]) {
+  test(`package discovery by ${local_mirror ? "local copy" : "download"} separates launch, selection, installation and access`, async t => {
+    const ui = await mount(t, listingServices);
+    const { edit, click, button, calls, document, window, ready } = ui;
+    await edit("Source", "installed");
+    assert.doesNotMatch(document.body.textContent, /Raw read operation|Public input schema JSON/);
+    await fillRelease(ui);
+    await edit("Independent SHA-256 pin", archive_sha256);
+    if (local_mirror) {
+      await edit("Archive source", "local");
+      await selectArchive(ui, new Uint8Array([0, 255]));
+      await edit("Type releases.example.org to confirm the provenance host", inspectPackage.confirm);
+    } else await edit(downloadConfirm, inspectPackage.confirm);
+    assert.deepEqual(calls, []);
+    await click(local_mirror ? "Inspect local copy" : inspectLabel, { ...launchReview, local_mirror });
+    assert.deepEqual(calls, [{ ...listingCommand, ...(local_mirror && { mirror_base64: "AP8=" }) }]);
+    assert.ok(!document.querySelector("input[type=file]"));
+    for (const value of [...Object.values(launchReview.software), launchReview.review_sha256, "Look up documents",
+      "manifest.json", "MIT", "five minutes", "without a sandbox", "files and network", "does not install"])
+      assert.ok(document.body.textContent.includes(value), value);
+    assert.ok(!button(installLabel) && !button(selectLabel) && button(launchLabel).disabled);
+    await edit(launchConfirm, installPhrase);
+    assert.ok(button(launchLabel).disabled);
+    await edit(launchConfirm, launchPhrase);
+    await click(launchLabel, packageTools);
+    assert.deepEqual(calls[1], { action: "list_package_tools", review_id: launchReview.review_id,
+      review_sha256: launchReview.review_sha256, confirm: launchPhrase });
+    assert.ok(!button(launchLabel) && !button(installLabel) && button(selectLabel).disabled);
+    assert.match(document.body.textContent, /without a sandbox.*read-only.*untrusted/s);
+    await edit(operationLabel, "other");
+    assert.ok(!document.querySelector("img"));
+    assert.ok(document.body.textContent.includes(packageTools.operations[0].input_schema_json));
+    await edit(operationLabel, software.raw_operation);
+    assert.ok(document.body.textContent.includes(inspectPackage.input_schema_json));
+    assert.equal(calls.length, 2);
+    await click(selectLabel, { ...packageReview, local_mirror });
+    assert.deepEqual(calls[2], { action: "select_package_tool", review_id: packageTools.review_id,
+      review_sha256: packageTools.review_sha256, operation: software.raw_operation });
+    assert.ok(!button(launchLabel) && !button(selectLabel) && button(installLabel).disabled);
+    assert.ok(document.body.textContent.includes(packageReview.review_sha256));
+    await edit(installConfirm, launchPhrase);
+    assert.ok(button(installLabel).disabled);
+    await edit(installConfirm, installPhrase);
+    await click(installLabel, installed);
+    await ui.render({ ...listingServices, installed: [installed] });
+    assert.deepEqual(calls[3], { action: "install_package", review_id: packageReview.review_id,
+      review_sha256: packageReview.review_sha256, confirm: installPhrase });
+    assert.ok(document.body.textContent.includes(inspectPackage.input_schema_json));
+    assert.equal(calls.length, 4);
+    assert.ok(!ready.includes(true));
+    assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+  });
+}
+
+test("package listing requires explicit host support and drops manual fields and approvals on a mode change", async t => {
+  const ui = await mount(t, { ...packageServices, allow_package_listing: 1 });
+  const { edit, click, calls, button, render, document } = ui;
+  await edit("Source", "installed");
+  assert.doesNotMatch(document.body.textContent, /Operation setup/);
+  await fillRelease(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  assert.ok(button(inspectLabel).disabled);
+  await render(listingServices);
+  await edit("Source", "installed");
+  await edit("Operation setup", "manual");
+  await fillPackage(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, packageReview);
+  assert.deepEqual(calls, [inspectPackage]);
+  await click("Edit package details");
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await edit("Operation setup", "list");
+  assert.ok(button(inspectLabel).disabled);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, launchReview);
+  assert.deepEqual(calls.at(-1), listingCommand);
+  await edit(launchConfirm, launchPhrase);
+  await render(packageServices);
+  assert.ok(!button(launchLabel) && !button(installLabel));
+});
+
+test("package listing failures consume the review and cannot advance to an installation", async t => {
+  const ui = await mount(t, listingServices);
+  const { edit, click, button, document } = ui;
+  await edit("Source", "installed");
+  await fillRelease(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  for (const reply of [new Error("Expired review"), { ...packageTools, tool: "wrong" }, packageTools]) {
+    await edit(downloadConfirm, inspectPackage.confirm);
+    await click(inspectLabel, launchReview);
+    assert.ok(button(launchLabel).disabled);
+    await edit(launchConfirm, launchPhrase);
+    await click(launchLabel, reply);
+    if (reply === packageTools) {
+      await edit(operationLabel, software.raw_operation);
+      await click(selectLabel, { ...packageReview, software: { ...software, node_sha256: "f".repeat(64) } });
+    }
+    assert.ok(document.querySelector('[role="alert"]'));
+    assert.ok(!button(launchLabel) && !button(selectLabel) && !button(installLabel) && button(inspectLabel).disabled);
+  }
+});
+
+test("package discovery rejects stale reviews, malformed lists and changes to the selected software", () => {
+  for (const patch of [{ review_id: "invalid" }, { review_sha256: "" }, { local_mirror: true }, { tool: "wrong" },
+    { input_schema_json: "{}" }, { software }, { software: { ...launchReview.software, archive_sha256: "0".repeat(64) } }])
+    assert.throws(() => checkPackageReview({ ...launchReview, ...patch }, listingCommand), /package review/);
+  const [row] = packageTools.operations;
+  for (const patch of [{ review_id: launchReview.review_id }, { review_sha256: launchReview.review_sha256 },
+    { review_id: "invalid" }, { review_sha256: "wrong" }, { tool: "wrong" }, { operations: {} }, { description: "extra" },
+    { operations: [] }, { operations: [null] }, { operations: [row, row] }, { operations: [{ ...row, description: "extra" }] },
+    { operations: [{ ...row, operation: "a b" }] }, { operations: [{ ...row, operation: "id:method" }] },
+    { operations: [{ ...row, input_schema_json: "[]" }] },
+    { operations: Array.from({ length: 129 }, (_, i) => ({ ...row, operation: "op" + i })) },
+    { operations: [{ ...row, input_schema_json: " ".repeat(16384) + row.input_schema_json }] },
+    { operations: Array.from({ length: 9 }, (_, i) => ({ operation: "op" + i, input_schema_json: " ".repeat(16000) + row.input_schema_json })) }])
+    assert.throws(() => checkPackageTools({ ...packageTools, ...patch }, launchReview), /tool list/);
+  for (const patch of [{ review_id: launchReview.review_id }, { review_sha256: packageTools.review_sha256 },
+    { tool: "wrong" }, { local_mirror: true }, { license: "ISC" }, { description: "changed" },
+    { files: [software.entrypoint, "other.js"] }, { input_schema_json: row.input_schema_json },
+    { software: { ...software, raw_operation: row.operation } }, { software: { ...software, version: "2.1.1" } },
+    { software: { ...software, node_version: "v23.0.0" } }, { software: { ...software, schema_sha256: "" } }])
+    assert.throws(() => checkSelectedPackage({ ...packageReview, ...patch }, launchReview, packageTools, software.raw_operation), /installation review/);
+});
+
+const packageFinder = { ...listingServices, allow_package_finder: true };
+const packageHelp = "Help me choose a package";
+const packageCopy = "Copy suggested archive URL and directory digest";
+const packageKeyword = "Review package search for “docs”";
+const packageSearch = "Search public registry for “docs”";
+const releaseId = "a".repeat(64);
+const releasePage = { listings: [], packages: [bundle], package_ids: [releaseId] };
+const packageQuestion = { ...finderReview("packages").finder, packages: [bundle], review_id: "package-question" };
+const recommendation = { package: bundle, rationale: "Includes <b>documentation</b> tools" };
+
+async function askForKeyword(ui) {
+  await openFinder(ui, "keywords");
+  await ui.click("Review Finder request", finderReview("keywords"));
+  await ui.click("Send to model", { keywords: ["docs", "unsafe keyword"] });
+}
+
+async function searchPackages(ui, page = releasePage) {
+  await ui.edit("Source", "installed");
+  await ui.edit("Public keyword", "docs");
+  await ui.click(packageSearch, page);
+}
+
+test("a Finder keyword can start an optional package search and a reviewed recommendation copies only two fields", async t => {
+  const view = { ...stoppedFinder, allow_packages: true, allow_package_finder: true };
+  const ui = await mount(t, view);
+  const { edit, click, calls, button, document, window } = ui;
+  await click("Add optional services");
+  await edit("Source", "text");
+  await edit("Fixed excerpt", "private draft");
+  await askForKeyword(ui);
+  assert.ok(button(packageKeyword).disabled && button("Review search for “docs”").disabled);
+  assert.ok(!button("Review package search for “unsafe keyword”"));
+  await edit("Team read", scopeKey(skipped));
+  assert.ok(button(packageKeyword).disabled);
+  const target = view.addition.missing[1];
+  await edit("Team read", scopeKey(target));
+  assert.ok(!button("Review search for “docs”").disabled);
+  await click(packageKeyword);
+  assert.ok(button(packageKeyword).disabled && button("Review search for “docs”").disabled);
+  assert.equal(document.activeElement.value, "docs");
+  assert.equal(document.querySelector("textarea").value, "private draft");
+  assert.equal(calls.length, 2);
+  await click("Close Finder");
+  await click(packageSearch, releasePage);
+  assert.deepEqual(calls[2], { action: "registry", keyword: "docs", confirm: "search" });
+  await click(packageHelp);
+  assert.ok(button("Review Finder request").disabled && !button("Send to model"));
+  await click(reuseRequest);
+  assert.equal(document.activeElement.value, needText);
+  await edit("Finder model", finderModel);
+  assert.equal(calls.length, 3);
+  // The host may serialize object fields in a different order.
+  const record = { archive_url, name: bundle.name, archive_sha256, version: bundle.version };
+  await click("Review Finder request", { finder: { ...packageQuestion, packages: [record] } });
+  assert.deepEqual(calls[3], { action: "finder_packages", tool: target.tool, need: needText,
+    model: finderModel, package_ids: [releaseId] });
+  const review = document.querySelector('[aria-label="Finder request review"]').textContent;
+  for (const value of [finderModel, needText, "provider", "registry records", ...Object.values(bundle)])
+    assert.ok(review.includes(value), value);
+  for (const value of [target.tool, target.member, target.purpose, releaseId, "private draft"])
+    assert.ok(!review.includes(value), value);
+  assert.ok(!button(packageCopy));
+  await click("Send to model", { package: record, rationale: recommendation.rationale });
+  assert.deepEqual(calls[4], { action: "finder_query", review_id: packageQuestion.review_id, confirm: "find" });
+  const suggestion = document.querySelector('[aria-label="Suggested package"]');
+  assert.ok(suggestion.textContent.includes(recommendation.rationale) && !suggestion.querySelector("b"));
+  const value = label => [...document.querySelectorAll("label")].find(row =>
+    row.firstElementChild.textContent === label).querySelector("input").value;
+  assert.equal(value("HTTPS release archive URL"), "");
+  await click(packageCopy);
+  assert.equal(value("HTTPS release archive URL"), archive_url);
+  assert.equal(value("Directory or release SHA-256"), archive_sha256);
+  for (const label of ["Independent SHA-256 pin", "License", "Publisher ID", "HTTPS publisher citation", "Raw read operation", downloadConfirm])
+    assert.equal(value(label), "");
+  assert.ok(button(inspectLabel).disabled && !button(packageCopy));
+  assert.equal(document.querySelector("textarea").value, "private draft");
+  assert.equal(calls.length, 5);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("package Finder needs host support and an unconfigured optional read for a keyword handoff", async t => {
+  const ui = await mount(t, { ...packageFinder, allow_package_finder: 1 });
+  const { edit, click, button, render, document } = ui;
+  await askForKeyword(ui);
+  assert.ok(button("Review search for “docs”") && !button(packageKeyword));
+  await searchPackages(ui);
+  assert.ok(!button(packageHelp) && button("Fill archive URL and directory digest"));
+  await render(packageFinder);
+  assert.ok(button(packageKeyword).disabled);
+  await click("Close Finder");
+  await edit("Independent SHA-256 pin", "keep this entry");
+  await click(packageSearch, releasePage);
+  assert.ok(!button(packageHelp) && button("Fill archive URL and directory digest").disabled);
+  assert.ok([...document.querySelectorAll("input")].some(node => node.value === "keep this entry"));
+  await edit("Independent SHA-256 pin", "");
+  await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder: packageQuestion });
+  await edit("Archive source", "local");
+  assert.ok(!button("Send to model") && !button(packageHelp));
+  await edit("Archive source", "download");
+  assert.ok(!button("Send to model"));
+  await render({ ...packageFinder, allow_package_finder: false });
+  assert.ok(!button(packageHelp));
+  await render({ ...finderServices, allow_packages: true, allow_package_finder: true });
+  await askForKeyword(ui);
+  assert.ok(button("Review search for “docs”") && !button(packageKeyword));
+});
+
+test("package Finder binds IDs before filtering, deduplicates across pages and discloses the 16-record limit", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, button, calls, document } = ui;
+  const records = Array.from({ length: 17 }, (_, i) => ({ ...bundle, version: "1.0." + i }));
+  const ids = records.map((_, i) => i.toString(16).padStart(64, "0"));
+  await searchPackages(ui, { packages: [{ ...bundle, archive_url: "http://unsafe.invalid/a.mcpb" }, records[0]],
+    package_ids: [releaseId, ids[0]], next_after: "b".repeat(64) });
+  await click("Load more", { listings: [], packages: records, package_ids: ids });
+  assert.equal([...document.querySelectorAll("button")].filter(node => node.textContent === "Fill archive URL and directory digest").length, 17);
+  const form = await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder: { ...packageQuestion, packages: records.slice(0, 16) } });
+  assert.deepEqual(calls.at(-1), { action: "finder_packages", tool: extension.tool, model: finderModel,
+    need: needText, package_ids: ids.slice(0, 16) });
+  assert.match(form.textContent, /Only the first 16 packages/);
+  assert.ok(!form.textContent.includes(records.at(-1).version));
+  await click("Send to model", { ...recommendation, package: records.at(-1) });
+  assert.ok(!button(packageCopy));
+  for (const package_ids of [undefined, [], [ids[0]], ["BAD", ids[1]], [ids[0], ids[0]]]) {
+    await click(packageSearch, { packages: records.slice(0, 2), package_ids });
+    assert.ok(!button(packageHelp));
+  }
+});
+
+test("package Finder rejects a changed preview, unlisted suggestions, mixed results and stale search state", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, button, edit, document, calls } = ui;
+  const other = { ...bundle, archive_sha256: "f".repeat(64) };
+  const packages = [bundle, other];
+  const page = { packages, package_ids: [releaseId, "d".repeat(64)] };
+  const finder = { ...packageQuestion, packages };
+  await searchPackages(ui, page);
+  await openReadFinder(ui, packageHelp);
+  for (const patch of [{ packages: [other, bundle] }, { packages: [bundle] }, { tool: extension.tool },
+    { packages: [bundle, { ...other, pin: archive_sha256 }] }, { mode: "select" }, { need: "different" }]) {
+    await click("Review Finder request", { finder: { ...finder, ...patch } });
+    assert.ok(!button("Send to model"));
+    assert.match(document.body.textContent, /different Finder request/);
+  }
+  for (const reply of [{ ...recommendation, package: { ...bundle, name: "org.example/other" } },
+    { ...recommendation, package: { ...bundle, source: "extra" } }, { ...recommendation, rationale: "" },
+    { ...recommendation, rationale: "A".repeat(1025) }, { ...recommendation, lead: {} },
+    { ...recommendation, finder_error: "mixed" }, { finder_error: "No suitable package" }]) {
+    await click("Review Finder request", { finder });
+    await click("Send to model", reply);
+    assert.ok(!button(packageCopy) && !button("Send to model"));
+  }
+  assert.match(document.body.textContent, /No suitable package/);
+  await click("Review Finder request", { finder });
+  await click("Send to model", recommendation);
+  assert.ok(button(packageCopy));
+  await edit("Publisher ID", "manual");
+  assert.ok(!button(packageCopy) && !button(packageHelp));
+  await edit("Publisher ID", "");
+  assert.ok(!button(packageCopy));
+  await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder });
+  await click("Send to model", recommendation);
+  await click(packageSearch, page);
+  assert.ok(!button(packageCopy) && !button("Send to model"));
+  await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder });
+  await edit("Public keyword", "changed");
+  assert.ok(!button("Send to model") && !button(packageHelp));
+  assert.ok(!calls.some(command => ["inspect_package", "preview_package_listing", "install_package", "prepare"].includes(command.action)));
+});
+
+test("a reused host review ID cannot revive a package request in another Finder form", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, button, document, calls } = ui;
+  await searchPackages(ui);
+  const form = await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder: packageQuestion });
+  assert.match(form.textContent, /Send to model/);
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", { finder: { ...finderReview("keywords").finder, review_id: packageQuestion.review_id } });
+  assert.doesNotMatch(form.textContent, /Send to model/);
+  assert.equal(document.querySelectorAll('[aria-label="Finder request review"]').length, 1);
+  await click("Send to model", { ...recommendation, keywords: ["docs"] });
+  assert.ok(!button(packageCopy) && !button(packageKeyword));
+  assert.equal(calls.filter(command => command.action === "finder_query").length, 1);
+});
+
+const installedQuestion = { ...finderReview("installed_draft").finder, review_id: "installed-question",
+  receipt_sha256: installed.receipt_sha256, operation: software.raw_operation, input_schema_json: packageReview.input_schema_json };
+
+async function installForDraft(ui, input_schema_json = packageReview.input_schema_json) {
+  const { edit, click, button } = ui;
+  await edit("Source", "installed");
+  await edit("Operation setup", "manual");
+  await fillPackage(ui);
+  await edit("Public input schema JSON", input_schema_json);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, { ...packageReview, input_schema_json });
+  assert.ok(!button(draftArguments));
+  await edit(installConfirm, installPhrase);
+  await click(installLabel, installed);
+  await ui.render({ ...packageFinder, installed: [installed] });
+}
+
+test("Finder drafts for a reviewed installation only after disclosure and leaves access and edits to the operator", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, edit, button, document, calls, window, ready } = ui;
+  await searchPackages(ui);
+  await openReadFinder(ui, packageHelp);
+  await click("Review Finder request", { finder: packageQuestion });
+  await click("Send to model", recommendation);
+  await click(packageCopy);
+  await fillRelease(ui, false);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, launchReview);
+  await edit(launchConfirm, launchPhrase);
+  await click(launchLabel, packageTools);
+  await edit(operationLabel, software.raw_operation);
+  await click(selectLabel, packageReview);
+  assert.ok(!button(draftArguments));
+  await edit(installConfirm, installPhrase);
+  await click(installLabel, installed);
+  await ui.render({ ...packageFinder, installed: [installed] });
+  assert.deepEqual(calls[3], listingCommand);
+  assert.equal(calls.length, 7);
+  await click(draftArguments);
+  assert.ok(button(reuseRequest) && button("Review Finder request").disabled);
+  await click(reuseRequest);
+  assert.equal(document.activeElement.value, needText);
+  const need = "Read document 42";
+  await edit("Public request", need);
+  await edit("Finder model", finderModel);
+  await click("Review Finder request", { finder: { ...installedQuestion, need } });
+  assert.deepEqual(calls[7], { action: "finder_installed_draft", tool: extension.tool,
+    receipt_sha256: installed.receipt_sha256, model: finderModel, need });
+  const review = document.querySelector('[aria-label="Finder request review"]');
+  assert.deepEqual([...review.querySelectorAll("pre")].map(node => node.textContent), [need, packageReview.input_schema_json]);
+  for (const value of [software.raw_operation, finderModel, "provider", "without tools",
+    "Host verification only", installed.receipt_sha256, "untrusted input schema", "won’t launch"])
+    assert.ok(review.textContent.includes(value), value);
+  for (const value of [extension.tool, extension.member, extension.purpose, archive_url, archive_sha256,
+    packageReview.description, software.source, needText]) assert.ok(!review.textContent.includes(value), value);
+  assert.equal(calls.length, 8);
+  await click("Send to model", { public_arguments: { id: 42 } });
+  assert.deepEqual(calls[8], { action: "finder_query", review_id: installedQuestion.review_id, confirm: "find" });
+  assert.ok(!button("Remove") && !button("Send to model"));
+  await click("Fill public arguments");
+  assert.ok(!button(draftArguments) && !button("Fill public arguments") && button("Remove"));
+  const check = document.querySelector('[type="checkbox"]');
+  assert.equal(check.checked, false);
+  await click("Review additional services");
+  assert.equal(calls.length, 9);
+  await edit("Value", "43");
+  await act(async () => check.click());
+  await click("Review additional services", new Error("Host declined"));
+  assert.deepEqual(calls[9], { action: "prepare", bindings: [{ kind: "installed", receipt_sha256: installed.receipt_sha256,
+    raw_operation: software.raw_operation, public_arguments: { id: 43 } }] });
+  assert.ok(!ready.includes(true));
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("installed Finder requires the same receipt, operation and exact schema and rejects mixed or invalid drafts", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, button, document, calls } = ui;
+  const input_schema_json = '{ "type":"object", "description":"a\u202eb<img>", "maximum":18446744073709551615,' +
+    ' "properties":{"id":{"type":"integer"}}, "required":["id"], "additionalProperties":false }';
+  const finder = { ...installedQuestion, input_schema_json };
+  await installForDraft(ui, input_schema_json);
+  const form = await openReadFinder(ui, draftArguments);
+  for (const patch of [{ receipt_sha256: "b".repeat(64) }, { operation: "other" }, { need: "other" }, { provider: "other" },
+    { model: "other" }, { mode: "draft" }, { tool: installed.tool }, { input_schema_json: input_schema_json + " " },
+    { input_schema_json: input_schema_json.replace("615", "614") }, { input_schema: JSON.parse(input_schema_json) }]) {
+    await click("Review Finder request", { finder: { ...finder, ...patch } });
+    assert.ok(!button("Send to model"));
+    assert.match(document.body.textContent, /different Finder request/);
+  }
+  await click("Review Finder request", { finder, unexpected: true });
+  assert.ok(!button("Send to model"));
+  for (const reply of [{ public_arguments: {} }, { public_arguments: { id: "42" } }, { public_arguments: { id: -1 } },
+    { public_arguments: { id: 1, extra: true } }, { public_arguments: { id: 1 }, lead: suggestion },
+    { public_arguments: { id: 1 }, finder_error: "Mixed" }, { finder_error: "Enter inputs manually." }]) {
+    await click("Review Finder request", { finder });
+    assert.equal(form.querySelectorAll("pre")[1].textContent, input_schema_json.replace("\u202e", "\\u202e"));
+    assert.ok(!form.querySelector("img"));
+    await click("Send to model", reply);
+    assert.ok(!button("Send to model") && !button("Fill public arguments") && !button("Remove"));
+  }
+  assert.match(document.body.textContent, /Enter inputs manually/);
+  assert.ok(button("Add argument") && calls.every(command => command.action !== "prepare"));
+});
+
+test("installed Finder cannot overwrite manual values, confirmation or a replacement installation", async t => {
+  const view = { ...packageFinder, installed: [installed] };
+  const ui = await mount(t, view);
+  const { click, edit, render, button, document, calls } = ui;
+  await installForDraft(ui);
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: installedQuestion });
+  await click("Send to model", { public_arguments: { id: 42 } });
+  assert.ok(button("Fill public arguments"));
+  await click("Add argument");
+  await edit("Name", "id");
+  await edit("Type", "integer");
+  await edit("Value", "123");
+  assert.ok(!button("Fill public arguments") && !button(draftArguments));
+  await click("Remove");
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: installedQuestion });
+  const check = document.querySelector('[type="checkbox"]');
+  await act(async () => check.click());
+  assert.ok(check.checked && !button("Send to model") && !button(draftArguments));
+  await act(async () => check.click());
+  for (const patch of [{ allow_package_finder: 1 }, { allow_public: false }, { finder_models: [] },
+    { addition: { ...view.addition, pending: true } }]) {
+    await render({ ...view, ...patch });
+    assert.ok(!button(draftArguments) && button("Add argument"));
+  }
+  await render(view);
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: installedQuestion });
+  await click("Choose another package");
+  await click("Use installed package");
+  assert.ok(!button("Send to model") && !button(draftArguments) && button("Add argument"));
+  assert.equal(calls.filter(command => command.action === "finder_query").length, 1);
+  assert.ok(!calls.some(command => command.action === "prepare"));
+});
+
+test("a fresh installed read with an empty argument schema keeps manual setup without Finder", async t => {
+  const ui = await mount(t, packageFinder);
+  await installForDraft(ui, '{"type":"object","additionalProperties":false}');
+  assert.ok(!ui.button(draftArguments) && ui.button("Add argument") && ui.button("Review additional services"));
+});
+
+test("same-epoch installation changes retire an open Finder review, suggestion and confirmed arguments", async t => {
+  const ui = await mount(t, packageFinder);
+  const { click, button, render, document, calls } = ui;
+  const current = { ...packageFinder, installed: [structuredClone(installed)] };
+  const replacement = { ...installed, receipt_sha256: "b".repeat(64) };
+  const changed = { ...installed, software: { ...software, node_sha256: "c".repeat(64) } };
+  await installForDraft(ui);
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: installedQuestion });
+  await render(current);
+  assert.ok(button("Send to model"));
+  await render({ ...packageFinder, installed: [replacement] });
+  assert.ok(!button("Send to model") && !button(draftArguments));
+  assert.match(document.querySelector('[role="alert"]').textContent, /installation.*changed/);
+  await render(current);
+  assert.ok(!button("Send to model"));
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: installedQuestion });
+  await click("Send to model", { public_arguments: { id: 42 } });
+  await render({ ...current, installed: [{ ...installed, tool: "other" }, installed] });
+  assert.ok(button("Fill public arguments"));
+  await render({ ...current, installed: [changed] });
+  assert.ok(!button("Fill public arguments") && !button(draftArguments) && !button("Add argument"));
+  await click("Choose another package");
+  await click("Use installed package");
+  assert.ok(!button(draftArguments) && !button("Remove") && button("Add argument"));
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  for (const items of [[], undefined, [changed, installed], [replacement]]) {
+    await render({ ...current, installed: items });
+    assert.ok(!document.querySelector('[type="checkbox"]') && !button("Add argument"));
+    await click("Review additional services");
+    assert.ok(!calls.some(command => command.action === "prepare"));
+  }
+  await click("Choose another package");
+  await click("Use installed package");
+  assert.ok(document.body.textContent.includes(replacement.receipt_sha256));
+  assert.equal(document.querySelector('[type="checkbox"]').checked, false);
 });

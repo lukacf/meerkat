@@ -2,6 +2,7 @@
 //! keeps the review, directory, runtime and evidence. Core owns tool access.
 
 mod installed_read;
+pub mod listing;
 pub mod preview;
 
 pub use installed_read::InstalledReadError;

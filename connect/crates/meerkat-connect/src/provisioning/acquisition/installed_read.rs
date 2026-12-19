@@ -1,17 +1,24 @@
-//! One account-free call on the destination's behalf. The destination owns
-//! the reviewed arguments, launch decision and Core authorization.
+//! Account-free MCPB listing and fixed reads. The destination owns each
+//! launch decision, the reviewed arguments and Core authorization.
 
 use super::{ContentDigest, Installation, canonical_json};
-use crate::provisioning::{DeclaredEffect, proposal::BundleLead};
+use crate::provisioning::{DeclaredEffect, Id, proposal::BundleLead};
 use meerkat_core::{
     McpAccountDeclaration, McpServerAccess, McpServerConfig, ToolDef,
     mcp_config::McpTransportConfig,
 };
 use meerkat_mcp::{McpConnection, McpServerCloseOutcome};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::time::timeout;
 
+const MAX_OPERATIONS: usize = 128;
+const MAX_SCHEMA_TOTAL: usize = 128 * 1024;
 const ARGUMENT_BYTES: usize = 16 * 1024;
 const TEXT_BYTES: usize = 16 * 1024;
 
@@ -57,18 +64,12 @@ impl Installation {
         let offer = self.offer();
         let operation = offer.operation.as_str();
         let plan = self.staged().plan();
-        let mut config = self.staged().server().clone();
-        let McpTransportConfig::Stdio(stdio) = &mut config.transport else {
-            return Err(InstalledReadError::Software);
-        };
+        let config = self.staged().server().clone();
         if offer.effect != DeclaredEffect::Read
             || plan.manifest_digest != offer.manifest
             || plan.mcp_name != offer.server
             || config.name != offer.server.as_str()
             || config.access != Some(McpServerAccess::allowing([operation]))
-            || config.connector.is_some()
-            || !stdio.env.is_empty()
-            || !stdio.secret_env.is_empty()
         {
             return Err(InstalledReadError::Software);
         }
@@ -78,16 +79,7 @@ impl Installation {
             .ok_or(InstalledReadError::Software)?;
         plan.check_node_version(expected_node_version)
             .map_err(|_| InstalledReadError::Node)?;
-        // Core's trusted-host stdio transport inherits the process environment.
-        // Clear it before exec. An '=' could turn the Node path into an env
-        // assignment and leave the script in command position.
-        if !Path::new(&stdio.command).is_absolute() || stdio.command.contains('=') {
-            return Err(InstalledReadError::Node);
-        }
-        let node = std::mem::replace(&mut stdio.command, "/usr/bin/env".into());
-        stdio.args.splice(..0, ["-i".into(), node]);
-        config.account = Some(McpAccountDeclaration::NoAccount);
-        Ok((config, schema))
+        Ok((account_free(config)?, schema))
     }
 
     /// Call only after the host approves local execution and Core authorizes
@@ -107,16 +99,11 @@ impl Installation {
             return Err(InstalledReadError::Software);
         };
         verify_node(Path::new(&stdio.command), expected_node_version).await?;
-        let connection = McpConnection::connect_within(&config, Duration::from_secs(10))
-            .await
-            .map_err(|_| InstalledReadError::Transport)?;
+        let connection = connect(&config).await?;
         // Every exit after connection, including timeout and schema drift,
         // passes through Core's stdio shutdown and process reaping.
         let result = async {
-            let tools = timeout(Duration::from_secs(15), connection.list_tools(&config.name))
-                .await
-                .map_err(|_| InstalledReadError::Transport)?
-                .map_err(|_| InstalledReadError::Transport)?;
+            let tools = list(&connection, &config.name).await?;
             let operation = self.offer().operation.as_str();
             verify_operation(&tools, operation, schema, &arguments)?;
             timeout(
@@ -128,12 +115,134 @@ impl Installation {
             .map_err(|_| InstalledReadError::Transport)
         }
         .await;
-        let outcome = connection.close_with_outcome().await;
-        if !matches!(&outcome, McpServerCloseOutcome::Stdio(_)) || !outcome.is_settled() {
-            return Err(InstalledReadError::Close);
-        }
+        close(connection).await?;
         Ok(project(&result?))
     }
+}
+
+/// Only after explicit launch approval, with the host's verified Node and
+/// sealed tree. The script runs with the host user's OS access. The returned
+/// schemas are untrusted evidence for review, never a grant or a read claim.
+pub(super) async fn list_once(
+    node: &Path,
+    expected_node_version: &str,
+    entrypoint: &Path,
+    tree: &Path,
+) -> Result<BTreeMap<String, String>, InstalledReadError> {
+    if !tree.is_absolute()
+        || !entrypoint.starts_with(tree)
+        || entrypoint == tree
+        || tokio::fs::canonicalize(entrypoint).await.as_deref().ok() != Some(entrypoint)
+    {
+        return Err(InstalledReadError::Software);
+    }
+    // Core rejects an empty access ceiling. This private transport never
+    // reaches a router or dispatch path and is closed before review.
+    let config = McpServerConfig::stdio(
+        "bundle-listing",
+        node.to_str().ok_or(InstalledReadError::Node)?,
+        vec![
+            entrypoint
+                .to_str()
+                .ok_or(InstalledReadError::Software)?
+                .to_owned(),
+        ],
+        Default::default(),
+    )
+    .with_cwd(tree.to_str().ok_or(InstalledReadError::Software)?)
+    .map_err(|_| InstalledReadError::Software)?;
+    let config = account_free(config)?;
+    verify_node(node, expected_node_version).await?;
+    let connection = connect(&config).await?;
+    let listed = list(&connection, &config.name).await;
+    close(connection).await?;
+    inventory(&listed?)
+}
+
+fn inventory(tools: &[ToolDef]) -> Result<BTreeMap<String, String>, InstalledReadError> {
+    let mut seen = BTreeSet::new();
+    let mut schemas = BTreeMap::new();
+    let mut total = 0;
+    for tool in tools {
+        let name = tool.name.as_str();
+        // A hidden duplicate would also make a later dispatch ambiguous.
+        if !seen.insert(name) {
+            return Err(InstalledReadError::Schema);
+        }
+        if !tool.audience.allows_model() {
+            continue;
+        }
+        // Recipe uses the raw name as both an Id and a portable MCP operation.
+        if schemas.len() >= MAX_OPERATIONS
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || Id::new(name).is_err()
+        {
+            return Err(InstalledReadError::Schema);
+        }
+        let bytes = schema_bytes(&tool.input_schema)?;
+        total += bytes.len();
+        if total > MAX_SCHEMA_TOTAL {
+            return Err(InstalledReadError::Schema);
+        }
+        schemas.insert(
+            name.to_owned(),
+            String::from_utf8(bytes).map_err(|_| InstalledReadError::Schema)?,
+        );
+    }
+    if schemas.is_empty() {
+        return Err(InstalledReadError::Schema);
+    }
+    Ok(schemas)
+}
+
+fn account_free(mut config: McpServerConfig) -> Result<McpServerConfig, InstalledReadError> {
+    let McpTransportConfig::Stdio(stdio) = &mut config.transport else {
+        return Err(InstalledReadError::Software);
+    };
+    if config.connector.is_some() || !stdio.env.is_empty() || !stdio.secret_env.is_empty() {
+        return Err(InstalledReadError::Software);
+    }
+    // Core's trusted-host stdio transport inherits the process environment.
+    // Clear it before exec. An '=' could turn the Node path into an env
+    // assignment and leave the script in command position.
+    if !Path::new(&stdio.command).is_absolute() || stdio.command.contains('=') {
+        return Err(InstalledReadError::Node);
+    }
+    let node = std::mem::replace(&mut stdio.command, "/usr/bin/env".into());
+    stdio.args.splice(..0, ["-i".into(), node]);
+    config.account = Some(McpAccountDeclaration::NoAccount);
+    Ok(config)
+}
+
+async fn connect(config: &McpServerConfig) -> Result<McpConnection, InstalledReadError> {
+    McpConnection::connect_within(config, Duration::from_secs(10))
+        .await
+        .map_err(|failure| {
+            // Core also closes any process spawned before a failed handshake.
+            if failure.close.is_some_and(|outcome| !outcome.is_settled()) {
+                InstalledReadError::Close
+            } else {
+                InstalledReadError::Transport
+            }
+        })
+}
+
+async fn list(connection: &McpConnection, name: &str) -> Result<Vec<ToolDef>, InstalledReadError> {
+    timeout(Duration::from_secs(15), connection.list_tools(name))
+        .await
+        .map_err(|_| InstalledReadError::Transport)?
+        .map_err(|_| InstalledReadError::Transport)
+}
+
+async fn close(connection: McpConnection) -> Result<(), InstalledReadError> {
+    let outcome = connection.close_with_outcome().await;
+    if !matches!(&outcome, McpServerCloseOutcome::Stdio(_)) || !outcome.is_settled() {
+        return Err(InstalledReadError::Close);
+    }
+    Ok(())
 }
 
 async fn verify_node(node: &Path, expected: &str) -> Result<(), InstalledReadError> {
@@ -159,6 +268,17 @@ async fn verify_node(node: &Path, expected: &str) -> Result<(), InstalledReadErr
     Ok(())
 }
 
+fn schema_bytes(schema: &Value) -> Result<Vec<u8>, InstalledReadError> {
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(InstalledReadError::Schema);
+    }
+    let bytes = canonical_json(schema).map_err(|_| InstalledReadError::Schema)?;
+    if bytes.len() > BundleLead::MAX_SCHEMA_BYTES {
+        return Err(InstalledReadError::Schema);
+    }
+    Ok(bytes)
+}
+
 fn verify_operation(
     tools: &[ToolDef],
     operation: &str,
@@ -170,11 +290,7 @@ fn verify_operation(
     let schema = &tool.input_schema;
     if matches.next().is_some()
         || !tool.audience.allows_model()
-        || schema.get("type").and_then(Value::as_str) != Some("object")
-        || !canonical_json(schema).is_ok_and(|bytes| {
-            bytes.len() <= BundleLead::MAX_SCHEMA_BYTES
-                && ContentDigest::of_bytes(&bytes) == *expected
-        })
+        || ContentDigest::of_bytes(&schema_bytes(schema)?) != *expected
     {
         return Err(InstalledReadError::Schema);
     }
@@ -296,6 +412,92 @@ mod tests {
     }
 
     #[test]
+    fn listing_preserves_raw_names_and_canonical_schemas_only_for_model_tools() {
+        let tool = ToolDef::new(
+            "Read.v1_in-box",
+            "untrusted prose",
+            json!({"type":"object","properties":{"z":{},"a":{}}}),
+        );
+        let app = ToolDef::new("app", "", schema()).with_audience(ToolAudience::App);
+        let hidden = ToolDef::new("hidden", "", schema()).with_audience(ToolAudience::Hidden);
+        let listed = inventory(&[tool.clone(), app.clone(), hidden]).unwrap();
+        assert_eq!(
+            listed,
+            BTreeMap::from([(
+                "Read.v1_in-box".to_owned(),
+                r#"{"properties":{"a":{},"z":{}},"type":"object"}"#.to_owned()
+            )])
+        );
+        for invalid in [
+            vec![],
+            vec![app],
+            vec![tool.clone(), tool.clone()],
+            vec![tool.clone().with_audience(ToolAudience::Hidden), tool],
+        ] {
+            assert!(matches!(
+                inventory(&invalid),
+                Err(InstalledReadError::Schema)
+            ));
+        }
+    }
+
+    #[test]
+    fn listing_rejects_invalid_recipe_names_and_non_object_schemas() {
+        let good = ToolDef::new("x".repeat(128), "", schema());
+        inventory(std::slice::from_ref(&good)).unwrap();
+        for name in [
+            "",
+            "_invalid",
+            "id/path",
+            "id:method",
+            "id@name",
+            &"x".repeat(129),
+        ] {
+            let invalid = ToolDef::new(name, "", schema());
+            assert!(matches!(
+                inventory(&[good.clone(), invalid]),
+                Err(InstalledReadError::Schema)
+            ));
+        }
+        for invalid in [json!({}), json!({"type":"array"}), json!(true)] {
+            assert!(matches!(
+                inventory(&[ToolDef::new("read", "", invalid)]),
+                Err(InstalledReadError::Schema)
+            ));
+        }
+    }
+
+    #[test]
+    fn listing_bounds_each_schema_and_the_complete_review() {
+        let envelope = r#"{"description":"","type":"object"}"#.len();
+        let full = json!({"type":"object","description":"x".repeat(BundleLead::MAX_SCHEMA_BYTES - envelope)});
+        let mut tools = (0..MAX_SCHEMA_TOTAL / BundleLead::MAX_SCHEMA_BYTES)
+            .map(|i| ToolDef::new(format!("read_{i}"), "", full.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inventory(&tools)
+                .unwrap()
+                .values()
+                .map(String::len)
+                .sum::<usize>(),
+            MAX_SCHEMA_TOTAL
+        );
+        tools.push(ToolDef::new("more", "", schema()));
+        assert!(matches!(inventory(&tools), Err(InstalledReadError::Schema)));
+        let mut oversized = full;
+        oversized["description"] = json!("x".repeat(BundleLead::MAX_SCHEMA_BYTES - envelope + 1));
+        assert!(matches!(
+            inventory(&[ToolDef::new("read", "", oversized)]),
+            Err(InstalledReadError::Schema)
+        ));
+        let tools = (0..=MAX_OPERATIONS)
+            .map(|i| ToolDef::new(format!("read_{i}"), "", json!({"type":"object"})))
+            .collect::<Vec<_>>();
+        inventory(&tools[..MAX_OPERATIONS]).unwrap();
+        assert!(matches!(inventory(&tools), Err(InstalledReadError::Schema)));
+    }
+
+    #[test]
     fn operation_must_be_unique_model_visible_pinned_and_accept_the_arguments() {
         let op = "channel_history";
         let tool = ToolDef::new(op, "fixture", schema());
@@ -327,9 +529,7 @@ mod tests {
         assert_eq!(result["total_bytes"], TEXT_BYTES + 3);
     }
 
-    #[tokio::test]
-    #[ignore = "requires Node 22.2+"]
-    async fn installed_read_checks_the_running_fixture_and_returns_its_fixed_read() {
+    fn fixture_node() -> (PathBuf, String) {
         let executable = std::env::var_os("CONNECT_FIXTURE_NODE").unwrap_or_else(|| "node".into());
         let output = Command::new(executable)
             .args(["-p", "JSON.stringify([process.execPath, process.version])"])
@@ -337,6 +537,53 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         let (node, version): (PathBuf, String) = serde_json::from_slice(&output.stdout).unwrap();
+        (node, version)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node 22.2+"]
+    async fn listing_closes_without_invoking_even_on_invalid_discovery() {
+        let (node, version) = fixture_node();
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().canonicalize().unwrap();
+        fs::create_dir(tree.join("bin")).unwrap();
+        let script = tree.join("bin/server.mjs");
+        let closed = tree.join("closed");
+        for invalid in [false, true] {
+            let mut tool = json!({"name":"Read.v1","inputSchema":schema()});
+            if invalid {
+                tool["_meta"] = json!({"ui":{"visibility":["unknown"]}});
+            }
+            let prelude = r#"
+                import { writeFileSync } from "node:fs";
+                if (process.env.HOME || process.env.PATH || process.argv.length !== 2) process.exit(1);
+                function invoke() { writeFileSync("called", ""); }
+                process.on("exit", () => writeFileSync("closed", ""));
+            "#;
+            let server = include_str!("../../../examples/workbook/stdio.mjs");
+            fs::write(
+                &script,
+                format!("{prelude}\nconst tool = {tool};\n{server}"),
+            )
+            .unwrap();
+            let listed = list_once(&node, &version, &script, &tree).await;
+            if invalid {
+                assert!(matches!(listed, Err(InstalledReadError::Transport)));
+            } else {
+                assert_eq!(
+                    listed.unwrap()["Read.v1"].as_bytes(),
+                    canonical_json(&schema()).unwrap()
+                );
+            }
+            assert!(!tree.join("called").exists());
+            fs::remove_file(&closed).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node 22.2+"]
+    async fn installed_read_checks_the_running_fixture_and_returns_its_fixed_read() {
+        let (node, version) = fixture_node();
         let args = json!({"channel":"#launch"});
         let (_root, drift) = install(
             &node,

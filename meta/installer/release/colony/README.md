@@ -466,20 +466,44 @@ sandbox. It can use the operating system user’s files and network.
 The read permission governs who can call the tool. It cannot restrict
 what the package code does once launched.
 
+If Finder suggests registry keywords, select the missing **Team read** and
+choose **Review package search** beside a keyword. Check the keyword
+before searching. In the results, **Help me choose a package** lets you
+ask a team model which release to investigate. Check the public request
+and the displayed registry records before sending. Finder sees up to 16
+results and can suggest one of them. It cannot inspect package contents.
+
+**Copy suggested archive URL and directory digest** fills those two fields
+in an empty form. It leaves the independent pin blank. No software is
+downloaded until you separately confirm inspection.
+
 1. Choose **Find an MCPB package** or enter a public release yourself.
-   Check the publisher, license, operation and input schema. Get the
-   archive SHA-256 independently from a trusted source. A directory
-   listing alone cannot establish trust.
+   Check the publisher and license. Get the archive SHA-256 independently
+   from a trusted source. A directory listing alone cannot establish trust.
+   If you already know the operation and its exact public input schema,
+   choose **Enter the operation and schema manually** to skip step 3.
 2. Confirm the release hostname. **Download and inspect package** fetches
    the archive on the host. For **Use a local copy**, select an archive
    up to 512 KiB and choose **Inspect local copy**. The host checks that
    copy against the pin and skips the download. Inspection checks the
    Node version and reads the archive without running its code.
-3. Check the entry point, file list, schema and digests. Within five
+3. To discover operations, check the entry point, file list and digests.
+   Type `launch once to list tools` and choose **Launch once to list tools**.
+   The host starts the package in a temporary directory and requests its
+   tool list. **This runs unsandboxed code**, even though Connect calls no
+   tool. The host closes the process before showing the results. Check
+   independently that the operation is read-only. Select it, check its
+   input schema and choose **Review installation**.
+4. Check the entry point, file list, schema and digests. Within five
    minutes type `install and allow launch` and choose **Install and allow
    launch**. This permits future execution on this computer. Discarding
    the service update leaves the installation on disk.
-4. Enter the fixed public inputs for this operation. Review and apply
+5. Enter the fixed public inputs. For help after installation, choose
+   **Help me draft arguments** before filling any fields. Check the request,
+   operation and input schema before sending them to a team model. The
+   model receives no receipt and has no tools. Check each suggested value
+   and choose **Fill public arguments** to edit the draft.
+6. Review and apply
    the service update, then restart the colony. Under **Service access**,
    check the member, software receipt, inputs and duration before granting
    access. Revoke access there to stop future calls by that member.

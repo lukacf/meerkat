@@ -137,29 +137,32 @@ pub struct Catalog(Arc<[Connector]>);
 impl Catalog {
     const MAX_DESCRIPTION_BYTES: usize = 512;
 
+    fn valid_metadata(description: &str, tool: &str) -> bool {
+        !(description.trim().is_empty()
+            || description.len() > Self::MAX_DESCRIPTION_BYTES
+            || description.chars().any(char::is_control)
+            || !(1..=64).contains(&tool.len())
+            || !tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || matches!(
+                tool,
+                FIND | REQUEST
+                    | REQUEST_TOOL_GRANT_TOOL
+                    | "request_connected_read"
+                    | "propose_connector"
+                    | SUGGEST_PUBLIC_SERVER
+                    | meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME
+                    | meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME
+            ))
+    }
+
     pub fn new(entries: Vec<Connector>) -> Result<Self, &'static str> {
         let mut names = BTreeSet::new();
         let mut servers = std::collections::BTreeMap::new();
         for entry in &entries {
-            if entry.description.trim().is_empty()
-                || entry.description.len() > Self::MAX_DESCRIPTION_BYTES
-                || entry.description.chars().any(char::is_control)
+            if !Self::valid_metadata(&entry.description, &entry.tool)
                 || entry.duration_ms == 0
-                || !(1..=64).contains(&entry.tool.len())
-                || !entry
-                    .tool
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                || matches!(
-                    entry.tool.as_str(),
-                    FIND | REQUEST
-                        | REQUEST_TOOL_GRANT_TOOL
-                        | "request_connected_read"
-                        | "propose_connector"
-                        | SUGGEST_PUBLIC_SERVER
-                        | meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME
-                        | meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME
-                )
                 || !names.insert(&entry.tool)
                 || servers
                     .insert(&entry.server, &entry.manifest)

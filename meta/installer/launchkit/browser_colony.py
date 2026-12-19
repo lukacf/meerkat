@@ -32,14 +32,25 @@ _ACTIONS = {
     "stop": {"instance"},
     "stop_for_setup": {"instance"},
 }
+_PACKAGE_SOURCE = {"tool", "publisher", "license", "source", "archive_url", "archive_sha256", "pin", "confirm"}
+_PACKAGE_PREVIEWS = {
+    "inspect_package": _PACKAGE_SOURCE | {"operation", "input_schema_json"},
+    "preview_package_listing": _PACKAGE_SOURCE,
+}
+_PACKAGE_REVIEWS = {
+    "list_package_tools": {"review_id", "review_sha256", "confirm"},
+    "select_package_tool": {"review_id", "review_sha256", "operation"},
+    "install_package": {"review_id", "review_sha256", "confirm"},
+}
 _COMMANDS = {
     "setup": {
-        "inspect_package": {"tool", "publisher", "license", "source", "operation", "archive_url",
-                            "archive_sha256", "pin", "input_schema_json", "confirm"},
-        "install_package": {"review_id", "review_sha256", "confirm"},
+        **_PACKAGE_PREVIEWS,
+        **_PACKAGE_REVIEWS,
         "finder_preview": {"model", "mode", "need"},
         "finder_select": {"url", "model", "need"},
+        "finder_packages": {"tool", "model", "need", "package_ids"},
         "finder_draft": {"url", "operation", "definition_sha256", "model", "need"},
+        "finder_installed_draft": {"tool", "receipt_sha256", "model", "need"},
         "finder_query": {"review_id", "confirm"},
         "registry": {"keyword", "confirm"},
         "discover": {"url", "confirm"},
@@ -84,7 +95,7 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
-    if name == "inspect_package" and "mirror_base64" in command:
+    if name in _PACKAGE_PREVIEWS and "mirror_base64" in command:
         mirror = command["mirror_base64"]
         if not isinstance(mirror, str) or not 0 < len(mirror) <= 699_052:
             raise ValueError
@@ -106,17 +117,27 @@ def _command(action, command, origin):
     if set(command) != fields | {"action"}:
         raise ValueError
     for key in fields:
-        if not isinstance(command[key], list if key == "bindings" else str):
+        if not isinstance(command[key], list if key in ("bindings", "package_ids") else str):
             raise ValueError
-    if name == "inspect_package" and not all(
+    if name in _PACKAGE_PREVIEWS and not all(
         re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")
     ):
         raise ValueError
-    if name == "install_package" and (
+    if name == "list_package_tools" and command["confirm"] != "launch once to list tools":
+        raise ValueError
+    if name in _PACKAGE_REVIEWS and (
         not _uuid(command["review_id"]) or not re.fullmatch("[0-9a-f]{64}", command["review_sha256"])
     ):
         raise ValueError
+    if name == "finder_packages":
+        ids = command["package_ids"]
+        if (not 1 <= len(ids) <= 16
+                or not all(isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item) for item in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError
     if name == "finder_draft" and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
+        raise ValueError
+    if name == "finder_installed_draft" and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):
         raise ValueError
     if name in ("run_status", "run_inputs") and not _uuid(command["run_id"]):
         raise ValueError
@@ -457,7 +478,8 @@ class BrowserColony:
             await review.plan.close()
             return {"status": "idle"}
         if action == "setup":
-            if data["command"]["action"] in ("inspect_package", "install_package"):
+            name = data["command"]["action"]
+            if name in _PACKAGE_PREVIEWS or name in _PACKAGE_REVIEWS:
                 if (await self._status(store, digest, launches))["status"] not in _INACTIVE:
                     raise DraftConflict("Check the existing host before reviewing software.")
             reply = await review.plan.setup(data["command"])

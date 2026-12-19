@@ -214,6 +214,14 @@ export function packageAllowed(services, optional) {
   return optional && !!services.addition && services.allow_packages === true;
 }
 
+// A host can replace an installation without advancing the update epoch.
+// Only the exact reviewed receipt and software may keep their draft.
+export function currentInstallation(services, tool, selected) {
+  if (!Array.isArray(services.installed) || !selected || selected.tool !== tool) return false;
+  const rows = services.installed.filter(item => item?.tool === tool);
+  return rows.length === 1 && canonicalJson(rows[0]) === canonicalJson(selected);
+}
+
 export function installedCall({ raw_operation, receipt_sha256 }) {
   return typeof receipt_sha256 === "string" && /^[a-f0-9]{64}$/.test(receipt_sha256) &&
     typeof raw_operation === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,191}$/.test(raw_operation) &&
@@ -240,7 +248,7 @@ function binding(draft, services, optional, tool) {
   if (kind === "installed") {
     const { installed } = draft;
     const call = { receipt_sha256: installed?.receipt_sha256, raw_operation: installed?.software?.raw_operation };
-    if (!packageAllowed(services, optional) || !tool || installed?.tool !== tool || !installedCall(call))
+    if (!packageAllowed(services, optional) || !tool || !currentInstallation(services, tool, installed) || !installedCall(call))
       throw new Error("Choose an installed package for this optional read.");
     if (confirmed !== true) throw new Error("Verify the installed operation and its full read scope.");
     return { kind, ...call, public_arguments: fixedArguments(args) };

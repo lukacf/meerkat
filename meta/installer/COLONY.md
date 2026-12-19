@@ -179,6 +179,19 @@ search** can return a service name, suggested documentation and registry
 keywords. The documentation is an unverified citation. Forge never opens
 it or uses it as the server address.
 
+If the registry has no suitable match, choose **Research with web search**
+and ask for the publisher’s public MCP server address. For example, ask
+“Which hosted MCP server can read Microsoft Learn documentation?”
+Check the model and public text before choosing **Send and allow web search**.
+Search availability depends on the host and provider.
+
+Finder may show a separate **Unverified public server** address. Select
+the **Team read** and choose **Copy public server address** to fill an
+empty endpoint field. This leaves the server disconnected. Check the
+domain and path against the publisher’s documentation before allowing
+Connect to list tools. Review the actual operation and its inputs before
+approving the read.
+
 Select the **Team read** that needs the service. **Review search** copies
 a keyword into that read’s search form. Check it before choosing **Search
 public registry**. Choose **Load more** to send the same keyword for

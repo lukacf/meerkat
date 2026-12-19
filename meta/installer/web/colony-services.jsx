@@ -5,7 +5,7 @@ import {
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
-import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
+import { ColonyFinder, emptyPublicEndpoint, finderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
 
 function Arguments({ rows = [], searching, change }) {
@@ -61,7 +61,7 @@ function listingKey({ name, version, endpoint, website }) {
   return JSON.stringify([name, version, endpoint, website]);
 }
 
-function Registry({ run, select, registry = {}, update, url, remaining, signIn = false }) {
+function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false }) {
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const exhausted = remaining === 0;
   const details = useRef(null);
@@ -109,6 +109,8 @@ function Registry({ run, select, registry = {}, update, url, remaining, signIn =
       }}>Use this address</Action>
     </div>)}
     {emptyPage && <p role="status">No new eligible servers on this page.{!next && !exhausted && " Try another keyword."}</p>}
+    {canFind && !url && emptyPage && !listings.length &&
+      <p>For a public server address, try “Help me find a service” above and choose “Research with web search”.</p>}
     {next && <>
       {!exhausted && <p>Send “{keyword}” to the public registry again for the next page.</p>}
       <Action disabled={exhausted} onClick={() => search(next)}>Load more</Action>
@@ -146,6 +148,10 @@ function LinkedSuggestion({ draft, change }) {
 
 function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderId, switchToSlack }) {
   const { url, profile, operation, inspection } = draft;
+  const endpoint = useRef(null);
+  useEffect(() => {
+    if (draft.fromFinderEndpoint) endpoint.current?.focus();
+  }, [draft.fromFinderEndpoint]);
   const domain = endpointHost(url);
   const confirm = `inspect ${domain}`;
   const listed = inventory?.url === url && inventory?.operations;
@@ -153,10 +159,13 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
     {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
       <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
       <Registry run={run} select={selectUrl} registry={draft.registry} url={url} remaining={services.registry_remaining}
+        canFind={finderAvailable(services)}
         update={registry => change({ registry, confirmed: draft.confirmed })} />
-      <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
+      <Field ref={endpoint} label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
     </>}
-    <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>
+    {draft.fromFinderEndpoint && !inspection
+      ? <p role="status">Unverified Finder address. Check it with the publisher before listing tools.</p>
+      : <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>}
     {switchToSlack || (domain && !inspection && <>
       {!profile && !operation && <>
         <p>Does this service require an account? Switch to sign-in setup to keep the address and clear
@@ -197,7 +206,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
       <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [],
         publicSearch: undefined, resultKib: 16 })}>Choose again</Action>
     </>}
-    {!switchToSlack && !draft.publicSearch && !services.interrupted && !services.addition?.retry_sha256 &&
+    {!switchToSlack && !draft.publicSearch &&
       <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
@@ -746,16 +755,18 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           <p role="status">An earlier review is pending. Enter the sources again or discard the update.</p>}
         {interrupted && <p role="alert">The last setup stopped before the host saved its selection.
           Re-enter and approve the same choices to continue.</p>}
-        {!interrupted && !addition?.retry_sha256 && (required.length > 0 || optional.length > 0) &&
+        {(required.length > 0 || optional.length > 0) &&
           <ColonyFinder services={choices} run={run} finderId={finderId} drafts={drafts}
             requestedRead={selected && services.allow_public === true ? requestedRead : undefined}
             transfer={(key, suggestion) => {
               setError("");
-              setDrafts(current => ({ ...current,
-                [key]: { ...(current[key]?.kind ? current[key] : {
+              setDrafts(current => {
+                if (suggestion.url && !emptyPublicEndpoint(current[key])) return current;
+                const draft = current[key]?.kind ? current[key] : {
                   kind: "public", source: "public", fromLink: !!suggestion.finderLead,
-                }), ...suggestion },
-              }));
+                };
+                return { ...current, [key]: { ...draft, ...suggestion } };
+              });
             }} />}
         {required.length > 0 && <>
           <h3>Required services</h3>

@@ -1118,6 +1118,128 @@ const link = "Link suggestion to read";
 const connector = { provider: "Rail <b>Times</b>", source: "https://docs.example/train",
   rationale: "Lists <a>departures</a>", keywords: ["rail", "trains", "timetable"] };
 
+const webAddress = { ...connector, endpoint: "https://rail.example.org/mcp" };
+const copyAddress = "Copy public server address";
+
+test("web Finder copies only a server address to the selected read after an empty registry search", async t => {
+  const optional = { ...scope, resource: "train-times", tool: "trains", server: "connect-2" };
+  const ui = await mount(t, { ...finderServices, optional: [optional] });
+  const { click, edit, button, calls, document, ready } = ui;
+  await edit("Source", "text");
+  await edit("Fixed excerpt", "private");
+  await edit("Source", "public", 1);
+  await edit("Public keyword", "rail");
+  await click("Search public registry for “rail”", { listings: [] });
+  assert.match(document.body.textContent, /No new eligible servers.*Research with web search/);
+  await openFinder(ui, "web");
+  assert.match(document.body.textContent, /Ask for a public MCP server address/);
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { hosted: webAddress });
+  const finder = document.querySelector('[aria-label="Connect Finder"]');
+  assert.deepEqual([...finder.querySelectorAll("code")].map(node => node.textContent), [connector.source, webAddress.endpoint]);
+  assert.match(finder.textContent, /Unverified public server.*Verify the address.*list tools/);
+  assert.ok(!finder.querySelector("a, b, pre") && !button(link));
+  assert.ok(button(copyAddress).disabled);
+  await edit("Team read", scopeKey(scope));
+  assert.ok(button(copyAddress).disabled);
+  await edit("Team read", scopeKey(optional));
+  await click(copyAddress);
+  assert.equal(document.activeElement.value, webAddress.endpoint);
+  assert.ok(button("Search public registry for “rail”"));
+  assert.equal(document.querySelector("textarea").value, "private");
+  assert.ok(button(copyAddress).disabled);
+  assert.ok(button("List tools at rail.example.org").disabled);
+  assert.deepEqual(calls.map(command => command.action), ["registry", "finder_preview", "finder_query"]);
+  await edit("Type inspect rail.example.org to allow this connection", "inspect rail.example.org");
+  await click("List tools at rail.example.org", { url: webAddress.endpoint, operations: ["departures"] });
+  assert.deepEqual(calls.at(-1), { action: "discover", url: webAddress.endpoint, confirm: "inspect rail.example.org" });
+  assert.ok(button("Review tool definition").disabled);
+  assert.deepEqual(ready, [false]);
+});
+
+test("a web address can start a fresh public draft or follow a failed lookup without retrying", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, document, button, calls } = ui;
+  await openFinder(ui, "web");
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { hosted: webAddress });
+  await click(copyAddress);
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] select').value, "public");
+  assert.equal(document.activeElement.value, webAddress.endpoint);
+  await edit("Public HTTPS MCP endpoint", "");
+  await click("Review search for “rail”");
+  await click("Search public registry for “rail”", { registry_failed: true });
+  await click(copyAddress);
+  assert.equal(document.activeElement.value, webAddress.endpoint);
+  assert.ok(button("Search public registry for “rail”"));
+  assert.ok(button("List tools at rail.example.org").disabled);
+  assert.deepEqual(calls.map(command => command.action), ["finder_preview", "finder_query", "registry"]);
+});
+
+test("a web address never replaces a source, sign-in, permission, arguments or a registry choice", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, document, button, calls, render } = ui;
+  await openFinder(ui, "web");
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { hosted: webAddress });
+  assert.ok(!button(copyAddress).disabled);
+  for (const source of ["report", "slack", "hosted:0", "profile:0", "oauth"]) {
+    await edit("Source", source);
+    assert.ok(button(copyAddress).disabled);
+  }
+  await click("Review search for “trains”");
+  assert.equal(document.activeElement.value, "trains");
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] select').value, "oauth");
+  assert.ok(button(copyAddress).disabled);
+  await edit("Source", "public");
+  await click("Review search for “rail”");
+  await click("Search public registry for “rail”", { listings: [{ name: "Maps", endpoint, version: "1" }] });
+  await click(copyAddress);
+  assert.equal(document.activeElement.value, webAddress.endpoint);
+  assert.ok(button("Use this address").disabled);
+  await edit("Public HTTPS MCP endpoint", "");
+  await click("Use this address");
+  assert.ok(button(copyAddress).disabled);
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  assert.ok(button(copyAddress).disabled);
+  assert.ok(!button("List tools at maps.example").disabled);
+  await inspectPublic(ui, operation, { type: "object" });
+  await click("Add argument");
+  await edit("Name", "mine");
+  assert.ok(button(copyAddress).disabled);
+  assert.deepEqual(calls.map(command => command.action), ["finder_preview", "finder_query", "registry", "discover", "inspect"]);
+  await render({ ...finderServices, allow_public: false });
+  assert.ok(!button(copyAddress) && !button("Review search for “rail”"));
+});
+
+test("Finder rejects mixed, incomplete or malformed hosted suggestions and every non-web mode", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, document, button } = ui;
+  await openFinder(ui, "web");
+  const badAddresses = [connector.source, "https://rail.example.org", "http://rail.example.org/mcp",
+    "https://a@rail.example.org/mcp", "https://rail.example.org:8443/mcp", "https://rail.example.org/a/../b",
+    "https://rail.example.org/%2f", "https://rail.example.org/{tenant}", webAddress.endpoint + "?x",
+    webAddress.endpoint + "#", webAddress.endpoint + "a".repeat(512), "https://localhost/mcp",
+    "https://127.0.0.1/mcp", "https://rail.internal/mcp", "https://xn--bcher-kva.org/mcp"];
+  const invalid = [{ operation }, { public_arguments: {} }, { extra: true }, { provider: "" }, { rationale: "\u200b" },
+    { keywords: ["Rail"] }, { keywords: ["aa", "aa"] }, { source: "http://docs.example.org/" },
+    { source: "https://rail.example.org", endpoint: "https://rail.example.org/" }, ...badAddresses.map(endpoint => ({ endpoint }))];
+  for (const response of [{ hosted: null }, { hosted: connector }, { hosted: webAddress, connector }, { hosted: webAddress, extra: 0 },
+    ...invalid.map(change => ({ hosted: { ...webAddress, ...change } }))]) {
+    await click("Review Finder request", finderReview("web"));
+    await click("Send and allow web search", response);
+    assert.match(document.body.textContent, /No usable suggestion/);
+    assert.ok(!button(copyAddress) && !button("Review search for “rail”"));
+  }
+  for (const mode of ["suggest", "keywords", "exa"]) {
+    await edit("Research method", mode);
+    await click("Review Finder request", finderReview(mode));
+    await click(mode === "exa" ? "Send to Exa and model" : "Send to model", { hosted: webAddress });
+    assert.match(document.body.textContent, /No usable suggestion/);
+    assert.ok(!button(copyAddress));
+  }
+});
+
 for (const [mode, send] of [["suggest", "Send to model"], ["web", "Send and allow web search"]]) {
   test(`Finder ${mode} shows a service-only suggestion and copies just the chosen keyword for review`, async t => {
     const ui = await mount(t, finderServices);
@@ -1580,9 +1702,11 @@ test("Finder rejects changed listings, unlisted operations and mismatched schema
     assert.ok(!button("Send to model"));
     assert.match(document.body.textContent, /different Finder request/);
   }
-  await click("Review Finder request", { finder: selectionReview });
-  await click("Send to model", { connector, lead: suggestion });
-  assert.ok(!button("Copy operation name"));
+  for (const result of [{ connector, lead: suggestion }, { hosted: webAddress }]) {
+    await click("Review Finder request", { finder: selectionReview });
+    await click("Send to model", result);
+    assert.ok(!button("Copy operation name") && !button(copyAddress));
+  }
   await click("Review Finder request", { finder: selectionReview });
   await click("Send to model", { lead: { ...suggestion, operation: "GET_MAP" } });
   assert.ok(!button("Copy operation name") && button("Review tool definition").disabled);
@@ -1596,9 +1720,11 @@ test("Finder rejects changed listings, unlisted operations and mismatched schema
     assert.ok(!button("Send to model"));
     assert.match(document.body.textContent, /different Finder request/);
   }
-  await click("Review Finder request", { finder: argumentsReview });
-  await click("Send to model", { connector, public_arguments: publicArguments });
-  assert.ok(!button("Fill public arguments"));
+  for (const result of [{ connector, public_arguments: publicArguments }, { hosted: webAddress }]) {
+    await click("Review Finder request", { finder: argumentsReview });
+    await click("Send to model", result);
+    assert.ok(!button("Fill public arguments") && !button(copyAddress));
+  }
   for (const public_arguments of [null, [], {}, { id: ["nested"] }, { id: "bad value" }, { id: 1 },
     { count: 1 }, { ...publicArguments, extra: false }]) {
     await click("Review Finder request", { finder: argumentsReview });

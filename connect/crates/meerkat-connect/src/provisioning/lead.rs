@@ -59,6 +59,11 @@ pub(super) fn provider_name(provider: &str) -> bool {
 use crate::fixed_http_read::PublicReadArguments;
 use serde::Deserialize;
 
+#[cfg(feature = "colony-host")]
+mod hosted;
+#[cfg(feature = "colony-host")]
+pub use hosted::HostedLead;
+
 /// One lead for a required read. No host settings, authority or executable
 /// content can be returned. The host still chooses the endpoint, checks
 /// the read-only scope and public selectors and obtains authorization.
@@ -156,12 +161,20 @@ pub struct ConnectorLead {
 
 #[cfg(feature = "colony-host")]
 impl ConnectorLead {
-    /// Allow either a complete ReadLead or a service-only suggestion.
+    /// Service discovery keeps the optional server address separate from a
+    /// read. Only a reviewed web question can yield an address to copy.
     pub fn discovery_prompt(need: &str, web_search: bool) -> Option<String> {
+        let address = if web_search {
+            " If the publisher documentation gives a specific public HTTPS Streamable HTTP MCP endpoint, prefer a service suggestion with a fifth field, endpoint. Use the exact server address, distinct from the documentation source. Use a lowercase public domain with no port and a simple ASCII path, with / for a root endpoint. No queries, fragments, credentials, tenant identifiers, escapes or templates. Omit endpoint if unverified or outside this format. Never add endpoint to a read."
+        } else {
+            ""
+        };
         ReadLead::request(
             need,
             web_search,
-            "If asked to find a connector without a specific read, or if the exact operation or a required selector is missing, return a service suggestion INSTEAD. Use exactly four fields: provider, source and rationale as above, plus keywords (an array of one to three distinct lowercase public MCP Registry search terms, best first). Use the short hyphenated product name first, without words like MCP or server. Each term must be 2-80 ASCII letters, digits, dots, dashes or underscores starting with a letter or digit. Never include task details, selectors, private names, accounts, URLs or credentials in keywords. Omit operation and public_arguments entirely for a service suggestion. If unsure of the service or documentation, return null.",
+            &format!(
+                "If asked to find a connector without a specific read, or if the exact operation or a required selector is missing, return a service suggestion INSTEAD. Use these four fields: provider, source and rationale as above, plus keywords (an array of one to three distinct lowercase public MCP Registry search terms, best first). Use the short hyphenated product name first, without words like MCP or server. Each term must be 2-80 ASCII letters, digits, dots, dashes or underscores starting with a letter or digit. Never include task details, selectors, private names, accounts, URLs or credentials in keywords. Omit operation and public_arguments entirely for a service suggestion. If unsure of the service or documentation, return null.{address}"
+            ),
         )
     }
 

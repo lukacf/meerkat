@@ -221,6 +221,19 @@ fn run_once_uses_the_reviewed_workflow_and_the_same_bounded_inputs_as_daily() {
 
     let inputs = r#"{ "role_targets": "input only", "topic": "test" }"#;
     let plan = run_once_plan(&review, &flow, inputs).unwrap();
+    let large = r#"{"id":18446744073709551615}"#;
+    let exact = run_once_plan(&review, &flow, large).unwrap();
+    assert_eq!(exact.details["effective_params_json"], large);
+    let overflow = r#"{"id":18446744073709551617}"#;
+    let changed = run_once_plan(&review, &flow, overflow).unwrap();
+    let Effect::RunOnce(_, sent) = changed.effect else {
+        panic!("expected workflow parameters")
+    };
+    assert_eq!(changed.details["params_json"], overflow);
+    assert_eq!(
+        changed.details["effective_params_json"],
+        sent["params"].to_string()
+    );
     assert_eq!(plan.details["operation"], "run_once");
     assert_eq!(plan.details["flow"], flow);
     assert_eq!(plan.details["params_json"], inputs);

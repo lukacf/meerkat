@@ -149,8 +149,8 @@ test("daily schedule and removal use host reviews and show the saved calendar", 
   assert.ok(button("Review daily schedule").disabled);
   assert.match(text(), /Receives collect/);
   await edit('input[type="time"]', "07:45");
-  await edit("label:last-child select", "UTC");
-  await edit("textarea", '{"id":9007199254740993}');
+  await edit('[aria-label="Daily schedules"] label:last-child select', "UTC");
+  await edit('[aria-label="Daily schedules"] textarea', '{"id":9007199254740993}');
   await click("Review daily schedule");
   assert.deepEqual(calls.slice(1), [{ action: "daily", flow: "briefing", time: "07:45",
     timezone: "UTC", params_json: '{"id":9007199254740993}' }]);
@@ -219,7 +219,7 @@ test("cancelling a schedule keeps inputs editable without submitting any confirm
     return { ...review, details: { ...command, deployment: "digest", spec: {} } };
   });
   await edit('input[type="time"]', "11:00");
-  await edit("textarea", '{"region":"EU"}');
+  await edit('[aria-label="Daily schedules"] textarea', '{"region":"EU"}');
   await click("Review daily schedule");
   await click("Cancel");
   await edit('input[type="time"]', "11:15");
@@ -441,4 +441,121 @@ test("a mismatched result never shows its text and does not trigger an automatic
   assert.match(text(), /did not return matching results/);
   assert.ok(!text().includes(html) && !button("Hide results"));
   assert.deepEqual(calls.map(command => command.action), ["controls", "run_results"]);
+});
+
+const onceForm = '[aria-label="Run a workflow once"]';
+function oneTimeOffer({ flow, params_json = "{}" }, review_id = "run-review") {
+  return { review_id, summary: "Run this workflow once now.", details: {
+    operation: "run_once", deployment: "digest", flow, params_json, effective_params_json: params_json,
+    ...controls.workflows[flow],
+  } };
+}
+
+test("one-time run binds every input, step, recipient and dependency to this workflow", () => {
+  const command = { action: "run_once", flow: "briefing" };
+  const offer = oneTimeOffer(command);
+  const [first, second] = offer.details.steps;
+  assert.equal(checkedReview(offer, command, controls), offer);
+  for (const change of [
+    { operation: "daily" }, { flow: "another" }, { params_json: '{"text":"changed"}' },
+    { effective_params_json: undefined }, { effective_params_json: "" }, { effective_params_json: {} },
+    { definition_digest: "other" }, { all_steps_receive_parameters: false }, { steps: [first] },
+    { steps: [first, { ...second, step: "other" }] }, { steps: [first, { ...second, member: "other" }] },
+    { steps: [first, { ...second, receives_outputs_from: [] }] },
+  ]) {
+    assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, command, controls),
+      /Nothing was confirmed/);
+  }
+});
+
+test("a scheduled workflow can run once with plain text and refreshes progress after one explicit confirmation", async t => {
+  const scheduled = { ...runs, runs: [], schedules: [{
+    id: "saved", phase: "active", flow: "briefing", time: "12:00", timezone: "UTC", current: true,
+  }] };
+  const started = { ...run, completed_at: null, status: "running",
+    steps: run.steps.map(step => ({ ...step, status: null })) };
+  const message = 'Look up "Plan A".\nKeep <b>this</b> as text.';
+  let finish;
+  const { calls, document, click, button, edit, text } = await mount(t, command => {
+    if (command.action === "controls") return finish ? { ...scheduled, runs: [started] } : scheduled;
+    if (command.action === "run_once") return oneTimeOffer(command);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  assert.ok(!button("Review daily schedule") && button("Review one-time run"));
+  await edit(onceForm + " textarea", message);
+  await click("Review one-time run");
+  assert.deepEqual(calls.slice(1), [{ action: "run_once", flow: "briefing", params_json: JSON.stringify({ text: message }) }]);
+  const review = document.querySelector('[aria-label="Host review"]');
+  assert.equal(review.querySelector("pre").textContent, message);
+  assert.ok(!review.querySelector("b"));
+  assert.match(review.querySelector("ul").textContent, /collect · analyst:main.*edit · editor:main · Receives collect/);
+  const confirm = button("Run once");
+  await act(async () => { confirm.click(); confirm.click(); });
+  assert.deepEqual(calls.slice(2), [{ action: "confirm", review_id: "run-review" }]);
+  await act(async () => finish({ message: "Workflow started. Run ID " + run.run_id }));
+  assert.deepEqual(calls.slice(3), [{ action: "controls" }]);
+  assert.match(text(), /Workflow started.*Run ID/);
+  assert.match(document.querySelector('[aria-label="Recent workflow runs"]').textContent, /running/);
+  assert.ok(!button("View results") && button("Review removal"));
+});
+
+test("JSON stays exact, cancellation preserves the draft and once and daily inputs stay separate", async t => {
+  const { calls, click, edit, document } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "run_once") return oneTimeOffer(command);
+    return { message: "Cancelled." };
+  });
+  const raw = ' { "item": 9007199254740993 } ';
+  await edit('[aria-label="Daily schedules"] textarea', '{"daily":true}');
+  await edit(onceForm + " label:last-child select", "json");
+  await edit(onceForm + " textarea", raw);
+  await click("Review one-time run");
+  assert.deepEqual(calls.at(-1), { action: "run_once", flow: "briefing", params_json: raw });
+  assert.equal(document.querySelector('[aria-label="Host review"] pre').textContent, raw);
+  await click("Cancel");
+  assert.deepEqual(calls.slice(2), [{ action: "cancel", review_id: "run-review" }, { action: "controls" }]);
+  assert.equal(document.querySelector(onceForm + " textarea").value, raw);
+  assert.equal(document.querySelector('[aria-label="Daily schedules"] textarea').value, '{"daily":true}');
+});
+
+test("one-time review displays original and effective JSON verbatim when the host changes a number", async t => {
+  const original = '{"id":123456789012345678901234,"note":"<b>text</b>"}';
+  const effective = '{"id":1.2345678901234569e23,"note":"<b>text</b>"}';
+  const { click, edit, document, calls } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    const offer = oneTimeOffer(command);
+    offer.details.effective_params_json = effective;
+    return offer;
+  });
+  await edit(onceForm + " label:last-child select", "json");
+  await edit(onceForm + " textarea", original);
+  await click("Review one-time run");
+  const review = document.querySelector('[aria-label="Host review"]');
+  const blocks = review.querySelectorAll(":scope > pre");
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].textContent, original);
+  assert.equal(blocks[1].textContent, effective);
+  assert.match(review.textContent, /Inputs the host will send.*Numbers can round.*quote them as strings/);
+  assert.ok(!review.querySelector("b"));
+  assert.deepEqual(calls.slice(1), [{ action: "run_once", flow: "briefing", params_json: original }]);
+});
+
+test("an uncertain start consumes its review, requires a status refresh and cannot be replayed", async t => {
+  let offered = 0;
+  const { calls, click, button, text } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "run_once") return oneTimeOffer(command, "offer-" + ++offered);
+    throw new Error("Lost connection.");
+  });
+  await click("Review one-time run");
+  assert.deepEqual(calls.at(-1), { action: "run_once", flow: "briefing" });
+  assert.match(text(), /No inputs/);
+  await click("Run once");
+  assert.match(text(), /Refresh and check Recent workflow runs/);
+  assert.ok(!button("Run once") && !button("Review one-time run"));
+  await click("Refresh");
+  assert.ok(!button("Run once"));
+  await click("Review one-time run");
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_once", "confirm", "controls", "run_once"]);
+  assert.equal(offered, 2);
 });

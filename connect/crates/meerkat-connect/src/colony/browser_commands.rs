@@ -618,6 +618,9 @@ fn run_once_plan<'a>(review: &'a Review, flow: &str, params_json: &str) -> Resul
         summary: "Run this workflow once now. Every step receives all inputs and the full output of its dependencies. The run can incur model costs.",
         details: json!({
             "operation":"run_once", "flow":flow, "params_json":params_json,
+            // Pass the effective input as text. A browser reparsing the object
+            // could round an integer that the host preserved exactly.
+            "effective_params_json":request["params"].to_string(),
             "definition_digest":workflow.definition_digest(),
             "all_steps_receive_parameters":true, "steps":workflow.steps(),
         }),

@@ -98,10 +98,21 @@ export function checkedControls(value) {
 }
 
 // Never label a host offer with a different operation or selection.
-function matchesSelection(details, command) {
+function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
       details.read.identity === command.identity && details.read.tool === command.tool;
+  }
+  if (command.action === "run_once") {
+    const selected = controls?.workflows[command.flow];
+    return details.operation === "run_once" && details.flow === command.flow &&
+      details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&
+      workflow([command.flow, details]) && details.definition_digest === selected?.definition_digest &&
+      details.steps.length === selected.steps.length && details.steps.every((step, index) => {
+        const expected = selected.steps[index];
+        return step.step === expected.step && step.member === expected.member &&
+          JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
+      });
   }
   if (command.action === "daily") {
     return details.flow === command.flow && details.time === command.time && details.timezone === command.timezone &&
@@ -110,9 +121,9 @@ function matchesSelection(details, command) {
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }
 
-export function checkedReview(value, command) {
+export function checkedReview(value, command, controls) {
   if (!text(value?.review_id) || !text(value.summary) || !text(value.details?.deployment) ||
-      !matchesSelection(value.details, command)) {
+      !matchesSelection(value.details, command, controls)) {
     throw new Error("The host did not provide a complete review for this selection. Nothing was confirmed.");
   }
   return value;
@@ -127,6 +138,12 @@ export function accessOperations({ server, complete, gated, active }) {
   }
   if (server) operations.push("account", "login", "logout");
   return operations;
+}
+
+export function runOnceReview(flow, format, inputs) {
+  const command = { action: "run_once", flow };
+  if (inputs.trim()) command.params_json = format === "json" ? inputs : JSON.stringify({ text: inputs });
+  return command;
 }
 
 export function dailyReview({ flow, time, timezone, inputs }) {

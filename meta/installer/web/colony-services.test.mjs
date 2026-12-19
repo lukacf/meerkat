@@ -2298,6 +2298,22 @@ test("Slack secret setup pins exactly one mode through preparation and review", 
   }
 });
 
+for (const optional of [false, true]) {
+  test(`Slack places source approval before protected setup for a ${optional ? "post-deploy" : "startup"} read`, async t => {
+    const { edit, document, button, calls } = await mount(t,
+      optional ? { ...services, required: [], optional: [scope] } : services);
+    await edit("Source", "slack");
+    const text = document.body.textContent;
+    assert.match(text, /Review and approve the source before entering a secret/);
+    const startup = /sign in before choosing Deploy/;
+    const later = /After deployment, open Service access and choose Review Slack secret setup/;
+    assert.match(text, optional ? later : startup);
+    assert.doesNotMatch(text, optional ? startup : later);
+    assert.ok(!button("Set Slack secret") && !button("Sign in"));
+    assert.deepEqual(calls, []);
+  });
+}
+
 test("switching back to browser setup discards file selection and requires fresh scope and destination approvals", async t => {
   const { edit, click, calls, button, document } = await mount(t);
   const confirm = () => document.querySelector('[type="checkbox"]');

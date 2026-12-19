@@ -1816,6 +1816,12 @@ meerkat_machine_later_runtime_internal_inputs!(
     OperationLifecycle => [
         RecordOperationLeftAtOwnerReload,
     ],
+    CancellationLifecycle => [
+        ObserveBoundaryCancellation,
+    ],
+    RunExecutionLifecycle => [
+        PlanBoundaryCompletion,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

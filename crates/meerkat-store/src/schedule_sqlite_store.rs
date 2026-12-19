@@ -2,7 +2,7 @@ use crate::StoreError;
 use crate::json_column::JsonColumnBytes;
 use crate::sqlite_store::begin_immediate_transaction;
 use async_trait::async_trait;
-use chrono::{DateTime, LocalResult, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use meerkat_schedule::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, AdmissionEvidence, AuthorizedOccurrenceWrite, AuthorizedScheduleWrite,
@@ -42,11 +42,13 @@ fn migration_0002_schedule_work_projections(tx: &Transaction<'_>) -> Result<(), 
     tx.execute_batch(ADD_SCHEDULES_NEXT_REFILL_COLUMN_SQL)?;
     tx.execute_batch(ADD_OCCURRENCES_ACTION_AT_COLUMN_SQL)?;
     tx.execute_batch(BACKFILL_SCHEDULES_NEXT_REFILL_SQL)?;
-    tx.execute_batch(BACKFILL_OCCURRENCES_ACTION_AT_SQL)?;
+    tx.execute_batch(&occurrence_action_sql(BACKFILL_OCCURRENCES_ACTION_AT_SQL))?;
     tx.execute_batch(CREATE_SCHEDULES_REFILL_INDEX_SQL)?;
     tx.execute_batch(CREATE_OCCURRENCES_ACTION_INDEX_SQL)?;
     tx.execute_batch(CREATE_OCCURRENCES_REFILL_PENDING_INDEX_SQL)?;
-    tx.execute_batch(CREATE_OCCURRENCES_ACTION_COHERENCE_TRIGGERS_SQL)?;
+    tx.execute_batch(&occurrence_action_sql(
+        CREATE_OCCURRENCES_ACTION_COHERENCE_TRIGGERS_SQL,
+    ))?;
     tx.execute_batch(CREATE_SCHEDULES_REFILL_COHERENCE_TRIGGERS_SQL)?;
     Ok(())
 }
@@ -512,8 +514,8 @@ SET action_at_ms = CASE
           AND s.phase = 'active'
     )
     THEN CASE
-        WHEN phase = 'pending' THEN due_at_ms
-        WHEN phase IN ('claimed', 'dispatching', 'awaiting_completion')
+        WHEN phase {due_clock} THEN due_at_ms
+        WHEN phase {lease_clock}
             THEN lease_expires_at_ms
         ELSE NULL
     END
@@ -545,8 +547,8 @@ WHEN NEW.action_at_ms IS NOT (
             WHERE s.schedule_id = NEW.schedule_id AND s.phase = 'active'
         )
         THEN CASE
-            WHEN NEW.phase = 'pending' THEN NEW.due_at_ms
-            WHEN NEW.phase IN ('claimed', 'dispatching', 'awaiting_completion')
+            WHEN NEW.phase {due_clock} THEN NEW.due_at_ms
+            WHEN NEW.phase {lease_clock}
                 THEN NEW.lease_expires_at_ms
             ELSE NULL
         END
@@ -561,8 +563,8 @@ BEGIN
             WHERE s.schedule_id = NEW.schedule_id AND s.phase = 'active'
         )
         THEN CASE
-            WHEN NEW.phase = 'pending' THEN NEW.due_at_ms
-            WHEN NEW.phase IN ('claimed', 'dispatching', 'awaiting_completion')
+            WHEN NEW.phase {due_clock} THEN NEW.due_at_ms
+            WHEN NEW.phase {lease_clock}
                 THEN NEW.lease_expires_at_ms
             ELSE NULL
         END
@@ -581,8 +583,8 @@ WHEN NEW.action_at_ms IS NOT (
             WHERE s.schedule_id = NEW.schedule_id AND s.phase = 'active'
         )
         THEN CASE
-            WHEN NEW.phase = 'pending' THEN NEW.due_at_ms
-            WHEN NEW.phase IN ('claimed', 'dispatching', 'awaiting_completion')
+            WHEN NEW.phase {due_clock} THEN NEW.due_at_ms
+            WHEN NEW.phase {lease_clock}
                 THEN NEW.lease_expires_at_ms
             ELSE NULL
         END
@@ -597,8 +599,8 @@ BEGIN
             WHERE s.schedule_id = NEW.schedule_id AND s.phase = 'active'
         )
         THEN CASE
-            WHEN NEW.phase = 'pending' THEN NEW.due_at_ms
-            WHEN NEW.phase IN ('claimed', 'dispatching', 'awaiting_completion')
+            WHEN NEW.phase {due_clock} THEN NEW.due_at_ms
+            WHEN NEW.phase {lease_clock}
                 THEN NEW.lease_expires_at_ms
             ELSE NULL
         END
@@ -614,8 +616,8 @@ BEGIN
     UPDATE schedule_occurrences
     SET action_at_ms = CASE
         WHEN NEW.phase = 'active' THEN CASE
-            WHEN phase = 'pending' THEN due_at_ms
-            WHEN phase IN ('claimed', 'dispatching', 'awaiting_completion')
+            WHEN phase {due_clock} THEN due_at_ms
+            WHEN phase {lease_clock}
                 THEN lease_expires_at_ms
             ELSE NULL
         END
@@ -720,7 +722,7 @@ struct ClaimScanCursor {
 struct ClaimCandidateRow {
     cursor: ClaimScanCursor,
     schedule_id: String,
-    occurrence_json: Vec<u8>,
+    occurrence: Result<Occurrence, StoreError>,
     schedule_json: Vec<u8>,
     /// The schedule's refill time as the candidate page read it, before
     /// any write of the scan.
@@ -761,6 +763,15 @@ WHERE next_refill_at_ms IS NOT NULL
 ORDER BY next_refill_at_ms ASC, schedule_id ASC
 LIMIT 1";
 
+const STORE_CLOCK_SQL: &str = "SELECT CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)";
+
+// One snapshot, including when a refill transaction removes its deadline
+// and installs its first occurrence. Reading the heads in two statements
+// can see the empty side of both snapshots.
+static NEXT_ACTION_TIME_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{STORE_CLOCK_SQL}, ({NEXT_OCCURRENCE_ACTION_TIME_SQL}), ({NEXT_REFILL_TIME_SQL})")
+});
+
 const REFILL_CANDIDATE_PAGE_START_SQL: &str = r"
 SELECT schedule_id, revision, schedule_json, next_refill_at_ms
 FROM schedule_schedules INDEXED BY schedule_schedules_refill_idx
@@ -790,39 +801,107 @@ WHERE next_refill_at_ms IS NOT NULL
 ORDER BY next_refill_at_ms ASC, schedule_id ASC
 LIMIT ?4";
 
-const REFILL_PENDING_OCCURRENCES_SQL: &str = r"
-SELECT occurrence_id, occurrence_json
-FROM schedule_occurrences INDEXED BY schedule_occurrences_refill_pending_idx
+// Every query which decodes an occurrence brings the columns that
+// selected it. The first eight columns have the same order everywhere.
+// Claims extend the selection with the active schedule and its clocks.
+macro_rules! select_occurrences {
+    ($tail:literal) => {
+        concat!(
+            "SELECT o.occurrence_json, o.occurrence_id, o.schedule_id, o.phase, ",
+            "o.schedule_revision, o.occurrence_ordinal, o.due_at_ms, o.lease_expires_at_ms ",
+            $tail
+        )
+    };
+}
+
+/// The released SQLite projection. Writes and reads use the same encoding.
+/// Neither the projection nor a cursor grants a transition.
+struct OccurrenceColumns {
+    occurrence_id: String,
+    schedule_id: String,
+    phase: &'static str,
+    revision: i64,
+    ordinal: i64,
+    due_at_ms: i64,
+    lease_expires_at_ms: Option<i64>,
+}
+
+impl OccurrenceColumns {
+    fn project(occurrence: &Occurrence) -> Result<Self, StoreError> {
+        Ok(Self {
+            occurrence_id: occurrence.occurrence_id.to_string(),
+            schedule_id: occurrence.schedule_id.to_string(),
+            phase: occurrence.phase.storage_label(),
+            revision: i64::try_from(occurrence.schedule_revision.0).map_err(|_| {
+                StoreError::Internal("occurrence revision exceeds the SQLite index range".into())
+            })?,
+            ordinal: i64::try_from(occurrence.occurrence_ordinal.0).map_err(|_| {
+                StoreError::Internal("occurrence ordinal exceeds the SQLite index range".into())
+            })?,
+            due_at_ms: millis(occurrence.due_at_utc),
+            lease_expires_at_ms: occurrence.lease_expires_at_utc.map(millis),
+        })
+    }
+
+    fn matches(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
+        use rusqlite::types::ValueRef::Text;
+        Ok(row.get_ref(1)? == Text(self.occurrence_id.as_bytes())
+            && row.get_ref(2)? == Text(self.schedule_id.as_bytes())
+            && row.get_ref(3)? == Text(self.phase.as_bytes())
+            && row.get::<_, i64>(4)? == self.revision
+            && row.get::<_, i64>(5)? == self.ordinal
+            && row.get::<_, i64>(6)? == self.due_at_ms
+            && row.get::<_, Option<i64>>(7)? == self.lease_expires_at_ms)
+    }
+}
+
+fn indexed_occurrence(row: &rusqlite::Row<'_>) -> Result<Occurrence, StoreError> {
+    let bytes = row.get::<_, JsonColumnBytes>(0)?.into_bytes();
+    let occurrence = serde_json::from_slice(&bytes)?;
+    if !OccurrenceColumns::project(&occurrence)?.matches(row)? {
+        return Err(StoreError::Internal(
+            "occurrence index disagrees with the stored occurrence".into(),
+        ));
+    }
+    Ok(occurrence)
+}
+
+const REFILL_PENDING_OCCURRENCES_SQL: &str = select_occurrences!(
+    r"
+FROM schedule_occurrences o INDEXED BY schedule_occurrences_refill_pending_idx
 WHERE schedule_id = ?1
   AND phase = 'pending'
   AND schedule_revision = ?2
-ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC";
+ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC"
+);
 
 /// Latest wins among overdue occurrences: the newest pending occurrence of
 /// one schedule revision that is due. The claim scan pages; this read does
 /// not, so an occurrence beyond the scan's page is still the newest.
-const NEWEST_DUE_PENDING_OCCURRENCE_SQL: &str = r"
-SELECT occurrence_json
-FROM schedule_occurrences
+const NEWEST_DUE_PENDING_OCCURRENCE_SQL: &str = select_occurrences!(
+    r"
+FROM schedule_occurrences o
 WHERE schedule_id = ?1
   AND phase = 'pending'
   AND schedule_revision = ?2
   AND due_at_ms <= ?3
 ORDER BY due_at_ms DESC, occurrence_ordinal DESC, occurrence_id DESC
-LIMIT 1";
+LIMIT 1"
+);
 
 /// Latest wins among overdue occurrences: the pending occurrences of one
 /// schedule revision that are due before a given occurrence, oldest first.
 /// The first claim of that occurrence ends the never-claimed ones for it
 /// (`meerkat_schedule::older_never_claimed`).
-const PENDING_OCCURRENCES_DUE_BEFORE_SQL: &str = r"
-SELECT occurrence_json
-FROM schedule_occurrences
+const PENDING_OCCURRENCES_DUE_BEFORE_SQL: &str = select_occurrences!(
+    r"
+FROM schedule_occurrences o
 WHERE schedule_id = ?1
   AND phase = 'pending'
   AND schedule_revision = ?2
   AND due_at_ms < ?3
-ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC";
+ORDER BY due_at_ms ASC, occurrence_ordinal ASC, occurrence_id ASC"
+);
 
 /// Latest wins among overdue occurrences: the due time of the newest
 /// occurrence of one schedule revision, due before a given occurrence,
@@ -849,26 +928,19 @@ LIMIT 1";
 /// the newest one claimed before it (`NEWEST_CLAIMED_DUE_BEFORE_SQL`). The
 /// ones that ended for the given occurrence, by name, are what its wake
 /// replaces (`meerkat_schedule::replaced_due_times`).
-const SUPERSEDED_OCCURRENCES_DUE_BETWEEN_SQL: &str = r"
-SELECT occurrence_json
-FROM schedule_occurrences
+const SUPERSEDED_OCCURRENCES_DUE_BETWEEN_SQL: &str = select_occurrences!(
+    r"
+FROM schedule_occurrences o
 WHERE schedule_id = ?1
   AND phase = 'superseded'
   AND schedule_revision = ?2
   AND due_at_ms < ?3
-  AND due_at_ms > ?4";
+  AND due_at_ms > ?4"
+);
 
-const CLAIM_CANDIDATE_PAGE_START_SQL: &str = r"
-SELECT
-  o.occurrence_id,
-  o.schedule_id,
-  o.occurrence_json,
-  s.schedule_json,
-  o.action_at_ms,
-  o.due_at_ms,
-  o.schedule_revision,
-  o.occurrence_ordinal,
-  s.next_refill_at_ms
+const CLAIM_CANDIDATE_PAGE_START_SQL: &str = select_occurrences!(
+    r"
+, o.action_at_ms, s.schedule_json, s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -877,19 +949,12 @@ WHERE o.action_at_ms IS NOT NULL
   AND s.phase = 'active'
 ORDER BY o.action_at_ms ASC, o.due_at_ms ASC, o.schedule_revision ASC,
          o.occurrence_ordinal ASC, o.occurrence_id ASC
-LIMIT ?2";
+LIMIT ?2"
+);
 
-const CLAIM_CANDIDATE_PAGE_AFTER_SQL: &str = r"
-SELECT
-  o.occurrence_id,
-  o.schedule_id,
-  o.occurrence_json,
-  s.schedule_json,
-  o.action_at_ms,
-  o.due_at_ms,
-  o.schedule_revision,
-  o.occurrence_ordinal,
-  s.next_refill_at_ms
+const CLAIM_CANDIDATE_PAGE_AFTER_SQL: &str = select_occurrences!(
+    r"
+, o.action_at_ms, s.schedule_json, s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -905,19 +970,12 @@ WHERE o.action_at_ms IS NOT NULL
   ) > (?2, ?3, ?4, ?5, ?6)
 ORDER BY o.action_at_ms ASC, o.due_at_ms ASC, o.schedule_revision ASC,
          o.occurrence_ordinal ASC, o.occurrence_id ASC
-LIMIT ?7";
+LIMIT ?7"
+);
 
-const CLAIM_CANDIDATE_PAGE_THROUGH_SQL: &str = r"
-SELECT
-  o.occurrence_id,
-  o.schedule_id,
-  o.occurrence_json,
-  s.schedule_json,
-  o.action_at_ms,
-  o.due_at_ms,
-  o.schedule_revision,
-  o.occurrence_ordinal,
-  s.next_refill_at_ms
+const CLAIM_CANDIDATE_PAGE_THROUGH_SQL: &str = select_occurrences!(
+    r"
+, o.action_at_ms, s.schedule_json, s.next_refill_at_ms
 FROM schedule_occurrences o INDEXED BY schedule_occurrences_action_idx
 CROSS JOIN schedule_schedules s
 WHERE o.action_at_ms IS NOT NULL
@@ -933,7 +991,8 @@ WHERE o.action_at_ms IS NOT NULL
   ) <= (?2, ?3, ?4, ?5, ?6)
 ORDER BY o.action_at_ms ASC, o.due_at_ms ASC, o.schedule_revision ASC,
          o.occurrence_ordinal ASC, o.occurrence_id ASC
-LIMIT ?7";
+LIMIT ?7"
+);
 
 /// Maximum idle time for one guarded schedule connection.
 ///
@@ -1364,18 +1423,9 @@ impl SqliteScheduleStore {
         &self,
         occurrence_id: &meerkat_schedule::OccurrenceId,
     ) -> Result<Option<Occurrence>, StoreError> {
-        let occurrence_id = occurrence_id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT occurrence_json FROM schedule_occurrences WHERE occurrence_id = ?1",
-                params![occurrence_id],
-                |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
-            )
-            .optional()?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(StoreError::Serialization))
-            .transpose()
-        })
-        .await
+        let occurrence_id = occurrence_id.clone();
+        self.with_conn(move |conn| read_occurrence(conn, &occurrence_id))
+            .await
     }
 
     async fn list_occurrences_impl(
@@ -1383,47 +1433,18 @@ impl SqliteScheduleStore {
         filter: OccurrenceFilter,
     ) -> Result<Vec<Occurrence>, StoreError> {
         self.with_conn(move |conn| {
-            // Ask 19's claim-scan doctrine, applied to the listing (2026-07-29
-            // incident: the unbounded `SELECT *` deserialized every row ever
-            // written, so accumulated terminal history made every list call
-            // O(all rows) — a past deployment's operator remedy was wiping
-            // the tables). The indexed columns are write-coherent projections
-            // of the canonical JSON, so SQL prefilters the scan; the Rust
-            // chain below is retained unchanged as the deciding authority for
-            // every row the prefilter admits.
+            // Keep terminal history out of the scan. Use the store
+            // contract to check the full precision bounds on each candidate.
             let (sql, sql_params) = occurrence_list_query(&filter);
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |row| {
-                Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes())
-            })?;
+            let rows =
+                stmt.query_and_then(rusqlite::params_from_iter(sql_params), indexed_occurrence)?;
             let mut occurrences = Vec::new();
             for row in rows {
-                let bytes = row?;
-                let occurrence: Occurrence =
-                    serde_json::from_slice(&bytes).map_err(StoreError::Serialization)?;
-                if !filter.include_terminal && occurrence.is_terminal() {
-                    continue;
-                }
-                if filter
-                    .schedule_id
-                    .as_ref()
-                    .is_some_and(|schedule_id| &occurrence.schedule_id != schedule_id)
-                {
-                    continue;
-                }
-                if filter.phase.is_some_and(|phase| occurrence.phase != phase) {
-                    continue;
-                }
-                if filter
-                    .due_after_utc
-                    .is_some_and(|due_after| occurrence.due_at_utc < due_after)
-                {
-                    continue;
-                }
-                if filter
-                    .due_before_utc
-                    .is_some_and(|due_before| occurrence.due_at_utc > due_before)
-                {
+                let occurrence = row?;
+                // Only conservative millisecond bounds can admit an extra
+                // row. The columns supplying those bounds were checked first.
+                if !filter.matches(&occurrence) {
                     continue;
                 }
                 occurrences.push(occurrence);
@@ -1472,7 +1493,7 @@ impl SqliteScheduleStore {
             .with_conn(move |conn| {
                 let tx = conn.transaction()?;
                 let store_now_ms = select_store_now_ms(&tx)?;
-                let store_now_utc = utc_from_millis(store_now_ms);
+                let store_now_utc = utc_from_millis(store_now_ms)?;
                 if limit == 0 {
                     tx.commit()?;
                     return Ok((
@@ -1534,6 +1555,18 @@ impl SqliteScheduleStore {
                         });
                         continue;
                     }
+                    let refill_at_utc = match utc_from_millis(row.cursor.refill_at_ms) {
+                        Ok(time) => time,
+                        Err(error) => {
+                            row_faults.push(ScheduleStoreRowFault {
+                                schedule_id: Some(schedule_id),
+                                occurrence_id: None,
+                                kind: ScheduleStoreRowFaultKind::Deserialization,
+                                detail: format!("refill deadline: {error}"),
+                            });
+                            continue;
+                        }
+                    };
                     let (pending_occurrences, pending_faults, poisoned) =
                         read_pending_occurrences_for_refill(
                             &tx,
@@ -1550,7 +1583,7 @@ impl SqliteScheduleStore {
                     candidates.push(ScheduleRefillCandidate {
                         schedule,
                         pending_occurrences,
-                        refill_at_utc: utc_from_millis(row.cursor.refill_at_ms),
+                        refill_at_utc,
                     });
                 }
                 tx.commit()?;
@@ -1587,7 +1620,7 @@ impl SqliteScheduleStore {
             .with_conn(move |conn| {
                 let tx = begin_immediate_transaction(conn)?;
                 let store_now_ms = select_store_now_ms(&tx)?;
-                let store_now_utc = utc_from_millis(store_now_ms);
+                let store_now_utc = utc_from_millis(store_now_ms)?;
                 verify_executor_lease_in_txn(&tx, &executor_lease, store_now_ms)?;
 
                 let limit = request.limit;
@@ -1638,9 +1671,6 @@ impl SqliteScheduleStore {
                 let mut newest_due = NewestDueIndex::default();
                 let mut newest_due_read = std::collections::BTreeMap::new();
                 for candidate in candidates {
-                    let planning_owed = candidate
-                        .schedule_refill_at_ms
-                        .is_some_and(|refill_at_ms| refill_at_ms <= store_now_ms);
                     let occurrence_id = candidate.cursor.occurrence_id;
                     let schedule_id = candidate.schedule_id;
                     // Per-row tolerance: one poisoned row is reported and the
@@ -1658,25 +1688,48 @@ impl SqliteScheduleStore {
                             continue;
                         }
                     };
-                    if schedule.phase != SchedulePhase::Active {
+                    if schedule.schedule_id.to_string() != schedule_id
+                        || schedule.phase != SchedulePhase::Active
+                    {
+                        row_faults.push(ScheduleStoreRowFault {
+                            schedule_id: Some(schedule_id),
+                            occurrence_id: Some(occurrence_id),
+                            kind: ScheduleStoreRowFaultKind::Deserialization,
+                            detail: "claim schedule index disagrees with active row".into(),
+                        });
                         continue;
                     }
-                    if planning_owed {
-                        newest_due.observe_planning_owed(&schedule.schedule_id);
+                    match candidate
+                        .schedule_refill_at_ms
+                        .map(utc_from_millis)
+                        .transpose()
+                    {
+                        Ok(Some(at)) if at <= store_now_utc => {
+                            newest_due.observe_planning_owed(&schedule.schedule_id);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            row_faults.push(ScheduleStoreRowFault {
+                                schedule_id: Some(schedule_id),
+                                occurrence_id: Some(occurrence_id),
+                                kind: ScheduleStoreRowFaultKind::Deserialization,
+                                detail: format!("claim refill deadline: {error}"),
+                            });
+                            continue;
+                        }
                     }
-                    let occurrence: Occurrence =
-                        match serde_json::from_slice(&candidate.occurrence_json) {
-                            Ok(occurrence) => occurrence,
-                            Err(error) => {
-                                row_faults.push(ScheduleStoreRowFault {
-                                    schedule_id: Some(schedule_id),
-                                    occurrence_id: Some(occurrence_id),
-                                    kind: ScheduleStoreRowFaultKind::Deserialization,
-                                    detail: format!("occurrence row: {error}"),
-                                });
-                                continue;
-                            }
-                        };
+                    let occurrence: Occurrence = match candidate.occurrence {
+                        Ok(occurrence) => occurrence,
+                        Err(error) => {
+                            row_faults.push(ScheduleStoreRowFault {
+                                schedule_id: Some(schedule_id),
+                                occurrence_id: Some(occurrence_id),
+                                kind: ScheduleStoreRowFaultKind::Deserialization,
+                                detail: format!("occurrence row: {error}"),
+                            });
+                            continue;
+                        }
+                    };
                     occurrences.push(occurrence);
                 }
 
@@ -1969,7 +2022,7 @@ impl ScheduleStore for SqliteScheduleStore {
             if let Some(current_owner) = active_owner.as_deref()
                 && row.expires_at_ms.is_some_and(|expiry| expiry > now_ms)
             {
-                let expires_at_utc = executor_utc_from_millis(row.expires_at_ms.ok_or_else(|| {
+                let expires_at_utc = utc_from_millis(row.expires_at_ms.ok_or_else(|| {
                     StoreError::Internal("active executor lease omitted expiry".into())
                 })?)?;
                 let current_owner_id = current_owner.to_string();
@@ -1997,8 +2050,8 @@ impl ScheduleStore for SqliteScheduleStore {
                 u64::try_from(fencing_token).map_err(|_| {
                     StoreError::Internal("negative executor fencing token".into())
                 })?,
-                executor_utc_from_millis(now_ms)?,
-                executor_utc_from_millis(expires_at_ms)?,
+                utc_from_millis(now_ms)?,
+                utc_from_millis(expires_at_ms)?,
             );
             tx.commit()?;
             Ok(AcquireScheduleExecutorLeaseOutcome::Acquired(lease))
@@ -2039,7 +2092,7 @@ impl ScheduleStore for SqliteScheduleStore {
                 request.lease.lease_token(),
                 request.lease.fencing_token(),
                 request.lease.acquired_at_utc(),
-                executor_utc_from_millis(expires_at_ms)?,
+                utc_from_millis(expires_at_ms)?,
             );
             tx.commit()?;
             Ok(RenewScheduleExecutorLeaseOutcome::Renewed(renewed))
@@ -2090,23 +2143,21 @@ impl ScheduleStore for SqliteScheduleStore {
                     fencing_token: u64::try_from(row.fencing_token).map_err(|_| {
                         StoreError::Internal("negative executor fencing token".into())
                     })?,
-                    acquired_at_utc: executor_utc_from_millis(row.acquired_at_ms.ok_or_else(
-                        || {
-                            StoreError::Internal(
-                                "active executor lease omitted acquisition time".into(),
-                            )
-                        },
-                    )?)?,
-                    expires_at_utc: executor_utc_from_millis(row.expires_at_ms.ok_or_else(
-                        || StoreError::Internal("active executor lease omitted expiry".into()),
-                    )?)?,
+                    acquired_at_utc: utc_from_millis(row.acquired_at_ms.ok_or_else(|| {
+                        StoreError::Internal(
+                            "active executor lease omitted acquisition time".into(),
+                        )
+                    })?)?,
+                    expires_at_utc: utc_from_millis(row.expires_at_ms.ok_or_else(|| {
+                        StoreError::Internal("active executor lease omitted expiry".into())
+                    })?)?,
                 })
             } else {
                 None
             };
             tx.commit()?;
             Ok(ScheduleExecutorLeaseObservation {
-                store_now_utc: executor_utc_from_millis(now_ms)?,
+                store_now_utc: utc_from_millis(now_ms)?,
                 active,
             })
         })
@@ -2115,32 +2166,26 @@ impl ScheduleStore for SqliteScheduleStore {
     }
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, ScheduleStoreError> {
-        self.with_conn(move |conn| Ok(utc_from_millis(select_store_now_ms(conn)?)))
+        self.with_conn(move |conn| utc_from_millis(select_store_now_ms(conn)?))
             .await
             .map_err(into_schedule_store_error)
     }
 
     async fn next_action_time_utc(&self) -> Result<ScheduleStoreActionTime, ScheduleStoreError> {
         self.with_conn(move |conn| {
-            let store_now_utc = utc_from_millis(select_store_now_ms(conn)?);
-            let next_occurrence_action_ms = conn
-                .query_row(NEXT_OCCURRENCE_ACTION_TIME_SQL, [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()?;
-            let next_refill_ms = conn
-                .query_row(NEXT_REFILL_TIME_SQL, [], |row| row.get::<_, i64>(0))
-                .optional()?;
-            let next_action_ms = match (next_occurrence_action_ms, next_refill_ms) {
-                (Some(occurrence), Some(refill)) => Some(occurrence.min(refill)),
-                (Some(occurrence), None) => Some(occurrence),
-                (None, Some(refill)) => Some(refill),
-                (None, None) => None,
-            };
-            Ok(ScheduleStoreActionTime {
-                store_now_utc,
-                next_action_at_utc: next_action_ms.map(utc_from_millis),
-            })
+            let (now, occurrence, refill) =
+                conn.query_row(NEXT_ACTION_TIME_SQL.as_str(), [], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                })?;
+            Ok(ScheduleStoreActionTime::from_heads(
+                utc_from_millis(now)?,
+                occurrence.map(utc_from_millis).transpose()?,
+                refill.map(utc_from_millis).transpose()?,
+            ))
         })
         .await
         .map_err(into_schedule_store_error)
@@ -2324,8 +2369,8 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<RenewOccurrenceLeaseResult, ScheduleStoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            let store_now_utc = utc_from_millis(select_store_now_ms(&tx)?);
-            let Some(current) = read_occurrence_in_txn(&tx, &request.occurrence_id)? else {
+            let store_now_utc = utc_from_millis(select_store_now_ms(&tx)?)?;
+            let Some(current) = read_occurrence(&tx, &request.occurrence_id)? else {
                 tx.commit()?;
                 return Ok(RenewOccurrenceLeaseResult {
                     store_now_utc,
@@ -2371,19 +2416,10 @@ impl ScheduleStore for SqliteScheduleStore {
         expected_claim_token: Option<Uuid>,
         transition: OccurrenceLifecycleInput,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let occurrence_id = occurrence_id.to_string();
+        let occurrence_id = occurrence_id.clone();
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            let current = tx
-                .query_row(
-                    "SELECT occurrence_json FROM schedule_occurrences WHERE occurrence_id = ?1",
-                    params![occurrence_id],
-                    |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
-                )
-                .optional()?
-                .map(|bytes| serde_json::from_slice::<Occurrence>(&bytes))
-                .transpose()
-                .map_err(StoreError::Serialization)?;
+            let current = read_occurrence(&tx, &occurrence_id)?;
             let Some(current) = current else {
                 tx.commit()?;
                 return Ok(None);
@@ -2418,7 +2454,7 @@ impl ScheduleStore for SqliteScheduleStore {
         let occurrence_id = occurrence_id.clone();
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            let Some(current) = read_occurrence_in_txn(&tx, &occurrence_id)? else {
+            let Some(current) = read_occurrence(&tx, &occurrence_id)? else {
                 tx.commit()?;
                 return Ok(None);
             };
@@ -2479,7 +2515,7 @@ impl ScheduleStore for SqliteScheduleStore {
         let occurrence_id = occurrence_id.clone();
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            let Some(current) = read_occurrence_in_txn(&tx, &occurrence_id)? else {
+            let Some(current) = read_occurrence(&tx, &occurrence_id)? else {
                 tx.commit()?;
                 return Ok(None);
             };
@@ -2623,17 +2659,16 @@ fn verify_executor_lease_in_txn(
     Ok(())
 }
 
-fn read_occurrence_in_txn(
-    tx: &rusqlite::Transaction<'_>,
+fn read_occurrence(
+    conn: &Connection,
     occurrence_id: &OccurrenceId,
 ) -> Result<Option<Occurrence>, StoreError> {
-    tx.query_row(
-        "SELECT occurrence_json FROM schedule_occurrences WHERE occurrence_id = ?1",
+    conn.query_row(
+        select_occurrences!("FROM schedule_occurrences o WHERE occurrence_id = ?1"),
         params![occurrence_id.to_string()],
-        |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+        |row| Ok(indexed_occurrence(row)),
     )
     .optional()?
-    .map(|bytes| serde_json::from_slice(&bytes).map_err(StoreError::Serialization))
     .transpose()
 }
 
@@ -2702,7 +2737,7 @@ fn verify_occurrence_write_in_txn(
     write: &AuthorizedOccurrenceWrite,
     new_in_batch: &mut std::collections::BTreeSet<OccurrenceDueKey>,
 ) -> Result<Option<RefusedWrite>, StoreError> {
-    let current = read_occurrence_in_txn(tx, write.occurrence_id())?;
+    let current = read_occurrence(tx, write.occurrence_id())?;
     if let Err(lost_precondition) = write.precondition().check_current(current.as_ref()) {
         return Ok(Some(RefusedWrite(lost_precondition)));
     }
@@ -2841,6 +2876,7 @@ fn write_occurrence_in_txn(
         .validate_machine_projection()
         .map_err(StoreError::Internal)?;
     let occurrence_json = serde_json::to_vec(occurrence)?;
+    let index = OccurrenceColumns::project(occurrence)?;
     tx.execute(
         r"
         INSERT INTO schedule_occurrences (
@@ -2859,11 +2895,7 @@ fn write_occurrence_in_txn(
                 WHEN (
                     SELECT phase FROM schedule_schedules WHERE schedule_id = ?2
                 ) = 'active'
-                THEN CASE
-                    WHEN ?3 = 'pending' THEN ?6
-                    WHEN ?3 IN ('claimed', 'dispatching', 'awaiting_completion') THEN ?7
-                    ELSE NULL
-                END
+                THEN ?9
                 ELSE NULL
             END,
             ?8
@@ -2879,14 +2911,15 @@ fn write_occurrence_in_txn(
             occurrence_json = excluded.occurrence_json
         ",
         params![
-            occurrence.occurrence_id.to_string(),
-            occurrence.schedule_id.to_string(),
-            occurrence_phase_label(occurrence.phase),
-            i64::try_from(occurrence.schedule_revision.0).unwrap_or(i64::MAX),
-            i64::try_from(occurrence.occurrence_ordinal.0).unwrap_or(i64::MAX),
-            millis(occurrence.due_at_utc),
-            occurrence.lease_expires_at_utc.map(millis),
+            index.occurrence_id,
+            index.schedule_id,
+            index.phase,
+            index.revision,
+            index.ordinal,
+            index.due_at_ms,
+            index.lease_expires_at_ms,
             occurrence_json,
+            occurrence.next_action_at_utc().map(millis),
         ],
     )?;
     Ok(())
@@ -2916,18 +2949,26 @@ fn claim_scan_limit(claim_limit: usize) -> i64 {
 }
 
 fn claim_candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimCandidateRow> {
+    let action_at_ms = row.get(8)?;
     Ok(ClaimCandidateRow {
         cursor: ClaimScanCursor {
-            occurrence_id: row.get(0)?,
-            action_at_ms: row.get(4)?,
-            due_at_ms: row.get(5)?,
-            schedule_revision: row.get(6)?,
-            occurrence_ordinal: row.get(7)?,
+            occurrence_id: row.get(1)?,
+            action_at_ms,
+            due_at_ms: row.get(6)?,
+            schedule_revision: row.get(4)?,
+            occurrence_ordinal: row.get(5)?,
         },
-        schedule_id: row.get(1)?,
-        occurrence_json: row.get::<_, JsonColumnBytes>(2)?.into_bytes(),
-        schedule_json: row.get::<_, JsonColumnBytes>(3)?.into_bytes(),
-        schedule_refill_at_ms: row.get(8)?,
+        schedule_id: row.get(2)?,
+        occurrence: indexed_occurrence(row).and_then(|occurrence| {
+            if occurrence.next_action_at_utc().map(millis) != Some(action_at_ms) {
+                return Err(StoreError::Internal(
+                    "occurrence wake disagrees with active row".into(),
+                ));
+            }
+            Ok(occurrence)
+        }),
+        schedule_json: row.get::<_, JsonColumnBytes>(9)?.into_bytes(),
+        schedule_refill_at_ms: row.get(10)?,
     })
 }
 
@@ -3019,18 +3060,15 @@ fn read_pending_occurrences_for_refill(
 ) -> Result<(Vec<Occurrence>, Vec<ScheduleStoreRowFault>, bool), StoreError> {
     let mut stmt = tx.prepare(REFILL_PENDING_OCCURRENCES_SQL)?;
     let rows = stmt.query_map(params![schedule_id, revision], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, JsonColumnBytes>(1)?.into_bytes(),
-        ))
+        Ok((row.get::<_, String>(1)?, indexed_occurrence(row)))
     })?;
     let mut occurrences = Vec::new();
     let mut row_faults = Vec::new();
     let mut poisoned = false;
     for row in rows {
-        let (occurrence_id, bytes) = row?;
-        let occurrence: Occurrence = match serde_json::from_slice(&bytes) {
-            Ok(occurrence) => occurrence,
+        let (occurrence_id, occurrence) = row?;
+        match occurrence {
+            Ok(occurrence) => occurrences.push(occurrence),
             Err(error) => {
                 poisoned = true;
                 row_faults.push(ScheduleStoreRowFault {
@@ -3039,25 +3077,8 @@ fn read_pending_occurrences_for_refill(
                     kind: ScheduleStoreRowFaultKind::Deserialization,
                     detail: format!("refill pending row: {error}"),
                 });
-                continue;
             }
-        };
-        let projected_revision = i64::try_from(occurrence.schedule_revision.0).unwrap_or(i64::MAX);
-        if occurrence.occurrence_id.to_string() != occurrence_id
-            || occurrence.schedule_id.to_string() != schedule_id
-            || occurrence.phase != meerkat_schedule::OccurrencePhase::Pending
-            || projected_revision != revision
-        {
-            poisoned = true;
-            row_faults.push(ScheduleStoreRowFault {
-                schedule_id: Some(schedule_id.to_string()),
-                occurrence_id: Some(occurrence_id),
-                kind: ScheduleStoreRowFaultKind::Deserialization,
-                detail: "refill pending SQL projection disagrees with typed row".to_string(),
-            });
-            continue;
         }
-        occurrences.push(occurrence);
     }
     Ok((occurrences, row_faults, poisoned))
 }
@@ -3165,13 +3186,13 @@ fn read_newest_due_in_txn(
         .query_row(
             NEWEST_DUE_PENDING_OCCURRENCE_SQL,
             params![schedule_id, revision, store_now_ms],
-            |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+            |row| Ok(indexed_occurrence(row)),
         )
         .optional()?;
-    let Some(bytes) = newest else {
+    let Some(newest) = newest else {
         return Ok(None);
     };
-    let newest: Occurrence = match serde_json::from_slice(&bytes) {
+    let newest = match newest {
         Ok(newest) => newest,
         Err(error) => {
             return Ok(Some((
@@ -3448,21 +3469,18 @@ fn end_older_for_first_claim_in_txn(
         return Ok(Ok(()));
     }
     let revision = i64::try_from(claimed.schedule_revision.0).unwrap_or(i64::MAX);
-    let pending: Vec<Vec<u8>> = {
-        let mut stmt = tx.prepare(PENDING_OCCURRENCES_DUE_BEFORE_SQL)?;
-        let rows = stmt.query_map(
-            params![
-                claimed.schedule_id.to_string(),
-                revision,
-                millis(claimed.due_at_utc)
-            ],
-            |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
-        )?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let mut decoded = Vec::with_capacity(pending.len());
-    for bytes in &pending {
-        match serde_json::from_slice::<Occurrence>(bytes) {
+    let mut stmt = tx.prepare(PENDING_OCCURRENCES_DUE_BEFORE_SQL)?;
+    let rows = stmt.query_map(
+        params![
+            claimed.schedule_id.to_string(),
+            revision,
+            millis(claimed.due_at_utc)
+        ],
+        |row| Ok(indexed_occurrence(row)),
+    )?;
+    let mut decoded = Vec::new();
+    for row in rows {
+        match row? {
             Ok(occurrence) => decoded.push(occurrence),
             Err(error) => {
                 return Ok(Err(claim_row_fault(
@@ -3545,11 +3563,11 @@ fn read_replaced_due_times_in_txn(
             due_ms,
             newest_claimed_before_ms.unwrap_or(i64::MIN)
         ],
-        |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
+        |row| Ok(indexed_occurrence(row)),
     )?;
     let mut ended = Vec::new();
-    for bytes in rows {
-        match serde_json::from_slice::<Occurrence>(&bytes?) {
+    for row in rows {
+        match row? {
             Ok(occurrence) => ended.push(occurrence),
             Err(error) => {
                 return Ok(Err(claim_row_fault(
@@ -3573,20 +3591,18 @@ fn supersede_outstanding_occurrences_in_txn(
     schedule: &Schedule,
     supersession: PendingSupersession,
 ) -> Result<Vec<AuthorizedOccurrenceWrite>, StoreError> {
-    let mut stmt = tx.prepare(
-        "SELECT occurrence_json
-         FROM schedule_occurrences
+    let mut stmt = tx.prepare(select_occurrences!(
+        "FROM schedule_occurrences o
          WHERE schedule_id = ?1
-         ORDER BY due_at_ms ASC, schedule_revision ASC, occurrence_ordinal ASC",
+         ORDER BY due_at_ms ASC, schedule_revision ASC, occurrence_ordinal ASC"
+    ))?;
+    let rows = stmt.query_and_then(
+        params![schedule.schedule_id.to_string()],
+        indexed_occurrence,
     )?;
-    let rows = stmt.query_map(params![schedule.schedule_id.to_string()], |row| {
-        Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes())
-    })?;
     let mut writes = Vec::new();
     for row in rows {
-        let bytes = row?;
-        let occurrence: Occurrence =
-            serde_json::from_slice(&bytes).map_err(StoreError::Serialization)?;
+        let occurrence = row?;
         // 0.7.2 D1: supersede every non-terminal row regardless of phase
         // (Pending, Claimed, Dispatching, AwaitingCompletion). The old
         // `phase != Pending → continue` filter was shell policy narrowing
@@ -3625,69 +3641,35 @@ fn schedule_phase_label(phase: meerkat_schedule::SchedulePhase) -> &'static str 
     }
 }
 
-fn occurrence_phase_label(phase: meerkat_schedule::OccurrencePhase) -> &'static str {
-    match phase {
-        meerkat_schedule::OccurrencePhase::Pending => "pending",
-        meerkat_schedule::OccurrencePhase::Claimed => "claimed",
-        meerkat_schedule::OccurrencePhase::Dispatching => "dispatching",
-        meerkat_schedule::OccurrencePhase::AwaitingCompletion => "awaiting_completion",
-        meerkat_schedule::OccurrencePhase::Completed => "completed",
-        meerkat_schedule::OccurrencePhase::Skipped => "skipped",
-        meerkat_schedule::OccurrencePhase::Misfired => "misfired",
-        meerkat_schedule::OccurrencePhase::Superseded => "superseded",
-        meerkat_schedule::OccurrencePhase::DeliveryFailed => "delivery_failed",
+/// Render the typed index projection once per schema build. All labels are
+/// the schedule crate's canonical persisted labels. Keep the existing spelling
+/// of singleton / multi-value predicates for the released schema fingerprint.
+fn phase_predicate(
+    include: impl Fn(Option<meerkat_schedule::OccurrenceActionClock>) -> bool,
+) -> String {
+    let labels: Vec<_> = meerkat_schedule::OccurrencePhase::declared()
+        .filter(|phase| include(phase.action_clock()))
+        .map(|phase| format!("'{}'", phase.storage_label().replace('\'', "''")))
+        .collect();
+    match labels.as_slice() {
+        [] => "IN (NULL)".into(),
+        [label] => format!("= {label}"),
+        many => format!("IN ({})", many.join(", ")),
     }
 }
 
-/// Every `OccurrencePhase` variant, in declaration order. A new variant
-/// fails the exhaustiveness ratchet in `occurrence_phase_live_for_claim`
-/// (and `occurrence_phase_label` above) before it can be forgotten here.
-const ALL_OCCURRENCE_PHASES: [meerkat_schedule::OccurrencePhase; 9] = [
-    meerkat_schedule::OccurrencePhase::Pending,
-    meerkat_schedule::OccurrencePhase::Claimed,
-    meerkat_schedule::OccurrencePhase::Dispatching,
-    meerkat_schedule::OccurrencePhase::AwaitingCompletion,
-    meerkat_schedule::OccurrencePhase::Completed,
-    meerkat_schedule::OccurrencePhase::Skipped,
-    meerkat_schedule::OccurrencePhase::Misfired,
-    meerkat_schedule::OccurrencePhase::Superseded,
-    meerkat_schedule::OccurrencePhase::DeliveryFailed,
-];
-
-/// Whether a phase can still owe claim-path work (claim, misfire, or lease
-/// expiry). The exhaustive match is the compile-time ratchet for the claim
-/// scan's SQL prefilter: adding an `OccurrencePhase` variant refuses to
-/// compile until the new phase is classified live-or-terminal here.
-fn occurrence_phase_live_for_claim(phase: meerkat_schedule::OccurrencePhase) -> bool {
-    match phase {
-        meerkat_schedule::OccurrencePhase::Pending
-        | meerkat_schedule::OccurrencePhase::Claimed
-        | meerkat_schedule::OccurrencePhase::Dispatching
-        | meerkat_schedule::OccurrencePhase::AwaitingCompletion => true,
-        meerkat_schedule::OccurrencePhase::Completed
-        | meerkat_schedule::OccurrencePhase::Skipped
-        | meerkat_schedule::OccurrencePhase::Misfired
-        | meerkat_schedule::OccurrencePhase::Superseded
-        | meerkat_schedule::OccurrencePhase::DeliveryFailed => false,
-    }
+fn occurrence_action_sql(template: &str) -> String {
+    use meerkat_schedule::OccurrenceActionClock::{Due, LeaseExpiry};
+    template
+        .replace("{due_clock}", &phase_predicate(|clock| clock == Some(Due)))
+        .replace(
+            "{lease_clock}",
+            &phase_predicate(|clock| clock == Some(LeaseExpiry)),
+        )
 }
 
-/// SQL `IN (...)` list of live-phase labels for the claim scan prefilter,
-/// derived from the same label + liveness ratchets the write path uses.
-fn live_occurrence_phase_sql_list() -> String {
-    let mut out = String::new();
-    for phase in ALL_OCCURRENCE_PHASES {
-        if occurrence_phase_live_for_claim(phase) {
-            if !out.is_empty() {
-                out.push_str(", ");
-            }
-            out.push('\'');
-            out.push_str(occurrence_phase_label(phase));
-            out.push('\'');
-        }
-    }
-    out
-}
+static LIVE_PHASES: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| phase_predicate(|clock| clock.is_some()));
 
 /// Build the occurrence-listing query with every filter predicate SQL can
 /// express pushed onto the indexed projection columns, in canonical order.
@@ -3697,19 +3679,19 @@ fn live_occurrence_phase_sql_list() -> String {
 /// - `schedule_id` and `phase` columns are write-coherent projections of the
 ///   canonical JSON (`write_occurrence_in_txn` sets them from the same
 ///   occurrence), so those predicates are exact.
-/// - terminal exclusion uses the live-phase label set as a superset
-///   prefilter: `Occurrence::is_terminal()` is machine-owned and fails
-///   closed, so a live-phase row the machine refuses to classify is still
-///   dropped by the retained Rust check.
+/// - terminal exclusion projects the same declared terminal set used by
+///   decoded occurrences. Recovery validates the machine checkpoint before
+///   the Rust check. An invalid checkpoint still returns an error.
 /// - the due bounds compare truncated milliseconds while the Rust check
 ///   compares full-precision timestamps, so they are conservative supersets
 ///   (`millis` floors, and flooring is monotone).
 /// - `LIMIT` is pushed only when every active predicate is exact in SQL —
 ///   a limit over a conservative superset could return fewer rows than the
-///   unpushed path even though more matching rows exist.
+///   unpushed path even though more matching rows exist. A zero limit
+///   is always exact.
 fn occurrence_list_query(filter: &OccurrenceFilter) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
-    let mut sql = String::from("SELECT occurrence_json FROM schedule_occurrences");
+    let mut sql = String::from(select_occurrences!("FROM schedule_occurrences o"));
     let mut sql_params: Vec<Value> = Vec::new();
     let mut conditions: Vec<String> = Vec::new();
     if let Some(schedule_id) = &filter.schedule_id {
@@ -3717,14 +3699,11 @@ fn occurrence_list_query(filter: &OccurrenceFilter) -> (String, Vec<rusqlite::ty
         conditions.push(format!("schedule_id = ?{}", sql_params.len()));
     }
     if let Some(phase) = filter.phase {
-        sql_params.push(Value::Text(occurrence_phase_label(phase).to_string()));
+        sql_params.push(Value::Text(phase.storage_label().to_string()));
         conditions.push(format!("phase = ?{}", sql_params.len()));
     }
     if !filter.include_terminal {
-        conditions.push(format!(
-            "phase IN ({live_phases})",
-            live_phases = live_occurrence_phase_sql_list()
-        ));
+        conditions.push(format!("phase {}", *LIVE_PHASES));
     }
     if let Some(due_after) = filter.due_after_utc {
         sql_params.push(Value::Integer(millis(due_after)));
@@ -3739,9 +3718,8 @@ fn occurrence_list_query(filter: &OccurrenceFilter) -> (String, Vec<rusqlite::ty
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY due_at_ms ASC, schedule_revision ASC, occurrence_ordinal ASC");
-    let limit_pushdown_is_exact = filter.include_terminal
-        && filter.due_after_utc.is_none()
-        && filter.due_before_utc.is_none();
+    let limit_pushdown_is_exact = filter.limit == Some(0)
+        || (filter.due_after_utc.is_none() && filter.due_before_utc.is_none());
     if let Some(limit) = filter.limit
         && limit_pushdown_is_exact
     {
@@ -3752,29 +3730,18 @@ fn occurrence_list_query(filter: &OccurrenceFilter) -> (String, Vec<rusqlite::ty
 }
 
 fn select_store_now_ms(conn: &Connection) -> Result<i64, StoreError> {
-    conn.query_row(
-        "SELECT CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(StoreError::from)
+    conn.query_row(STORE_CLOCK_SQL, [], |row| row.get::<_, i64>(0))
+        .map_err(StoreError::from)
 }
 
 fn millis(value: DateTime<Utc>) -> i64 {
     value.timestamp_millis()
 }
 
-fn utc_from_millis(value: i64) -> DateTime<Utc> {
-    match Utc.timestamp_millis_opt(value) {
-        LocalResult::Single(dt) => dt,
-        _ => Utc::now(),
-    }
-}
-
-fn executor_utc_from_millis(value: i64) -> Result<DateTime<Utc>, StoreError> {
+fn utc_from_millis(value: i64) -> Result<DateTime<Utc>, StoreError> {
     Utc.timestamp_millis_opt(value).single().ok_or_else(|| {
         StoreError::Internal(format!(
-            "schedule executor lease timestamp is outside the supported UTC range: {value}"
+            "schedule timestamp is outside the supported UTC range: {value}"
         ))
     })
 }
@@ -3911,10 +3878,7 @@ mod tests {
         );
         // With no upper bound, next_action starts at the head of the same
         // ordered index and LIMIT 1 stops on the first coherent active row.
-        assert_action_index_plan(
-            &explain_query_plan(&conn, NEXT_OCCURRENCE_ACTION_TIME_SQL, []),
-            false,
-        );
+        assert_action_index_plan(&explain_query_plan(&conn, &NEXT_ACTION_TIME_SQL, []), false);
     }
 
     /// The check a new occurrence's write makes for a second occurrence of
@@ -4006,10 +3970,8 @@ mod tests {
         let rendered = pending_plan.join("\n");
         assert!(
             pending_plan.iter().any(|detail| {
-                detail.contains(
-                    "SEARCH schedule_occurrences USING INDEX \
-                     schedule_occurrences_refill_pending_idx",
-                )
+                detail.contains("SEARCH o USING INDEX schedule_occurrences_refill_pending_idx")
+                    && detail.contains("(schedule_id=? AND schedule_revision=?)")
             }),
             "pending snapshot must not scan schedule history:\n{rendered}"
         );
@@ -4020,7 +3982,7 @@ mod tests {
             "pending snapshot must not use a temp sort:\n{rendered}"
         );
 
-        let next_plan = explain_query_plan(&conn, NEXT_REFILL_TIME_SQL, []);
+        let next_plan = explain_query_plan(&conn, &NEXT_ACTION_TIME_SQL, []);
         let rendered = next_plan.join("\n");
         assert!(
             next_plan
@@ -4110,6 +4072,24 @@ mod tests {
             )
             .expect("read refill projection");
         assert!(next_refill_at_ms.is_some());
+    }
+
+    #[test]
+    fn released_v2_action_projection_is_byte_exact() {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for template in [
+            BACKFILL_OCCURRENCES_ACTION_AT_SQL,
+            CREATE_OCCURRENCES_ACTION_COHERENCE_TRIGGERS_SQL,
+        ] {
+            digest.update(occurrence_action_sql(template));
+        }
+        // Existing databases recognize these objects by their released DDL.
+        // A change needs a new migration and a frozen v2 predecessor.
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            "74e6684b0801393e5a96a9cc21304b24457b59a7e1e1e48e89e0b820ad09dfc5"
+        );
     }
 
     #[test]
@@ -4210,6 +4190,38 @@ mod tests {
         )
         .expect("complete occurrence");
         assert_eq!(action_at(), None);
+
+        use meerkat_schedule::OccurrenceActionClock::{Due, LeaseExpiry};
+        for phase in meerkat_schedule::OccurrencePhase::declared() {
+            for expiry in [None, Some(250_i64)] {
+                conn.execute(
+                    "UPDATE schedule_occurrences SET phase = ?1, lease_expires_at_ms = ?2,
+                     action_at_ms = -1 WHERE occurrence_id = 'occurrence-a'",
+                    params![phase.storage_label(), expiry],
+                )
+                .expect("repair an occurrence");
+                let expected = match phase.action_clock() {
+                    Some(Due) => Some(100),
+                    Some(LeaseExpiry) => expiry,
+                    None => None,
+                };
+                assert_eq!(action_at(), expected, "repair {phase:?}");
+                conn.execute("UPDATE schedule_schedules SET phase = 'paused'", [])
+                    .unwrap();
+                assert_eq!(action_at(), None);
+                conn.execute("UPDATE schedule_schedules SET phase = 'active'", [])
+                    .unwrap();
+                assert_eq!(action_at(), expected, "resume {phase:?}");
+                let present: bool = conn
+                    .query_row(
+                        &format!("SELECT phase {} FROM schedule_occurrences", *LIVE_PHASES),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(present, phase.action_clock().is_some(), "{phase:?}");
+            }
+        }
     }
 
     fn sqlite_failure(code: rusqlite::ErrorCode) -> rusqlite::Error {
@@ -4394,13 +4406,13 @@ mod tests {
         });
         assert!(unbounded.0.contains("LIMIT"), "{}", unbounded.0);
 
-        // Terminal exclusion is a fail-closed superset (machine-owned
-        // `is_terminal`), so a limit must not be pushed under it.
+        // SQL and the decoded row now share the declared terminal set.
+        // A live-only page needs no unbounded scan.
         let live_only = occurrence_list_query(&OccurrenceFilter {
             limit: Some(5),
             ..OccurrenceFilter::default()
         });
-        assert!(!live_only.0.contains("LIMIT"), "{}", live_only.0);
+        assert!(live_only.0.contains("LIMIT"), "{}", live_only.0);
         assert!(live_only.0.contains("phase IN ("), "{}", live_only.0);
 
         // Due bounds compare truncated milliseconds (conservative), so a

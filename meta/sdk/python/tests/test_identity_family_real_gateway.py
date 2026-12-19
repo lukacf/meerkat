@@ -707,8 +707,7 @@ async def test_a_create_and_an_update_set_who_reaches_an_agent_and_how_it_runs(t
 async def test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_schedules(
     tmp_path,
 ):
-    """No schedule targets the agent here, so each first answer says that
-    none was followed; a replay states nothing of them."""
+    """No schedule targets this agent. Each attempt reports zero."""
     async with gateway(tmp_path) as identities:
         digest = await _created(identities)
         steps = [
@@ -740,7 +739,7 @@ async def test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_
             assert isinstance(replay, IdentityDone), replay
             assert replay.operation_id == first.operation_id
             assert [agent.name for agent in replay.agents] == ["editor"]
-            assert replay.agents[0].schedules is None, change
+            assert replay.agents[0].schedules == none_followed, change
             read = await identities.operation(request_id=f"{change}-editor")
             assert isinstance(read, IdentityDone), read
             assert read.agents[0].schedules is None, change

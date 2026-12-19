@@ -14,7 +14,6 @@ import {
   consentWords,
   createAgentsRequest,
   editDraftOf,
-  keepFirstSchedules,
   labelNeedsDecisionWords,
   noPickableProfileWords,
   outcomeWords,
@@ -40,7 +39,6 @@ import {
   type DirectoryVerdict,
   type IdentityChangeKind,
   type IdentityFormField,
-  type IdentityOutcome,
   type IdentityRefusal,
   type NewAgentDraft,
   type RequestIdSlot,
@@ -518,18 +516,18 @@ export function IdentityResultNotice({
       </Notice>
     );
   }
-  const { outcome } = result;
+  const { outcome, receiptAfterIncompleteFollow } = result;
   const words = outcomeWords(change, outcome, name);
   const pending = outcome.outcome === "pending_decision";
   // A change that could not follow every schedule of its agent: the same
   // request sent again follows the rest.
-  const followAgain = schedulesOweRetry(outcome) && onRetry;
+  const followAgain = (receiptAfterIncompleteFollow || schedulesOweRetry(outcome)) && onRetry;
   const scheduleIds = "agents" in outcome
     ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId)
     : [];
   return (
     <Notice
-      tone={VERDICT_TONE[words.tone]}
+      tone={receiptAfterIncompleteFollow ? "warn" : VERDICT_TONE[words.tone]}
       role="status"
       testId="identity-notice"
       className="identity-notice"
@@ -543,6 +541,9 @@ export function IdentityResultNotice({
     >
       <span data-outcome={outcome.outcome} className="identity-notice__title">{words.title}</span>
       {words.lines.map((line, index) => <span key={index} className="identity-notice__line">{line}</span>)}
+      {receiptAfterIncompleteFollow ? (
+        <span className="identity-notice__line">The retry was refused. Try again to finish changing its schedules.</span>
+      ) : null}
       {outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index) => (
         <span className="identity-notice__line" key={index} data-testid="identity-notice-saved">{line}</span>
       )) : null}
@@ -571,9 +572,6 @@ export function IdentityResultNotice({
 /** The request a form or a confirmation sends, its id, and how it went. */
 function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, name: string) {
   const slot = React.useRef<RequestIdSlot | null>(null);
-  // The first outcome this request was answered with: the same request
-  // answered again is never taken whole in its place.
-  const first = React.useRef<{ requestId: string; outcome: IdentityOutcome } | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [result, setResult] = React.useState<ShownResult | null>(null);
   const alive = React.useRef(true);
@@ -586,16 +584,7 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
     slot.current = requestIdFor(slot.current, change, request, api.mintRequestId);
     const requestId = slot.current.requestId;
     setBusy(true);
-    let answer = await api.change(change, request, requestId, name);
-    if (answer.kind === "outcome") {
-      if (first.current?.requestId === requestId) {
-        // What the first answer said of the agent's schedules stays: a
-        // request answered again states nothing of them.
-        answer = { kind: "outcome", outcome: keepFirstSchedules(first.current.outcome, answer.outcome) };
-      } else {
-        first.current = { requestId, outcome: answer.outcome };
-      }
-    }
+    const answer = await api.change(change, request, requestId, name);
     if (alive.current) {
       setBusy(false);
       setResult(answer);
@@ -1818,11 +1807,15 @@ export function AgentChangeConfirm({
   // kept inside, Escape and a click outside leave it (not while the change
   // is being sent: its answer must be seen), focus back to what opened it.
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onClose, busy);
-  // When the question gives way to the outcome its Confirm button is gone:
-  // focus moves to the one control left.
-  React.useEffect(() => {
-    if (!open) cancelRef.current?.focus({ preventScroll: true });
-  }, [open, cancelRef]);
+  // Both Confirm and Try again can disappear on a reply. Keep focus
+  // inside the dialog even when the previous reply was already an outcome.
+  // Leave the reader on a control that survived the update.
+  React.useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!open && root && !root.contains(root.ownerDocument.activeElement)) {
+      cancelRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, busy, sender.result, rootRef, cancelRef]);
   return (
     <div
       ref={rootRef}

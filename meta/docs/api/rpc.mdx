@@ -3064,9 +3064,9 @@ session_id?, seat?, instructions?, schedules?}`. `state` is `committed`,
 `removed`. `seat`, on a create and on the settle of a preparation, is
 `seated` or `owed` (see [`meta/identity/create`](#meta%2Fidentity%2Fcreate)). `instructions` is on the
 first answer of an update that names `set.instructions` (see
-[`meta/identity/update`](#meta%2Fidentity%2Fupdate)). `schedules` is on the first
-answer of an archive, an unarchive and a removal, and says what became of
-the schedules that target the agent (see those methods below).
+[`meta/identity/update`](#meta%2Fidentity%2Fupdate)). `schedules` describes the latest
+attempt to apply an archive, unarchive or removal to the agent's schedules
+(see those methods below).
 
 ### Refusals
 
@@ -3526,7 +3526,7 @@ schedule for it (`meta/schedule/*`):
 - a **removal** ends every schedule that targets the agent.
 
 The agent's entry of the answer says how the agent's schedules stand after
-the change, on the first answer of the change: `schedules: {effect, count,
+each attempt in `schedules: {effect, count,
 schedules, incomplete?}`, where `effect` is `paused`, `resumed` or `ended`
 and each schedule is `{schedule_id, name?}`. After an archive the list is
 the agent's schedules that are paused for it; after an unarchive it is the
@@ -3534,7 +3534,10 @@ agent's schedules that are active after the call, one a person resumed by
 name while the agent was archived included; after a removal it is the ended
 ones. A schedule somebody paused by name is on neither of the first two
 lists. `incomplete: true` is written when a schedule could not be read or
-changed; the same request asked again follows the rest. A plan of the
+changed. Repeat the same request to try the rest. Each retry that still
+applies returns a fresh report. A removal retry counts only schedules ended
+on that pass. Earlier deletions have already left the active list. A retry
+of a superseded change skips this step and omits the report. A plan of the
 change (`meta/identity/plan`) carries the same member with the list the
 change would answer, as the schedules are when the plan is made; it is no
 part of the rendering.
@@ -6645,6 +6648,12 @@ A verdict's `rationale` is text the steward's model wrote over session transcrip
 |-------|------|-------------|
 | `records` | `object[]` | The page's records. Each: `record_id` (the record's id, the same across its updates), `memory_id` (its current version, which the verdicts judge), `kind`, `title`, `description`, `body`, `tags`, `trust`, `created_at_ms` (when the record was first written), `updated_at_ms`, `usage` (`injected_count`, `turn_injections`, `last_injected_at_ms`, `explicit_recall_count`, `last_recalled_at_ms`, `judged_useful_count`, `last_useful_at_ms`; counts of the current version) and `verdicts` (each `run_id`, `verdict`, `rationale`, `created_at_ms`, oldest first) |
 | `next_cursor` | `string` or `null` | Where to read on; `null` when no record follows |
+
+When lifetime counters are unavailable, `usage` contains only the independent
+`turn_injections` count and `status`, either `unreadable` or `unmeasured`.
+The Python and TypeScript SDKs expose the lifetime fields as `None` and
+`null` respectively in that case. A measured zero is still a number. The
+Console excludes unmeasured records from usefulness rankings.
 </Accordion>
 
 ### `meta/agent_memory/keep`
@@ -7295,11 +7304,15 @@ Report one ticketed turn: `{identity, ticket, state, completion_cursor, ...}`.
 - `failed` adds `error`. A turn that ran and succeeded is never reported
   `failed` because its session could not be resolved afterwards; that
   failure is recorded on the identity's `last_delivery_error` instead.
-- `unknown` means the gateway knows no such turn for this identity: never
-  admitted there, another identity's ticket, aged out (settled turns are kept
-  for 10 minutes, at most 4096 tracked turns, the turn settled longest ago
-  going first), or the gateway restarted since. It is never a guess in either
-  direction.
+- `unknown` means the gateway has no current record of that ticket for
+  this identity. The ticket may belong to a different identity, have
+  expired or been evicted, or predate the current gateway process.
+
+The gateway tracks up to 4,096 turns. A settled ticket expires after ten
+minutes, even on an idle gateway. When a new admission needs space, the
+gateway evicts the turn that settled first. If every turn is pending, it
+evicts the oldest admission. Reading a result, waiting and looking up an
+existing delivery never evict a ticket.
 
 A graceful shutdown of the gateway does not end a durable member's turn that
 it cuts: Meerkat keeps the turn's input for the member's next start, which is

@@ -660,7 +660,7 @@ async fn nobody_acting_changes_no_verdict_on_a_record_that_is_still_active()
         store.open_dream_audit_verdicts(TEAM, 16).await?;
         store.open_verdicts(&gardener_scope(), None, 16).await?;
         store
-            .mark_usage(std::slice::from_ref(&watering), UsageEvent::Injected)
+            .mark_usage(TEAM, std::slice::from_ref(&watering), UsageEvent::Injected)
             .await?;
         store
             .log_injections(

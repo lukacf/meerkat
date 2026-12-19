@@ -79,7 +79,49 @@ mechanically by the Mob composition facade, and every launch, evidence, or
 closure outcome returns through a typed machine input before the binding
 advances.
 
-Two scoped authorities sit outside the canonical registry.
+Three scoped authorities sit outside the canonical registry.
+
+`ActorMaterialization` owns the process-local handoff of one registration's
+actor slot. The catalog declaration in
+`crates/meerkat-machine-schema/src/catalog/dsl/actor_materialization.rs`
+expands privately in `meerkat-runtime::actor_materialization`. A builder
+returns its exact claim through `Created` or `BuildLost`. Cancelling a
+reservation revokes its builder. The machine issues one cleanup instruction.
+A retry joins that pending instruction. Only a request for provisional handle
+cleanup can finish by receipt. A registration the claim inserted must be
+removed. Recovery borrows the slot and cannot roll back the registration.
+Attachment advances the generation that cloneable bindings present. Removing the registration ends the handoff.
+A restart recovers the session through `MeerkatMachine` and creates a new
+slot. The session, registration and executor lifecycle stay in
+`MeerkatMachine`.
+
+When a missing executor needs normalization, the caller shows the exact
+prepared claim and the session's current state to `CheckMissingLive`.
+It repeats this check after waiting for the driver. The session and claim
+locks span both session transitions. Withdrawing the claim or starting a
+run during the wait prevents the reset.
+
+For archived sessions the same slot issues the one-time revival offer.
+The builder and the post-build lease each present a fresh read of the
+session and registration phases. A lost revival builder can only clean
+up. After a successful build, the slot distinguishes an already idle
+session from one that still needs a reset. The session machine performs
+the reset and the slot never stores the session phase.
+
+The runtime checks production and catalog schema equality. It explores the
+generated owner to a fixed point over all session and registration phases,
+two claim IDs and generations zero through two. The tests cover failed
+transfers, cleanup retries, a borrowed slot and stale feedback.
+
+The `remaining` group of `make machine-verify-exclusivity` checks the slot
+at a bound of ten steps. The test requires a successor for every transition.
+It then removes both claim IDs and checks that the coverage test fails even
+though the invariants still hold. To run it alone with TLC on the path,
+
+```sh
+MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run -p xtask \
+  --features machine-authority --lib actor_materialization_tlc_controls --no-tests=fail
+```
 
 `SessionPersistenceVersionAuthority` owns admission of released session
 envelope and metadata schema versions. Its catalog DSL lives at

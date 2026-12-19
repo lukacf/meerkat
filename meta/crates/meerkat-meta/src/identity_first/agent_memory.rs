@@ -597,10 +597,12 @@ pub trait AgentMemoryProvider: Send + Sync {
         self.supersede(scope, prior, record).await
     }
 
-    /// Mechanical usage-ledger updates (§9.2). Deliberately flag-less: it is
-    /// an internal coordinator surface, not an advertised RPC capability.
+    /// Mechanical usage-ledger updates (§9.2). Revision ids are unique
+    /// within the realm of the read. A failed advisory batch can still
+    /// have committed independent marks. Readers must not replay it.
     async fn mark_usage(
         &self,
+        _realm: &str,
         _ids: &[MemoryId],
         _event: UsageEvent,
     ) -> Result<(), AgentMemoryError> {
@@ -2762,10 +2764,10 @@ impl MemoryRecorder {
         }
         if let Err(err) = self
             .provider
-            .mark_usage(revisions, UsageEvent::ExplicitRecall)
+            .mark_usage(&self.config.realm, revisions, UsageEvent::ExplicitRecall)
             .await
         {
-            tracing::debug!(error = %err, "recorder recall usage marking skipped");
+            tracing::debug!(error = %err, "recorder recall usage marking incomplete");
         }
     }
 
@@ -2812,24 +2814,13 @@ impl MemoryRecorder {
         under: &crate::memory::verdicts::RecordUnderVerdict,
     ) -> serde_json::Value {
         let mut rendered = Self::render_record_under(&under.record_id, &under.record);
-        let usage = &under.record.usage;
         let judged_at = under.verdicts.iter().map(|verdict| verdict.created_at_ms);
         if let Some(fields) = rendered.as_object_mut() {
             fields.insert(
                 "created_at_ms".to_string(),
                 under.first_written_at_ms.into(),
             );
-            fields.insert(
-                "usage".to_string(),
-                serde_json::json!({
-                    "injected_count": usage.injected_count,
-                    "turn_injections": under.turn_injections,
-                    "last_injected_at_ms": usage.last_injected_at_ms,
-                    "explicit_recall_count": usage.explicit_recall_count,
-                    "last_recalled_at_ms": usage.last_recalled_at_ms,
-                    "judged_useful_count": usage.judged_useful_count,
-                }),
-            );
+            fields.insert("usage".to_string(), under.usage_report());
             fields.insert(
                 "verdict".to_string(),
                 serde_json::json!({

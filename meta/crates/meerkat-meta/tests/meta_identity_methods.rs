@@ -1611,23 +1611,16 @@ fn an_archive_keeps_an_agent_an_unarchive_restores_it_and_a_removal_retires_its_
         json!("identity_archived"),
         "a message to an archived agent is refused: {refused_send:#}"
     );
-    // A retry replays the outcome. What became of the agent's schedules is
-    // said on the first answer only: this launch has no schedule that
-    // targets the agent, and says so there.
+    // A retry follows the schedules again. There are none on either pass.
     assert_eq!(
         archived["agents"][0]["schedules"],
         json!({"effect": "paused", "count": 0, "schedules": []}),
         "{archived:#}"
     );
-    let mut first = archived;
-    first["agents"][0]
-        .as_object_mut()
-        .expect("an agent")
-        .remove("schedules");
     assert_eq!(
         gateway.ok("meta/identity/archive", named_scout("archive-1")),
-        first,
-        "a retry replays"
+        archived,
+        "a retry reports the current schedule result"
     );
 
     let restored = gateway.ok("meta/identity/unarchive", named_scout("unarchive-1"));
@@ -7432,16 +7425,16 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     assert_eq!(state(&held).await, (Paused, false), "a pause by name stays");
     assert_eq!(state(&other).await, (Active, false), "another agent's");
 
-    // The same archive asked again: its outcome again, no schedules said,
-    // nothing changed.
+    // A retry reports the schedules still paused for this agent.
     let again = ask(
         "r-2",
         IdentityChangeSpec::Archive(agent_ref("scout", &scout)),
     )
     .await;
     assert_eq!(again.token(), "done", "{again:?}");
-    assert!(
-        again.to_json()["agents"][0].get("schedules").is_none(),
+    assert_eq!(
+        said(&again.to_json()["agents"][0]["schedules"]),
+        ("paused".to_owned(), 2, names(&["daily", "weekly"])),
         "{again:?}"
     );
     assert_eq!(state(&daily).await, (Paused, true));
@@ -7484,6 +7477,7 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     )
     .await;
     assert_eq!(stale.token(), "done", "{stale:?}");
+    assert!(stale.to_json()["agents"][0].get("schedules").is_none());
     assert_eq!(state(&daily).await, (Active, false));
 
     // A removal ends every schedule that targets the agent.
@@ -7508,6 +7502,16 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     for ended in [&daily, &weekly, &held] {
         assert_eq!(state(ended).await.0, Deleted);
     }
+    let retry = ask(
+        "r-4",
+        IdentityChangeSpec::Remove(agent_ref("scout", &scout)),
+    )
+    .await;
+    assert_eq!(
+        said(&retry.to_json()["agents"][0]["schedules"]),
+        ("ended".to_owned(), 0, vec![]),
+        "a removal retry counts only schedules ended on this pass"
+    );
     assert_eq!(state(&other).await, (Active, false), "another agent's");
 
     // A change that stops nobody says nothing of schedules.

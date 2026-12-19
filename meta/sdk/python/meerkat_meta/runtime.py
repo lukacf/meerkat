@@ -1250,8 +1250,8 @@ class IdentitiesHandle:
         owed the harvest and distillation of its last conversation, an exit
         interview and the retirement hook (cause ``unlisted``); no order is
         promised between them and this answer. The schedules that target it
-        are paused with it: the first answer's agent names the schedules
-        that are paused for it (``schedules``); a replay states none. While
+        are paused with it. Each attempt while archived reports the
+        schedules paused for this agent (``schedules``). While
         it is archived no schedule is pointed at it through Meta: the
         agents' schedule tools and the Console refuse a create or an update
         that would (``identity_archived``)."""
@@ -1271,7 +1271,7 @@ class IdentitiesHandle:
         """Bring an archived agent back, on its archived conversation and
         its current instructions. Refused ``not_archived`` for an agent that
         is not archived. The schedules its archive paused are resumed, and
-        the first answer's agent names the agent's schedules that are
+        each attempt reports the agent's schedules that are
         active after the call (``schedules``), one somebody resumed by name
         while it was archived included; a schedule somebody paused by name
         stays paused."""
@@ -1293,8 +1293,8 @@ class IdentitiesHandle:
         reach them. It is owed what an archive owes (the harvest and
         distillation of its last conversation, an exit interview, the
         retirement hook); a removal of an archived agent owes nothing more.
-        Every schedule that targets it is ended (the first answer's agent
-        says which, ``schedules``). An agent that still owns mobs it created
+        Each attempt reports the schedules ended on that pass
+        (``schedules``). An agent that still owns mobs it created
         is not removed: the call is refused ``owns_mobs``, as its archive
         is, and nothing is changed. Use :meth:`archive` when it may be
         needed later."""

@@ -361,6 +361,31 @@ async fn runner_schedules(
     Ok((runners, others))
 }
 
+/// Both the cadence decision and the need to resume came from one
+/// listed row. Commit both together if necessary, while it still matches.
+async fn restore_runner_schedule(
+    service: &ScheduleService,
+    schedule: &Schedule,
+    trigger: Option<TriggerSpec>,
+) -> Result<(), meerkat::ScheduleDomainError> {
+    let selected = service.as_observed(schedule);
+    let paused = schedule.phase == SchedulePhase::Paused;
+    if let Some(trigger) = trigger {
+        let update = UpdateScheduleRequest {
+            trigger: Some(trigger),
+            ..Default::default()
+        };
+        if paused {
+            selected.update_and_resume(update).await?;
+        } else {
+            selected.update(update).await?;
+        }
+    } else if paused {
+        selected.resume().await?;
+    }
+    Ok(())
+}
+
 /// Bring `source`'s runner schedule in line with its record, given the
 /// runner schedules Meta made for it (`theirs`). A source with a runner has
 /// exactly one, keyed on the runner's host runnable AND the params naming
@@ -409,7 +434,8 @@ async fn apply_source_runner(
             continue;
         }
         service
-            .delete(&schedule.schedule_id)
+            .selected_by_target(&schedule)
+            .delete()
             .await
             .map_err(|error| format!("end a source runner schedule: {error}"))?;
     }
@@ -431,24 +457,9 @@ async fn apply_source_runner(
                         && spec.end_at_utc.is_none()
                         && spec.start_at_utc <= now_utc
             );
-            if !the_sources {
-                service
-                    .update(
-                        &schedule.schedule_id,
-                        UpdateScheduleRequest {
-                            trigger: Some(trigger),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|error| format!("update a source runner schedule: {error}"))?;
-            }
-            if schedule.phase == SchedulePhase::Paused {
-                service
-                    .resume(&schedule.schedule_id)
-                    .await
-                    .map_err(|error| format!("resume a source runner schedule: {error}"))?;
-            }
+            restore_runner_schedule(service, &schedule, (!the_sources).then_some(trigger))
+                .await
+                .map_err(|error| format!("restore a source runner schedule: {error}"))?;
         }
         None => {
             let params = meerkat::HostRunnableParams::try_from(source_runner_params(source))
@@ -528,7 +539,7 @@ pub async fn reconcile_source_runners(
     }
     let left = left.into_iter().map(|(schedule, _, _)| schedule);
     for schedule in left.chain(unreadable) {
-        if let Err(error) = service.delete(&schedule.schedule_id).await {
+        if let Err(error) = service.selected_by_target(&schedule).delete().await {
             failures.push(format!(
                 "end runner schedule {}: {error}",
                 schedule.schedule_id
@@ -636,17 +647,10 @@ pub async fn ensure_steward_dream_schedule(
                         && spec.end_at_utc.is_none()
                         && spec.start_at_utc <= start_at_utc
             );
+            restore_runner_schedule(service, &schedule, (!cadence_unchanged).then_some(trigger))
+                .await
+                .map_err(|error| format!("restore steward dream schedule: {error}"))?;
             if !cadence_unchanged {
-                service
-                    .update(
-                        &schedule.schedule_id,
-                        UpdateScheduleRequest {
-                            trigger: Some(trigger),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|error| format!("update steward dream schedule cadence: {error}"))?;
                 tracing::info!(
                     schedule_id = %schedule.schedule_id,
                     every_seconds,
@@ -654,10 +658,6 @@ pub async fn ensure_steward_dream_schedule(
                 );
             }
             if schedule.phase == SchedulePhase::Paused {
-                service
-                    .resume(&schedule.schedule_id)
-                    .await
-                    .map_err(|error| format!("resume steward dream schedule: {error}"))?;
                 tracing::info!(
                     schedule_id = %schedule.schedule_id,
                     "resumed steward dream schedule"
@@ -693,7 +693,7 @@ pub async fn ensure_steward_dream_schedule(
     // One schedule runs the steward: the host's own, kept or created above.
     let mut failed = None;
     for other in others {
-        match service.delete(&other.schedule_id).await {
+        match service.selected_by_target(&other).delete().await {
             Ok(_) => tracing::info!(
                 schedule_id = %other.schedule_id,
                 "removed a steward dream schedule that is not the host's own"
@@ -1910,7 +1910,7 @@ impl MobAgentSchedules {
             {
                 continue;
             }
-            let ended = self.service.delete(&schedule.schedule_id).await?;
+            let ended = self.service.selected_by_target(&schedule).delete().await?;
             if ended.phase != SchedulePhase::Deleted {
                 return Err(meerkat::ScheduleDomainError::Internal(format!(
                     "schedule {} names mob '{mob_id}' and was not ended",
@@ -1922,7 +1922,7 @@ impl MobAgentSchedules {
                 schedule_id = %schedule.schedule_id,
                 "a schedule that named a mob's id is ended before a mob is created under the id"
             );
-            released.push(Self::named(&schedule));
+            released.push(Self::named(&ended));
         }
         Ok(released)
     }
@@ -2080,28 +2080,27 @@ impl crate::identity_creation::AgentSchedules for MobAgentSchedules {
         let mut incomplete = false;
         for schedule in &targeting {
             let id = &schedule.schedule_id;
-            // Each call is the schedule's own lifecycle's to decide: it
-            // changes nothing where it has nothing to do. What is listed
-            // is the schedule as the call answers it, whichever call
-            // brought it there, never the listing made before it: asked
-            // again after a follow that did a part, a follow answers as a
-            // whole one does.
+            // The schedule lifecycle decides what to do on each attempt.
+            // If it moved to another target in the meantime, the next
+            // follow must select again. Report the name as committed.
             let after = match effect {
                 ScheduleEffect::Paused => self
                     .service
-                    .pause_for_target(id)
+                    .selected_by_target(schedule)
+                    .pause_for_target()
                     .await
                     .map(|(paused, _)| paused),
                 ScheduleEffect::Resumed => self
                     .service
-                    .resume_for_target(id)
+                    .selected_by_target(schedule)
+                    .resume_for_target()
                     .await
                     .map(|(resumed, _)| resumed),
-                ScheduleEffect::Ended => self.service.delete(id).await,
+                ScheduleEffect::Ended => self.service.selected_by_target(schedule).delete().await,
             };
-            match after.map(|after| Self::stands(effect, &after)) {
-                Ok(true) => followed.push(Self::named(schedule)),
-                Ok(false) => {}
+            match after {
+                Ok(after) if Self::stands(effect, &after) => followed.push(Self::named(&after)),
+                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -2204,10 +2203,7 @@ pub(crate) trait EndedMemberSchedules: Send + Sync {
     async fn listed(&self) -> Result<(Vec<Schedule>, Vec<String>), meerkat::ScheduleDomainError>;
 
     /// Delete one schedule, through its own lifecycle.
-    async fn delete(
-        &self,
-        schedule_id: &meerkat::ScheduleId,
-    ) -> Result<(), meerkat::ScheduleDomainError>;
+    async fn delete(&self, observed: &Schedule) -> Result<(), meerkat::ScheduleDomainError>;
 }
 
 #[async_trait]
@@ -2221,11 +2217,8 @@ impl EndedMemberSchedules for ScheduleService {
         Ok((schedules, unreadable))
     }
 
-    async fn delete(
-        &self,
-        schedule_id: &meerkat::ScheduleId,
-    ) -> Result<(), meerkat::ScheduleDomainError> {
-        ScheduleService::delete(self, schedule_id).await.map(|_| ())
+    async fn delete(&self, observed: &Schedule) -> Result<(), meerkat::ScheduleDomainError> {
+        self.as_observed(observed).delete().await.map(|_| ())
     }
 }
 
@@ -2457,7 +2450,7 @@ impl EndedPrivateMemberSchedules {
             if !self.is_the_ended_members(&schedule, names_it_as, ended, record_behind) {
                 continue;
             }
-            match self.schedules.delete(&schedule.schedule_id).await {
+            match self.schedules.delete(&schedule).await {
                 Ok(()) => tracing::info!(
                     mob_id = %ended.mob_id,
                     schedule_id = %schedule.schedule_id,
@@ -3452,7 +3445,7 @@ impl EndedHolderFires {
             }
             return FireRead::Deliver;
         }
-        match schedules.delete(schedule_id).await {
+        match schedules.as_observed(&schedule).delete().await {
             Ok(_) => tracing::info!(
                 mob_id = %mob_id,
                 schedule_id = %schedule_id,
@@ -13168,6 +13161,41 @@ schedule = true
     /// it is active again afterwards and runs at the configured interval,
     /// and it is the same schedule. A paused one already at the configured
     /// interval is resumed as well.
+    #[tokio::test]
+    async fn a_runner_changed_after_listing_cannot_be_retimed_or_resumed_from_that_list() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let hosts = seed_dream_schedule(&service, 6 * 3600, true).await;
+        let old = service.pause(&hosts.schedule_id).await.expect("pause");
+        let concurrent = service
+            .update(
+                &hosts.schedule_id,
+                UpdateScheduleRequest {
+                    labels: Some(BTreeMap::new()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("no longer the host's");
+        let trigger = TriggerSpec::Interval(IntervalTriggerSpec {
+            start_at_utc: fixed_start(),
+            every_seconds: 900,
+            end_at_utc: None,
+        });
+        for change in [Some(trigger), None] {
+            let result = restore_runner_schedule(&service, &old, change).await;
+            assert!(matches!(
+                result,
+                Err(meerkat::ScheduleDomainError::Store(
+                    meerkat::ScheduleStoreError::Concurrency(_)
+                ))
+            ));
+            assert_eq!(
+                service.get(&hosts.schedule_id).await.expect("read"),
+                concurrent
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_start_resumes_and_retimes_the_hosts_steward_schedule() {
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));

@@ -1567,9 +1567,9 @@ rules require one that the form cannot send, the host refuses the request.
   the count and no name ("Its 2 schedules will be paused until it is
   unarchived."). If not every schedule could be read or changed, the
   result says so and offers **Try again**, which sends the same request so
-  the team follows the rest. Only the first answer of a change states its
-  schedules: after a lost answer, or after **Try again**, the Console shows
-  what it was told and takes no later answer in place of the first.
+  the team follows the rest. The latest report replaces the previous one.
+  **Try again** remains available if another attempt is still incomplete.
+  For a removal, the count covers schedules ended during that attempt.
 - **Archived and waiting agents**, under the roster, lists the agents that
   have no member and so no row of the roster: the archived agents, with
   **Unarchive** and **Remove**, and the agents whose host still prepares

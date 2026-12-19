@@ -1555,7 +1555,9 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ("session_document", 80, 1, 709.41 + 145.0 + 10.0 + 15.0),
         // File upload adds the 26th machine. Reserve ten local seconds
         // for its exclusivity check (one second in the measured TLC run).
-        ("remaining", 135, 26, 2012.59 + 10.0 + 15.0 + 10.0),
+        // The scoped actor slot adds two runs outside the registry.
+        // Reserve ten more local seconds (5.71 s together in nextest).
+        ("remaining", 135, 26, 2012.59 + 10.0 + 15.0 + 10.0 + 10.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {
@@ -2080,6 +2082,12 @@ if failure and failure in line:
             .count();
         assert_eq!(declared, usize::from(name == "remaining"));
         declared_calls += declared;
+        assert_eq!(
+            calls
+                .matches("--lib actor_materialization_tlc_controls")
+                .count(),
+            usize::from(name == "remaining")
+        );
         semantic_calls += semantic;
         oom_calls += oom;
         for line in calls.lines().filter(|line| line.contains("nextest run")) {
@@ -2123,8 +2131,9 @@ if failure and failure in line:
     assert_eq!((dead_binding_exports, dead_binding_drivers), (1, 1));
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 25);
+    assert_eq!(all.matches("nextest run").count(), 26);
     for marker in [
+        "--lib actor_materialization_tlc_controls",
         "--lib deep_finite_switch_domain_tlc_controls",
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
@@ -2250,7 +2259,9 @@ if failure and failure in line:
         false,
     );
     assert!(!run("session_document", "", true).contains("nextest run"));
-    run("remaining", "work_declared_release_tlc_controls", false);
+    let failed = run("remaining", "work_declared_release_tlc_controls", false);
+    assert!(!failed.contains("actor_materialization_tlc_controls"));
+    run("remaining", "actor_materialization_tlc_controls", false);
     assert!(!run("remaining", "", true).contains("nextest run"));
 }
 

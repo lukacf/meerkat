@@ -723,8 +723,8 @@ async fn a_model_call_projects_and_copies_its_transcript_once() {
         "the observations are walked once, at the run's start; all passes: {passes:?}"
     );
     assert!(
-        rig.agent.composed_boundary_measures.is_none(),
-        "the check took the measures the composition left for it"
+        !rig.agent.compaction_check.pending(),
+        "no outstanding grant after the model call"
     );
 }
 
@@ -786,30 +786,114 @@ fn composed_measures_serve_only_the_boundary_they_were_taken_from() {
     assert_eq!(composed().for_session(&seeded), None, "another fork seed");
 }
 
-/// A run's terminal effect clears the measures no check took, with the
-/// check parked for it. A run whose future is dropped and then suspended
-/// has no terminal effect and leaves both.
 #[tokio::test]
-async fn a_runs_end_clears_the_measures_no_check_took() {
+async fn the_parked_grant_belongs_to_one_run_and_one_composition() {
     let mut rig = Rig::on(session_with_history(1)).await;
-    let projection = rig
-        .agent
-        .session()
-        .messages_for_model_boundary()
-        .expect("the session projects");
-    rig.agent.composed_boundary_measures = Some(Box::new(ComposedBoundaryMeasures::of(
-        rig.agent.session(),
-        &projection,
-    )));
+    let agent = &mut rig.agent;
+    let run = meerkat_core::RunId::new();
+    let other = meerkat_core::RunId::new();
+    let before = agent.compaction_cadence.session_boundary_index;
 
-    // No run is open, so the turn state refuses the effect; what a run
-    // parked for its check is cleared before it is asked.
-    let _ = rig
-        .agent
-        .execute_turn_terminal_effect(&TurnExecutionEffect::RunCompleted {
-            run_id: meerkat_core::RunId::new(),
-        });
-    assert!(rig.agent.composed_boundary_measures.is_none());
+    agent
+        .compaction_check
+        .issued(
+            &TurnExecutionEffect::RunStarted {
+                run_id: run.clone(),
+            },
+            Some(&run),
+            &mut agent.session,
+            &mut agent.compaction_cadence,
+        )
+        .unwrap();
+    assert!(agent.compaction_check.take_for(&run).unwrap().is_none());
+    assert_eq!(agent.compaction_cadence.session_boundary_index, before);
+
+    let stale = TurnExecutionEffect::CheckCompaction {
+        run_id: other.clone(),
+    };
+    assert!(
+        agent
+            .compaction_check
+            .issued(
+                &stale,
+                Some(&run),
+                &mut agent.session,
+                &mut agent.compaction_cadence,
+            )
+            .is_err()
+    );
+    assert!(!agent.compaction_check.pending());
+    assert_eq!(agent.compaction_cadence.session_boundary_index, before);
+
+    agent
+        .compaction_check
+        .issued(
+            &TurnExecutionEffect::CheckCompaction {
+                run_id: run.clone(),
+            },
+            Some(&run),
+            &mut agent.session,
+            &mut agent.compaction_cadence,
+        )
+        .unwrap();
+    assert!(agent.compaction_check.take_for(&other).is_err());
+    agent.compaction_check.withdraw(&other);
+    let grant = agent.compaction_check.take_for(&run).unwrap().unwrap();
+    assert_eq!(grant.boundary(), before);
+    assert!(agent.compaction_check.take_for(&run).unwrap().is_none());
+    assert_eq!(agent.compaction_cadence.session_boundary_index, before + 1);
+}
+
+#[tokio::test]
+async fn a_new_grant_supersedes_an_unmeasured_boundary_and_the_end_withdraws_it() {
+    let mut rig = Rig::on(session_with_history(1)).await;
+    let agent = &mut rig.agent;
+    let run = meerkat_core::RunId::new();
+    let before = agent.compaction_cadence.session_boundary_index;
+    for _ in 0..2 {
+        agent
+            .compaction_check
+            .issued(
+                &TurnExecutionEffect::CheckCompaction {
+                    run_id: run.clone(),
+                },
+                Some(&run),
+                &mut agent.session,
+                &mut agent.compaction_cadence,
+            )
+            .unwrap();
+    }
+    let grant = agent.compaction_check.take_for(&run).unwrap().unwrap();
+    assert_eq!(grant.boundary(), before + 1);
+    assert!(agent.compaction_check.take_for(&run).unwrap().is_none());
+    agent
+        .compaction_check
+        .issued(
+            &TurnExecutionEffect::CheckCompaction {
+                run_id: run.clone(),
+            },
+            Some(&run),
+            &mut agent.session,
+            &mut agent.compaction_cadence,
+        )
+        .unwrap();
+    // Even if the handle refuses the terminal report, its check is withdrawn.
+    let _ = agent.execute_turn_terminal_effect(&TurnExecutionEffect::RunCompleted { run_id: run });
+    assert!(!agent.compaction_check.pending());
+}
+
+#[test]
+fn request_builders_cannot_fabricate_an_entry_transition() {
+    let source = include_str!("state.rs");
+    // The sole mention is the terminal-effect match that ignores non-terminal effects.
+    assert_eq!(
+        source
+            .matches("TurnExecutionEffect::CheckCompaction")
+            .count(),
+        1
+    );
+    assert_eq!(source.matches("self.compaction_check.take_for(").count(), 2);
+    assert_eq!(source.matches("self.compaction_check.issued(").count(), 1);
 }
 
 /// Every model call of a tool loop projects the transcript once and copies
@@ -849,8 +933,8 @@ async fn each_model_call_of_a_tool_loop_projects_its_transcript_once() {
          round's results; all passes: {passes:?}"
     );
     assert!(
-        rig.agent.composed_boundary_measures.is_none(),
-        "each check took the measures the composition left for it"
+        !rig.agent.compaction_check.pending(),
+        "the tool loop left no outstanding grant"
     );
 }
 

@@ -227,8 +227,8 @@ pub struct AgentOutcome {
     pub instructions: Option<InstructionOutcome>,
     /// What became of the schedules that target the agent: paused by its
     /// archive, resumed by its unarchive, ended by its removal. Present on
-    /// the first answer of those three changes, on a launch whose family
-    /// is given its schedules; a replay states none.
+    /// each attempt that follows the change, including a retry. A read
+    /// of the operation performs no work and carries no schedule report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedules: Option<SchedulesFollowed>,
 }

@@ -914,8 +914,12 @@ impl RecallCoordinator {
         {
             tracing::debug!(error = %err, "agent memory injection ledger write skipped");
         }
-        if let Err(err) = self.provider.mark_usage(ids, UsageEvent::Injected).await {
-            tracing::debug!(error = %err, "agent memory usage marking skipped");
+        if let Err(err) = self
+            .provider
+            .mark_usage(&self.config.realm, ids, UsageEvent::Injected)
+            .await
+        {
+            tracing::debug!(error = %err, "agent memory usage marking incomplete");
         }
     }
 }
@@ -1515,6 +1519,7 @@ mod tests {
 
         async fn mark_usage(
             &self,
+            _realm: &str,
             ids: &[MemoryId],
             event: UsageEvent,
         ) -> Result<(), AgentMemoryError> {
@@ -2699,6 +2704,7 @@ mod tests {
 
         async fn mark_usage(
             &self,
+            _realm: &str,
             _ids: &[MemoryId],
             _event: UsageEvent,
         ) -> Result<(), AgentMemoryError> {

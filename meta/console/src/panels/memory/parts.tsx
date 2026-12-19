@@ -307,7 +307,7 @@ export function MemoryRecordRow({
   const descriptionHit = Boolean(needle && record.description && record.description.toLowerCase().includes(needle));
   const figures: React.ReactNode[] = [];
   if (utilityMode && utility.dead) figures.push(<Chip tone="warn">Never useful</Chip>);
-  if (utility.injected > 0 || utility.useful > 0) {
+  if (utility.available && (utility.injected > 0 || utility.useful > 0)) {
     figures.push(
       <span className="memory-uses" title="Given to agents, judged useful">
         {`given ${utility.injected}`}

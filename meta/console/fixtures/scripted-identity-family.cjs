@@ -896,10 +896,12 @@ function createScriptedIdentityFamily(options = {}) {
       else if (effect === "resumed") schedule.state = "active";
     }
     if (effect === "ended") schedules.set(name, all.filter(schedule => !done.includes(schedule)));
+    const reported = effect === "ended" ? done : all.filter(schedule =>
+      schedule.state === (effect === "paused" ? "paused_for_target" : "active"));
     return {
       effect,
-      count: done.length,
-      schedules: done.map(namedSchedule),
+      count: reported.length,
+      schedules: reported.map(namedSchedule),
       ...(done.length < due.length ? { incomplete: true } : {}),
     };
   }
@@ -1815,8 +1817,7 @@ function createScriptedIdentityFamily(options = {}) {
     const found = target(params);
     if (found.refused) return found;
     const agent = found.agent;
-    // The first answer of the change says what became of the agent's
-    // schedules, on a family that is given them.
+    // A schedule report belongs to this attempt.
     const followed = () => (givesSchedules ? { schedules: followSchedules(agent.name, SCHEDULE_EFFECTS[change]) } : {});
     if (change === "archive") {
       agent.archived = true;
@@ -1835,8 +1836,7 @@ function createScriptedIdentityFamily(options = {}) {
     return { agents: [outcomeOf(agent, "removed", followed())] };
   }
 
-  // An outcome as a replay answers it: without what became of the
-  // schedules, which only the first answer of a change states.
+  // The stored identity receipt carries no schedule observations.
   function replayOf(outcome) {
     if (!Array.isArray(outcome.agents)) return outcome;
     return { ...outcome, agents: outcome.agents.map(({ schedules: _schedules, ...agent }) => agent) };
@@ -1862,12 +1862,20 @@ function createScriptedIdentityFamily(options = {}) {
         if (fitted.refused) return { error: fitted.refused };
       }
       if (known.fingerprint !== fingerprint) return { error: refusal("operation_reused", "request_id") };
-      // The same request under the same id answers the same state again and
-      // writes nothing. A change of a whole agent has its schedules follow
-      // it again (so a caller that got no answer makes them converge), and
-      // the replay states nothing of them.
+      // Apply the schedule follow only while the change still stands.
       const effect = SCHEDULE_EFFECTS[method.slice("meta/identity/".length)];
-      if (givesSchedules && effect && typeof body.name === "string") followSchedules(body.name, effect);
+      const current = agents.get(body.name);
+      const stands = effect === "paused" ? current?.archived
+        : effect === "resumed" ? current && !current.archived
+          : effect === "ended" && !current;
+      if (givesSchedules && stands && known.outcome.outcome === "done") {
+        const result = {
+          ...known.outcome,
+          agents: known.outcome.agents.map(agent => agent.name === body.name
+            ? { ...agent, schedules: followSchedules(body.name, effect) } : agent),
+        };
+        return { result, replayed: true };
+      }
       return { result: known.outcome, replayed: true };
     }
     const done = method === "meta/identity/create" ? create(body)
@@ -2044,7 +2052,7 @@ function createScriptedIdentityFamily(options = {}) {
      * The schedules that target `name`: `[{schedule_id, name?, state?}]`,
      * state `active` (the default), `paused_by_name` or
      * `paused_for_target`. Giving any makes this a family that is given
-     * its launch's schedules: the first answer of an archive, an unarchive
+     * its launch's schedules. Each attempt at an archive, an unarchive
      * and a removal then says what became of them.
      */
     setSchedules(name, list) {

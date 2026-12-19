@@ -1,3 +1,4 @@
+use crate::store::OccurrencePageKey;
 use crate::{
     CreateScheduleRequest, DeliveryReceipt, MisfirePolicy, MissingTargetPolicy, MobTargetBinding,
     Occurrence, OccurrenceFailureClass, OccurrenceFilter, OccurrenceId, OccurrenceOrdinal,
@@ -2388,7 +2389,8 @@ async fn bounded_occurrences(
                 .await?
         };
         let exhausted = rows.len() < fetch;
-        rows.sort_by_key(OccurrencePageKey::of);
+        // The store applied the limit in this order. A local re-sort
+        // could never recover a row lost on the wrong side of that cut.
         if let Some(after) = &after_key {
             rows.retain(|occurrence| OccurrencePageKey::of(occurrence) > *after);
         }
@@ -2440,27 +2442,7 @@ fn parse_due_bound(
     .transpose()
 }
 
-/// The order the store lists one schedule's occurrences in, and the position
-/// a page cursor names. A revision bump re-plans with new ordinals and a
-/// refill appends later rows, so `(due_at, revision, ordinal)` stays a strict
-/// order across both: a row already returned never sorts after the cursor.
-/// Callers see the cursor only as an opaque string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OccurrencePageKey {
-    due_at_ms: i64,
-    schedule_revision: u64,
-    occurrence_ordinal: u64,
-}
-
 impl OccurrencePageKey {
-    fn of(occurrence: &Occurrence) -> Self {
-        Self {
-            due_at_ms: occurrence.due_at_utc.timestamp_millis(),
-            schedule_revision: occurrence.schedule_revision.0,
-            occurrence_ordinal: occurrence.occurrence_ordinal.0,
-        }
-    }
-
     fn encode(&self) -> String {
         encode_cursor(
             OCCURRENCE_CURSOR_PREFIX,

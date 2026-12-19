@@ -112,7 +112,9 @@ fn schedule_phase_to_machine(phase: SchedulePhase) -> sched_dsl::ScheduleLifecyc
     }
 }
 
-fn occurrence_phase_to_machine(phase: OccurrencePhase) -> occ_dsl::OccurrenceLifecycleState {
+pub(crate) fn occurrence_phase_to_machine(
+    phase: OccurrencePhase,
+) -> occ_dsl::OccurrenceLifecycleState {
     match phase {
         OccurrencePhase::Pending => occ_dsl::OccurrenceLifecycleState::Pending,
         OccurrencePhase::Claimed => occ_dsl::OccurrenceLifecycleState::Claimed,
@@ -815,19 +817,24 @@ pub(crate) fn validate_schedule_machine_projection(schedule: &Schedule) -> Resul
     Ok(())
 }
 
-pub(crate) fn validate_occurrence_machine_projection(
-    occurrence: &Occurrence,
-) -> Result<(), String> {
+/// Check the projections that can select, order or wake an occurrence.
+/// Used both on full recovery and when consuming a typed store's page.
+/// A warm read needs no machine replay or serialization of the target.
+pub(crate) fn validate_occurrence_index_projection(occurrence: &Occurrence) -> Result<(), String> {
+    fn same_id(expected: &str, id: &Uuid) -> bool {
+        let mut buffer = Uuid::encode_buffer();
+        let actual: &str = id.as_hyphenated().encode_lower(&mut buffer);
+        expected == actual
+    }
     let machine = &occurrence.machine_state;
-    validate_occurrence_machine_recovery(machine)?;
     if occurrence_phase_to_machine(occurrence.phase) != machine.lifecycle_phase {
         return Err(format!(
             "occurrence {} phase projection does not match machine_state",
             occurrence.occurrence_id
         ));
     }
-    if machine.occurrence_id.0 != occurrence.occurrence_id.0.to_string()
-        || machine.schedule_id.0 != occurrence.schedule_id.0.to_string()
+    if !same_id(&machine.occurrence_id.0, &occurrence.occurrence_id.0)
+        || !same_id(&machine.schedule_id.0, &occurrence.schedule_id.0)
     {
         return Err(format!(
             "occurrence {} identity projection does not match machine_state",
@@ -842,6 +849,29 @@ pub(crate) fn validate_occurrence_machine_projection(
             occurrence.occurrence_id
         ));
     }
+    if datetime_to_machine_millis(occurrence.due_at_utc, "due_at_utc")? != machine.due_at_utc_ms {
+        return Err(format!(
+            "occurrence {} due time projection does not match machine_state",
+            occurrence.occurrence_id
+        ));
+    }
+    if optional_datetime_to_machine_millis(occurrence.lease_expires_at_utc, "lease_expires_at_utc")?
+        != machine.lease_expires_at_utc_ms
+    {
+        return Err(format!(
+            "occurrence {} claim projection does not match machine_state",
+            occurrence.occurrence_id
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_occurrence_machine_projection(
+    occurrence: &Occurrence,
+) -> Result<(), String> {
+    let machine = &occurrence.machine_state;
+    validate_occurrence_machine_recovery(machine)?;
+    validate_occurrence_index_projection(occurrence)?;
     if trigger_stable_key(&occurrence.trigger_snapshot)? != machine.trigger_key.0
         || occurrence.target_snapshot.stable_key()? != machine.target_binding_key.0
         || optional_session_id_to_machine(target_materialized_session_id(
@@ -868,12 +898,6 @@ pub(crate) fn validate_occurrence_machine_projection(
             occurrence.occurrence_id
         ));
     }
-    if datetime_to_machine_millis(occurrence.due_at_utc, "due_at_utc")? != machine.due_at_utc_ms {
-        return Err(format!(
-            "occurrence {} due time projection does not match machine_state",
-            occurrence.occurrence_id
-        ));
-    }
     let misfire_deadline = occurrence
         .misfire_policy
         .misfire_deadline_utc(occurrence.due_at_utc)
@@ -892,10 +916,6 @@ pub(crate) fn validate_occurrence_machine_projection(
         ));
     }
     if occurrence.claimed_by.as_deref() != machine.claimed_by.as_ref().map(|owner| owner.0.as_str())
-        || optional_datetime_to_machine_millis(
-            occurrence.lease_expires_at_utc,
-            "lease_expires_at_utc",
-        )? != machine.lease_expires_at_utc_ms
         || optional_datetime_to_machine_millis(occurrence.claimed_at_utc, "claimed_at_utc")?
             != machine.claimed_at_utc_ms
         || occurrence
@@ -1188,6 +1208,57 @@ pub enum OccurrencePhase {
     Misfired,
     Superseded,
     DeliveryFailed,
+}
+
+/// Which time column belongs in the active-work index. This is only a wakeup
+/// hint. Claim, reclaim and misfire still require the generated ClassifyDue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceActionClock {
+    Due,
+    LeaseExpiry,
+}
+
+impl OccurrenceActionClock {
+    fn project(phase: occ_dsl::OccurrenceLifecycleState) -> Option<Self> {
+        if phase.is_declared_terminal() {
+            None
+        } else if phase.is_live_claim_phase() {
+            Some(Self::LeaseExpiry)
+        } else {
+            Some(Self::Due)
+        }
+    }
+}
+
+impl OccurrencePhase {
+    /// The generated declaration in order, converted at the storage boundary.
+    pub fn declared() -> impl ExactSizeIterator<Item = Self> {
+        occ_dsl::OccurrenceLifecycleState::DECLARED_PHASES
+            .iter()
+            .copied()
+            .map(crate::lifecycle::occurrence_phase_from_dsl)
+    }
+
+    /// The canonical label used in the persisted machine state.
+    pub fn storage_label(self) -> &'static str {
+        occurrence_lifecycle_state_to_wire(occurrence_phase_to_machine(self))
+    }
+
+    /// A terminal phase contributes no entry to the active-work index.
+    pub fn action_clock(self) -> Option<OccurrenceActionClock> {
+        OccurrenceActionClock::project(occurrence_phase_to_machine(self))
+    }
+}
+
+impl Occurrence {
+    /// The active-schedule contribution of an already validated occurrence.
+    /// A live claim with no lease expiry has no scheduled wakeup.
+    pub fn next_action_at_utc(&self) -> Option<DateTime<Utc>> {
+        match OccurrenceActionClock::project(self.machine_state.phase())? {
+            OccurrenceActionClock::Due => Some(self.due_at_utc),
+            OccurrenceActionClock::LeaseExpiry => self.lease_expires_at_utc,
+        }
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

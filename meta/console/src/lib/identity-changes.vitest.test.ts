@@ -34,7 +34,7 @@ import {
   identityChangeFlags,
   identityRefusalOf,
   instructionOutcomeWords,
-  keepFirstSchedules,
+  schedulesOweRetry,
   noPickableProfileWords,
   outcomeWords,
   parseAgentPage,
@@ -945,7 +945,7 @@ describe("what a change did to an agent's schedules", () => {
       expect(schedulesWords(followed(effect, [morning, unnamed])).join(" ")).not.toMatch(/sched-0\d|_/);
     }
     // A change that had no schedule to follow, an answer without the
-    // member (a replay, a launch without schedules) and an effect this
+    // member (a superseded change, a launch without schedules) and an effect this
     // console does not know say nothing.
     expect(schedulesWords(followed("paused", []))).toEqual([]);
     expect(schedulesWords(undefined)).toEqual([]);
@@ -1001,40 +1001,23 @@ describe("what a change did to an agent's schedules", () => {
     expect(words.lines.join(" ")).not.toContain("sched-0");
   });
 
-  it("keeps what the first answer said when the same request is answered again without it", () => {
-    const first = parseIdentityOutcome({
+  it("offers a retry for the latest partial result", () => {
+    const attempt = (schedules?: object) => parseIdentityOutcome({
       outcome: "done",
       operation_id: "human.x.r",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 1, schedules: [morning], incomplete: true } }],
+      agents: [{ name: "scout", state: "archived", schedules }],
     })!;
-    // A replay states the agent's state and nothing of its schedules.
-    const replay = parseIdentityOutcome({ outcome: "done", operation_id: "human.x.r", agents: [{ name: "scout", state: "archived" }] })!;
-    const kept = keepFirstSchedules(first, replay);
-    expect(kept).toMatchObject({
-      outcome: "done",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 1, incomplete: true, askedAgain: true } }],
-    });
-    expect(schedulesWords(kept.outcome === "done" ? kept.agents[0]!.schedules : undefined)).toEqual([
-      "Its schedule Morning report is paused until it is unarchived.",
-      "Not every schedule could be changed at first. The team was asked again to follow the rest.",
-    ]);
-    // An answer that says what became of the schedules itself is kept as it is.
-    const second = parseIdentityOutcome({
-      outcome: "done",
-      operation_id: "human.x.r",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 2, schedules: [morning, weekly] } }],
-    })!;
-    expect(keepFirstSchedules(first, second)).toEqual(second);
-    // Another agent's schedules are nobody else's, and an outcome that is
-    // no change's (a decision that waits) is kept as it is.
-    const other = parseIdentityOutcome({ outcome: "done", operation_id: "human.x.r", agents: [{ name: "ranger", state: "archived" }] })!;
-    expect(keepFirstSchedules(first, other)).toEqual(other);
-    const waiting = parseIdentityOutcome({ outcome: "pending_decision", operation_id: "x", decision_id: "d", deadline_ms: 9 })!;
-    expect(keepFirstSchedules(first, waiting)).toEqual(waiting);
-    expect(keepFirstSchedules(waiting, replay)).toEqual(replay);
+    expect(schedulesOweRetry(attempt({ effect: "paused", count: 0, incomplete: true }))).toBe(true);
+    const partial = attempt({ effect: "paused", count: 1, schedules: [morning], incomplete: true });
+    expect(schedulesOweRetry(partial)).toBe(true);
+    expect(outcomeWords("archive", partial, "Scout")).toMatchObject({ title: "Scout is archived", tone: "warn" });
+    const complete = attempt({ effect: "paused", count: 2, schedules: [morning, weekly] });
+    expect(schedulesOweRetry(complete)).toBe(false);
+    expect(outcomeWords("archive", complete, "Scout").tone).toBe("ok");
+    expect(schedulesOweRetry(attempt())).toBe(false);
   });
 
-  it("follows the scripted family: the first answer says it, a replay does not", () => {
+  it("retries schedules only while the recorded change still applies", () => {
     const family = createScriptedIdentityFamily();
     family.seed({ name: "scout", profile: "worker" });
     family.setSchedules("scout", [
@@ -1051,13 +1034,16 @@ describe("what a change did to an agent's schedules", () => {
       effect: "paused", count: 2, schedules: [{ schedule_id: "sched-01", name: "Morning report" }, { schedule_id: "sched-03" }],
     });
     const again = family.handle("meta/identity/archive", archive).result;
-    expect("schedules" in again.agents[0]).toBe(false);
+    expect(again.agents[0].schedules).toEqual(first.agents[0].schedules);
     expect(again.agents[0].state).toBe(first.agents[0].state);
     // An unarchive resumes exactly the schedules the archive paused.
     const back = family.handle("meta/identity/unarchive", { request_id: "u-1", name: "scout", expected_spec_digest: digest() }).result;
     expect(back.agents[0].schedules.effect).toBe("resumed");
     expect(back.agents[0].schedules.schedules.map((schedule: { schedule_id: string }) => schedule.schedule_id)).toEqual(["sched-01", "sched-03"]);
     expect(family.schedulesOf("scout").map((schedule: { state: string }) => schedule.state)).toEqual(["active", "paused_by_name", "active"]);
+    const stale = family.handle("meta/identity/archive", archive).result;
+    expect(stale.agents[0].schedules).toBeUndefined();
+    expect(family.schedulesOf("scout")[0].state).toBe("active");
     // A removal ends every one. A pass that cannot read one says so, and
     // the same request asked again follows the rest.
     family.failSchedulesAfter("scout", 1);
@@ -1065,7 +1051,7 @@ describe("what a change did to an agent's schedules", () => {
     const removed = family.handle("meta/identity/remove", remove).result;
     expect(removed.agents[0].schedules).toMatchObject({ effect: "ended", count: 1, incomplete: true });
     expect(family.schedulesOf("scout")).toHaveLength(2);
-    expect("schedules" in family.handle("meta/identity/remove", remove).result.agents[0]).toBe(false);
+    expect(family.handle("meta/identity/remove", remove).result.agents[0].schedules).toMatchObject({ effect: "ended", count: 2 });
     expect(family.schedulesOf("scout")).toHaveLength(0);
     // A family that is given no schedules says nothing of them.
     const plain = createScriptedIdentityFamily();

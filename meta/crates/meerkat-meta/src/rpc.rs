@@ -18294,6 +18294,7 @@ comms = true
 
             async fn mark_usage(
                 &self,
+                _realm: &str,
                 _ids: &[String],
                 _event: crate::memory::UsageEvent,
             ) -> Result<(), crate::identity_first::AgentMemoryError> {

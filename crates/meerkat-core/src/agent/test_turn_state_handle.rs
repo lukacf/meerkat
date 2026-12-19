@@ -564,8 +564,19 @@ fn map_generated_effect(
         TurnExecutionEffect::RunCancelled {
             run_id: effect_run_id(&effect, "run_id", context)?,
         }
+    } else if effect.variant == effect_id("TurnBoundaryCompletionPlanned") {
+        TurnExecutionEffect::BoundaryCompletionPlanned {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+            run_hooks: effect_bool(&effect, "run_hooks", context)?,
+        }
+    } else if effect.variant == effect_id("TurnExtractionEntered") {
+        TurnExecutionEffect::ExtractionEntered {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+        }
     } else if effect.variant == effect_id("TurnCheckCompaction") {
-        TurnExecutionEffect::CheckCompaction
+        TurnExecutionEffect::CheckCompaction {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+        }
     } else if effect.variant == effect_id("LlmFailureRecoveryClassified") {
         let recovery = effect_enum_variant(&effect, "recovery", "LlmFailureRecoveryKind", context)?;
         TurnExecutionEffect::LlmFailureRecoveryClassified {
@@ -616,6 +627,8 @@ pub(crate) struct TestTurnStateHandle {
     /// action. `false` stands for a host's own authority that has no machine
     /// field for one.
     records_no_action: bool,
+    // Interleave real kernel commands before the loop observes the next phase.
+    after_primitive: Vec<TurnExecutionInput>,
 }
 
 impl TestTurnStateHandle {
@@ -633,6 +646,7 @@ impl TestTurnStateHandle {
             run_completed_effects: AtomicUsize::new(0),
             run_failed_effects: AtomicUsize::new(0),
             records_no_action: true,
+            after_primitive: Vec::new(),
         }
     }
 
@@ -641,6 +655,14 @@ impl TestTurnStateHandle {
     pub(crate) fn recording_no_declaration() -> Self {
         Self {
             records_no_action: false,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    pub(crate) fn with_after_primitive(after_primitive: Vec<TurnExecutionInput>) -> Self {
+        Self {
+            after_primitive,
             ..Self::new()
         }
     }
@@ -734,6 +756,7 @@ impl TurnStateHandle for TestTurnStateHandle {
         turn_input: TurnExecutionInput,
     ) -> Result<Vec<TurnExecutionEffect>, DslTransitionError> {
         let context = "TestTurnStateHandle::apply_turn_input";
+        let primitive = matches!(&turn_input, TurnExecutionInput::PrimitiveApplied { .. });
         let kernel_input = match turn_input {
             TurnExecutionInput::StartConversationRun {
                 run_id,
@@ -937,6 +960,12 @@ impl TurnStateHandle for TestTurnStateHandle {
             TurnExecutionInput::CancelNow { run_id } => {
                 input("CancelNow", [("run_id", run_id_value(&run_id))])
             }
+            TurnExecutionInput::ObserveBoundaryCancellation { run_id } => {
+                input("ObserveBoundaryCancellation", [("run_id", run_id_value(&run_id))])
+            }
+            TurnExecutionInput::PlanBoundaryCompletion { run_id } => {
+                input("PlanBoundaryCompletion", [("run_id", run_id_value(&run_id))])
+            }
             TurnExecutionInput::CancelAfterBoundary { run_id } => {
                 input(
                     "RequestCancelAfterBoundary",
@@ -1035,7 +1064,13 @@ impl TurnStateHandle for TestTurnStateHandle {
             }
             TurnExecutionInput::ForceCancelNoRun => input("ForceCancelNoRun", []),
         };
-        self.apply_with_effects(kernel_input, context)
+        let effects = self.apply_with_effects(kernel_input, context)?;
+        if primitive {
+            for command in &self.after_primitive {
+                self.apply_turn_input(command.clone())?;
+            }
+        }
+        Ok(effects)
     }
 
     fn start_conversation_run(

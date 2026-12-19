@@ -120,7 +120,13 @@ function matchesSchedule(details, command) {
   const payload = target?.params;
   if (details.spec.name !== command.flow || target?.target_kind !== "host_runnable" ||
       payload?.deployment !== details.deployment || payload.definition !== details.definition_digest ||
-      payload.request?.flow_id !== command.flow) return false;
+      payload.request?.flow_id !== command.flow || target.runnable !== "portable.reviewed_flow" ||
+      !object(payload.request.role_targets) || !Array.isArray(details.steps)) return false;
+  const members = new Set(details.steps.map(step => step?.member));
+  for (const recipients of Object.values(payload.request.role_targets)) {
+    if (!Array.isArray(recipients) || recipients.length !== 1 || !members.delete(recipients[0])) return false;
+  }
+  if (members.size) return false;
   try {
     return canonicalJson(JSON.parse(details.spec_json)) === canonicalJson(details.spec) &&
       canonicalJson(JSON.parse(details.effective_params_json)) === canonicalJson(payload.request.params);

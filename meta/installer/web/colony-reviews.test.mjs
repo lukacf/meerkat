@@ -140,8 +140,10 @@ function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = pa
   const any = { kind: "any" };
   const trigger = { type: "calendar", timezone, hour: { kind: "values", values: [hour] },
     minute: { kind: "values", values: [minute] }, day_of_week: any, month: any, day_of_month: any };
-  const spec_json = JSON.stringify({ name: flow, trigger, target: { target_kind: "host_runnable", params: {
-    deployment: "digest", definition: workflow.definition_digest, request: { flow_id: flow, params: null },
+  const role_targets = { analyst: ["analyst:main"], editor: ["editor:main"] };
+  const spec_json = JSON.stringify({ name: flow, trigger, target: { target_kind: "host_runnable",
+    runnable: "portable.reviewed_flow", params: {
+    deployment: "digest", definition: workflow.definition_digest, request: { flow_id: flow, role_targets, params: null },
   } } }).replace('"params":null', '"params":' + effective);
   return { review_id: "daily", summary: "Daily run", details: {
     ...workflow, deployment: "digest", operation: "daily", flow, time, timezone, params_json,
@@ -163,6 +165,15 @@ test("daily reviews bind recipients and inputs to the schedule the host will ins
   ]) {
     assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, command, controls),
       /Nothing was confirmed/);
+  }
+  for (const change of [target => { target.runnable = "other"; },
+    target => { delete target.params.request.role_targets; },
+    target => { target.params.request.role_targets.editor = ["another"]; },
+    target => { target.params.request.role_targets.extra = ["editor:main"]; }]) {
+    const spec = structuredClone(offer.details.spec);
+    change(spec.target);
+    const details = { ...offer.details, spec, spec_json: JSON.stringify(spec) };
+    assert.throws(() => checkedReview({ ...offer, details }, command, controls), /Nothing was confirmed/);
   }
   for (const change of [{ timezone: "Europe/Oslo" }, { hour: { kind: "any" } },
     { minute: { kind: "values", values: [45, 46] } }, { day_of_week: { kind: "values", values: [1] } }]) {
@@ -200,6 +211,26 @@ test("daily messages are shared literally and reviewed with the whole recipient 
   await edit(dailyFormat, "json");
   assert.equal(document.querySelector(dailyForm + " textarea").value, '{"id":1234}');
   assert.ok(calls.every(command => command.action !== "confirm"));
+});
+
+test("JSON-looking daily messages are distinguishable from structured inputs before approval", async t => {
+  const { click, edit, document, calls } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return dailyOffer(command);
+  });
+  const raw = '{"topic":"news"}';
+  await edit('input[type="time"]', "03:30");
+  for (const format of ["text", "json"]) {
+    await edit(dailyFormat, format);
+    await edit(dailyForm + " textarea", raw);
+    await click("Review daily schedule");
+    const panel = document.querySelector('[aria-label="Host review"]');
+    assert.equal(panel.querySelector("pre").textContent, raw);
+    assert.match(panel.textContent, format === "text" ? /Plain text sent to every step in the text field/ : /JSON inputs shared/);
+    assert.equal(calls.at(-1).params_json, format === "text" ? JSON.stringify({ text: raw }) : raw);
+    await click("Cancel");
+  }
 });
 
 test("daily review preserves both original and effective inputs when numbers round", async t => {

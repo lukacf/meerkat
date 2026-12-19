@@ -287,7 +287,7 @@ function WorkflowInputs({ details, messageText }) {
     <p>Check the values before starting. Numbers can round. To preserve long IDs, quote them as strings.</p>
   </>;
   return original === "{}" ? <p>No inputs.</p> : <>
-    <h4>Inputs shared with every step</h4>
+    <h4>{messageText === undefined ? "JSON inputs shared with every step" : "Plain text sent to every step in the text field"}</h4>
     <pre tabIndex={0}>{messageText ?? original}</pre>
   </>;
 }

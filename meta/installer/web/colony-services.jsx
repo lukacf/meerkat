@@ -32,8 +32,13 @@ function Arguments({ rows = [], change }) {
   </>;
 }
 
-function Registry({ run, select, registry = {}, update, url }) {
-  const { keyword = "", listings, fromFinder } = registry;
+function listingKey({ name, version, endpoint, website }) {
+  return JSON.stringify([name, version, endpoint, website]);
+}
+
+function Registry({ run, select, registry = {}, update, url, remaining }) {
+  const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
+  const exhausted = remaining === 0;
   const details = useRef(null);
   useEffect(() => {
     if (fromFinder) {
@@ -41,27 +46,46 @@ function Registry({ run, select, registry = {}, update, url }) {
       details.current.querySelector("input").focus();
     }
   }, [fromFinder]);
+
+  function search(after) {
+    const previous = after ? listings : [];
+    run({ action: "registry", keyword, confirm: "search", ...(after && { after }) }, result => {
+      if (result.registry_failed) throw new Error("The last public registry search failed.");
+      const unique = new Map([...previous, ...result.listings].map(item => [listingKey(item), item]));
+      const token = result.next_after;
+      const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
+        ? token : undefined;
+      update({ keyword, listings: [...unique.values()], next, emptyPage: unique.size === previous.length });
+    });
+  }
+
   return <details ref={details}>
     <summary>Find a public server</summary>
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
+    {exhausted ? <p role="status">No public registry searches remain in this setup.
+      You can still choose earlier results or enter a verified endpoint below.</p>
+      : <p>Each search or additional page uses one of 8 public searches shared across service setup.
+        {Number.isInteger(remaining) && ` ${remaining} remaining.`}</p>}
     <Field label="Public keyword" value={keyword} maxLength={80} onChange={term => update({ keyword: term })} />
-    <Action disabled={!registryKeyword(keyword)} onClick={() => {
-      update({ keyword });
-      run({ action: "registry", keyword, confirm: "search" }, result => update({ keyword, listings: result.listings }));
-    }}>Search public registry{keyword && ` for “${keyword}”`}</Action>
-    {listings && <p>{listings.length
-      ? "Unverified results. Check the publisher and endpoint independently before connecting."
-      : "No eligible servers on this page. Try another keyword."}</p>}
+    <Action disabled={exhausted || !registryKeyword(keyword)} onClick={() => search()}>
+      Search public registry{keyword && ` for “${keyword}”`}
+    </Action>
+    {!!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
     {!!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
-    {listings?.map(({ name, version, endpoint, website }, i) => <div key={i}>
-      <p><bdi>{name}</bdi> · <bdi>{version}</bdi> · <code>{endpoint}</code></p>
-      {website && <p>Website · <bdi>{website}</bdi></p>}
-      <Action disabled={!!url || !endpointHost(endpoint)} onClick={() => {
-        select(endpoint);
+    {listings?.map(item => <div key={listingKey(item)}>
+      <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.endpoint}</code></p>
+      {item.website && <p>Website · <bdi>{item.website}</bdi></p>}
+      <Action disabled={!!url || !endpointHost(item.endpoint)} onClick={() => {
+        select(item.endpoint);
         details.current.open = false;
         details.current.querySelector("summary").focus();
       }}>Use this address</Action>
     </div>)}
+    {emptyPage && <p role="status">No new eligible servers on this page.{!next && !exhausted && " Try another keyword."}</p>}
+    {next && <>
+      {!exhausted && <p>Send “{keyword}” to the public registry again for the next page.</p>}
+      <Action disabled={exhausted} onClick={() => search(next)}>Load more</Action>
+    </>}
   </details>;
 }
 
@@ -93,7 +117,7 @@ function LinkedSuggestion({ draft, change }) {
   </section>;
 }
 
-function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
+function PublicRead({ draft, change, inventory, discover, run, selectUrl, registryRemaining }) {
   const { url, profile, operation, inspection } = draft;
   const domain = endpointHost(url);
   const confirm = `inspect ${domain}`;
@@ -101,7 +125,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
   return <>
     {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
       <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
-      <Registry run={run} select={selectUrl} registry={draft.registry} url={url}
+      <Registry run={run} select={selectUrl} registry={draft.registry} url={url} remaining={registryRemaining}
         update={registry => change({ registry, confirmed: draft.confirmed })} />
       <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
     </>}
@@ -179,7 +203,7 @@ function Source({ scope, services, draft, replace, optional, ...actions }) {
       <Field label="Absolute path on the host" value={draft.path} onChange={path => change({ path })} />
       <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
     </>}
-    {kind === "public" && <PublicRead {...actions} draft={draft} change={change}
+    {kind === "public" && <PublicRead {...actions} draft={draft} change={change} registryRemaining={services.registry_remaining}
       selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>

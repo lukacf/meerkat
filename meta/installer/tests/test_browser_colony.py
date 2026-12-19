@@ -92,12 +92,16 @@ async def test_finder_confirmation_only_references_the_native_preview(api):
     plan_id = review["review_id"]
     preview = {"action": "finder_preview", "model": "gpt-6.1-sol", "mode": "web", "need": "public transit"}
     query = {"action": "finder_query", "review_id": str(uuid4()), "confirm": "find"}
+    registry = {"action": "registry", "keyword": "transit", "confirm": "search"}
+    for extra in ({"after": None}, {"after": 2}, {"after": "A" * 64}, {"after": "a" * 63},
+                  {"cursor": "remote"}, {"url": "https://other.example/"}):
+        assert (await api.post("setup", review_id=plan_id, command={**registry, **extra})).status_code == 422
     for command in ({**preview, "provider": "other"}, {**preview, "mode": True},
                     {**query, "need": "changed"}, {**query, "mode": "exa"}, {**query, "confirm": True}):
         assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 422
     api.plan.setup.assert_not_called()
     api.plan.setup.return_value = {"services": api.plan.services, "result": {}}
-    for command in (preview, query):
+    for command in (preview, query, registry, {**registry, "after": "a" * 64}):
         assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 200
         api.plan.setup.assert_awaited_with(command)
     assert "public transit" not in (await api.get()).text

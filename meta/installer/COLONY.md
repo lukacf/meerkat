@@ -124,8 +124,16 @@ publisher before choosing it. Sending a research request grants no access.
 
 Select the **Team read** that needs the service. **Review search** copies
 a keyword into that read’s search form. Check it before choosing **Search
-public registry**. To use a suggested operation, choose **Link suggestion
-to read**. The documentation link may differ from the server address.
+public registry**. Choose **Load more** to send the same keyword for
+another page, even when no server on the current page qualifies. Each
+request, including a failed lookup, counts toward eight searches shared
+across the reads in this browser setup. You can still choose an earlier
+result or enter a verified address when the searches run out.
+
+In terminal setup, type `more` when offered. Each confirmed keyword
+allows up to eight page requests. Earlier results keep their numbers.
+
+To use a suggested operation, choose **Link suggestion to read**. The documentation link may differ from the server address.
 Verify the address independently, list its tools and review the operation.
 If the inputs match, you can copy the suggested arguments into the form.
 Check every value before requesting access.

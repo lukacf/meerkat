@@ -252,6 +252,9 @@ struct Find {
     #[cfg(feature = "remote-mcpb")]
     #[serde(default)]
     registry_search: bool,
+    #[cfg(feature = "remote-mcpb")]
+    #[serde(default, deserialize_with = "research::registry::registry_after")]
+    registry_after: Option<ContentDigest>,
     after: Option<ContentDigest>,
 }
 #[derive(Deserialize)]
@@ -281,7 +284,9 @@ fn find_definition(public_search: bool, registry_search: bool) -> Arc<ToolDef> {
     }
     if registry_search {
         schema["properties"]["registry_search"] = json!({"type":"boolean"});
-        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). Never send private details. Listing a server grants no access.");
+        schema["properties"]["registry_after"] =
+            json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
+        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). For more directory results pass registry.next_after as registry_after with registry_search=true and the same need. Never send private details. Listing a server grants no access.");
     }
     Arc::new(ToolDef::new(FIND, description, schema))
 }
@@ -426,13 +431,17 @@ impl ConnectorTools {
             public_search,
             #[cfg(feature = "remote-mcpb")]
             registry_search,
+            #[cfg(feature = "remote-mcpb")]
+            registry_after,
             after,
         } = call.parse_args().map_err(|_| invalid())?;
         #[cfg(feature = "remote-mcpb")]
-        if registry_search && (public_search || after.is_some() || self.registry.is_none()) {
+        if (registry_search && (public_search || after.is_some() || self.registry.is_none()))
+            || (registry_after.is_some() && !registry_search)
+        {
             return Err(ToolError::invalid_arguments(
                 FIND,
-                "Registry search needs an enabled host and a separate first-page request",
+                "Registry pages require registry_search=true on an enabled host without public_search or local after",
             ));
         }
         if need.trim().is_empty() || need.len() > 256 || need.chars().any(char::is_control) {
@@ -462,7 +471,9 @@ impl ConnectorTools {
             #[cfg(feature = "remote-mcpb")]
             if registry_search {
                 let registry = self.registry.as_ref().ok_or_else(invalid)?;
-                response["registry"] = registry.search(&need, call, _context).await?;
+                response["registry"] = registry
+                    .search(&need, registry_after.as_ref(), call, _context)
+                    .await?;
                 return Ok(response);
             }
             if !public_search {
@@ -641,6 +652,7 @@ mod tests {
                 let properties = &definition.input_schema["properties"];
                 assert_eq!(properties.get("public_search").is_some(), web);
                 assert_eq!(properties.get("registry_search").is_some(), registry);
+                assert_eq!(properties.get("registry_after").is_some(), registry);
                 assert_eq!(definition.description.contains("registry_search"), registry);
             }
         }

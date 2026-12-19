@@ -272,7 +272,7 @@ mod tests {
         #[cfg(feature = "remote-mcpb")]
         assert!(
             registry::Registry::default()
-                .search("maps", call, &context)
+                .search("maps", None, call, &context)
                 .await
                 .is_err()
         );

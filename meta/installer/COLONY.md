@@ -146,9 +146,11 @@ work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
 The grant clock starts on approval. If the receipt says access takes
-effect on the next member build, wait until the member is idle, then
-choose **Review member rebuild** and **Rebuild member**. Check that the
-host confirms the rebuild. Any turn by that member can use the read
+effect on the next member build, a member that has yet to start can
+pick up the grant on its first run. If the member is already running
+and **Review member rebuild** is available, wait until the member is idle,
+review the rebuild and choose **Rebuild member**. Check the host’s
+confirmation. Any turn by that member can use the read
 while the grant is active and the tool is available.
 
 A schedule never grants or renews access.
@@ -185,7 +187,14 @@ step. Check the table against your original source before choosing
 member's reply. It makes no new call to a model or service. This action
 gives the member no file permissions.
 
-For separate columns and computed totals, ask the member to return a single
+If the whole reply is a simple Markdown table with a header, a separator
+and pipes at both edges of each row, choose **Review table columns**.
+Check the numeric columns and identifiers before downloading. Forge trims
+padding and treats a column as numeric only when all its values are plain
+decimals that round-trip exactly. Choose **Review reply as text** to keep
+the original lines. Close the preview to change your choice.
+
+For precise control of cell types and computed totals, ask for a single
 JSON object like this one.
 
 ```json

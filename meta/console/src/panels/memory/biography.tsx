@@ -38,6 +38,7 @@ import {
   evidenceExcerptLines,
   lineageLane,
   realmOfRecord,
+  usageCount,
   type MemoryRecordDetail,
 } from "./model";
 import {
@@ -316,7 +317,8 @@ export function Biography({
   const author = provenance?.author;
   const evidence = provenance?.evidence || [];
   const verification = provenance?.verification;
-  const usage = record.usage;
+  const recalled = usageCount(record.usage, "explicit_recall_count");
+  const useful = usageCount(record.usage, "judged_useful_count");
   const lane = React.useMemo(() => lineageLane(chain, record.id), [chain, record.id]);
   const currentVersion = lane.findIndex(entry => entry.current);
   const [versionPage, setVersionPage] = React.useState(() => Math.floor(Math.max(currentVersion, 0) / 8));
@@ -696,11 +698,11 @@ export function Biography({
                 <span className="memory-use__unit">given</span>
               </span>
               <span className="memory-use__figure">
-                <span className="memory-use__value">{usage?.explicit_recall_count ?? 0}</span>
+                <span className="memory-use__value">{recalled ?? "—"}</span>
                 <span className="memory-use__unit">recalled</span>
               </span>
               <span className="memory-use__figure">
-                <span className="memory-use__value">{usage?.judged_useful_count ?? 0}</span>
+                <span className="memory-use__value">{useful ?? "—"}</span>
                 <span className="memory-use__unit">useful</span>
               </span>
             </div>
@@ -719,20 +721,16 @@ export function Biography({
             </div>
           </div>
           <p className="memory-usage">
-            {usage || injections.length > 0 ? (
+            given to agents {givenText}
+            {recalled === null && useful === null
+              ? " · Recall and usefulness counts unavailable"
+              : ` · recalled ${recalled ?? "—"} · judged useful ${useful ?? "—"}`}
+            {lastGivenAt ? (
               <>
-                given to agents {givenText} · recalled {usage?.explicit_recall_count ?? 0} ·
-                judged useful {usage?.judged_useful_count ?? 0}
-                {lastGivenAt ? (
-                  <>
-                    {" · last given "}
-                    <RelativeTime value={lastGivenAt} />
-                  </>
-                ) : null}
+                {" · last given "}
+                <RelativeTime value={lastGivenAt} />
               </>
-            ) : (
-              "No usage recorded yet."
-            )}
+            ) : null}
           </p>
           {injections.length > 0 ? (
             <MemoryRows

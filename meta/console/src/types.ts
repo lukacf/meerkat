@@ -592,6 +592,8 @@ export interface MemoryProvenance {
 }
 
 export interface MemoryUsage {
+  /** Present only when this revision has no readable lifetime counters. */
+  status?: "unmeasured" | "unreadable";
   injected_count?: number;
   last_injected_at_ms?: number;
   explicit_recall_count?: number;

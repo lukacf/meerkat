@@ -209,6 +209,28 @@ pub struct RecordUnderVerdict {
     pub verdicts: Vec<DreamAuditVerdict>,
 }
 
+impl RecordUnderVerdict {
+    /// Both readers show the independent turn ledger even if the
+    /// lifetime counters on the revision could not be read.
+    pub(crate) fn usage_report(&self) -> serde_json::Value {
+        match &self.record.usage {
+            super::records::RecordUsage::Counts(usage) => serde_json::json!({
+                "turn_injections": self.turn_injections,
+                "injected_count": usage.injected_count,
+                "last_injected_at_ms": usage.last_injected_at_ms,
+                "explicit_recall_count": usage.explicit_recall_count,
+                "last_recalled_at_ms": usage.last_recalled_at_ms,
+                "judged_useful_count": usage.judged_useful_count,
+                "last_useful_at_ms": usage.last_useful_at_ms,
+            }),
+            super::records::RecordUsage::Unavailable { status } => serde_json::json!({
+                "turn_injections": self.turn_injections,
+                "status": status,
+            }),
+        }
+    }
+}
+
 /// Where a page of open verdicts ended. A caller passes it back as it was
 /// given; it places a read inside the scope the read names and decides
 /// nothing else.

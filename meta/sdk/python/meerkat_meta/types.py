@@ -1839,21 +1839,37 @@ class AgentMemoryRecordUsage:
     ``injected_count`` counts every injection and ``turn_injections`` the
     ones into a turn; ``explicit_recall_count`` counts recalls an agent
     made on purpose and ``judged_useful_count`` the usage audits that
-    judged the record load-bearing.
+    judged the record load-bearing. When the revision's counters are
+    unavailable, only the independent turn ledger is measured. In that case
+    the lifetime fields are None and status explains why.
     """
-    injected_count: int
+    injected_count: int | None
     turn_injections: int
-    explicit_recall_count: int
-    judged_useful_count: int
+    explicit_recall_count: int | None
+    judged_useful_count: int | None
     last_injected_at_ms: int | float | None = None
     last_recalled_at_ms: int | float | None = None
     last_useful_at_ms: int | float | None = None
+    status: Literal["unreadable", "unmeasured"] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AgentMemoryRecordUsage:
         if not isinstance(data, dict):
             raise ValueError("agent_memory_record_usage must be an object")
         context = "agent_memory_record_usage"
+        if "status" in data:
+            status = data["status"]
+            if status not in ("unreadable", "unmeasured"):
+                raise ValueError(f"{context}.status must be unreadable or unmeasured")
+            if set(data) - {"status", "turn_injections"}:
+                raise ValueError(f"{context} cannot report unavailable counters")
+            return cls(
+                injected_count=None,
+                turn_injections=_require_count(data, "turn_injections", context),
+                explicit_recall_count=None,
+                judged_useful_count=None,
+                status=status,
+            )
         return cls(
             injected_count=_require_count(data, "injected_count", context),
             turn_injections=_require_count(data, "turn_injections", context),

@@ -29,6 +29,8 @@ pub mod research;
     all(feature = "agent-host", any(target_os = "linux", target_os = "macos"))
 ))]
 pub mod slack;
+#[cfg(feature = "remote-mcpb")]
+mod slack_endpoint;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod workbook;
 
@@ -70,12 +72,20 @@ pub use toolkit_package::{ContentDigest, DeclaredEffect, Id};
 const FIND: &str = "find_connector";
 const REQUEST: &str = "request_connector";
 const SUGGEST_PUBLIC_SERVER: &str = "suggest_public_server";
+pub const RECOMMEND_REGISTRY_SERVER: &str = "recommend_registry_server";
+pub const RECOMMEND_REGISTRY_PACKAGE: &str = "recommend_registry_package";
+
+/// Reserved even before a host enables recommendations on the session.
+pub fn is_registry_recommendation_tool(name: &str) -> bool {
+    matches!(name, RECOMMEND_REGISTRY_SERVER | RECOMMEND_REGISTRY_PACKAGE)
+}
 
 fn argument_limit(name: &str) -> usize {
     match name {
         // Allow room for the JSON-encoded input schema of one suggested tool.
         #[cfg(feature = "connector-research")]
         proposal::NAME => 32 * 1024,
+        name if is_registry_recommendation_tool(name) => 8192,
         _ => 4096,
     }
 }
@@ -145,6 +155,7 @@ impl Catalog {
             || !tool
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || is_registry_recommendation_tool(tool)
             || matches!(
                 tool,
                 FIND | REQUEST
@@ -243,6 +254,8 @@ pub struct ConnectorTools {
     search: Option<Arc<dyn meerkat_llm_core::WebSearchExecutor>>,
     #[cfg(feature = "remote-mcpb")]
     registry: Option<Arc<research::registry::Registry>>,
+    #[cfg(feature = "remote-mcpb")]
+    recommendations: Option<Arc<dyn research::registry::RegistryRecommendationSink>>,
     #[cfg(feature = "connector-research")]
     proposals: Option<Arc<dyn proposal::ProposalSink>>,
     #[cfg(feature = "agent-host")]
@@ -326,6 +339,8 @@ impl ConnectorTools {
             search: None,
             #[cfg(feature = "remote-mcpb")]
             registry: None,
+            #[cfg(feature = "remote-mcpb")]
+            recommendations: None,
             #[cfg(feature = "connector-research")]
             proposals: None,
             #[cfg(feature = "agent-host")]
@@ -353,7 +368,37 @@ impl ConnectorTools {
     pub fn with_registry_search(mut self, registry: Arc<research::registry::Registry>) -> Self {
         self.registry = Some(registry);
         self.refresh_find();
+        self.mount_registry_recommendations();
         self
+    }
+
+    /// Let the agent recommend observed servers and packages for inspection.
+    /// Both tools stay disabled until [Self::with_registry_search] supplies
+    /// this session's registry. Neither a recommendation nor the registry
+    /// evidence authorizes contact, installation, launch or access.
+    #[cfg(feature = "remote-mcpb")]
+    pub fn with_registry_recommendations(
+        mut self,
+        sink: Arc<dyn research::registry::RegistryRecommendationSink>,
+    ) -> Self {
+        self.recommendations = Some(sink);
+        self.mount_registry_recommendations();
+        self
+    }
+
+    #[cfg(feature = "remote-mcpb")]
+    fn mount_registry_recommendations(&mut self) {
+        if self.registry.is_some()
+            && self.recommendations.is_some()
+            && !self
+                .definitions
+                .iter()
+                .any(|tool| is_registry_recommendation_tool(tool.name.as_str()))
+        {
+            let mut definitions = self.definitions.to_vec();
+            definitions.extend(research::registry::recommend::definitions());
+            self.definitions = definitions.into();
+        }
     }
 
     #[cfg(feature = "connector-research")]
@@ -568,6 +613,13 @@ impl AgentToolDispatcher for ConnectorTools {
         match name {
             FIND => ToolMutationClass::ReadOnly,
             REQUEST => ToolMutationClass::Mutating,
+            #[cfg(feature = "remote-mcpb")]
+            name if is_registry_recommendation_tool(name)
+                && self.registry.is_some()
+                && self.recommendations.is_some() =>
+            {
+                ToolMutationClass::Mutating
+            }
             #[cfg(feature = "connector-research")]
             proposal::NAME if self.proposals.is_some() => ToolMutationClass::Mutating,
             #[cfg(feature = "agent-host")]
@@ -602,11 +654,26 @@ impl AgentToolDispatcher for ConnectorTools {
             || call.id.trim().is_empty()
             || call.id.len() > 512
             || call.args.get().len() > argument_limit(call.name)
-            || !call.args.get().trim_start().starts_with('{')
         {
             return Err(denied());
         }
         let run_id = context.run_id().ok_or_else(denied)?;
+        #[cfg(feature = "remote-mcpb")]
+        if is_registry_recommendation_tool(call.name) {
+            let result = research::registry::recommend::dispatch(
+                self.registry.as_deref().ok_or_else(denied)?,
+                self.recommendations.as_deref().ok_or_else(denied)?,
+                &self.session,
+                run_id,
+                call,
+                context,
+            )
+            .await?;
+            return Ok(ToolResult::new(call.id.into(), result.to_string(), false).into());
+        }
+        if !call.args.get().trim_start().starts_with('{') {
+            return Err(denied());
+        }
         #[cfg(feature = "connector-research")]
         if call.name == proposal::NAME {
             let sink = self.proposals.as_deref().ok_or_else(denied)?;
@@ -866,6 +933,8 @@ mod tests {
             REQUEST,
             "propose_connector",
             "suggest_public_server",
+            RECOMMEND_REGISTRY_SERVER,
+            RECOMMEND_REGISTRY_PACKAGE,
             REQUEST_TOOL_GRANT_TOOL,
             "",
         ] {

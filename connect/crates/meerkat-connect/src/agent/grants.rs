@@ -323,9 +323,13 @@ mod tests {
     use super::*;
     use meerkat_connect::provisioning::{ContentDigest, DeclaredEffect, Id};
     use meerkat_core::{
-        RunId, approval::decision::DecisionNotice, tool_grant::ToolGrantAgentRequest,
+        RunId,
+        approval::decision::DecisionNotice,
+        tool_grant::{ToolGrantAgentRequest, ToolGrantId},
     };
-    use meerkat_runtime::tool_grant::ToolGrantStatus;
+    use meerkat_runtime::tool_grant::{
+        StoredToolGrant, ToolGrantClock, ToolGrantClockError, ToolGrantStatus,
+    };
     use std::time::Duration;
 
     fn offer(name: &str) -> Connector {
@@ -354,6 +358,128 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    struct FixedClock(u64);
+
+    impl ToolGrantClock for FixedClock {
+        fn now_ms(&self) -> std::result::Result<u64, ToolGrantClockError> {
+            Ok(self.0)
+        }
+    }
+
+    async fn listed(grants: &Grants) -> Result<Vec<StoredToolGrant>> {
+        let list = grants
+            .machine
+            .list_tool_grants(&grants.terminal.subject, None)
+            .await?;
+        assert!(list.unreadable.is_empty());
+        Ok(list.grants)
+    }
+
+    async fn only_grant(grants: &Grants) -> Result<StoredToolGrant> {
+        let [row]: [StoredToolGrant; 1] = listed(grants)
+            .await?
+            .try_into()
+            .map_err(|_| "Expected exactly one grant")?;
+        Ok(row)
+    }
+
+    async fn first_grant(grants: &Grants) -> Result<(Connector, StoredDecision, StoredToolGrant)> {
+        let mut read = offer("today");
+        // Advance the grant clock within the decision executor's real-time lease.
+        read.duration_ms = 100;
+        grants
+            .machine
+            .set_tool_grant_clock(Arc::new(FixedClock(now_ms()?)));
+        ask(grants, &read).await;
+        let held = grants.pending(&read)?;
+        grants.present(&held)?;
+        grants.decide(&held, true).await?;
+        assert_eq!(grants.outstanding()?, 0);
+        let row = only_grant(grants).await?;
+        assert_eq!(
+            row.record.grant_id,
+            ToolGrantId::approved(&held.decision_id)
+        );
+        assert_eq!(row.status, ToolGrantStatus::Active);
+        Ok((read, held, row))
+    }
+
+    async fn expire(grants: &Grants, active: &StoredToolGrant) -> Result<StoredToolGrant> {
+        grants
+            .machine
+            .set_tool_grant_clock(Arc::new(FixedClock(active.expires_at_ms)));
+        let row = only_grant(grants).await?;
+        assert_eq!(row.record, active.record);
+        assert_eq!(row.status, ToolGrantStatus::Expired);
+        assert_eq!(row.ended_at_ms, Some(active.expires_at_ms));
+        Ok(row)
+    }
+
+    async fn deny_fresh_request(
+        grants: &Grants,
+        read: &Connector,
+        previous: &StoredDecision,
+    ) -> Result<StoredDecision> {
+        ask(grants, read).await;
+        let next = grants.pending(read)?;
+        assert_ne!(next.decision_id, previous.decision_id);
+        assert_eq!(grants.outstanding()?, 1);
+        grants.present(&next)?;
+        grants.decide(&next, false).await?;
+        assert_eq!(grants.current(&next)?.state.phase, DecisionPhase::Rejected);
+        assert_eq!(grants.outstanding()?, 0);
+        Ok(next)
+    }
+
+    #[tokio::test]
+    async fn denying_new_requests_preserves_the_active_then_expired_grant() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let grants = Grants::open(root.path(), &Config::default()).await?;
+        let (read, original, active) = first_grant(&grants).await?;
+        let denied = deny_fresh_request(&grants, &read, &original).await?;
+        assert_eq!(only_grant(&grants).await?, active);
+        let expired = expire(&grants, &active).await?;
+        deny_fresh_request(&grants, &read, &denied).await?;
+        assert_eq!(only_grant(&grants).await?, expired);
+        assert_eq!(
+            grants.current(&original)?.state.phase,
+            DecisionPhase::Executed
+        );
+        grants.close().await
+    }
+
+    #[tokio::test]
+    async fn reapproval_after_expiry_requires_fresh_review_and_a_new_grant() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let grants = Grants::open(root.path(), &Config::default()).await?;
+        let (read, original, active) = first_grant(&grants).await?;
+        let expired = expire(&grants, &active).await?;
+        ask(&grants, &read).await;
+        let next = grants.pending(&read)?;
+        assert_ne!(next.decision_id, original.decision_id);
+        assert!(grants.decide(&next, true).await.is_err());
+        assert_eq!(grants.current(&next)?.state.phase, DecisionPhase::Open);
+        assert_eq!(only_grant(&grants).await?, expired);
+        grants.present(&next)?;
+        grants.decide(&next, true).await?;
+        assert_eq!(grants.current(&next)?.state.phase, DecisionPhase::Executed);
+        assert_eq!(grants.outstanding()?, 0);
+        let rows = listed(&grants).await?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&expired));
+        let issued = rows
+            .iter()
+            .find(|row| row.record.grant_id == ToolGrantId::approved(&next.decision_id))
+            .ok_or("Missing fresh grant for the new decision")?;
+        assert_ne!(issued.record.grant_id, expired.record.grant_id);
+        assert_eq!(issued.record.subject, grants.terminal.subject);
+        assert_eq!(issued.record.target, read.target());
+        assert_eq!(issued.status, ToolGrantStatus::Active);
+        assert_eq!(issued.issued_at_ms, expired.expires_at_ms);
+        assert_eq!(issued.expires_at_ms, issued.issued_at_ms + read.duration_ms);
+        grants.close().await
     }
 
     #[tokio::test]

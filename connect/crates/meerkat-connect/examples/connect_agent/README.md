@@ -1000,12 +1000,32 @@ the entry alone if you cannot confirm shutdown. Check the printed entry
 directory after a failed installation. A partial installation cannot be
 recovered by trusting a new digest from disk.
 
+## Request access again
+
+When an agent needs a tool after its grant expires, ask it to find the
+connector and request access again. Use `/review` to inspect the new request.
+For the same running server, enter `approve NAME`, then `renew NAME`. If
+offered, append `and continue` to the second command to resume the task.
+Core records a new grant. The original grant stays expired. The server
+keeps running through this review and no software is reinstalled.
+
+Enter `deny NAME` to clear a repeat request without changing earlier grants.
+If a grant still covers the tool, the connection changed, or Core cannot
+confirm expiry, Connect withholds approval. A revoked grant cannot be
+reopened this way. Check the saved account or installation before retrying.
+
+To exercise this with a real model and a temporary local Node reader, set
+`CONNECT_FIXTURE_NODE` to the absolute path of Node 22.2 or later and run
+`python3 -B live_reapproval.py PATH_TO_MEERKAT_CONNECT --config MODEL_CONFIG --model MODEL`
+from this folder. The exercise waits for a 30-second grant to expire and
+checks that two model-driven reads used a single server launch.
+
 ## Limits
 
 This is one disposable session with one trusted terminal. Use only software
 you trust to run as your OS user. It supports self-contained Node MCPBs
 without accounts and fixed HTTP reads with or without accounts. Each server publishes
-one operation. Settings are public and grants cannot be renewed in place.
+one operation. Settings are public.
 The agent uses an explicit model file and
 its operator role policy. It rejects configured MCP servers, review rules
 requiring a governed host and configured process confinement. Keep those

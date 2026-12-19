@@ -538,7 +538,7 @@ impl MemberOrderFacts {
     ) -> BoxedSend<'a, WorkOrderCarried> {
         Box::pin(async move {
             match self.slot.get() {
-                Some(host) => host.offer_as_last_passed(exchange.as_str(), order.as_str()),
+                Some(host) => host.offer_as_last_passed(exchange, order),
                 None => WorkOrderCarried::NotKnown,
             }
         })
@@ -708,7 +708,10 @@ impl WorkOrderHost {
     /// not: the launch's one store, in the mob's realm. It loads no mob and
     /// does not say that a mob stands under the id. `None` where the launch
     /// has no WorkGraph.
-    pub(super) fn graph_for_a_read(&self, mob: &MobId) -> Option<WorkGraphService> {
+    pub(super) fn graph_for_a_read(
+        &self,
+        mob: &MobId,
+    ) -> Result<Option<WorkGraphService>, meerkat_mob::MobError> {
         self.seats.graph_for_a_read(mob)
     }
 
@@ -793,14 +796,17 @@ impl RuntimeSeats {
     /// rescoped to the mob's realm for another. No mob is loaded for it,
     /// and it does not say that a mob stands under the id. `None` where
     /// the launch has no WorkGraph.
-    fn graph_for_a_read(&self, mob: &MobId) -> Option<WorkGraphService> {
-        let launch = self.launch_graph.as_ref()?;
+    fn graph_for_a_read(
+        &self,
+        mob: &MobId,
+    ) -> Result<Option<WorkGraphService>, meerkat_mob::MobError> {
+        let Some(launch) = &self.launch_graph else {
+            return Ok(None);
+        };
         if self.launch_mob.mob_id() == mob {
-            return Some(launch.clone());
+            return Ok(Some(launch.clone()));
         }
         meerkat_mob::mob_scoped_workgraph_service(launch, mob)
-            .ok()
-            .flatten()
     }
 
     /// The seat the stored mob `mob`, which is not loaded, holds its
@@ -1374,7 +1380,7 @@ impl RuntimeOrderFacts {
         ) else {
             return Holding::No;
         };
-        let Some(graph) = self.host.seats.graph_for_a_read(&offering_id) else {
+        let Ok(Some(graph)) = self.host.seats.graph_for_a_read(&offering_id) else {
             return Holding::NotKnown;
         };
         let sent = match graph
@@ -2179,9 +2185,6 @@ impl RuntimeOrderFacts {
         _generation: u64,
         order: &'a WorkOrderId,
     ) -> BoxedSend<'a, WorkOrderCarried> {
-        Box::pin(async move {
-            self.host
-                .offer_as_last_passed(exchange.as_str(), order.as_str())
-        })
+        Box::pin(async move { self.host.offer_as_last_passed(exchange, order) })
     }
 }

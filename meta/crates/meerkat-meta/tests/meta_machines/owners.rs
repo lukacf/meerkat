@@ -36,6 +36,11 @@ const BRIDGES: &[Bridge] = &[
         consumers: &[("step", 1)],
     },
     Bridge {
+        path: "unified_runtime/work_order_carrier.rs",
+        machines: &["OrderRelayMachine"],
+        consumers: &[("relay_command", 1)],
+    },
+    Bridge {
         path: "topology_control/transaction.rs",
         machines: &["TopologyTransactionMachine"],
         consumers: &[("apply", 1)],

@@ -15,6 +15,10 @@ mod calls;
 mod notice;
 #[path = "meta_machines/owners.rs"]
 mod owners;
+#[path = "../src/unified_runtime/work_order_carrier/relay.rs"]
+mod relay;
+#[path = "meta_machines/relay_cases.rs"]
+mod relay_cases;
 #[path = "../src/console_aggregator/send_machine.rs"]
 mod send;
 #[path = "../src/topology_control/transaction_machine.rs"]
@@ -258,6 +262,7 @@ fn current_machine_artifacts() {
         notice::ApprovalNoticeMachineState::schema(),
         send,
         batch::AnnouncementBatchMachineState::schema(),
+        relay::OrderRelayMachineState::schema(),
         transaction::TopologyTransactionMachineState::schema(),
         lifecycle_schema(),
     ]

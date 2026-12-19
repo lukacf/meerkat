@@ -923,6 +923,13 @@ a `cause`:
 A row with nothing undelivered has no `not_carried`. It is the stdio
 gateway's read: a Console caller does not get it, whatever its roles.
 
+After a restart the gateway reads both orders again. Each pass uses the
+same relay rules to deliver work and to report what is waiting. With a
+mob offline it can follow a hand-over in the stored orders, but it waits
+for both mobs to be loaded before writing. A pass that finds a decision
+still to deliver can therefore report `decision` even when the offer has
+already arrived. A failed read of one order leaves the others moving.
+
 Nothing is delivered on a timer. The gateway makes a pass when an order
 of a row moves, at an apply, when the exchange is opened and when a mob
 comes up, so an order can wait for the next of those. An apply makes a

@@ -55,9 +55,25 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
-## Preparing for 0.9.28 (unreleased)
+## Upgrading to 0.9.28
 
 ### WorkGraph shared stores
+
+**Stop all writers and back up the store, files and configuration together.**
+Use a consistent backup of the entire database. Upgrade every reader and
+writer of the shared store together before resuming work.
+
+A 0.9.27 reader can show an old order as current after the same worker
+reclaims the item on 0.9.28. Even adding evidence with a 0.9.27 writer can
+erase the new claim revision. The old order can then appear current in
+0.9.28 too. This can happen before anyone unblocks an item.
+
+For an item already reclaimed by the same worker on 0.9.27, check claim
+and order history before relying on any accepted order. The upgrade cannot
+reconstruct which older claim the order belonged to.
+
+To roll back, stop writers and restore the matching pre-upgrade backup.
+Reconcile any later changes and external effects before resuming work.
 
 **Upgrade every reader of the shared store before the first unblock.**
 Older readers cannot decode the new `unblocked` event. Existing claims need

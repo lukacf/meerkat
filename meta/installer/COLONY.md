@@ -268,10 +268,31 @@ and **Find a service with sign-in**. If you already picked an address in
 the public search, choose **Use this address with sign-in** before selecting
 an operation. Only the address carries over. Check the publisher and your
 host’s sign-in support independently. A registry listing cannot confirm either.
-Enter the verified account subject ID and the exact read operation from the
-provider. Review the arguments and access before approval. Sign-in happens
-separately, after approval for startup reads or after deployment for optional
-reads. Never put passwords or tokens in this form.
+
+If you know the verified account subject ID and exact read operation, enter
+them directly. Otherwise, leave both blank and choose **Find my account and
+list tools** when available. Confirm the publisher's address, type the phrase
+shown and choose **Sign in and list tools**. Check the requested permissions
+in the provider's window. The provider may register a client and keep the
+permissions you approve there.
+
+The host uses a temporary login to verify your OpenID Connect subject and
+list tools. The provider must support client registration and account
+verification through UserInfo. No tool runs. Check that the account is
+yours and verify the operation and its inputs with the publisher.
+
+Choose **Fill account and operation** or **Discard lookup**. For simple
+operations, Forge can show the field names and types reported by the service.
+Choose **Fill account, operation and required fields** to start with blank
+rows for the required inputs. Enter the public values yourself. Check any
+other restrictions with the publisher. Changing the account or operation
+clears those rows. Changing the endpoint also clears the account and operation.
+
+Review the read before approval. Sign in again for the saved service, after
+approval for startup reads or after deployment for optional reads. The
+provider must confirm the same subject for that login. Optional reads
+also require a separate member grant. Never put passwords or tokens in this
+form.
 
 For an account-free public server, choose **Public MCP service or registry**.
 Check the address and confirm the hostname to list its tools. If you need

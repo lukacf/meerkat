@@ -207,7 +207,8 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       else setProviders(null);
       if (next.status === "running" || body?.action === "deploy" || next.setup_pending)
         setRequestedRead(undefined);
-      setStatus(next);
+      // Keep the temporary account inventory in the requesting form only.
+      setStatus(body?.command?.action === "lookup_account" ? { ...next, result: undefined } : next);
       if (body?.action === "setup") {
         if (next.status !== "review" || body.review_id !== next.review_id)
           throw new Error("The startup review changed. Check the new review before continuing.");

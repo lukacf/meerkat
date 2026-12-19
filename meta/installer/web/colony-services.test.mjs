@@ -2442,3 +2442,253 @@ test("a browser without clipboard access keeps the Slack manifest available for 
   assert.match(document.querySelector("details pre").textContent, /:4321\/mcp\/oauth\/callback/);
   assert.deepEqual(calls, []);
 });
+
+const lookupLabel = "Type “sign in maps.example” to confirm";
+const signIn = "Sign in and list tools";
+const fillAccount = "Fill account and operation";
+const lookupReply = { url: endpoint, account: "verified-subject", operations: [operation, "other"] };
+
+test("verified lookup is temporary and a deliberate choice still needs separate source approval", async t => {
+  const { edit, click, calls, document, button, ready } = await mount(t);
+  await edit("Source", "oauth");
+  assert.ok(!button(signIn));
+  await edit("HTTPS MCP endpoint", endpoint);
+  assert.ok(button(signIn).disabled);
+  await edit(lookupLabel, "inspect maps.example");
+  assert.ok(button(signIn).disabled);
+  await edit(lookupLabel, "sign in maps.example");
+  assert.deepEqual(calls, []);
+  await click(signIn, lookupReply);
+  assert.deepEqual(calls, [{ action: "lookup_account", url: endpoint, confirm: "sign in maps.example" }]);
+  assert.ok(document.body.textContent.includes("verified-subject"));
+  assert.ok(button(fillAccount).disabled);
+  await edit("Available operations", operation);
+  await click(fillAccount);
+  assert.ok(!button(signIn) && !button(fillAccount));
+  assert.equal(calls.length, 1);
+  const check = document.querySelector('[type="checkbox"]');
+  assert.equal(check.checked, false);
+  await click("Review service access");
+  assert.equal(calls.length, 1);
+  await act(async () => check.click());
+  await click("Review service access", { ...preview, review: { project: "trails",
+    startup_http_reads: [{ ...scope, url: endpoint, raw_operation: operation, public_arguments: {}, account: lookupReply.account }] } });
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [
+    { kind: "oauth", account: lookupReply.account, url: endpoint, operation, public_arguments: {}, confirm: "read" },
+  ] });
+  assert.ok(button("Approve service setup").disabled);
+  assert.ok(!ready.some(Boolean));
+});
+
+test("changing even the path clears lookup confirmations, choices, copied fields and arguments", async t => {
+  const { edit, click, calls, document, button } = await mount(t);
+  await edit("Source", "oauth");
+  await edit("HTTPS MCP endpoint", endpoint);
+  await edit(lookupLabel, "sign in maps.example");
+  await edit("HTTPS MCP endpoint", endpoint + "/new");
+  assert.ok(button(signIn).disabled);
+  await edit("HTTPS MCP endpoint", endpoint);
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, lookupReply);
+  await edit("HTTPS MCP endpoint", endpoint + "/new");
+  assert.ok(!button(fillAccount));
+  assert.doesNotMatch(document.body.textContent, /verified-subject/);
+  await edit("HTTPS MCP endpoint", endpoint);
+  assert.ok(button(signIn).disabled);
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, lookupReply);
+  await edit("Available operations", operation);
+  await click(fillAccount);
+  await click("Add argument");
+  await edit("Name", "city");
+  await edit("HTTPS MCP endpoint", endpoint + "/new");
+  assert.ok(button(signIn).disabled);
+  assert.deepEqual([...document.querySelectorAll("input")].filter(n => n.type !== "checkbox" && n.value)
+    .map(n => n.value), [endpoint + "/new"]);
+  assert.equal(calls.length, 2);
+});
+
+test("hosted lookup rejects mismatched, ambiguous and malformed inventories and allows explicit discard", async t => {
+  const { edit, click, button, calls, document } = await mount(t);
+  await edit("Source", "hosted:0");
+  for (const patch of [{ url: endpoint + "/other" }, { account: "a b" }, { account: "a".repeat(256) },
+    { operations: ["x", "x"] }, { operations: ["a b"] }, { operations: [] },
+    { operations: Array.from({ length: 129 }, (_, i) => "op" + i) }, { other: "private" }]) {
+    await edit(lookupLabel, "sign in maps.example");
+    await click(signIn, { ...lookupReply, ...patch });
+    assert.ok(!button(fillAccount));
+    assert.ok(button(signIn).disabled);
+    assert.doesNotMatch(document.body.textContent, /verified-subject/);
+  }
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, lookupReply);
+  await click("Discard lookup");
+  assert.doesNotMatch(document.body.textContent, /verified-subject/);
+  assert.ok(button(signIn).disabled);
+  assert.ok(calls.every(c => c.action === "lookup_account" && c.url === endpoint));
+});
+
+test("no lookup for restricted, interrupted or Slack setup and no provider error details in the browser", async t => {
+  const { edit, click, render, button, document } = await mount(t);
+  await edit("Source", "oauth");
+  await edit("HTTPS MCP endpoint", "https://mcp.slack.com/mcp");
+  assert.ok(!button(signIn));
+  await edit("HTTPS MCP endpoint", endpoint);
+  for (const failure of ["verification", "unavailable", "listing", "sign_in", "unexpected provider message"]) {
+    await edit(lookupLabel, "sign in maps.example");
+    await click(signIn, { url: endpoint, lookup_failed: failure });
+    assert.ok(!button(fillAccount));
+    assert.ok(button(signIn).disabled);
+    assert.doesNotMatch(document.body.textContent, /unexpected provider message/);
+  }
+  await render({ ...services, allow_public: false });
+  assert.ok(!button(signIn));
+  await render({ ...services, interrupted: true });
+  assert.ok(!button(signIn));
+});
+
+test("a root sign-in address needs its trailing slash before any provider contact", async t => {
+  const { edit, click, button, document, calls } = await mount(t);
+  const root = "https://maps.example";
+  await edit("Source", "oauth");
+  await edit("HTTPS MCP endpoint", root);
+  assert.ok(!button(signIn));
+  assert.match(document.body.textContent, /trailing slash/);
+  assert.throws(() => prepareReads(services, [{ kind: "oauth", url: root, operation, account: "user",
+    confirmed: true }]), /trailing slash/);
+  await edit("HTTPS MCP endpoint", root + "/");
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, { ...lookupReply, url: root + "/" });
+  await edit("Available operations", operation);
+  await click(fillAccount);
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await click("Review service access");
+  assert.equal(calls[0].url, root + "/");
+  assert.equal(calls[1].bindings[0].url, calls[0].url);
+  assert.equal(calls[1].bindings[0].account, lookupReply.account);
+});
+
+const fillRequired = "Fill account, operation and required fields";
+const accountFields = [
+  { name: "region_id", type: "string", required: true },
+  { name: "page-size", type: "integer", required: false },
+  { name: "trail", type: "integer", required: true },
+  { name: "onlyOpen", type: "boolean", required: true },
+];
+const hintsReply = { ...lookupReply, operations: [...lookupReply.operations, "no_hints"], inputs: [
+  { operation: "other", fields: [{ name: "optionalOnly", type: "string", required: false }] },
+  { operation, fields: accountFields },
+] };
+
+test("temporary lookup shows only the selected operation's hints and can still fill names alone", async t => {
+  const { edit, click, calls, document, button } = await mount(t);
+  await edit("Source", "hosted:0");
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, hintsReply);
+  assert.ok(button(fillAccount).disabled && !button(fillRequired));
+  assert.doesNotMatch(document.body.textContent, /region_id|optionalOnly/);
+  await edit("Available operations", operation);
+  assert.match(document.body.textContent, /hints may be incomplete.*Never enter secrets/);
+  assert.match(document.body.textContent, /region_id · string · required.*page-size · integer · optional/);
+  assert.ok(button(fillRequired) && !button("Remove"));
+  await edit("Available operations", "other");
+  assert.match(document.body.textContent, /optionalOnly · string · optional/);
+  assert.doesNotMatch(document.body.textContent, /region_id/);
+  assert.ok(!button(fillRequired));
+  await edit("Available operations", "no_hints");
+  assert.doesNotMatch(document.body.textContent, /Input hints|optionalOnly/);
+  assert.ok(!button(fillRequired) && !button(fillAccount).disabled);
+  await edit("Available operations", operation);
+  await click(fillAccount);
+  assert.ok(!button("Remove") && !button(fillRequired));
+  assert.doesNotMatch(document.body.textContent, /region_id/);
+  assert.equal(calls.length, 1);
+});
+
+test("copying required fields leaves values blank, withholds approval and keeps the lookup out of Finder", async t => {
+  const ui = await mount(t, finderServices);
+  const { edit, click, calls, document, window, ready } = ui;
+  await edit("Source", "oauth");
+  await edit("HTTPS MCP endpoint", endpoint);
+  await edit(lookupLabel, "sign in maps.example");
+  await click(signIn, hintsReply);
+  await edit("Available operations", operation);
+  await click(fillRequired);
+  const rows = [...document.querySelectorAll(".portable-daily-fields")];
+  assert.deepEqual(rows.map(row => [...row.querySelectorAll("input, select")].map(input => input.value)),
+    [["region_id", "identifier", ""], ["trail", "integer", ""], ["onlyOpen", "boolean", ""]]);
+  const check = document.querySelector('[type="checkbox"]');
+  assert.equal(check.checked, false);
+  await act(async () => check.click());
+  await click("Review service access");
+  assert.equal(calls.length, 1);
+  await edit("Value", "north", 0);
+  await edit("Value", "7", 1);
+  await edit("Value", "false", 2);
+  assert.equal(check.checked, false);
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", finderReview("keywords"));
+  assert.deepEqual(calls[1], { action: "finder_preview", model: finderModel, mode: "keywords", need: needText });
+  assert.doesNotMatch(document.querySelector('[aria-label="Connect Finder"]').textContent, /region_id|verified-subject|get_map/);
+  await click("Cancel request");
+  await act(async () => check.click());
+  await click("Review service access", new Error("Host declined"));
+  assert.deepEqual(calls[2], { action: "prepare", bindings: [{ kind: "oauth", url: endpoint,
+    operation, account: lookupReply.account, public_arguments: { region_id: "north", trail: 7, onlyOpen: false }, confirm: "read" }] });
+  assert.ok(!ready.some(Boolean));
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("changing the account or operation retires copied fields and read confirmation", async t => {
+  const { edit, click, calls, document, button } = await mount(t);
+  for (const label of ["Verified account subject ID", "Read-only operation on the server"]) {
+    await edit("Source", "hosted:0");
+    await edit(lookupLabel, "sign in maps.example");
+    await click(signIn, hintsReply);
+    await edit("Available operations", operation);
+    await click(fillRequired);
+    assert.ok(button("Remove"));
+    assert.match(document.body.textContent, /Changing the operation or account clears the arguments/);
+    await edit("Value", "old-region");
+    const check = document.querySelector('[type="checkbox"]');
+    await act(async () => check.click());
+    await edit(label, "another");
+    assert.ok(!button("Remove"));
+    assert.equal(check.checked, false);
+    await edit("Source", "text");
+  }
+  assert.deepEqual(calls.map(c => c.action), ["lookup_account", "lookup_account"]);
+});
+
+test("malformed input hints withhold the entire lookup and limits apply across all operations", async t => {
+  const { edit, click, button, document } = await mount(t);
+  await edit("Source", "hosted:0");
+  const lookup = async reply => {
+    await edit(lookupLabel, "sign in maps.example");
+    await click(signIn, reply);
+  };
+  const fields = Array.from({ length: 16 }, (_, i) => ({ name: "field" + i, type: "integer", required: true }));
+  const operations = Array.from({ length: 128 }, (_, i) => "op" + i);
+  const full = operations.slice(0, 8).map(operation => ({ operation, fields }));
+  const input = { operation, fields };
+  const badFields = [null, [], [null], [fields[0], fields[0]], [...fields, accountFields[0]],
+    ...[{ name: "_invalid" }, { name: "a.b" }, { name: "x".repeat(65) }, { name: ["valid"] },
+      { type: "number" }, { required: "false" }, { default: "private-default" }, { value: "private-value" }]
+      .map(patch => [{ ...fields[0], ...patch }])];
+  const bad = [null, [], {}, [null], [input, input], [{ ...input, operation: "unlisted" }],
+    [input, { operation: "other", fields: [] }], [{ ...input, description: "private-description" }],
+    ...badFields.map(fields => [{ operation, fields }])];
+  for (const reply of [...bad.map(inputs => ({ ...lookupReply, inputs })), { ...hintsReply, extra: "private-extra" },
+    { ...lookupReply, operations, inputs: [...full, { operation: operations[8], fields: [fields[0]] }] }]) {
+    await lookup(reply);
+    assert.ok(!button(fillAccount) && !button(fillRequired) && button(signIn).disabled);
+    assert.match(document.body.textContent, /lookup did not match/);
+    assert.doesNotMatch(document.body.textContent, /verified-subject|field0|private-/);
+  }
+  await lookup({ ...lookupReply, operations, inputs: full });
+  await edit("Available operations", operations[7]);
+  assert.ok(button(fillRequired));
+  await click("Discard lookup");
+  assert.ok(!button(fillRequired));
+  assert.doesNotMatch(document.body.textContent, /verified-subject|field0/);
+});

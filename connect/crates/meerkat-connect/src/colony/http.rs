@@ -1,6 +1,11 @@
 //! Trusted destination configuration. The portable team and agent messages
 //! cannot supply routes, account names, server parameters or login callbacks.
+#[cfg(unix)]
+mod lookup;
 mod prompt;
+
+#[cfg(unix)]
+pub(super) use lookup::lookup_account;
 
 use super::{DestinationReads, Id, Result};
 use meerkat::{

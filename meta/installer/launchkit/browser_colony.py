@@ -40,6 +40,7 @@ _COMMANDS = {
         "finder_query": {"review_id", "confirm"},
         "registry": {"keyword", "confirm"},
         "discover": {"url", "confirm"},
+        "lookup_account": {"url", "confirm"},
         "inspect": {"url", "operation"},
         "extend_read": {"member", "operation", "resource", "purpose"},
         "prepare": {"bindings"},

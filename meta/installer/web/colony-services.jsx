@@ -5,6 +5,7 @@ import {
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { AccountLookup } from "./colony-account-lookup.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
 
@@ -331,7 +332,13 @@ function SlackRead({ draft, change, optional, scope }) {
 function Source({ scope, services, draft, replace, optional, selected, ...actions }) {
   const { kind, hosted } = draft;
   const savedSlack = hasSavedSlack(services);
+  const lookupUrl = hosted ? draft.endpoint : draft.url;
+  const allowLookup = services.allow_public === true && !services.interrupted && !services.addition?.retry_sha256 &&
+    !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed;
   const change = patch => replace({ ...draft, confirmed: false, ...patch });
+  // Field names and values belong to the chosen operation and account.
+  const hasPair = draft.account && draft.operation;
+  const editPair = patch => change(hasPair ? { ...patch, args: [] } : patch);
   const choose = source => {
     const [type, index] = source.split(":");
     if (type === "hosted") replace({ source, kind: type, ...services.hosted[index] });
@@ -388,12 +395,19 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
         <p>Use a verified address without credentials, query or fragment. General sign-in requires a provider
           that can verify your OpenID Connect (OIDC) subject ID (<code>sub</code>). Finder and registry
           suggestions identify possible endpoints only. Check compatibility with the provider.</p>
-        <Field label="HTTPS MCP endpoint" value={draft.url} maxLength={2048} onChange={url => change({ url })} />
+        {(draft.account || draft.operation || draft.args?.length > 0) &&
+          <p>Changing the address clears the account, operation and arguments.</p>}
+        <Field label="HTTPS MCP endpoint" value={draft.url} maxLength={2048}
+          onChange={url => replace({ source: "oauth", kind: "oauth", registry: draft.registry, url })} />
       </>}
       {switchToSlack || <>
-        <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => change({ operation })} />
+        {allowLookup && <AccountLookup key={JSON.stringify([draft.source, lookupUrl, hosted])}
+          url={lookupUrl} run={actions.run} change={change} />}
+        {hasPair && draft.args?.length > 0 &&
+          <p>Changing the operation or account clears the arguments below.</p>}
+        <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => editPair({ operation })} />
         <p>{optional ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
-        <Field label="Verified account subject ID" value={draft.account} onChange={account => change({ account })} />
+        <Field label="Verified account subject ID" value={draft.account} onChange={account => editPair({ account })} />
       </>}
     </>}
     {!switchToSlack && (kind === "oauth" || kind === "hosted" || draft.inspection) && <>

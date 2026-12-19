@@ -59,7 +59,7 @@ with a private test home. This builds the host and the Guide gateway
 from the same checkout. You can skip the manual build above.
 
 ```sh
-./meta/installer/meta-forge serve --colony --home "$HOME/.forge-colony-test"
+./meta/installer/meta-forge serve --colony --terminal --home "$HOME/.forge-colony-test"
 ```
 
 Use a fresh directory for a new test. To select the team's local model

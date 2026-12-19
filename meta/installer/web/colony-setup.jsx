@@ -234,7 +234,16 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }
 
   const reviewId = status?.review_id, instance = status?.instance;
   const setup = useCallback(command => transact({ action: "setup", review_id: reviewId, command }), [transact, reviewId]);
-  const control = useCallback(command => transact({ action: "control", instance, command }), [transact, instance]);
+  const control = useCallback(async command => {
+    try {
+      return await transact({ action: "control", instance, command });
+    } catch (failure) {
+      // A failed refresh can mean the host disappeared or was replaced.
+      // Observe the deployment again without replaying the failed command.
+      if (command.action === "controls" && current() && failure.name !== "AbortError") await update();
+      throw failure;
+    }
+  }, [transact, instance, current, update]);
   const openConsole = async () => {
     try {
       const handoff = await control({ action: "console" });

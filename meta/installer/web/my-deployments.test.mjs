@@ -213,14 +213,16 @@ test('an earlier colony revision can be managed without deploying the latest gui
   const previous = { version: 2, sha256: 'a'.repeat(64) };
   const base = `/api/guide/${setup.id}`;
   const commands = [];
+  let crashed = false;
   await mounted(async (url, options) => {
     if (url.startsWith('/api/guide/list')) return { setups: [setup] };
     if (url === base) return { id: setup.id, version: 7 };
     if (url === base + '/colony' && !options.body) return { deployments: [previous] };
     if (url === base + '/colony?' + new URLSearchParams(previous))
-      return { ...previous, status: 'running', instance: 'old' };
+      return crashed ? { ...previous, status: 'unconfirmed' } : { ...previous, status: 'running', instance: 'old' };
     if (options.body) {
       commands.push(JSON.parse(options.body));
+      if (crashed) throw new Error("Host no longer running");
       return { reads: [], schedules: [], workflows: {} };
     }
     return null;
@@ -233,6 +235,14 @@ test('an earlier colony revision can be managed without deploying the latest gui
     assert.ok(button('Open in Meta Console'));
     assert.ok(!button('Deploy'));
     assert.deepEqual(commands, [{ ...previous, instance: 'old', action: 'control', command: { action: 'controls' } }]);
+    crashed = true;
+    await click('Refresh');
+    await act(settle);
+    assert.match(document.body.textContent, /host did not confirm shutdown/);
+    assert.doesNotMatch(document.body.textContent, /Your colony is running/);
+    assert.ok(button('Check status'));
+    assert.ok(!button('Open in Meta Console') && !button('Stop colony'));
+    assert.deepEqual(commands.map(row => row.command.action), ['controls', 'controls']);
     await click('Close review');
     assert.ok(button('Manage colony'));
   }, true);

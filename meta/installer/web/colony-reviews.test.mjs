@@ -554,6 +554,7 @@ test("an uncertain start consumes its review, requires a status refresh and cann
   assert.match(text(), /No inputs/);
   await click("Run once");
   assert.match(text(), /Refresh and check Recent workflow runs/);
+  assert.match(text(), /scheduled runs.*do not start another run/);
   assert.ok(!button("Run once") && !button("Review one-time run"));
   await click("Refresh");
   assert.ok(!button("Run once"));

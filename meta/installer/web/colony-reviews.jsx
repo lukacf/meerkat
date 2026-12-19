@@ -401,7 +401,7 @@ function RunningControls({ teamSha256, request, busy }) {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
       } else if (action === "confirm" && pending.operation === "run_once") {
-        setError(`${detail} Refresh and check Recent workflow runs for ${pending.details.flow} before starting another run.`);
+        setError(`${detail} Refresh and check Recent workflow runs for ${pending.details.flow}. The history may be incomplete or include scheduled runs. If duplicate work matters, do not start another run until you can verify what happened.`);
       } else {
         setError(decision ? detail + " Refresh to check the current state before trying again." : detail);
       }

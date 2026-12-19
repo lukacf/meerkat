@@ -1,7 +1,8 @@
 """Set MEERKAT_TEST_COLONY_HOST to the absolute path of a built meerkat-colony.
 
 Exercise the native planner, detached host, Meta runtime and Core calendar.
-The private test home has no provider keys. No turn or workflow is submitted.
+The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
+one real two-member workflow against the supplied host configuration.
 """
 import asyncio
 from hashlib import sha256
@@ -49,11 +50,50 @@ async def _running(client, digest, exited):
 
 @pytest.mark.skipif("MEERKAT_TEST_COLONY_HOST" not in os.environ, reason="requires the native colony host")
 async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypatch):
+    await _exercise(tmp_path, monkeypatch, None)
+
+
+@pytest.mark.skipif("MEERKAT_TEST_COLONY_LIVE_CONFIG" not in os.environ, reason="requires live model access")
+async def test_packaged_workflow_reaches_both_results(tmp_path, monkeypatch):
+    config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
+    assert config.is_absolute() and config.is_file()
+    await _exercise(tmp_path, monkeypatch, config)
+
+
+async def _live_run(client, digest, instance, exited):
+    async def request(action, **fields):
+        assert not exited.is_set(), "Colony host exited during a live workflow"
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    offer = await request("run_once", flow="briefing", params_json='{"text":"Summarize the launch date."}')
+    assert offer["details"]["flow"] == "briefing"
+    receipt = await request("confirm", review_id=offer["review_id"])
+    # Admission alone missed an abort on a default-sized worker stack.
+    async with asyncio.timeout(180):
+        while True:
+            state = await request("controls")
+            assert state["runs_complete"] and state["schedules"] == []
+            if state["runs"]:
+                run, = state["runs"]
+                assert receipt["message"] == f"Workflow started. Run ID {run['run_id']}"
+                if run["completed_at"] is not None:
+                    assert run["status"] == "completed"
+                    break
+            await asyncio.sleep(1)
+    result = await request("run_results", run_id=run["run_id"])
+    assert result["run_id"] == run["run_id"] and result["flow"] == "briefing"
+    assert {(row["step"], row["member"]) for row in result["outputs"]} == {
+        ("research", "research:main"), ("edit", "editor:main")
+    }
+    assert all(row["text"].strip() for row in result["outputs"])
+
+
+async def _exercise(tmp_path, monkeypatch, config):
     binary = Path(os.environ["MEERKAT_TEST_COLONY_HOST"])
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
     home = tmp_path.resolve()
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
-    client = ColonyClient(home, binary, None, colony_env=env)
+    client = ColonyClient(home, binary, config, colony_env=env)
     team = _team()
     status = {"action": "status"}
     assert await client.control(team.digest, status) == {"status": "absent"}
@@ -99,7 +139,7 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypat
         assert plan.closed and len(children) == 1
 
         # A new Forge client needs only the private home and the reviewed digest.
-        reopened = ColonyClient(home, binary, None, colony_env=env)
+        reopened = ColonyClient(home, binary, config, colony_env=env)
         running = await _running(reopened, team.digest, exited)
         assert running["launch"] == launch
         instance = running["instance"]
@@ -132,6 +172,8 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypat
         cancel = {"action": "cancel", "review_id": review["review_id"]}
         assert "message" in await reopened.control(team.digest, cancel, instance)
         assert (await reopened.control(team.digest, {"action": "controls"}, instance))["schedules"] == []
+        if config is not None:
+            await _live_run(reopened, team.digest, instance, exited)
         stopped = await reopened.control(team.digest, {"action": "stop"}, instance)
         assert stopped == {"status": "stopped", "instance": instance}
         assert await asyncio.to_thread(exited.wait, 10)

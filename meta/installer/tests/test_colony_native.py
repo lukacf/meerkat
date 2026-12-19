@@ -108,6 +108,9 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypat
         controls = await reopened.control(team.digest, {"action": "controls"}, instance)
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
+        assert controls["runs"] == [] and controls["runs_complete"]
+        missing = await reopened.control(team.digest, {"action": "run_results", "run_id": str(uuid4())}, instance)
+        assert set(missing) == {"error"} and "Could not verify" in missing["error"]
 
         # Review only. No schedule may activate or run as a side effect.
         daily = {"action": "daily", "time": "12:00", "timezone": "UTC", "flow": "briefing"}

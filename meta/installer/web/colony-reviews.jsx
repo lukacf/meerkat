@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { accessOperations, buildSelection, checkedBuildReview, checkedControls, checkedReview, dailyReview,
-  publicationOptions } from "./colony-reviews.mjs";
+import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
+  checkedRunResults, dailyReview, publicationOptions } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -91,6 +91,72 @@ function ScheduleList({ schedules, disabled, review }) {
     <button type="button" className="setup-action" disabled={disabled}
       onClick={() => review({ action: "unschedule", id: row.id })}>Review removal</button>
   </li>)}</ul>;
+}
+
+function RunOutput({ output }) {
+  const [notice, setNotice] = useState("");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(output.text);
+      setNotice("Copied.");
+    } catch {
+      setNotice("Select the text above to copy it manually.");
+    }
+  }
+  return <div>
+    <h4>{output.step} · {output.member}</h4>
+    {output.text.trim() ? <>
+      <pre tabIndex={0}>{output.text}</pre>
+      <button type="button" className="setup-action" onClick={copy}>Copy result</button>
+      {notice && <p role="status">{notice}</p>}
+    </> : <p>No text returned for this step.</p>}
+  </div>;
+}
+
+function RunTime({ value }) {
+  return <time dateTime={value}>{new Date(value).toLocaleString(undefined, { timeZoneName: "short" })}</time>;
+}
+
+function RecentRuns({ controls, disabled, perform, results, hide }) {
+  if (!Object.keys(controls.workflows).length) return null;
+  const { runs, runs_complete } = controls;
+  function row(run) {
+    const failed = run.steps.filter(step => step.status === "failed");
+    const open = results?.run_id === run.run_id;
+    return <li key={run.run_id}>
+      <strong>{run.flow}</strong> · <strong>{run.status}</strong>
+      <p>Created <RunTime value={run.created_at} />
+        {run.completed_at && <> · Ended <RunTime value={run.completed_at} /></>}</p>
+      {failed.map(({ step, member }) =>
+        <p role="alert" key={step}>Failed step <strong>{step}</strong> · {member}</p>)}
+      {run.status === "failed" && !failed.length && <p role="alert">No failed step was identified.</p>}
+      <details>
+        <summary>Steps and run ID</summary>
+        <p>Run ID · <code>{run.run_id}</code></p>
+        {run.steps.map(({ step, member, status }) =>
+          <p key={step}><strong>{step}</strong> · {member} · {status ?? "Status unavailable"}</p>)}
+      </details>
+      {canViewResults(run)
+        ? <button type="button" className="setup-action" disabled={disabled} aria-expanded={open}
+            onClick={() => open ? hide() : perform({ action: "run_results", run_id: run.run_id })}>
+            {open ? "Hide results" : "View results"}
+          </button>
+        : run.status === "completed" && <p>Step results are unavailable.</p>}
+      {open && results.outputs.map(output => <RunOutput key={output.step} output={output} />)}
+    </li>;
+  }
+  return <section className="portable-workflows" aria-label="Recent workflow runs">
+    <h3>Recent workflow runs</h3>
+    {!runs_complete && <p role="alert">{runs.length
+      ? "Run history is incomplete. The host lists up to 12 recent runs."
+      : "Run history is unavailable. Refresh to check again."}</p>}
+    {!runs.length && runs_complete && <p>No runs recorded yet.</p>}
+    {runs.length > 0 && <ul>{runs.slice(0, 3).map(row)}</ul>}
+    {runs.length > 3 && <details>
+      <summary>Earlier runs ({runs.length - 3})</summary>
+      <ul>{runs.slice(3).map(row)}</ul>
+    </details>}
+  </section>;
 }
 
 function BuildActions({ selection, disabled, perform }) {
@@ -202,6 +268,7 @@ export function ColonyReviews({ deploymentId, teamSha256, request, busy }) {
 function RunningControls({ teamSha256, request, busy }) {
   const [controls, setControls] = useState(null);
   const [pending, setPending] = useState(null);
+  const [results, setResults] = useState(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -216,13 +283,22 @@ function RunningControls({ teamSha256, request, busy }) {
     !controls.schedules.some(row => row.flow === flow));
 
   async function perform(command, build) {
-    if (busy || locked.current) return;
-    locked.current = true;
     const { action } = command;
     const decision = action === "confirm" || action === "cancel";
+    if (busy || locked.current || (pending && !decision)) return;
+    locked.current = true;
+    setResults(null);
     setError("");
     setMessage("");
     try {
+      if (action === "run_results") {
+        const run = controls.runs.find(row => row.run_id === command.run_id);
+        if (!canViewResults(run)) throw new Error("Refresh to check this run before viewing results.");
+        setProgress("Loading workflow results…");
+        const reply = await request(command);
+        if (panel.current) setResults(checkedRunResults(reply, run));
+        return;
+      }
       if (action === "delivery") {
         setProgress("Checking the private file…");
         const receipt = await request(command);
@@ -289,6 +365,8 @@ function RunningControls({ teamSha256, request, busy }) {
     {pending && <Decision pending={pending} disabled={disabled}
       decide={action => perform({ action, review_id: pending.review_id })} />}
     {controls && <div hidden={Boolean(pending)}>
+      <RecentRuns controls={controls} disabled={editingDisabled} perform={perform}
+        results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
         {controls.reads.length ? <>

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedReview, dailyReview } from "./colony-reviews.mjs";
+import { accessOperations, checkedBuildReview, checkedControls, checkedReview, checkedRunResults, dailyReview } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -316,4 +316,129 @@ test("uncertain private save points to a read-only delivery check and never resu
   await click("Check delivery");
   assert.deepEqual(calls.map(row => row.action), ["controls", "publish", "confirm", "controls", "delivery"]);
   assert.match(text(), /Local file unverified/);
+});
+
+const run = {
+  run_id: selection.run_id, flow: "briefing", status: "completed",
+  created_at: "2027-01-01T09:00:00Z", completed_at: build.completed_at,
+  steps: controls.workflows.briefing.steps.map(({ member, step }) => ({ member, step, status: "completed" })),
+};
+const runs = { ...controls, runs: [run], runs_complete: true };
+const outputs = run.steps.map(({ step, member }, i) => ({ step, member, text: [html, feedback][i] }));
+const results = { run_id: run.run_id, flow: run.flow, outputs };
+
+test("missing or invalid run history stays visibly incomplete without losing existing controls", async t => {
+  for (const change of [{ runs: undefined }, { runs: [run, run] }, { runs: [{ ...run, flow: "unreviewed" }] },
+    { runs: [{ ...run, created_at: "yesterday" }] }, { runs: [{ ...run, status: "unknown" }] },
+    { runs: [{ ...run, steps: [] }] }, { runs: [{ ...run, steps: [run.steps[0], run.steps[0]] }] },
+    { runs: [{ ...run, steps: [run.steps[0], { ...run.steps[1], member: read.identity }] }] }]) {
+    const value = checkedControls({ ...runs, ...change });
+    assert.equal(value.runs_complete, false);
+    assert.deepEqual(value.runs, []);
+  }
+  let response = controls;
+  const { button, click, text } = await mount(t, () => response);
+  assert.match(text(), /Run history is unavailable/);
+  assert.doesNotMatch(text(), /No runs recorded/);
+  assert.ok(button("Review 10-minute grant"));
+  response = { ...runs, runs: [] };
+  await click("Refresh");
+  assert.match(text(), /No runs recorded yet/);
+  assert.doesNotMatch(text(), /Run history is unavailable/);
+});
+
+test("failed, canceled, pending and running records identify the reported step states without retries", async t => {
+  const records = ["failed", "canceled", "pending", "running"].map(status => ({
+    ...run, run_id: status + "-id", status,
+    completed_at: ["pending", "running"].includes(status) ? null : run.completed_at,
+    steps: [{ ...run.steps[0], status: { failed: "failed", canceled: "canceled", pending: null,
+      running: "dispatched" }[status] }, { ...run.steps[1], status: status === "failed" ? "skipped" : null }],
+  }));
+  const { document, button, calls, text } = await mount(t, () => ({ ...runs, runs: records, runs_complete: false }));
+  const history = document.querySelector('[aria-label="Recent workflow runs"]');
+  assert.match(history.textContent, /Run history is incomplete/);
+  assert.match(history.querySelector("li [role=alert]").textContent, /Failed step collect · analyst:main/);
+  for (const status of ["failed", "pending", "running", "dispatched", "canceled", "skipped", "Status unavailable"]) {
+    assert.ok(history.textContent.includes(status), status);
+  }
+  assert.equal(history.querySelector("time").dateTime, run.created_at);
+  assert.equal(history.querySelectorAll("time").length, 6);
+  assert.doesNotMatch(history.textContent, /completed|retry/i);
+  assert.ok(!button("View results") && !text().includes(html));
+  assert.deepEqual(calls, [{ action: "controls" }]);
+});
+
+test("results must match every completed step and producer of the selected run, excluding skipped steps", () => {
+  const [first, second] = outputs;
+  for (const changed of [{ run_id: "other" }, { flow: "other" }, { outputs: null }, { outputs: [] },
+    { outputs: [first] }, { outputs: [first, first] }, { outputs: [first, second, first] },
+    { outputs: [first, { ...second, step: "other" }] }, { outputs: [first, { ...second, member: first.member }] },
+    { outputs: [first, { ...second, text: null }] }]) {
+    assert.throws(() => checkedRunResults({ ...results, ...changed }, run), /matching results/);
+  }
+  assert.throws(() => checkedRunResults(results, { ...run, status: "failed" }), /matching results/);
+  const skipped = { ...run, steps: [run.steps[0], { ...run.steps[1], status: "skipped" }] };
+  assert.throws(() => checkedRunResults(results, skipped), /matching results/);
+  assert.deepEqual(checkedRunResults({ ...results, outputs: [first] }, skipped).outputs, [first]);
+  assert.deepEqual(checkedRunResults({ ...results, outputs: [second, first] }, run).outputs, outputs);
+});
+
+test("only explicit results requests reveal inert copyable text, cleared on hide, refresh and review", async t => {
+  const { calls, document, click, text, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, runs: [{ ...run, outputs }] };
+    if (command.action === "review") return review;
+    return results;
+  });
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  assert.ok(!text().includes(html));
+  await click("View results");
+  assert.deepEqual(calls[1], { action: "run_results", run_id: run.run_id });
+  assert.ok(text().includes(html) && text().includes(feedback));
+  assert.ok(!document.querySelector("script,iframe,a,b"));
+  assert.equal(document.querySelector('[aria-label="Recent workflow runs"] pre').textContent, html);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const copies = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true,
+    value: { clipboard: { writeText: async value => copies.push(value) } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else delete globalThis.navigator;
+  });
+  assert.deepEqual(copies, []);
+  await click("Copy result");
+  assert.deepEqual(copies, [html]);
+  await click("Hide results");
+  assert.ok(!text().includes(html));
+  assert.equal(calls.length, 2);
+  await click("View results");
+  await click("Refresh");
+  assert.ok(!text().includes(html));
+  await click("View results");
+  await click("Review 10-minute grant");
+  assert.ok(!text().includes(html) && button("View results").disabled);
+  assert.ok(button("Grant access"));
+});
+
+test("result retrieval locks other actions and ignores a late reply after switching deployments", async t => {
+  let finish;
+  const { render, calls, button, text } = await mount(t, command => command.action === "controls"
+    ? runs : new Promise(resolve => { finish = resolve; }));
+  const view = button("View results");
+  await act(async () => { view.click(); view.click(); });
+  for (const buttonName of ["View results", "Refresh", "Review 10-minute grant"]) {
+    assert.ok(button(buttonName).disabled);
+  }
+  await render("another");
+  await act(async () => finish(results));
+  assert.ok(!text().includes(html) && !button("Hide results"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_results", "controls"]);
+});
+
+test("a mismatched result never shows its text and does not trigger an automatic retry", async t => {
+  const { calls, click, text, button } = await mount(t, command => command.action === "controls"
+    ? runs : { ...results, run_id: "another" });
+  await click("View results");
+  assert.match(text(), /did not return matching results/);
+  assert.ok(!text().includes(html) && !button("Hide results"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_results"]);
 });

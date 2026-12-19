@@ -37,13 +37,64 @@ function buildHistory(value) {
       publications.some(scope => sameScope(scope, build)));
 }
 
+const runStates = ["pending", "running", "completed", "failed", "canceled"];
+const stepStates = ["dispatched", "completed", "failed", "skipped", "canceled", null];
+const timestamp = value => text(value) && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+
+function matchesWorkflow(run, workflows) {
+  if (!text(run?.run_id) || !text(run.flow) || !Object.hasOwn(workflows, run.flow) ||
+      !runStates.includes(run.status) || !timestamp(run.created_at) ||
+      !(run.completed_at === null || timestamp(run.completed_at)) || !Array.isArray(run.steps)) return false;
+
+  const expected = workflows[run.flow].steps;
+  const recorded = new Map(run.steps.map(row => [row?.step, row]));
+  return run.steps.length === expected.length && recorded.size === expected.length &&
+    expected.every(({ step, member }) => {
+      const row = recorded.get(step);
+      return row?.member === member && stepStates.includes(row.status);
+    });
+}
+
+// Treat unavailable history separately from the calendar and access reviews.
+// A run ID must select exactly one record and every step must belong to the
+// reviewed workflow. Carry only metadata until the operator asks for results.
+function checkedRuns({ workflows, runs, runs_complete }) {
+  const unavailable = { runs: [], runs_complete: false };
+  if (!Array.isArray(runs) || new Set(runs.map(run => run?.run_id)).size !== runs.length) return unavailable;
+  const rows = runs.filter(run => matchesWorkflow(run, workflows)).map(run => ({
+    run_id: run.run_id, flow: run.flow, status: run.status,
+    created_at: run.created_at, completed_at: run.completed_at,
+    steps: run.steps.map(({ step, member, status }) => ({ step, member, status })),
+  }));
+  return { runs: rows, runs_complete: runs_complete === true && rows.length === runs.length };
+}
+
+export function canViewResults(run) {
+  return run?.status === "completed" && run.steps.some(row => row.status === "completed") &&
+    run.steps.every(row => row.status === "completed" || row.status === "skipped");
+}
+
+export function checkedRunResults(value, run) {
+  const invalid = new Error("The host did not return matching results for this run. Refresh to check its status.");
+  if (!canViewResults(run) || value?.run_id !== run.run_id || value.flow !== run.flow ||
+      !Array.isArray(value.outputs)) throw invalid;
+  const expected = run.steps.filter(row => row.status === "completed");
+  const outputs = new Map(value.outputs.map(row => [row?.step, row]));
+  if (outputs.size !== expected.length || value.outputs.length !== expected.length) throw invalid;
+  return { run_id: run.run_id, outputs: expected.map(({ step, member }) => {
+    const output = outputs.get(step);
+    if (output?.member !== member || typeof output.text !== "string") throw invalid;
+    return { step, member, text: output.text };
+  }) };
+}
+
 export function checkedControls(value) {
   if (!Array.isArray(value?.reads) || !value.reads.every(readScope) ||
       !object(value.workflows) || !Object.entries(value.workflows).every(workflow) ||
       !Array.isArray(value.schedules) || !value.schedules.every(schedule) || !buildHistory(value)) {
     throw new Error("The host returned incomplete colony information. Refresh to check again.");
   }
-  return value;
+  return { ...value, ...checkedRuns(value) };
 }
 
 // Never label a host offer with a different operation or selection.

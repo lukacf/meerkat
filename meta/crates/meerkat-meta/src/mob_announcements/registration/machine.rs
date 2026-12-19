@@ -94,6 +94,15 @@ machine! {
 
         // Shared by recovery and phase-only observations. A pause keeps
         // a registration in the capture set without permitting delivery.
+        helper registration_ready(phase: RegistrationPhase) -> bool {
+            phase == Phase::Active
+        }
+        helper registration_paused(phase: RegistrationPhase) -> bool {
+            phase == Phase::Paused
+        }
+        helper allowed_template_phase(phase: RegistrationPhase) -> bool {
+            phase != Phase::Ended
+        }
         helper retains_registration(phase: RegistrationPhase) -> bool {
             phase == Phase::Active || phase == Phase::Paused
         }
@@ -108,7 +117,7 @@ machine! {
         invariant source_generation { self.source == (self.generation > 0) }
         invariant revision_witness { (self.revision == 0) == (self.registration_phase == Phase::Vacant) }
         invariant no_cancel_of_source { !self.source || self.registration_phase != Phase::Cancelled }
-        invariant no_end_of_template { !self.template || self.registration_phase != Phase::Ended }
+        invariant no_end_of_template { !self.template || allowed_template_phase(self.registration_phase) }
 
         // A fresh put never reopens a member. Only templates and sources
         // can start a new incarnation under the same name.
@@ -191,21 +200,21 @@ machine! {
         // Work against an older revision cannot collect or expand this one.
         transition Current {
             on input Observe { expected }
-            guard { self.registration_phase == Phase::Active }
+            guard { registration_ready(self.registration_phase) }
             guard { expected == self.revision }
             to Active
             emit Current
         }
         transition Old {
             on input Observe { expected }
-            guard { self.registration_phase == Phase::Active }
+            guard { registration_ready(self.registration_phase) }
             guard { expected != self.revision }
             to Active
             emit Stale
         }
         transition Suspended {
             on input Observe { expected }
-            guard { self.registration_phase == Phase::Paused }
+            guard { registration_paused(self.registration_phase) }
             to Paused
             emit Idle
         }
@@ -505,6 +514,15 @@ machine! {
 }
 
 impl RegistrationPhase {
+    pub(super) fn ready(self) -> bool {
+        AnnouncementRegistrationMachineAuthority::registration_ready(&self)
+    }
+    pub(super) fn paused(self) -> bool {
+        AnnouncementRegistrationMachineAuthority::registration_paused(&self)
+    }
+    pub(super) fn allowed_on_template(self) -> bool {
+        AnnouncementRegistrationMachineAuthority::allowed_template_phase(&self)
+    }
     pub(super) fn retains_registration(self) -> bool {
         AnnouncementRegistrationMachineAuthority::retains_registration(&self)
     }

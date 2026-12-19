@@ -3315,3 +3315,30 @@ async fn a_cascade_can_only_address_children_of_the_issuing_template() {
     other_member.member = super::member("agent:a");
     assert!(grant.child(link, Some(&other_member)).is_err());
 }
+
+#[test]
+fn the_registration_index_preserves_the_checkpoint_vocabulary() {
+    use super::super::registration::Index;
+    use super::super::sources::SourceState;
+    use super::super::types::SubscriptionState as S;
+
+    // Storage and machine projections are joined by the typed adapter.
+    // These are also the labels on databases opened from earlier releases.
+    for state in [S::Active, S::Paused, S::Cancelled, S::Ended] {
+        let label = state.as_str();
+        assert_eq!(Index::Retained.labels().contains(&label), state.is_live());
+        assert_eq!(Index::Retired.labels().contains(&label), !state.is_live());
+        assert_eq!(Index::Ready.labels().contains(&label), state == S::Active);
+        assert_eq!(Index::Paused.labels().contains(&label), state == S::Paused);
+        assert_eq!(
+            Index::RetiredTemplates.labels().contains(&label),
+            state == S::Cancelled
+        );
+    }
+    for state in [SourceState::Active, SourceState::Paused, SourceState::Ended] {
+        assert_eq!(
+            Index::RetiredSources.labels().contains(&state.as_str()),
+            state == SourceState::Ended
+        );
+    }
+}

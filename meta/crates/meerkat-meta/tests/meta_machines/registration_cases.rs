@@ -254,6 +254,14 @@ fn a_recovered_generation_cannot_wrap_or_mix_kinds() {
 fn registration_rows_only_install_an_issued_state_and_revision() {
     let sql = include_str!("../../src/mob_announcements/sqlite.rs");
     for line in sql.lines().map(str::trim) {
+        if line.contains("state ") {
+            for label in ["'active'", "'paused'", "'cancelled'", "'ended'"] {
+                assert!(
+                    !line.contains(label),
+                    "independent registration filter: {line}"
+                );
+            }
+        }
         if [
             "subscription.",
             "source.",
@@ -326,6 +334,14 @@ fn the_read_side_preserves_the_membership_used_for_recovery() {
         assert_eq!(
             phase.retains_registration(),
             matches!(observed, E::Current | E::Idle)
+        );
+        assert_eq!(phase.ready(), observed == E::Current);
+        assert_eq!(phase.paused(), observed == E::Idle);
+        let mut template = owner.state().clone();
+        template.template = true;
+        assert_eq!(
+            phase.allowed_on_template(),
+            Owner::recover_from_state(template).is_ok()
         );
         let effect = step(&mut owner, I::MemberGone { before: true });
         assert_eq!(phase.retains_registration(), effect == E::EndMember);

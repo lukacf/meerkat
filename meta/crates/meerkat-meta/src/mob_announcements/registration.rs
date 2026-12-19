@@ -43,13 +43,7 @@ impl Decision {
     }
 
     pub fn subscription_state(&self) -> Result<SubscriptionState> {
-        Ok(match self.phase {
-            Phase::Active => SubscriptionState::Active,
-            Phase::Paused => SubscriptionState::Paused,
-            Phase::Cancelled => SubscriptionState::Cancelled,
-            Phase::Ended => SubscriptionState::Ended,
-            _ => return Err(inconsistent()),
-        })
+        SubscriptionState::from_registration_phase(self.phase)
     }
 
     /// Only the parent effect can authorize a cascade. The original host
@@ -68,12 +62,7 @@ impl Decision {
     }
 
     pub fn source_state(&self) -> Result<SourceState> {
-        Ok(match self.phase {
-            Phase::Active => SourceState::Active,
-            Phase::Paused => SourceState::Paused,
-            Phase::Ended => SourceState::Ended,
-            _ => return Err(inconsistent()),
-        })
+        SourceState::from_registration_phase(self.phase)
     }
 }
 
@@ -86,24 +75,74 @@ pub(super) enum Row<'a> {
     Source(Option<&'a AnnouncementSource>),
 }
 
-fn phase(value: SubscriptionState) -> Phase {
-    match value {
-        SubscriptionState::Active => Phase::Active,
-        SubscriptionState::Paused => Phase::Paused,
-        SubscriptionState::Cancelled => Phase::Cancelled,
-        SubscriptionState::Ended => Phase::Ended,
-    }
+// One exhaustive mapping for each durable shape. Writeback, recovery
+// and the index all use the same pairs. Vacant has no stored row.
+macro_rules! checkpoint_states {
+    ($record:ident => $($variant:ident),+) => {
+        impl $record {
+            fn registration_phase(self) -> Phase {
+                match self { $(Self::$variant => Phase::$variant,)+ }
+            }
+
+            fn from_registration_phase(phase: Phase) -> Result<Self> {
+                match phase {
+                    $(Phase::$variant => Ok(Self::$variant),)+
+                    _ => Err(inconsistent()),
+                }
+            }
+
+            fn indexed_labels(include: fn(Phase) -> bool) -> Vec<&'static str> {
+                [$(Self::$variant),+].into_iter()
+                    .filter(|state| include(state.registration_phase()))
+                    .map(Self::as_str)
+                    .collect()
+            }
+        }
+    };
 }
 
+checkpoint_states!(SubscriptionState => Active, Paused, Cancelled, Ended);
+checkpoint_states!(SourceState => Active, Paused, Ended);
+
 pub(super) fn retains_subscription(state: SubscriptionState) -> bool {
-    phase(state).retains_registration()
+    state.registration_phase().retains_registration()
+}
+
+/// Phase-only projections, for the indexed reads inside a transaction.
+/// An index cannot establish a revision, end cause or permission to edit.
+pub(super) enum Index {
+    Retained,
+    Retired,
+    Ready,
+    Paused,
+    RetiredSources,
+    RetiredTemplates,
+}
+
+impl Index {
+    pub fn labels(self) -> Vec<&'static str> {
+        match self {
+            Self::Retained => SubscriptionState::indexed_labels(Phase::retains_registration),
+            Self::Retired => {
+                SubscriptionState::indexed_labels(|phase| !phase.retains_registration())
+            }
+            Self::Ready => SubscriptionState::indexed_labels(Phase::ready),
+            Self::Paused => SubscriptionState::indexed_labels(Phase::paused),
+            Self::RetiredSources => {
+                SourceState::indexed_labels(|phase| !phase.retains_registration())
+            }
+            Self::RetiredTemplates => SubscriptionState::indexed_labels(|phase| {
+                phase.allowed_on_template() && !phase.retains_registration()
+            }),
+        }
+    }
 }
 
 impl Row<'_> {
     fn owner(self) -> Result<Owner> {
         let (registration_phase, revision, generation, template, source) = match self {
             Self::Member(Some(row)) => {
-                let phase = phase(row.state);
+                let phase = row.state.registration_phase();
                 // Only an ended checkpoint carries member end evidence.
                 if (phase == Phase::Ended) != row.ended.is_some() {
                     return Err(Error::Storage(format!(
@@ -113,13 +152,11 @@ impl Row<'_> {
                 }
                 (phase, row.revision, 0, false, false)
             }
-            Self::Template(Some(row)) => (phase(row.state), row.revision, 0, true, false),
+            Self::Template(Some(row)) => {
+                (row.state.registration_phase(), row.revision, 0, true, false)
+            }
             Self::Source(Some(row)) => {
-                let phase = match row.state {
-                    SourceState::Active => Phase::Active,
-                    SourceState::Paused => Phase::Paused,
-                    SourceState::Ended => Phase::Ended,
-                };
+                let phase = row.state.registration_phase();
                 (phase, row.revision, row.generation, false, true)
             }
             Self::Member(None) | Self::Template(None) | Self::Source(None) => {

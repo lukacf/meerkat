@@ -479,6 +479,34 @@ fn log_heads(db: &Connection) -> Result<BTreeMap<MobId, (u64, u64)>> {
     Ok(heads)
 }
 
+// State labels come from the checkpoint adapter. Each query is built
+// once so SQLite sees a stable predicate on the existing state column.
+// All data-dependent arguments remain bound parameters.
+fn registration_predicate(index: registration::Index) -> String {
+    let labels: Vec<_> = index
+        .labels()
+        .into_iter()
+        .map(|s| format!("'{}'", s.replace('\'', "''")))
+        .collect();
+    match labels.as_slice() {
+        [] => "IN (NULL)".into(),
+        [one] => format!("= {one}"),
+        many => format!("IN ({})", many.join(", ")),
+    }
+}
+
+macro_rules! by_registration {
+    ($index:ident, $sql:expr $(,)?) => {{
+        static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                $sql,
+                phases = registration_predicate(registration::Index::$index)
+            )
+        });
+        QUERY.as_str()
+    }};
+}
+
 fn load_subscription(db: &Connection, id: &SubscriptionId) -> Result<Option<Subscription>> {
     let record: Option<String> = db
         .query_row(
@@ -556,11 +584,12 @@ fn subscriptions_for_topics(
     topics: &BTreeSet<Topic>,
 ) -> Result<BTreeMap<SubscriptionId, Subscription>> {
     let mut statement = db
-        .prepare_cached(
+        .prepare_cached(by_registration!(
+            Retained,
             "SELECT s.record FROM member_subscription_topics t
              JOIN member_subscriptions s ON s.id = t.subscription_id
-             WHERE t.topic = ?1 AND s.state IN ('active', 'paused')",
-        )
+             WHERE t.topic = ?1 AND s.state {phases}"
+        ))
         .map_err(storage)?;
     let mut found = BTreeMap::new();
     for topic in topics {
@@ -836,13 +865,16 @@ fn request_flush(db: &Connection, member: &Member, now_ms: u64) -> Result<()> {
 fn backlog_for(db: &Connection, member: &Member) -> Result<Option<MemberBacklog>> {
     let row: Option<(i64, i64, Option<i64>)> = db
         .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(o.rendered_bytes), 0), MIN(o.captured_at_ms)
+            by_registration!(
+                Ready,
+                "SELECT COUNT(*), COALESCE(SUM(o.rendered_bytes), 0), MIN(o.captured_at_ms)
              FROM owed_announcements o JOIN member_subscriptions s ON s.id = o.subscription_id
              WHERE o.member = ?1 AND o.settlement IS NULL AND o.batch_id IS NULL
-               AND s.state = 'active'
+               AND s.state {phases}
                AND NOT EXISTS (
                  SELECT 1 FROM announcement_holds h WHERE h.subscription_id = o.subscription_id
-                   AND h.mob_id = o.mob_id AND h.sequence = o.sequence)",
+                   AND h.mob_id = o.mob_id AND h.sequence = o.sequence)"
+            ),
             params![member.key()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -1406,8 +1438,11 @@ fn end_member_in(
 ) -> Result<Vec<SubscriptionId>> {
     let ids = subscription_ids(
         db,
-        "SELECT id FROM member_subscriptions
-         WHERE member = ?1 AND state IN ('active', 'paused') ORDER BY id",
+        by_registration!(
+            Retained,
+            "SELECT id FROM member_subscriptions
+         WHERE member = ?1 AND state {phases} ORDER BY id"
+        ),
         &member.key(),
     )?;
     let mut ended = Vec::with_capacity(ids.len());
@@ -1437,8 +1472,11 @@ fn end_member_before_in(
 ) -> Result<Vec<SubscriptionId>> {
     let ids = subscription_ids(
         db,
-        "SELECT id FROM member_subscriptions
-         WHERE member = ?1 AND state IN ('active', 'paused') ORDER BY id",
+        by_registration!(
+            Retained,
+            "SELECT id FROM member_subscriptions
+         WHERE member = ?1 AND state {phases} ORDER BY id"
+        ),
         &member.key(),
     )?;
     let mut ended = Vec::new();
@@ -1494,9 +1532,12 @@ fn within_child_limits(db: &Connection, request: &PutSubscription) -> Result<()>
     let limits = request.child_limits;
     let live: i64 = db
         .query_row(
-            "SELECT COUNT(*) FROM member_subscriptions s
+            by_registration!(
+                Retained,
+                "SELECT COUNT(*) FROM member_subscriptions s
              JOIN member_routes r ON r.member = s.member
-             WHERE r.route = ?1 AND s.state IN ('active', 'paused') AND s.id != ?2",
+             WHERE r.route = ?1 AND s.state {phases} AND s.id != ?2"
+            ),
             params![MemberRoute::Child.as_str(), request.id.as_str()],
             |row| row.get(0),
         )
@@ -1508,13 +1549,14 @@ fn within_child_limits(db: &Connection, request: &PutSubscription) -> Result<()>
         });
     }
     let mut statement = db
-        .prepare_cached(
+        .prepare_cached(by_registration!(
+            Retained,
             "SELECT COUNT(*) FROM member_subscriptions s
              JOIN member_routes r ON r.member = s.member
              JOIN member_subscription_mobs m ON m.subscription_id = s.id
-             WHERE r.route = ?1 AND s.state IN ('active', 'paused') AND s.id != ?2
-               AND m.mob_id = ?3",
-        )
+             WHERE r.route = ?1 AND s.state {phases} AND s.id != ?2
+               AND m.mob_id = ?3"
+        ))
         .map_err(storage)?;
     for mob_id in &request.selector.mobs {
         let naming: i64 = statement
@@ -1572,8 +1614,11 @@ fn child_member_routes_in(db: &Connection) -> Result<Vec<(Member, MemberRouteRec
 fn member_mob_check_from_in(db: &Connection, member: &Member) -> Result<Option<u64>> {
     let ids = subscription_ids(
         db,
-        "SELECT id FROM member_subscriptions
-         WHERE member = ?1 AND state IN ('active', 'paused') ORDER BY id",
+        by_registration!(
+            Retained,
+            "SELECT id FROM member_subscriptions
+         WHERE member = ?1 AND state {phases} ORDER BY id"
+        ),
         &member.key(),
     )?;
     let mut earliest: Option<u64> = None;
@@ -1871,8 +1916,11 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
     let mut sources = Vec::new();
     for record in texts(
         db,
-        "SELECT record FROM announcement_sources
-         WHERE mob_id = ?1 AND state != 'ended' ORDER BY source_id",
+        by_registration!(
+            RetiredSources,
+            "SELECT record FROM announcement_sources
+         WHERE mob_id = ?1 AND NOT (state {phases}) ORDER BY source_id"
+        ),
         mob,
     )? {
         let mut source: AnnouncementSource = decode(&record)?;
@@ -1904,7 +1952,10 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
     // as a member never seen.
     let mut members = BTreeSet::new();
     for sql in [
-        "SELECT DISTINCT member FROM member_subscriptions WHERE state IN ('active', 'paused')",
+        by_registration!(
+            Retained,
+            "SELECT DISTINCT member FROM member_subscriptions WHERE state {phases}"
+        ),
         "SELECT member FROM member_routes",
         "SELECT member FROM announcement_member_markers",
         "SELECT DISTINCT member FROM announcement_gaps",
@@ -1948,10 +1999,11 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
     let mut templates = Vec::new();
     let records = {
         let mut statement = db
-            .prepare(
+            .prepare(by_registration!(
+                RetiredTemplates,
                 "SELECT record FROM announcement_role_templates
-                 WHERE state != 'cancelled' ORDER BY id",
-            )
+                 WHERE NOT (state {phases}) ORDER BY id"
+            ))
             .map_err(storage)?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -2027,11 +2079,12 @@ fn backlogs_in(
 ) -> Result<Vec<MemberBacklog>> {
     let wanted = limit.clamp(1, MAX_PAGE);
     let mut statement = db
-        .prepare(
+        .prepare(by_registration!(
+            Ready,
             "SELECT o.member, COUNT(*), COALESCE(SUM(o.rendered_bytes), 0),
                     MIN(o.captured_at_ms)
              FROM owed_announcements o JOIN member_subscriptions s ON s.id = o.subscription_id
-             WHERE o.settlement IS NULL AND o.batch_id IS NULL AND s.state = 'active'
+             WHERE o.settlement IS NULL AND o.batch_id IS NULL AND s.state {phases}
                AND NOT EXISTS (
                  SELECT 1 FROM announcement_batches b WHERE b.member = o.member
                    AND b.state IN ('sealed', 'submitting', 'committed'))
@@ -2039,8 +2092,8 @@ fn backlogs_in(
                  SELECT 1 FROM announcement_holds h WHERE h.subscription_id = o.subscription_id
                    AND h.mob_id = o.mob_id AND h.sequence = o.sequence)
              GROUP BY o.member
-             ORDER BY MIN(o.captured_at_ms), o.member",
-        )
+             ORDER BY MIN(o.captured_at_ms), o.member"
+        ))
         .map_err(storage)?;
     let mut rows = statement.query([]).map_err(storage)?;
     let mut summaries = Vec::new();
@@ -2122,7 +2175,8 @@ fn seal_batch_in(
         .saturating_mul(SEAL_WINDOW_FACTOR)
         .max(SEAL_WINDOW_MIN);
     let mut statement = db
-        .prepare(
+        .prepare(by_registration!(
+            Ready,
             "SELECT o.subscription_id, o.subscription_revision, o.mob_id, o.sequence,
                     o.rendered_bytes, r.record, si.source_id,
                     json_extract(src.record, '$.delivery.max_per_batch')
@@ -2134,7 +2188,7 @@ fn seal_batch_in(
              LEFT JOIN announcement_sources src
                ON src.mob_id = si.mob_id AND src.source_id = si.source_id
              WHERE o.member = ?1 AND o.settlement IS NULL AND o.batch_id IS NULL
-               AND s.state = 'active'
+               AND s.state {phases}
                AND NOT EXISTS (
                  SELECT 1 FROM announcement_holds h WHERE h.subscription_id = o.subscription_id
                    AND h.mob_id = o.mob_id AND h.sequence = o.sequence)
@@ -2142,8 +2196,8 @@ fn seal_batch_in(
                       CASE json_extract(src.record, '$.delivery.priority')
                         WHEN 'urgent' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
                       o.captured_at_ms, o.mob_id, o.sequence, o.subscription_id
-             LIMIT ?2",
-        )
+             LIMIT ?2"
+        ))
         .map_err(storage)?;
     let rows = statement
         .query_map(params![member.key(), window], |row| {
@@ -2546,9 +2600,12 @@ fn commit_loaded(
 ) -> Result<CommittedBatch> {
     let plan = batch.state.decide(event, || {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM owed_announcements m
+            by_registration!(
+                Retained,
+                "SELECT EXISTS(SELECT 1 FROM owed_announcements m
              JOIN member_subscriptions s ON s.id = m.subscription_id
-             WHERE m.batch_id = ?1 AND s.state IN ('active','paused'))",
+             WHERE m.batch_id = ?1 AND s.state {phases})"
+            ),
             params![batch.id.as_str()],
             |row| row.get(0),
         )
@@ -3003,17 +3060,18 @@ fn prune_in(db: &Connection, now_ms: u64, retention_ms: u64, limit: usize) -> Re
     // member rows and the logs of ended mobs nothing refers to any more.
     let ended_ids = {
         let mut statement = db
-            .prepare(
+            .prepare(by_registration!(
+                Retired,
                 "SELECT s.id, s.state, s.updated_at_ms, s.record FROM member_subscriptions s
-                 WHERE s.state IN ('cancelled', 'ended') AND s.updated_at_ms <= ?1
+                 WHERE s.state {phases} AND s.updated_at_ms <= ?1
                    AND NOT EXISTS (SELECT 1 FROM owed_announcements o
                      WHERE o.subscription_id = s.id AND o.settlement IS NULL)
                    AND NOT EXISTS (SELECT 1 FROM announcement_batch_subscriptions m
                      JOIN announcement_batches b ON b.id = m.batch_id
                      WHERE m.subscription_id = s.id
                        AND b.state IN ('sealed', 'submitting', 'committed'))
-                 ORDER BY s.updated_at_ms, s.id LIMIT ?2",
-            )
+                 ORDER BY s.updated_at_ms, s.id LIMIT ?2"
+            ))
             .map_err(storage)?;
         let mut rows = statement
             .query(params![cutoff, int(budget.saturating_add(1))?])
@@ -3094,8 +3152,11 @@ fn prune_in(db: &Connection, now_ms: u64, retention_ms: u64, limit: usize) -> Re
     .map_err(storage)?;
     // Gaps of a member with no live subscription have no one to reach.
     db.execute(
-        "DELETE FROM announcement_gaps WHERE NOT EXISTS (SELECT 1 FROM member_subscriptions s
-           WHERE s.member = announcement_gaps.member AND s.state IN ('active', 'paused'))",
+        by_registration!(
+            Retained,
+            "DELETE FROM announcement_gaps WHERE NOT EXISTS (SELECT 1 FROM member_subscriptions s
+           WHERE s.member = announcement_gaps.member AND s.state {phases})"
+        ),
         [],
     )
     .map_err(storage)?;
@@ -3935,9 +3996,12 @@ fn claim_topics(db: &Connection, source: &AnnouncementSource) -> Result<()> {
 fn ensure_source_admitted(db: &Connection, source: &AnnouncementSource) -> Result<()> {
     let taken: Option<String> = db
         .query_row(
-            "SELECT source_id FROM announcement_sources
-             WHERE mob_id = ?1 AND identity_key = ?2 AND state != 'ended' AND source_id != ?3
-             ORDER BY source_id LIMIT 1",
+            by_registration!(
+                RetiredSources,
+                "SELECT source_id FROM announcement_sources
+             WHERE mob_id = ?1 AND identity_key = ?2 AND NOT (state {phases}) AND source_id != ?3
+             ORDER BY source_id LIMIT 1"
+            ),
             params![
                 source.mob_id.as_str(),
                 source.identity.key()?,
@@ -3954,8 +4018,11 @@ fn ensure_source_admitted(db: &Connection, source: &AnnouncementSource) -> Resul
     }
     let (in_mob, in_gateway): (i64, i64) = db
         .query_row(
-            "SELECT COUNT(*) FILTER (WHERE mob_id = ?1), COUNT(*) FROM announcement_sources
-             WHERE state != 'ended' AND NOT (mob_id = ?1 AND source_id = ?2)",
+            by_registration!(
+                RetiredSources,
+                "SELECT COUNT(*) FILTER (WHERE mob_id = ?1), COUNT(*) FROM announcement_sources
+             WHERE NOT (state {phases}) AND NOT (mob_id = ?1 AND source_id = ?2)"
+            ),
             params![source.mob_id.as_str(), source.source_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -5144,14 +5211,25 @@ fn hold_owed(
 /// subscription, and held by their source's current generation (a new
 /// generation inherits nothing held, so an earlier generation's holds wait
 /// out retention and never stand in front of these).
-const CHECKABLE_HOLDS: &str = "FROM announcement_holds h
+macro_rules! checkable_holds {
+    ($select:literal, $scope:literal) => {
+        by_registration!(
+            Ready,
+            concat!(
+                $select,
+                "FROM announcement_holds h
      JOIN owed_announcements o ON o.subscription_id = h.subscription_id
       AND o.mob_id = h.mob_id AND o.sequence = h.sequence
      JOIN member_subscriptions s ON s.id = h.subscription_id
      JOIN announcement_sources src ON src.mob_id = h.mob_id AND src.source_id = h.source_id
       AND src.generation = h.generation
-     WHERE o.settlement IS NULL AND o.batch_id IS NULL AND s.state = 'active'
-       AND h.kind = 'coverage'";
+     WHERE o.settlement IS NULL AND o.batch_id IS NULL AND s.state {phases}
+       AND h.kind = 'coverage'",
+                $scope
+            )
+        )
+    };
+}
 
 /// Check the member's held items afresh, the ones checked longest ago first
 /// and at most `limit`: one that now passes is released and counted; one
@@ -5165,8 +5243,9 @@ fn release_holds(
     now_ms: u64,
 ) -> Result<()> {
     let mut statement = db
-        .prepare(&format!(
-            "SELECT h.subscription_id, h.mob_id, h.sequence, h.record {CHECKABLE_HOLDS}
+        .prepare(checkable_holds!(
+            "SELECT h.subscription_id, h.mob_id, h.sequence, h.record ",
+            "
                AND h.member = ?1
              ORDER BY h.checked_at_ms, h.held_at_ms, h.mob_id, h.sequence, h.subscription_id
              LIMIT ?2"
@@ -5231,7 +5310,7 @@ fn release_holds(
     Ok(())
 }
 
-/// Members whose held items are due a fresh check (see [`CHECKABLE_HOLDS`]):
+/// Members whose held items are due a fresh check (see [`checkable_holds!`]):
 /// one last checked at or before `checked_before_ms`, the member whose
 /// oldest check is oldest first, so a member whose check keeps failing
 /// takes one place of a page and never the page.
@@ -5241,8 +5320,9 @@ fn members_with_holds_due_in(
     limit: usize,
 ) -> Result<Vec<Member>> {
     let mut statement = db
-        .prepare(&format!(
-            "SELECT h.member, MIN(h.checked_at_ms) AS checked {CHECKABLE_HOLDS}
+        .prepare(checkable_holds!(
+            "SELECT h.member, MIN(h.checked_at_ms) AS checked ",
+            "
                AND h.checked_at_ms <= ?1
              GROUP BY h.member ORDER BY checked, h.member LIMIT ?2"
         ))
@@ -5416,10 +5496,11 @@ struct SubscriptionRefusal {
 /// The member's live subscriptions.
 fn member_live_subscriptions(db: &Connection, member: &Member) -> Result<Vec<Subscription>> {
     let mut statement = db
-        .prepare(
+        .prepare(by_registration!(
+            Retained,
             "SELECT record FROM member_subscriptions
-             WHERE member = ?1 AND state IN ('active', 'paused')",
-        )
+             WHERE member = ?1 AND state {phases}"
+        ))
         .map_err(storage)?;
     let rows = statement
         .query_map(params![member.key()], |row| row.get::<_, String>(0))
@@ -7199,14 +7280,15 @@ fn members_in(
     escalated: bool,
 ) -> Result<Vec<MemberRead>> {
     let mut statement = db
-        .prepare(
+        .prepare(by_registration!(
+            Retained,
             "SELECT member FROM (
-               SELECT member FROM member_subscriptions WHERE state IN ('active', 'paused')
+               SELECT member FROM member_subscriptions WHERE state {phases}
                UNION SELECT member FROM announcement_member_markers
                UNION SELECT substr(subject, length(?2) + 1) FROM announcement_escalations
                  WHERE open = 1 AND substr(subject, 1, length(?2)) = ?2)
-             WHERE member > ?1 ORDER BY member",
-        )
+             WHERE member > ?1 ORDER BY member"
+        ))
         .map_err(storage)?;
     let after = after.map(Member::key).unwrap_or_default();
     let keys: Vec<String> = statement
@@ -7231,11 +7313,12 @@ fn members_in(
 /// The members subscribed to the reserved health topic.
 fn health_subscribers_in(db: &Connection) -> Result<BTreeSet<Member>> {
     let mut statement = db
-        .prepare(
+        .prepare(by_registration!(
+            Retained,
             "SELECT DISTINCT s.member FROM member_subscriptions s
              JOIN member_subscription_topics t ON t.subscription_id = s.id
-             WHERE t.topic = ?1 AND s.state IN ('active', 'paused')",
-        )
+             WHERE t.topic = ?1 AND s.state {phases}"
+        ))
         .map_err(storage)?;
     let keys: Vec<String> = statement
         .query_map(params![HEALTH_TOPIC], |row| row.get(0))
@@ -8432,11 +8515,12 @@ fn capture_role_children_in(
         quiet.extend(left.into_iter().map(|child| child.subscription_id));
     }
     let mut statement = db
-        .prepare_cached(
+        .prepare_cached(by_registration!(
+            Paused,
             "SELECT c.subscription_id FROM announcement_role_children c
              JOIN announcement_role_templates t ON t.id = c.template_id
-             WHERE c.status IN ('left', 'pending') OR t.state = 'paused'",
-        )
+             WHERE c.status IN ('left', 'pending') OR t.state {phases}"
+        ))
         .map_err(storage)?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
@@ -8514,9 +8598,10 @@ fn reconcile_role_children_in(
 /// one, each with its children.
 fn role_templates_in(db: &Connection, mob_id: Option<&MobId>) -> Result<Vec<TemplateChildren>> {
     let mut statement = db
-        .prepare(
-            "SELECT record FROM announcement_role_templates WHERE state = 'active' ORDER BY id",
-        )
+        .prepare(by_registration!(
+            Ready,
+            "SELECT record FROM announcement_role_templates WHERE state {phases} ORDER BY id"
+        ))
         .map_err(storage)?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))

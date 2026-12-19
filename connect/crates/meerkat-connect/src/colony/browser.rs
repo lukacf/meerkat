@@ -8,7 +8,7 @@ use super::{
 };
 use clap::{Args, FromArgMatches};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -49,19 +49,21 @@ struct Receipt {
 }
 
 pub(super) fn commands(cli: clap::Command) -> clap::Command {
-    cli.subcommand(Target::augment_args(
-        clap::Command::new("browser-plan").hide(true),
-    ))
-    .subcommand(Target::augment_args(
-        clap::Command::new("browser-host").hide(true),
-    ))
-    .subcommand(background::BrowserControl::augment_args(
-        clap::Command::new("browser-control").hide(true),
-    ))
+    cli.subcommand(clap::Command::new("browser-models").hide(true))
+        .subcommand(Target::augment_args(
+            clap::Command::new("browser-plan").hide(true),
+        ))
+        .subcommand(Target::augment_args(
+            clap::Command::new("browser-host").hide(true),
+        ))
+        .subcommand(background::BrowserControl::augment_args(
+            clap::Command::new("browser-control").hide(true),
+        ))
 }
 
 pub(super) async fn run(name: &str, args: &clap::ArgMatches) -> Result<()> {
     match name {
+        "browser-models" => send(guide_models()?),
         "browser-plan" => {
             let target = Target::from_arg_matches(args)?;
             if Box::pin(target.plan()).await.is_err() {
@@ -81,12 +83,53 @@ pub(super) async fn run(name: &str, args: &clap::ArgMatches) -> Result<()> {
     }
 }
 
+#[derive(Serialize)]
+struct GuideModels {
+    anthropic: Vec<&'static str>,
+    openai: Vec<&'static str>,
+    gemini: Vec<&'static str>,
+}
+
+// Available before setup. The Guide chooses from the linked catalog without
+// opening a project or inspecting the operator's accounts.
+fn guide_models() -> Result<GuideModels> {
+    use meerkat_core::{Provider, model_profile::catalog::ModelReleaseStage};
+    fn ids(provider: Provider) -> Result<Vec<&'static str>> {
+        let group = meerkat_models::provider_defaults()
+            .iter()
+            .find(|group| group.provider == provider.as_str())
+            .ok_or("Guide provider missing from the model catalog")?;
+        // The Guide makes ordinary agent turns with an API key. Live voice and
+        // experimental routes require their own transport and admission.
+        let mut ids: Vec<_> = group
+            .models
+            .iter()
+            .filter(|model| {
+                model.release_stage == ModelReleaseStage::Stable
+                    && meerkat_models::capabilities_for(provider, model.id)
+                        .is_some_and(|capability| !capability.realtime)
+            })
+            .map(|model| model.id)
+            .collect();
+        ids.sort_by_key(|id| *id != group.default_model_id);
+        if ids.first() != Some(&group.default_model_id) {
+            return Err("Guide default is unavailable for ordinary model turns".into());
+        }
+        Ok(ids)
+    }
+    Ok(GuideModels {
+        anthropic: ids(Provider::Anthropic)?,
+        openai: ids(Provider::OpenAI)?,
+        gemini: ids(Provider::Gemini)?,
+    })
+}
+
 fn decode<T: serde::de::DeserializeOwned>(line: &str) -> Result<T> {
     serde_json::from_str::<super::unique_json::UniqueJson>(line)?;
     Ok(serde_json::from_str(line)?)
 }
 
-fn send(value: Value) -> Result<()> {
+fn send(value: impl Serialize) -> Result<()> {
     let line = serde_json::to_string(&value)?;
     if line.len() > 4 * 1024 * 1024 {
         return Err("Local response too large".into());
@@ -250,6 +293,59 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_models_accepts_no_setup_arguments() {
+        let parse = |args: &[&str]| {
+            crate::colony_command().try_get_matches_from(
+                ["meerkat-colony", "browser-models"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert_eq!(
+            parse(&[]).unwrap().subcommand_name(),
+            Some("browser-models")
+        );
+        for args in [
+            &["arbitrary"][..],
+            &["--state-dir", "/tmp/state"],
+            &["--meerkat-config", "other.toml"],
+            &["--project", "other"],
+            &["--provider", "anthropic"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_models_lists_only_core_ids_with_each_default_first() {
+        let output = serde_json::to_value(guide_models().unwrap()).unwrap();
+        assert_eq!(output.as_object().unwrap().len(), 3);
+        use meerkat_core::Provider;
+        for provider in [Provider::Anthropic, Provider::OpenAI, Provider::Gemini] {
+            let group = meerkat_models::provider_defaults()
+                .iter()
+                .find(|group| group.provider == provider.as_str())
+                .unwrap();
+            let ids = output[provider.as_str()].as_array().unwrap();
+            assert_eq!(ids[0], group.default_model_id);
+            let unique = ids
+                .iter()
+                .map(|id| id.as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(ids.len(), unique.len());
+            for model in &group.models {
+                let capability = meerkat_models::capabilities_for(provider, model.id).unwrap();
+                let ordinary = !capability.realtime
+                    && matches!(
+                        model.release_stage,
+                        meerkat_core::model_profile::catalog::ModelReleaseStage::Stable
+                    );
+                assert_eq!(unique.contains(model.id), ordinary, "{}", model.id);
+            }
+        }
+    }
 
     #[test]
     fn browser_deploy_only_selects_a_launch() {

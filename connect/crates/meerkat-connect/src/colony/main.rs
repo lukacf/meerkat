@@ -744,7 +744,7 @@ fn main() -> Result<()> {
     meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?
 }
 
-async fn colony_main() -> Result<()> {
+fn colony_command() -> clap::Command {
     let cli = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)
@@ -775,10 +775,16 @@ async fn colony_main() -> Result<()> {
     ));
     #[cfg(unix)]
     let cli = browser::commands(cli);
-    let matches = cli.get_matches();
+    cli
+}
+
+async fn colony_main() -> Result<()> {
+    let matches = colony_command().get_matches();
     #[cfg(unix)]
-    if let Some((name @ ("browser-plan" | "browser-host" | "browser-control"), args)) =
-        matches.subcommand()
+    if let Some((
+        name @ ("browser-models" | "browser-plan" | "browser-host" | "browser-control"),
+        args,
+    )) = matches.subcommand()
     {
         return Box::pin(browser::run(name, args)).await;
     }

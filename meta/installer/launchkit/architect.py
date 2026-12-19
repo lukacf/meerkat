@@ -708,6 +708,7 @@ class ArchitectService:
         self.provider_stop_failed = False
         self.provider_paused = False
         self.provider_settings = None
+        self.guide_model_choices = None
         self.saved_toolkit_review_provider = None
         self.start_lock = asyncio.Lock()
         self.message_lock = asyncio.Lock()
@@ -883,6 +884,30 @@ class ArchitectService:
         self.context = data
         return data
 
+    def guide_models_for(self, provider, host_route, saved=None):
+        """Resolve the Guide model before composing or displaying this setup.
+
+        A launcher route always owns its binding. For an ordinary browser
+        restore the current native spec owns the model after first startup.
+        A locally saved choice is only used to create a new team.
+        """
+        if host_route is not None:
+            return host_route["model"], host_route["model"]
+        from .provider_settings import GuideModelUnavailable, GuideProviderSettings, ProviderSettingsUnavailable
+        profiles = (saved or {}).get("profile_models") or {}
+        if profiles:
+            if any(profiles[name] != profiles["architect"] for name in ("connectors", "reviewer")):
+                raise ProviderSettingsUnavailable("The saved Guide uses different models. Preserve its native setup.")
+            return profiles["architect"], profiles["visualizer"]
+        configured = os.getenv("MOBKIT_ARCHITECT_MODEL")
+        if configured is None and isinstance(self.provider_settings, GuideProviderSettings):
+            configured = self.provider_settings.guide_model(provider)
+            if (configured and self.guide_model_choices is not None
+                    and configured not in self.guide_model_choices.get(provider, ())):
+                raise GuideModelUnavailable("The selected Guide model is unavailable on this host. Check Guide settings.")
+        model = configured if configured is not None else SETUP_MODELS[provider]
+        return model, os.getenv("MOBKIT_VISUALIZER_MODEL", model)
+
     def status(self):
         from .owned_console import guide_browser_console_url
         capability = planner_capability()
@@ -903,7 +928,8 @@ class ArchitectService:
                     "topology": self.startup_callback_progress["topology"],
                     "build_profiles": dict(self.startup_callback_progress["build_profiles"])},
                 "provider": self.active_provider or capability["provider"],
-                "model": self.active_model or os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS.get(capability["provider"])),
+                "model": self.active_model or (None if self.guide_model_choices is not None else
+                    os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS.get(capability["provider"]))),
                 "reasoning": "low" if (self.active_provider or capability["provider"]) == "openai" else None,
                 "profile_models": self.active_profile_models}
 
@@ -1313,8 +1339,11 @@ class ArchitectService:
             from .planner import ENV_KEYS
             settings_root = setup_settings_root(self.root)
             lent = settings_root != setup_runtime_root(self.root)
+            from .bootstrap import selected_guide_runtime
+            selection = selected_guide_runtime()
+            read_models = not lent and (selection is None or selection.model_configuration is None)
             try:
-                saved_settings = canonical_setup_settings(settings_root)
+                saved_settings = canonical_setup_settings(settings_root, include_models=read_models)
             except ProviderSettingsUnavailable as error:
                 if not lent:
                     raise ArchitectUnavailable(str(error)) from None
@@ -1338,10 +1367,10 @@ class ArchitectService:
                 raise ArchitectUnavailable('The saved setup provider differs from this selected model host. Preserve its native state.')
             if model_configuration is None and not os.getenv(ENV_KEYS[provider]):
                 raise ArchitectUnavailable('Connect the provider used by this saved setup team before starting it.')
-            model = (model_configuration["model"] if model_configuration is not None
-                     else os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS[provider]))
-            visualizer_model = (model if model_configuration is not None
-                                else os.getenv("MOBKIT_VISUALIZER_MODEL", model))
+            try:
+                model, visualizer_model = self.guide_models_for(provider, model_configuration, saved_settings)
+            except ProviderSettingsUnavailable as error:
+                raise ArchitectUnavailable(str(error)) from None
             from .schema import check_model_provider
             check_model_provider(provider, model)
             check_model_provider(provider, visualizer_model)

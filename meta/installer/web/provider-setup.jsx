@@ -17,9 +17,16 @@ function hostManagedProvider(item) {
   return item?.source === "environment" || item?.source === "native_host_config";
 }
 
+function guideModelChoices(settings, item) {
+  if ((settings?.locked_provider && !item?.inherited_provider) || settings?.runtime_active || hostManagedProvider(item)
+    || item?.editable === false || !Array.isArray(item?.model_choices)) return [];
+  return item.model_choices.filter(model => typeof model === "string" && model.trim());
+}
+
 export function ProviderSetup({ browserColony = false, onRuntime, onClose, firstRun = false, idea = "", startingContext = null, guideReady = false }) {
   const [settings, setSettings] = useState(null);
   const [provider, setProvider] = useState("openai");
+  const [modelDraft, setModelDraft] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [pending, setPending] = useState(null);
   const [message, setMessage] = useState("");
@@ -49,11 +56,13 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
       const next = await request("/api/provider-settings", { timeoutMs: 30000 });
       if (!current()) return;
       setSettings(next);
+      const draftRow = next.providers?.find(item => item.provider === draftProvider);
+      if (!draftProvider || !guideModelChoices(next, draftRow).includes(modelDraft)) setModelDraft("");
       if (draftProvider && (
         (next.locked_provider && next.locked_provider !== draftProvider)
-        || hostManagedProvider(next.providers?.find(item => item.provider === draftProvider))
+        || hostManagedProvider(draftRow)
       )) setApiKey("");
-      setProvider(provider => next.locked_provider || draftProvider || next.effective_provider || provider);
+      setProvider(provider => next.locked_provider || draftProvider || next.model_repair_provider || next.effective_provider || provider);
       return next;
     } catch (failure) {
       if (current()) throw failure;
@@ -191,6 +200,7 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
       const runtime = await request("/api/architect/status", { timeoutMs: 30000 });
       if (!current()) return;
       setSettings(next);
+      setModelDraft("");
       setProvider(provider => next.locked_provider || provider);
       setSaveUnknown(false); setRuntimeUnknown(false);
       setStartupObservation(guideStartupObservation(runtime));
@@ -219,10 +229,10 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
     try {
       if (action === "save") {
         const next = await request("/api/provider-settings", { method: "PUT", timeoutMs: 30000,
-          body: { provider, api_key: apiKey } });
+          body: { provider, api_key: apiKey, ...(chosenModel && editable ? { guide_model: chosenModel } : {}) } });
         if (!owns(owner)) return;
         if (actionFocus.current?.owner === owner) actionFocus.current.committed = true;
-        setSettings(next); setApiKey("");
+        setSettings(next); setApiKey(""); setModelDraft("");
         setSaveUnknown(false);
         setMessage("Saved privately on the computer running Forge. Start the guide to use it; saving does not check provider access.");
         try {
@@ -269,12 +279,18 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
 
   const selected = settings?.providers?.find(item => item.provider === provider);
   const readonly = hostManagedProvider(selected);
-  const editable = !!settings && !runtimeUnknown && !settings.provider_binding_error && !settings.runtime_active && !settings.work_active && !readonly;
+  const editable = !!settings && (!browserColony || selected?.editable !== false) && !runtimeUnknown
+    && !settings.provider_binding_error && !settings.runtime_active && !settings.work_active && !readonly;
   const effective = settings?.effective_provider;
   const effectiveModel = effective && typeof settings?.effective_model === "string" && settings.effective_model.trim()
     ? settings.effective_model.trim() : null;
-  const currentModel = effectiveModel || (!browserColony && MODELS[effective]);
-  const displayedModel = provider === effective ? currentModel : !browserColony && MODELS[provider];
+  const effectiveRow = settings?.providers?.find(item => item.provider === effective);
+  const currentModel = effectiveModel || (browserColony ? effectiveRow?.guide_model : MODELS[effective]);
+  const displayedModel = provider === effective ? currentModel : browserColony ? selected?.guide_model : MODELS[provider];
+  const modelChoices = browserColony ? guideModelChoices(settings, selected) : [];
+  const initialModel = modelChoices.includes(selected?.guide_model) ? selected.guide_model : modelChoices[0];
+  const chosenModel = modelChoices.includes(modelDraft) ? modelDraft : initialModel;
+  const unsavedChanges = !!apiKey.trim() || chosenModel !== initialModel;
   const checkingStart = startCheck === "checking";
   const startupDetail = guideStartupDetail(startupObservation);
   const checkStart = pending === "start" || !!startCheck;
@@ -284,7 +300,7 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
   // Returning to an unsent draft needs confirmed configuration, not a model
   // invocation. Retain the stricter readback gate once startup was admitted.
   const canContinue = readyToReturn || !!settings && !!effective && !settings.runtime_active
-    && !settings.work_active && !pending && !checkingStart && !checkStart && !apiKey.trim() && !needsCheck;
+    && !settings.work_active && !pending && !checkingStart && !checkStart && !unsavedChanges && !needsCheck;
   const firstRunStep = readyToReturn ? "ready" : pending === "check" || checkingStart || needsCheck ? "check"
     : pending === "save" ? "saving" : pending === "start" ? "starting" : pending === "stop" ? "stopping"
       : !settings ? "loading" : settings.work_active ? "work" : settings.runtime_active ? "active" : effective ? "start" : "connect";
@@ -321,7 +337,7 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
   const primaryAction = canContinue ? "return"
     : checkStart ? "check"
     : firstRunStep === "check" || firstRunStep === "active" || firstRunStep === "stopping" || firstRunStep === "work" ? "check"
-      : !effective || apiKey.trim() || firstRunStep === "saving" ? "save" : "start";
+      : !effective || unsavedChanges || firstRunStep === "saving" ? "save" : "start";
   if (settings?.native_provider_setup === true) return <NativeProviderSetup
     onClose={onClose} firstRun={firstRun} idea={idea} startingContext={startingContext} />;
   const providerFields = settings && <>
@@ -336,11 +352,25 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
             : `${LABELS[provider]} uses ${MODELS[provider]} by default.`}</p>
       </div>
       <select id="setup-guide-provider" value={provider} disabled={!!pending || checkingStart || !!settings.locked_provider || settings.runtime_active}
-      onChange={event => { setProvider(event.target.value); setApiKey(""); setMessage(""); }}>
+      onChange={event => { setProvider(event.target.value); setModelDraft(""); setApiKey(""); setMessage(""); }}>
       {Object.entries(LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
-      {displayedModel && <p className="setup-provider-model"><span>{provider === effective && effectiveModel ? "Current model" : "Default model"}</span><strong>{displayedModel}</strong></p>}
+      {!chosenModel && displayedModel && <p className="setup-provider-model"><span>{provider === effective && effectiveModel
+        ? "Current model" : browserColony ? "Guide model" : "Default model"}</span><strong>{displayedModel}</strong></p>}
     </div>
+    {selected?.guide_model_unavailable && <p role="alert">{chosenModel
+      ? "Your saved model is unavailable. Choose a replacement and save your key again to start the guide."
+      : "Forge could not verify your saved model. Reopen with a compatible colony host."}</p>}
+    {chosenModel && <div className="setup-provider-picker">
+      <label htmlFor="setup-guide-model">Guide model</label>
+      <select id="setup-guide-model" value={chosenModel} disabled={!editable || !!pending || checkingStart || saveUnknown}
+        aria-describedby="setup-guide-model-help"
+        onChange={event => { setModelDraft(event.target.value); setMessage(""); }}>
+        {modelChoices.map(model => <option key={model} value={model}>{model}</option>)}
+      </select>
+      <small id="setup-guide-model-help">The model is fixed after the guide first starts.
+        {selected?.configured && " Enter your API key again to save a change."}</small>
+    </div>}
     {effective && effective !== provider && <p className="setup-provider-detail">Saving another key does not switch the guide. {LABELS[effective]} remains the active provider.</p>}
     {readonly ? <p className="setup-provider-detail">{selected.source === "native_host_config"
       ? "Your guide uses a model configured by this Forge host. You do not need to enter an API key here."
@@ -372,12 +402,12 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
   </>;
   const saveControl = !readonly && <button type="button"
     className={(!firstRun || primaryAction === "save") && (!effective || apiKey.trim()) ? "setup-provider-primary" : ""}
-    disabled={!editable || !!pending || checkingStart || saveUnknown || !apiKey.trim()}
+    disabled={!editable || !!pending || checkingStart || saveUnknown || !apiKey.trim() || (!!selected?.guide_model_unavailable && !chosenModel)}
     onClick={event => act("save", event.currentTarget)}>{pending === "save" ? "Saving..." : "Save locally"}</button>;
   const runtimeControl = settings?.runtime_active ? <button key="stop" type="button" disabled={!!pending || checkingStart || runtimeUnknown || saveUnknown || settings.work_active}
     onClick={() => act("stop")}>{pending === "stop" ? "Stopping..." : "Stop setup team"}</button>
-    : <button key="start" type="button" className={(!firstRun || primaryAction === "start") && effective && !apiKey.trim() ? "setup-provider-primary" : ""}
-      disabled={!!pending || checkingStart || runtimeUnknown || saveUnknown || !effective || !!apiKey.trim() || settings?.work_active || !!settings?.provider_binding_error}
+    : <button key="start" type="button" className={(!firstRun || primaryAction === "start") && effective && !unsavedChanges ? "setup-provider-primary" : ""}
+      disabled={!!pending || checkingStart || runtimeUnknown || saveUnknown || !effective || unsavedChanges || settings?.work_active || !!settings?.provider_binding_error}
       onClick={event => act("start", event.currentTarget)}>{pending === "start" ? "Starting guide..." : "Start guide"}</button>;
   const checkControl = <button type="button"
     className={firstRun && primaryAction === "check" ? "setup-provider-primary" : "setup-provider-check"}
@@ -387,17 +417,17 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
       : firstRun && pending === "check" ? "Checking settings..." : "Check saved settings"}</button>;
   const configuredProvider = effective && <div className="setup-provider-configured">
           <span className="setup-provider-configured-mark" aria-hidden="true">{LABELS[effective]?.[0]}</span>
-          <div><strong>{LABELS[effective]}</strong><p>{settings.providers?.find(item => item.provider === effective)?.source === "native_host_config"
+          <div><strong>{LABELS[effective]}</strong><p>{effectiveRow?.source === "native_host_config"
             ? "Configured by this Forge host"
-            : hostManagedProvider(settings.providers?.find(item => item.provider === effective))
+            : hostManagedProvider(effectiveRow)
               ? "Configured by this server" : "Configured in Forge"}</p></div>
           <span className="setup-provider-configured-label">{currentModel ? <>
-            <span>{effectiveModel ? "Current model" : "Default model"}</span>
+            <span>{effectiveModel ? "Current model" : browserColony ? "Guide model" : "Default model"}</span>
             <strong>{currentModel}</strong>
           </> : "Provider configured"}</span>
         </div>;
   return <section className={`setup-provider${firstRun ? " setup-provider-first-run" : ""}`} aria-label="Setup guide provider"
-    data-provider-step={firstRun ? firstRunStep : undefined}>
+    data-browser-colony={browserColony || undefined} data-provider-step={firstRun ? firstRunStep : undefined}>
     <div className="setup-provider-heading">{firstRun ? <div>
       <span className="setup-provider-eyebrow">{firstRunStep === "ready" ? "YOUR IDEA IS NEXT"
         : firstRunStep === "work" ? "SETUP CONTROLS PAUSED"
@@ -410,6 +440,7 @@ export function ProviderSetup({ browserColony = false, onRuntime, onClose, first
     <p className="setup-provider-intro">{firstRun
       ? `Your guide uses an AI model to talk with you and shape your team. Connecting does not send your ${retainedContext ? retainedIdea ? "draft or starting point" : "starting point" : "draft"}.`
       : "Powers the guide, builder and animation agent. App and connector credentials are set up separately."}</p>
+    {browserColony && <small>Saving does not verify provider access. Your colony needs separate model access.</small>}
     {firstRun && retainedContext && <div className="setup-provider-starting-context" role="group" aria-label="Starting point, not sent">
       <div className="setup-provider-starting-context__heading"><span>Starting point</span><span>Not sent</span></div>
       <div className="setup-provider-starting-context__answers"><span>{retainedContext.audience.label}</span><span>{retainedContext.kind.label}</span></div>

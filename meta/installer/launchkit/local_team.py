@@ -316,10 +316,19 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
             raise ValueError("These setup options require the terminal operator.")
         from .browser_colony import BrowserColony
         from .colony_browser_session import ColonyBrowserSession
-        from .colony_client import ColonyClient
+        from .colony_client import ColonyClient, ColonyError
+        from .server import architect
 
+        client = ColonyClient(STUDIO_ROOT, operator, config, colony_env=colony_env)
+        try:
+            models = await client.guide_models()
+        except ColonyError:
+            # Older hosts can still manage deployments. Never substitute a
+            # different model for a saved selection we cannot check.
+            models = {}
         session = ColonyBrowserSession(port, STUDIO_ROOT)
-        host = BrowserColony(ColonyClient(STUDIO_ROOT, operator, config, colony_env=colony_env))
+        host = BrowserColony(client)
+        architect.guide_model_choices = models
         app.state.colony_browser = session
         app.state.browser_colony = host
 
@@ -340,6 +349,7 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
             session.close()
             del app.state.colony_browser
             del app.state.browser_colony
+            architect.guide_model_choices = None
             await host.close()
         return
 

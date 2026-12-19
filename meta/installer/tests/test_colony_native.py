@@ -112,6 +112,19 @@ async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypat
         missing = await reopened.control(team.digest, {"action": "run_results", "run_id": str(uuid4())}, instance)
         assert set(missing) == {"error"} and "Could not verify" in missing["error"]
 
+        # Reviewing and cancelling a run must leave both ledgers untouched.
+        once = {"action": "run_once", "flow": "briefing", "params_json": '{"text":"hello"}'}
+        proposal = await reopened.control(team.digest, once, instance)
+        assert proposal["details"]["steps"] == controls["workflows"]["briefing"]["steps"]
+        assert proposal["details"]["params_json"] == once["params_json"]
+        decision = {"review_id": proposal["review_id"]}
+        assert "message" in await reopened.control(team.digest, {"action": "cancel", **decision}, instance)
+        assert "error" in await reopened.control(team.digest, {"action": "confirm", **decision}, instance)
+        invalid = {**once, "params_json": '{"text":"a","text":"b"}'}
+        assert "error" in await reopened.control(team.digest, invalid, instance)
+        fresh = await reopened.control(team.digest, {"action": "controls"}, instance)
+        assert fresh["runs"] == [] and fresh["schedules"] == []
+
         # Review only. No schedule may activate or run as a side effect.
         daily = {"action": "daily", "time": "12:00", "timezone": "UTC", "flow": "briefing"}
         review = await reopened.control(team.digest, daily, instance)

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
-  checkedRunResults, dailyReview, publicationOptions } from "./colony-reviews.mjs";
+  checkedRunResults, dailyReview, publicationOptions, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -9,7 +9,7 @@ const actions = {
 const decisions = {
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
-  daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
+  run_once: "Run once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
 
 function ReadAccess({ row, disabled, review }) {
@@ -43,6 +43,48 @@ function ReadAccess({ row, disabled, review }) {
   </li>;
 }
 
+function WorkflowRecipients({ steps }) {
+  return <>
+    <p>Every step receives all inputs. A step also receives the full output of its dependencies.</p>
+    <ul>{steps.map(({ step, member, receives_outputs_from: from }) =>
+      <li key={step}><strong>{step}</strong> · {member}{from.length > 0 && <> · Receives {from.join(", ")}</>}</li>)}</ul>
+  </>;
+}
+
+function RunOnce({ workflows, disabled, review }) {
+  const flows = Object.keys(workflows);
+  const [flow, select] = useState(flows[0]);
+  const [format, setFormat] = useState("text");
+  const [drafts, setDrafts] = useState({});
+  const inputs = drafts[format] ?? "";
+  return <section className="portable-workflows" aria-label="Run a workflow once">
+    <h3>Run a workflow once</h3>
+    <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
+    <div className="portable-daily-fields">
+      <label>Workflow to run<select disabled={disabled} value={flow} onChange={event => {
+        select(event.target.value);
+        setDrafts({});
+      }}>
+        {flows.map(id => <option key={id}>{id}</option>)}
+      </select></label>
+      <label>Input format<select disabled={disabled} value={format} onChange={event => setFormat(event.target.value)}>
+        <option value="text">Plain text</option>
+        <option value="json">JSON object (advanced)</option>
+      </select></label>
+    </div>
+    <label className="deployment-use-field">
+      {format === "text" ? "Message for all steps (optional)" : "JSON inputs for all steps (optional)"}
+      <textarea rows={3} disabled={disabled} autoComplete="off" value={inputs} spellCheck={false}
+        placeholder={format === "json" ? "{}" : "Leave blank to run without inputs"}
+        onChange={event => setDrafts({ ...drafts, [format]: event.target.value })} />
+    </label>
+    <p>Keep secrets out of these inputs.{format === "json" && " Use unique keys and up to 16 KiB."}</p>
+    <WorkflowRecipients steps={workflows[flow].steps} />
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => review(runOnceReview(flow, format, inputs), { format })}>Review one-time run</button>
+  </section>;
+}
+
 function DailySchedule({ workflows, flows, disabled, review }) {
   const [flow, select] = useState(flows[0]);
   const [zones] = useState(() => [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
@@ -66,9 +108,7 @@ function DailySchedule({ workflows, flows, disabled, review }) {
         {zones.map(zone => <option key={zone}>{zone}</option>)}
       </select></label>
     </div>
-    <p>Every step receives all inputs. A step also receives the full output of its dependencies.</p>
-    <ul>{workflows[flow].steps.map(({ step, member, receives_outputs_from: from }) =>
-      <li key={step}><strong>{step}</strong> · {member}{from.length > 0 && <> · Receives {from.join(", ")}</>}</li>)}</ul>
+    <WorkflowRecipients steps={workflows[flow].steps} />
     <label className="deployment-use-field">Workflow inputs (optional JSON object, up to 16 KiB)
       <textarea rows={3} disabled={disabled} autoComplete="off" placeholder="{}" value={inputs} spellCheck={false}
         onChange={event => setInputs(event.target.value)} />
@@ -232,6 +272,21 @@ function BuildReview({ details }) {
   </>;
 }
 
+function OneTimeInputs({ details, messageText }) {
+  const { params_json: original, effective_params_json: effective } = details;
+  if (original !== effective) return <>
+    <h4>Inputs you entered</h4>
+    <pre tabIndex={0}>{original}</pre>
+    <h4>Inputs the host will send</h4>
+    <pre tabIndex={0}>{effective}</pre>
+    <p>Check the values before starting. Numbers can round. To preserve long IDs, quote them as strings.</p>
+  </>;
+  return original === "{}" ? <p>No inputs.</p> : <>
+    <h4>Inputs shared with every step</h4>
+    <pre tabIndex={0}>{messageText ?? original}</pre>
+  </>;
+}
+
 function Decision({ pending, disabled, decide }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
@@ -245,9 +300,12 @@ function Decision({ pending, disabled, decide }) {
     </>}
     {pending.details.flow && <p><strong>{pending.details.flow}</strong>
       {pending.details.time && <> · {pending.details.time} ({pending.details.timezone})</>}</p>}
-    {pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
+    {pending.operation === "run_once" ? <>
+      <WorkflowRecipients steps={pending.details.steps} />
+      <OneTimeInputs details={pending.details} messageText={pending.messageText} />
+    </> : pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
     <p>This review expires after five minutes.</p>
-    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open>
+    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open={pending.operation !== "run_once"}>
       <summary>Full host review</summary>
       <pre tabIndex={0}>{JSON.stringify(pending.details, null, 2)}</pre>
     </details>}
@@ -279,10 +337,11 @@ function RunningControls({ teamSha256, request, busy }) {
   const locked = useRef(false);
   const disabled = busy || Boolean(progress);
   const editingDisabled = disabled || Boolean(pending);
-  const flows = controls && Object.keys(controls.workflows).filter(flow =>
-    !controls.schedules.some(row => row.flow === flow));
+  const workflows = controls ? Object.keys(controls.workflows) : [];
+  const flows = workflows.filter(flow => !controls.schedules.some(row => row.flow === flow));
+  const workflowKey = ids => JSON.stringify(ids.map(id => [id, controls.workflows[id].definition_digest]));
 
-  async function perform(command, build) {
+  async function perform(command, selection) {
     const { action } = command;
     const decision = action === "confirm" || action === "cancel";
     if (busy || locked.current || (pending && !decision)) return;
@@ -323,9 +382,13 @@ function RunningControls({ teamSha256, request, busy }) {
       } else if (action !== "controls") {
         setProgress("Preparing the host review…");
         const offer = await request(command);
-        const review = action === "publish" ? await checkedBuildReview(offer, build, controls, teamSha256)
-          : checkedReview(offer, command);
-        setPending({ ...review, operation: command.operation ?? action });
+        const review = action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
+          : checkedReview(offer, command, controls);
+        // Only decode text that this form encoded and the host echoed exactly.
+        // Advanced JSON stays verbatim, including integers outside JS precision.
+        const messageText = action === "run_once" && selection.format === "text"
+          ? JSON.parse(review.details.params_json).text : undefined;
+        setPending({ ...review, operation: command.operation ?? action, messageText });
         return;
       }
       setProgress("Checking colony controls…");
@@ -337,6 +400,8 @@ function RunningControls({ teamSha256, request, busy }) {
       if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
+      } else if (action === "confirm" && pending.operation === "run_once") {
+        setError(`${detail} Refresh and check Recent workflow runs for ${pending.details.flow} before starting another run.`);
       } else {
         setError(decision ? detail + " Refresh to check the current state before trying again." : detail);
       }
@@ -352,7 +417,7 @@ function RunningControls({ teamSha256, request, busy }) {
     perform({ action: "controls" });
   }, [busy]);
 
-  const heading = controls?.publications?.length ? "Schedules, access and private builds" : "Schedules and access";
+  const heading = workflows.length ? "Workflows, schedules and access" : "Schedules and access";
   return <section ref={panel} className="portable-team-review" aria-label={heading}>
     <div className="requirement-heading">
       <h3>{heading}</h3>
@@ -365,6 +430,8 @@ function RunningControls({ teamSha256, request, busy }) {
     {pending && <Decision pending={pending} disabled={disabled}
       decide={action => perform({ action, review_id: pending.review_id })} />}
     {controls && <div hidden={Boolean(pending)}>
+      {workflows.length > 0 && <RunOnce key={workflowKey(workflows)}
+        workflows={controls.workflows} disabled={editingDisabled} review={perform} />}
       <RecentRuns controls={controls} disabled={editingDisabled} perform={perform}
         results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
@@ -379,9 +446,9 @@ function RunningControls({ teamSha256, request, busy }) {
         <h3>Daily schedules</h3>
         <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />
         {flows.length
-          ? <DailySchedule key={JSON.stringify(flows.map(id => [id, controls.workflows[id].definition_digest]))}
+          ? <DailySchedule key={workflowKey(flows)}
             workflows={controls.workflows} flows={flows} disabled={editingDisabled} review={perform} />
-          : <p>{Object.keys(controls.workflows).length
+          : <p>{workflows.length
             ? "Remove an existing schedule before changing its time."
             : "This colony has no workflows to schedule."}</p>}
       </section>

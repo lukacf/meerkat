@@ -86,6 +86,14 @@ the inputs and recipients, then confirm and check the next run. Closing
 the tab leaves the colony running. **Stop colony** asks for confirmation.
 A stopped host cannot run scheduled work.
 
+For a single run, open **Manage colony** in Forge. Under **Run a workflow
+once**, choose the workflow and enter a message or a JSON object. Choose
+**Review one-time run**. Every step receives your input, and dependent
+steps receive their predecessors’ full outputs. Check the recipients and
+inputs before choosing **Run once**. This can incur model charges. It leaves
+your schedules unchanged. If the start is uncertain, check **Recent workflow
+runs** before trying again to avoid duplicate work.
+
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows
 up to 12 recent runs that match the reviewed team and workflow, including

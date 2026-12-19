@@ -46,6 +46,7 @@ _COMMANDS = {
     "control": {
         "controls": set(),
         "run_results": {"run_id"},
+        "run_once": {"flow"},
         "review": {"operation", "identity", "tool"},
         "daily": {"time", "timezone", "flow"},
         "unschedule": {"id"},
@@ -69,7 +70,7 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
-    if name == "daily" and "params_json" in command:
+    if name in ("daily", "run_once") and "params_json" in command:
         fields = fields | {"params_json"}
     if set(command) != fields | {"action"}:
         raise ValueError

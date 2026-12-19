@@ -108,6 +108,14 @@ A bookmark of the local address does not grant access to colony controls.
    the host to confirm that the colony is running.
 5. **Open in Meta Console** to talk to the team and follow its work.
 
+For a single run, open **Manage colony** in Forge. Under **Run a workflow
+once**, choose the workflow and enter a message or a JSON object. Choose
+**Review one-time run**. Every step receives your input, and dependent
+steps receive their predecessors’ full outputs. Check the recipients and
+inputs before choosing **Run once**. This can incur model charges. It leaves
+your schedules unchanged. If the start is uncertain, check **Recent workflow
+runs** before trying again to avoid duplicate work.
+
 Return to **My deployments** in Forge and choose **Manage colony**.
 You can review service access and set a daily schedule. Check the workflow,
 inputs, recipients, time and time zone before confirming. Verify the next

@@ -1,6 +1,20 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[cfg(feature = "colony-host")]
+#[test]
+fn colony_applies_the_core_host_stack_budget_before_startup() {
+    use meerkat_runtime::host_stack::HOST_WORKER_STACK_ENV;
+    let output = Command::new(env!("CARGO_BIN_EXE_meerkat-colony"))
+        .arg("--help")
+        .env(HOST_WORKER_STACK_ENV, "0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run colony host");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(HOST_WORKER_STACK_ENV));
+}
+
 #[test]
 fn noninteractive_invocation_refuses_before_opening_realm_state() {
     let root = tempfile::tempdir().expect("temporary invocation root");

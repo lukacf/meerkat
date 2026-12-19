@@ -14,7 +14,8 @@ const read = {
   purpose: "briefing", target: { kind: "tool", name: "calendar" }, server: null,
   active: [], complete: true, gated: true,
 };
-const grant = { grant_id: "direct-1", expires_at_ms: 1811111111111 };
+const grant = { grant_id: "ab123456-0000-4000-8000-000000000001", expires_at_ms: 1811111111111 };
+const secondGrant = { grant_id: "cd123456-0000-5000-a000-000000000002", expires_at_ms: 1811111111112 };
 const controls = {
   reads: [read], schedules: [],
   workflows: { briefing: { definition_digest: "a".repeat(64), all_steps_receive_parameters: true,
@@ -24,7 +25,7 @@ const controls = {
 const review = { review_id: "opaque-host-id", summary: "Review the requested access",
   details: { deployment: "digest", operation: "grant", read } };
 
-test("only unambiguous grants support access changes, and only server reads support accounts", () => {
+test("each distinct direct grant supports revocation but only one grant permits a member rebuild", () => {
   assert.deepEqual(accessOperations(read), ["grant"]);
   assert.deepEqual(accessOperations({ ...read, active: [grant] }), ["revoke"]);
   assert.deepEqual(accessOperations({ ...read, active: [grant], gated: false }), ["revoke"]);
@@ -33,6 +34,8 @@ test("only unambiguous grants support access changes, and only server reads supp
   const server = { ...read, server: "events", active: [grant] };
   assert.deepEqual(accessOperations(server), ["respawn", "revoke", "account", "login", "logout"]);
   assert.deepEqual(accessOperations({ ...server, complete: false }), ["account", "login", "logout"]);
+  assert.deepEqual(accessOperations({ ...server, active: [grant, secondGrant] }), ["revoke", "account", "login", "logout"]);
+  assert.deepEqual(accessOperations({ ...server, active: [grant, grant] }), ["account", "login", "logout"]);
   assert.deepEqual(accessOperations({ ...server, gated: false }), ["revoke", "account", "login", "logout"]);
 });
 
@@ -128,7 +131,7 @@ test("an explicit confirmation consumes the host review once and refreshes grant
   await act(async () => finish({ message: "Access granted by the host." }));
   assert.deepEqual(calls.slice(3), [{ action: "controls" }]);
   assert.match(text(), /Access granted by the host/);
-  assert.match(text(), /direct-1/);
+  assert.ok(text().includes(grant.grant_id));
   assert.ok(button("Review revocation"));
 });
 
@@ -315,7 +318,8 @@ test("sign-in and member rebuild are independent reviews for the selected member
   const { click, calls, text } = await mount(t, command => {
     if (command.action === "controls") return { ...controls, reads: [row] };
     if (command.action === "review") return { ...review, review_id: command.operation,
-      details: { ...review.details, operation: command.operation, read: row } };
+      details: { ...review.details, operation: command.operation, read: row,
+        ...(command.operation === "revoke" && { grant_id: grant.grant_id }) } };
     return { message: "Checked." };
   });
   for (const [operation, label, decision] of [
@@ -324,11 +328,98 @@ test("sign-in and member rebuild are independent reviews for the selected member
     ["logout", "Review sign-out", "Sign out"],
   ]) {
     await click(label);
-    assert.deepEqual(calls.at(-1), { action: "review", operation, identity: read.identity, tool: read.tool });
+    assert.deepEqual(calls.at(-1), { action: "review", operation, identity: read.identity, tool: read.tool,
+      ...(operation === "revoke" && { grant_id: grant.grant_id }) });
     assert.match(text(), /events/);
     await click(decision);
     assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: operation }, { action: "controls" }]);
   }
+});
+
+const multiple = { ...read, server: "events", active: [grant, secondGrant] };
+const revoke = { action: "review", operation: "revoke", identity: read.identity, tool: read.tool, grant_id: secondGrant.grant_id };
+const revocation = { review_id: "review-second", summary: "Revoke this direct grant.",
+  details: { ...review.details, operation: "revoke", grant_id: secondGrant.grant_id, read: multiple } };
+
+test("revocation binds the complete set of direct grant IDs and deadlines to the original read", () => {
+  const snapshot = { ...controls, reads: [multiple] };
+  const check = (changes, command = revoke, original = snapshot) =>
+    checkedReview({ ...revocation, details: { ...revocation.details, ...changes } }, command, original);
+  assert.ok(check({ read: { ...multiple, active: [secondGrant, grant] } }));
+  assert.throws(() => checkedControls({ ...controls, reads: [multiple, { ...read, identity: "other", active: [grant] }] }),
+    /incomplete/);
+  for (const active of [[grant, grant], [grant, { ...grant, expires_at_ms: secondGrant.expires_at_ms }],
+    ...["", "invalid", null, grant.grant_id.toUpperCase(), " " + grant.grant_id, grant.grant_id.replace("-4", "-7")]
+      .map(grant_id => [{ ...grant, grant_id }]),
+    ...[undefined, null, -1, 1.5, "1000", Number.MAX_SAFE_INTEGER].map(expires_at_ms => [{ ...grant, expires_at_ms }]),
+  ]) {
+    assert.throws(() => checkedControls({ ...controls, reads: [{ ...read, active }] }), /incomplete/);
+    assert.deepEqual(accessOperations({ ...read, active }), []);
+    assert.throws(() => check({ read: { ...multiple, active } }), /Nothing was confirmed/);
+  }
+  for (const changed of [{ identity: "other" }, { tool: "other" }, { target: { kind: "other" } },
+    { operation: "other" }, { server: "other" }, { complete: false }, { active: [secondGrant] },
+    { active: [grant, { ...secondGrant, expires_at_ms: grant.expires_at_ms }] },
+    { active: [{ ...grant, expires_at_ms: secondGrant.expires_at_ms }, secondGrant] },
+    { active: [{ ...grant, grant_id: grant.grant_id.replace("ab", "ef") }, secondGrant] }])
+    assert.throws(() => check({ read: { ...multiple, ...changed } }), /Nothing was confirmed/);
+  for (const grant_id of [undefined, grant.grant_id]) {
+    assert.throws(() => check({ grant_id }), /Nothing was confirmed/);
+    assert.throws(() => check({}, { ...revoke, grant_id }), /Nothing was confirmed/);
+  }
+  for (const reads of [[], [multiple, multiple], [{ ...multiple, complete: false }]])
+    assert.throws(() => check({}, revoke, { ...controls, reads }), /Nothing was confirmed/);
+});
+
+test("choosing one of two grants reviews only that ID and refreshes the remaining access after confirmation", async t => {
+  let current = multiple;
+  const { calls, click, document, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [current] };
+    if (command.action === "review") return revocation;
+    if (command.action === "confirm") current = { ...multiple, active: [grant] };
+    return { message: "Decision recorded." };
+  });
+  const buttons = () => [...document.querySelectorAll('[aria-label="Service access"] button')]
+    .filter(node => node.textContent === "Review revocation");
+  assert.equal(buttons().length, 2);
+  assert.ok(!button("Review member rebuild") && !button("Grant access"));
+  for (const [index, item] of multiple.active.entries()) {
+    const node = buttons()[index];
+    assert.ok(node.getAttribute("aria-label").includes(item.grant_id));
+    assert.ok(node.parentElement.textContent.includes(item.grant_id));
+    assert.equal(node.parentElement.querySelector("time").textContent, new Date(item.expires_at_ms).toISOString());
+  }
+  await act(async () => buttons()[1].click());
+  assert.deepEqual(calls, [{ action: "controls" }, revoke]);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.equal(panel.querySelector("time").dateTime, new Date(secondGrant.expires_at_ms).toISOString());
+  assert.ok(panel.querySelector("time").parentElement.textContent.includes(secondGrant.grant_id));
+  assert.match(panel.textContent, /Other grants may still allow this read/);
+  assert.ok(button("Revoke access").getAttribute("aria-label").includes(secondGrant.grant_id));
+  await click("Cancel");
+  assert.deepEqual(calls.slice(2), [{ action: "cancel", review_id: revocation.review_id }, { action: "controls" }]);
+  assert.equal(buttons().length, 2);
+  await act(async () => buttons()[1].click());
+  await click("Revoke access");
+  assert.deepEqual(calls.slice(4), [revoke, { action: "confirm", review_id: revocation.review_id }, { action: "controls" }]);
+  assert.equal(buttons().length, 1);
+  assert.ok(buttons()[0].getAttribute("aria-label").includes(grant.grant_id));
+  assert.ok(button("Review member rebuild"));
+});
+
+test("incomplete lists and mismatched host selections never offer a revocation decision", async t => {
+  let complete = false;
+  const { calls, click, button, text } = await mount(t, command => command.action === "controls"
+    ? { ...controls, reads: [{ ...multiple, gated: false, complete }] } : revocation);
+  assert.ok(!button("Review revocation") && !button("Review member rebuild"));
+  assert.ok(button("Review sign-in"));
+  complete = true;
+  await click("Refresh");
+  await click("Review revocation");
+  assert.equal(calls.at(-1).grant_id, grant.grant_id);
+  assert.ok(!button("Revoke access"));
+  assert.match(text(), /Nothing was confirmed/);
+  assert.ok(calls.every(command => command.action !== "confirm"));
 });
 
 test("cancelling a schedule keeps inputs editable without submitting any confirmation", async t => {

@@ -71,6 +71,10 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
+    if name == "review" and command.get("operation") == "revoke":
+        fields = fields | {"grant_id"}
+        if not command.get("grant_id"):
+            raise ValueError
     if name in ("daily", "run_once") and "params_json" in command:
         fields = fields | {"params_json"}
     if set(command) != fields | {"action"}:

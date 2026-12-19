@@ -108,6 +108,32 @@ async def _expect_rejection(operation):
     raise AssertionError("Colony accepted a request that should have been rejected")
 
 
+async def _exercise_revocation(client, digest, instance):
+    async def command(action, **fields):
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    async def current():
+        controls = await command("controls")
+        row, = [r for r in controls["reads"] if r["identity"] == "editor:main" and r["tool"] == "release_calendar"]
+        assert row["complete"] and row["gated"]
+        return row["active"]
+
+    read = {"identity": "editor:main", "tool": "release_calendar"}
+    assert await current() == []
+    grant = await command("review", operation="grant", **read)
+    assert "message" in await command("confirm", review_id=grant["review_id"])
+    active, = await current()
+    grant_id = active["grant_id"]
+    assert "error" in await command("review", operation="revoke", grant_id=str(uuid4()), **read)
+    review = await command("review", operation="revoke", grant_id=grant_id, **read)
+    assert review["details"]["grant_id"] == grant_id
+    assert review["details"]["read"]["active"] == [active]
+    assert await current() == [active]
+    assert "message" in await command("confirm", review_id=review["review_id"])
+    assert await current() == []
+    assert "error" in await command("review", operation="revoke", grant_id=grant_id, **read)
+
+
 async def _exercise(home, binary, config):
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
@@ -138,7 +164,8 @@ async def _exercise(home, binary, config):
         assert not children
 
         prepare = {"action": "prepare", "bindings": [
-            {"kind": "text", "text": "Launch on Friday."}, {"kind": "skip"},
+            {"kind": "text", "text": "Launch on Friday."},
+            {"kind": "text", "text": "Calendar reviewed on Thursday."},
         ]}
         first = (await plan.setup(prepare))["result"]
         approve = {"action": "authorize", "review_id": first["review_id"],
@@ -151,9 +178,14 @@ async def _exercise(home, binary, config):
         assert current["destination_sha256"] == first["destination_sha256"]
         await plan.setup({**approve, "review_id": current["review_id"]})
         assert plan.services["ready"]
-        expected_sources = [{"kind": "excerpt", "member": "research:main", "operation": "messages.history",
-                             "resource": "launch-channel", "purpose": "collect-updates",
-                             "tool": "launch_channel", "operator_reviewed": False}]
+        expected_sources = [
+            {"kind": "excerpt", "member": "editor:main", "operation": "documents.read",
+             "resource": "release-calendar", "purpose": "check-dates",
+             "tool": "release_calendar", "operator_reviewed": True},
+            {"kind": "excerpt", "member": "research:main", "operation": "messages.history",
+             "resource": "launch-channel", "purpose": "collect-updates",
+             "tool": "launch_channel", "operator_reviewed": False},
+        ]
         assert plan.services["saved_sources"] == expected_sources
         assert await client.control(team.digest, status) == {"status": "absent"}
 
@@ -172,6 +204,7 @@ async def _exercise(home, binary, config):
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
         assert controls["runs"] == [] and controls["runs_complete"]
+        await _exercise_revocation(reopened, team.digest, instance)
         for action in ("run_status", "run_results"):
             missing = await reopened.control(team.digest, {"action": action, "run_id": str(uuid4())}, instance)
             assert set(missing) == {"error"} and "Could not verify" in missing["error"]
@@ -240,6 +273,7 @@ async def _exercise(home, binary, config):
             assert restored.services["ready"]
             assert restored.services["saved_sources"] == expected_sources
             assert "Launch on Friday." not in json.dumps(restored.services)
+            assert "Calendar reviewed on Thursday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
         finally:
             await restored.close()

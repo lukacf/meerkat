@@ -16,11 +16,12 @@ use meerkat::{
     CalendarFieldSpec, CreateScheduleRequest, Schedule, ScheduleId, ScheduleRevision, TriggerSpec,
 };
 use meerkat_connect::portable::workflow::ReviewedWorkflow;
+use meerkat_core::ToolGrantId;
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -44,11 +45,7 @@ pub(super) enum Request {
     },
     Delivery(publication::Selection),
     Publish(publication::Selection),
-    Review {
-        operation: Operation,
-        identity: String,
-        tool: String,
-    },
+    Review(Access),
     RunOnce {
         flow: String,
         #[serde(default = "empty_params")]
@@ -76,15 +73,40 @@ fn empty_params() -> String {
     "{}".to_owned()
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Operation {
-    Grant,
-    Revoke,
-    Respawn,
-    Login,
-    Logout,
-    Account,
+#[derive(Deserialize)]
+pub(super) struct Access {
+    identity: String,
+    tool: String,
+    // The operation owns all remaining fields. Only revocation accepts a grant ID.
+    #[serde(flatten)]
+    operation: Operation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Grant {},
+    Revoke {
+        #[serde(deserialize_with = "selected_grant_id")]
+        grant_id: ToolGrantId,
+    },
+    Respawn {},
+    Login {},
+    Logout {},
+    Account {},
+}
+
+fn canonical_grant_id(value: &str) -> Option<ToolGrantId> {
+    ToolGrantId::parse(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+}
+
+fn selected_grant_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<ToolGrantId, D::Error> {
+    canonical_grant_id(&String::deserialize(input)?)
+        .ok_or_else(|| serde::de::Error::custom("expected an exact grant ID"))
 }
 
 pub(super) struct Host<'a> {
@@ -133,7 +155,7 @@ struct Plan<'a> {
 
 enum Effect<'a> {
     Grant(&'a Read),
-    Revoke(&'a Read, String),
+    Revoke(&'a Read, ToolGrantId),
     Respawn(&'a Read, String),
     Account(&'a super::Id, AccountAction),
     RunOnce(&'a ReviewedWorkflow, Value),
@@ -248,7 +270,20 @@ fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
     }
     view["gated"] = json!(operator::gated(row, &list["gate"]));
     view["running_build"] = json!(list["gate"]["running"].is_object());
-    view["complete"] = json!(operator::complete_listing(list));
+    // Check IDs before filtering by target so a duplicate on another scope
+    // cannot make a grant appear unambiguous.
+    let mut ids = BTreeSet::new();
+    let complete = operator::complete_listing(list)
+        && list["grants"].as_array().is_some_and(|grants| {
+            grants.iter().all(|grant| {
+                grant["grant_id"]
+                    .as_str()
+                    .and_then(canonical_grant_id)
+                    .is_some_and(|id| ids.insert(id))
+                    && grant["expires_at_ms"].is_u64()
+            })
+        });
+    view["complete"] = json!(complete);
     view["active"] = Value::Array(
         list["grants"]
             .as_array()
@@ -373,13 +408,9 @@ impl<'a> Host<'a> {
 
     async fn plan(&self, request: &Request) -> Result<Plan<'a>> {
         let mut plan = match request {
-            Request::Review {
-                operation,
-                identity,
-                tool,
-            } => {
-                let row = selection(self.review, identity, tool)?;
-                self.access(row, *operation).await?
+            Request::Review(access) => {
+                let row = selection(self.review, &access.identity, &access.tool)?;
+                self.access(row, &access.operation).await?
             }
             Request::RunOnce { flow, params_json } => {
                 run_once_plan(self.review, flow, params_json)?
@@ -433,7 +464,7 @@ impl<'a> Host<'a> {
         Ok(plan)
     }
 
-    async fn access(&self, row: &'a Read, operation: Operation) -> Result<Plan<'a>> {
+    async fn access(&self, row: &'a Read, operation: &Operation) -> Result<Plan<'a>> {
         // Login and logout act only on the destination's account. An
         // unavailable grant list still blocks all member access changes.
         let list = self.grants(row).await.unwrap_or(Value::Null);
@@ -441,44 +472,45 @@ impl<'a> Host<'a> {
         let mut account = None;
         let http = || row.mcp_server.as_ref().ok_or("This read has no account.");
         let (summary, effect) = match operation {
-            Operation::Grant | Operation::Revoke | Operation::Respawn => {
-                let grant = check_grants(operation, &view)?;
-                match (operation, grant) {
-                    (Operation::Grant, None) => (
-                        "Grant this member ten minutes of access to the selected read.",
-                        Effect::Grant(row),
-                    ),
-                    (Operation::Revoke, Some(id)) => (
-                        "Revoke this direct grant. Other permissions are unchanged.",
-                        Effect::Revoke(row, id),
-                    ),
-                    (Operation::Respawn, Some(_)) => {
-                        http()?;
-                        let status = self
-                            .rpc("meta/member_status", json!({"member_id":row.identity}))
-                            .await?;
-                        let session = operator::idle_session(&status)
-                            .ok_or("Wait until the member is idle.")?;
-                        view["session"] = json!(session);
-                        (
-                            "Rebuild the idle member on its current session. This can interrupt new work.",
-                            Effect::Respawn(row, session.to_owned()),
-                        )
-                    }
-                    _ => return Err(STALE),
-                }
+            Operation::Grant {} => {
+                check_grants(operation, &view)?;
+                (
+                    "Grant this member ten minutes of access to the selected read.",
+                    Effect::Grant(row),
+                )
             }
-            Operation::Login | Operation::Logout | Operation::Account => {
+            Operation::Revoke { grant_id } => {
+                check_grants(operation, &view)?;
+                (
+                    "Revoke this direct grant. Other permissions are unchanged.",
+                    Effect::Revoke(row, grant_id.clone()),
+                )
+            }
+            Operation::Respawn {} => {
+                check_grants(operation, &view)?;
+                http()?;
+                let status = self
+                    .rpc("meta/member_status", json!({"member_id":row.identity}))
+                    .await?;
+                let session =
+                    operator::idle_session(&status).ok_or("Wait until the member is idle.")?;
+                view["session"] = json!(session);
+                (
+                    "Rebuild the idle member on its current session. This can interrupt new work.",
+                    Effect::Respawn(row, session.to_owned()),
+                )
+            }
+            Operation::Login {} | Operation::Logout {} | Operation::Account {} => {
                 let server = http()?;
                 let status = self.accounts.ok_or(STALE)?.status(server).await?;
                 view["account_phase"] = json!(status.phase);
                 account = Some(Box::new(status));
                 let (summary, action) = match operation {
-                    Operation::Login => (
+                    Operation::Login {} => (
                         "Sign in through the local browser. Member grants stay unchanged.",
                         AccountAction::Login,
                     ),
-                    Operation::Logout => (
+                    Operation::Logout {} => (
                         "Sign out locally for this server. Member grants and provider permissions stay unchanged.",
                         AccountAction::Logout,
                     ),
@@ -492,7 +524,7 @@ impl<'a> Host<'a> {
         };
         Ok(Plan {
             summary,
-            details: json!({"operation":operation,"read":view}),
+            details: access_details(operation, view),
             account,
             effect,
         })
@@ -525,13 +557,7 @@ impl<'a> Host<'a> {
                         json!({"grant_id":id,"reason":"Operator ended review"}),
                     )
                     .await?;
-                let receipt = &result["grant"];
-                if receipt["grant_id"] != id
-                    || receipt["status"] != "revoked"
-                    || !operator::matches_grant(row, receipt)
-                {
-                    return Err(UNCONFIRMED);
-                }
+                check_revocation(row, &id, &result)?;
                 "Revoked this direct grant."
             }
             Effect::Respawn(row, session) => {
@@ -592,24 +618,42 @@ impl<'a> Host<'a> {
     }
 }
 
-fn check_grants(operation: Operation, view: &Value) -> Result<Option<String>> {
+fn access_details(operation: &Operation, view: Value) -> Value {
+    let mut details = json!(operation);
+    details["read"] = view;
+    details
+}
+
+fn check_grants(operation: &Operation, view: &Value) -> Result<()> {
     if view["complete"] != true {
         return Err("The grant list is incomplete. Refresh before making changes.");
     }
     let active = view["active"].as_array().ok_or(STALE)?;
-    match (operation, active.as_slice()) {
-        (Operation::Grant, []) if view["gated"] == true => Ok(None),
-        (Operation::Revoke | Operation::Respawn, [grant])
-            if matches!(operation, Operation::Revoke) || view["gated"] == true =>
-        {
-            let id = grant["grant_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or(STALE)?;
-            Ok(Some(id.to_owned()))
+    match operation {
+        Operation::Grant {} if view["gated"] == true && active.is_empty() => Ok(()),
+        Operation::Respawn {} if view["gated"] == true && active.len() == 1 => Ok(()),
+        Operation::Revoke { grant_id } => {
+            let selected = grant_id.to_string();
+            active
+                .iter()
+                .any(|g| g["grant_id"] == selected)
+                .then_some(())
+                .ok_or(STALE)
         }
         _ => Err(STALE),
     }
+}
+
+fn check_revocation(row: &Read, id: &ToolGrantId, result: &Value) -> Result<()> {
+    let receipt = &result["grant"];
+    if result["changed"] != true
+        || receipt["grant_id"] != id.to_string()
+        || receipt["status"] != "revoked"
+        || !operator::matches_grant(row, receipt)
+    {
+        return Err(UNCONFIRMED);
+    }
+    Ok(())
 }
 
 struct Activation<'a> {

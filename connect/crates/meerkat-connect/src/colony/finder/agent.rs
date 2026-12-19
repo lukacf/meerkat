@@ -2,6 +2,8 @@
 use super::{Search, Settings};
 use meerkat::{AgentBuildConfig, AgentFactory, SystemPromptOverride};
 use meerkat_connect::fixed_http_read::PublicReadArguments;
+#[cfg(unix)]
+use meerkat_connect::provisioning::lead::ConnectorLead;
 use meerkat_connect::provisioning::{
     http::PublicInventory,
     lead::ReadLead,
@@ -57,12 +59,31 @@ fn parse_keywords(text: &str) -> Result<Vec<String>, &'static str> {
 pub(in super::super) enum Discovery {
     Read(ReadLead),
     Connector(meerkat_connect::provisioning::lead::ConnectorLead),
+    Hosted(meerkat_connect::provisioning::lead::HostedLead),
+}
+
+#[cfg(unix)]
+impl Discovery {
+    fn parse(need: &str, text: &str, web: bool) -> Option<Self> {
+        use meerkat_connect::provisioning::lead::HostedLead;
+        // Parse each strict shape from the original text. Never discard
+        // unknown fields or silently collapse duplicate argument names.
+        ReadLead::parse(need, text)
+            .map(Discovery::Read)
+            .or_else(|| ConnectorLead::parse(need, text).map(Discovery::Connector))
+            .or_else(|| {
+                if web {
+                    HostedLead::parse(need, text).map(Discovery::Hosted)
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 #[cfg(unix)]
 impl super::Finder<'_> {
     pub(in super::super) async fn discover(&self, need: &str) -> super::Result<Discovery> {
-        use meerkat_connect::provisioning::lead::ConnectorLead;
         let web = match self.settings.search {
             Search::Off => false,
             Search::Core => true,
@@ -77,12 +98,7 @@ impl super::Finder<'_> {
             Some((self.settings.search, need)),
         ))
         .await?;
-        // Parse each strict shape from the original text. Never discard
-        // unknown fields or silently collapse duplicate argument names.
-        ReadLead::parse(need, &text)
-            .map(Discovery::Read)
-            .or_else(|| ConnectorLead::parse(need, &text).map(Discovery::Connector))
-            .ok_or_else(|| "No usable public suggestion".into())
+        Discovery::parse(need, &text, web).ok_or_else(|| "No usable public suggestion".into())
     }
 }
 
@@ -277,6 +293,17 @@ fn append_evidence(prompt: &mut String, evidence: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_reviewed_web_question_accepts_an_address() {
+        let response = r#"{"provider":"Calendar","source":"https://cal.example.org/docs","rationale":"Public dates","keywords":["dates"],"endpoint":"https://cal.example.org/mcp"}"#;
+        assert!(super::Discovery::parse("calendar", response, false).is_none());
+        assert!(matches!(
+            super::Discovery::parse("calendar", response, true),
+            Some(super::Discovery::Hosted(_))
+        ));
+    }
 
     #[test]
     fn only_short_distinct_public_terms_are_displayed() {

@@ -135,6 +135,48 @@ fn website(raw: &str, endpoint: &Url) -> Option<String> {
     .then(|| page.to_owned())
 }
 
+fn public_suffix(suffix: &str) -> bool {
+    suffix.len() >= 2
+        && suffix.bytes().all(|b| b.is_ascii_lowercase())
+        && !matches!(
+            suffix,
+            "localhost"
+                | "local"
+                | "internal"
+                | "invalid"
+                | "test"
+                | "example"
+                | "onion"
+                | "arpa"
+                | "home"
+                | "lan"
+        )
+}
+
+// The registry and Finder accept the same narrow address spelling. This
+// performs no lookup. Only the destination can connect after review.
+pub(in crate::provisioning) fn public_address(endpoint: &str) -> Option<Url> {
+    if endpoint.len() > 512 || !endpoint.starts_with("https://") {
+        return None;
+    }
+    crate::provisioning::http::endpoint(endpoint).ok()?;
+    let url = Url::parse(endpoint).ok()?;
+    let host = url.domain()?;
+    let (_, suffix) = host.rsplit_once('.')?;
+    if url.port().is_some()
+        || host.len() > 253
+        || !host.split('.').all(label)
+        || !public_suffix(suffix)
+        || !url
+            .path()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_-.~".contains(&b))
+    {
+        return None;
+    }
+    Some(url)
+}
+
 // Conservative subset. The domain check limits unrelated routes in directory
 // results. It establishes neither public reachability nor publisher identity.
 fn listing(record: &Value) -> Option<Listing> {
@@ -152,21 +194,7 @@ fn listing(record: &Value) -> Option<Listing> {
         || namespace.len() > 253
         || parts.len() < 2
         || !parts.iter().all(|s| label(s))
-        || parts[0].len() < 2
-        || !parts[0].bytes().all(|b| b.is_ascii_lowercase())
-        || matches!(
-            parts[0],
-            "localhost"
-                | "local"
-                | "internal"
-                | "invalid"
-                | "test"
-                | "example"
-                | "onion"
-                | "arpa"
-                | "home"
-                | "lan"
-        )
+        || !public_suffix(parts[0])
     {
         return None;
     }
@@ -184,21 +212,9 @@ fn listing(record: &Value) -> Option<Listing> {
         return None;
     }
     let endpoint = remote["url"].as_str()?;
-    if endpoint.len() > 512 || !endpoint.starts_with("https://") {
-        return None;
-    }
-    crate::provisioning::http::endpoint(endpoint).ok()?;
-    let url = Url::parse(endpoint).ok()?;
+    let url = public_address(endpoint)?;
     let host = url.domain()?;
-    if url.port().is_some()
-        || host.len() > 253
-        || !host.split('.').all(label)
-        || !(host == domain || host.strip_suffix(&domain).is_some_and(|s| s.ends_with('.')))
-        || !url
-            .path()
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/_-.~".contains(&b))
-    {
+    if !(host == domain || host.strip_suffix(&domain).is_some_and(|s| s.ends_with('.'))) {
         return None;
     }
     Some(Listing {

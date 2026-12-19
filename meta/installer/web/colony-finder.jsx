@@ -16,7 +16,7 @@ const modes = {
   },
   web: {
     label: "Research with web search",
-    notice: "The model can share your request with a search provider. Web search availability depends on your host and provider. Results may be outdated. " + serviceFallback,
+    notice: "Ask for a public MCP server address. The model can share your request with a search provider. Web search depends on your host and provider. Results may be outdated. Finder may suggest a service and registry keywords.",
     send: "Send and allow web search",
   },
   exa: {
@@ -82,16 +82,34 @@ function checkRequest(request, fields) {
   return request;
 }
 
+// Match the host's simple registry address format. Only the destination
+// can check reachability and decide whether to allow a connection.
+function hostedAddress(endpoint, source) {
+  if (!visible(endpoint) || endpoint.length > 512) return false;
+  const host = endpointHost(endpoint);
+  if (!host || host.length > 253) return false;
+  const url = new URL(endpoint);
+  const labels = host.split(".");
+  const suffix = labels.at(-1);
+  return url.href === endpoint && url.href !== new URL(source).href && !url.port &&
+    /^[A-Za-z0-9/_~.-]+$/.test(url.pathname) && labels.length >= 2 && /^[a-z]{2,}$/.test(suffix) &&
+    !["localhost", "local", "internal", "invalid", "test", "example", "onion", "arpa", "home", "lan"].includes(suffix) &&
+    labels.every(label => /^[a-z0-9-]{1,63}$/.test(label) && !label.startsWith("-") &&
+      !label.endsWith("-") && !label.startsWith("xn--"));
+}
+
 function checkResult(result, mode, task) {
   const unusable = "No usable suggestion. Try another public description or choose a source below.";
-  if (result && Object.hasOwn(result, "connector")) {
-    const { connector } = result;
-    const terms = connector?.keywords;
-    if ((mode === "suggest" || mode === "web") && Object.keys(result).length === 1 &&
-        connector && typeof connector === "object" && !Array.isArray(connector) && Object.keys(connector).length === 4 &&
-        [connector.provider, connector.source, connector.rationale].every(visible) && endpointHost(connector.source) &&
+  if (result && (Object.hasOwn(result, "connector") || Object.hasOwn(result, "hosted"))) {
+    const hosted = Object.hasOwn(result, "hosted");
+    const service = hosted ? result.hosted : result.connector;
+    const terms = service?.keywords;
+    if ((mode === "web" || (!hosted && mode === "suggest")) && Object.keys(result).length === 1 &&
+        service && typeof service === "object" && !Array.isArray(service) && Object.keys(service).length === (hosted ? 5 : 4) &&
+        [service.provider, service.source, service.rationale].every(visible) && endpointHost(service.source) &&
+        (!hosted || hostedAddress(service.endpoint, service.source)) &&
         Array.isArray(terms) && terms.length >= 1 && terms.length <= 3 && new Set(terms).size === terms.length &&
-        terms.every(term => registryKeyword(term) && term === term.toLowerCase())) return { connector };
+        terms.every(term => registryKeyword(term) && term === term.toLowerCase())) return result;
     throw new Error(unusable);
   }
   if (visible(result?.finder_error)) throw new Error(result.finder_error);
@@ -117,9 +135,15 @@ function checkResult(result, mode, task) {
   throw new Error(unusable);
 }
 
-function Suggestion({ keywords: terms, lead, connector, services, drafts, transfer }) {
-  const service = lead ?? connector;
-  const keywords = connector?.keywords ?? terms;
+export function emptyPublicEndpoint(draft = {}) {
+  return (!draft.kind || draft.kind === "public") && !draft.profile && !draft.url &&
+    !draft.operation && !draft.inspection && !draft.permission && !draft.confirmed &&
+    !draft.args?.length && !draft.publicSearch && !draft.finderLead;
+}
+
+function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts, transfer }) {
+  const service = lead ?? connector ?? hosted;
+  const keywords = connector?.keywords ?? hosted?.keywords ?? terms;
   const { allow_public: allowPublic, required, optional = [] } = services;
   const reads = [...required, ...optional];
   const [target, setTarget] = useState(reads.length === 1 ? scopeKey(reads[0]) : "");
@@ -133,6 +157,8 @@ function Suggestion({ keywords: terms, lead, connector, services, drafts, transf
     : lead && (draft.args?.length || draft.publicSearch || draft.confirmed) ? "This read already has arguments or confirmation. Review it below."
     : "";
   const canTransfer = target && !blocked;
+  const canCopy = target && emptyPublicEndpoint(draft);
+  const copied = hosted && draft.fromFinderEndpoint && draft.url === hosted.endpoint;
   return <div>
     {service && <>
       <h4>Unverified suggestion · <bdi>{service.provider}</bdi></h4>
@@ -147,10 +173,7 @@ function Suggestion({ keywords: terms, lead, connector, services, drafts, transf
         may differ from the service endpoint. Linking only saves a suggestion in this form.</p>
     </> : <>
       {connector && <p>Finder suggested a service only. Verify the publisher, endpoint, operation and inputs independently.</p>}
-      <h4>Suggested keywords</h4>
-      <p>{!connector ? "Review a keyword below before sending it to the public registry."
-        : allowPublic ? "Choose a keyword to copy it into the search form. You decide whether to search the public registry."
-        : "Public registry search is unavailable for this setup."}</p>
+      {hosted && <p>Unverified public server · <code><bdi>{hosted.endpoint}</bdi></code></p>}
     </>}
     {allowPublic && <>
       <Field label="Team read" value={target} onChange={setTarget}>
@@ -159,7 +182,22 @@ function Suggestion({ keywords: terms, lead, connector, services, drafts, transf
           {i < required.length ? "Required" : "Optional"} · {scope.member} · {scope.resource} · {scope.operation} · {scope.purpose} · {scope.tool}
         </option>)}
       </Field>
-      {blocked && <p role="status">{blocked}</p>}
+      {hosted && <>
+        <p>Copying won’t connect. Verify the address with the publisher before you allow Connect to list tools.</p>
+        <Action disabled={!canCopy} onClick={() => transfer(target, { url: hosted.endpoint, fromFinderEndpoint: true })}>
+          Copy public server address
+        </Action>
+        {target && !canCopy && <p role="status">{copied ? "Address copied. Review it below."
+          : "Choose a read with an empty public endpoint."}</p>}
+      </>}
+      {lead && blocked && <p role="status">{blocked}</p>}
+    </>}
+    {keywords && <>
+      <h4>{hosted ? "Or search the registry" : "Suggested keywords"}</h4>
+      <p>{!service ? "Review a keyword below before sending it to the public registry."
+        : allowPublic ? "Choose a keyword to copy it into the search form. You decide whether to search the public registry."
+        : "Public registry search is unavailable for this setup."}</p>
+      {allowPublic && blocked && !copied && <p role="status">{blocked}</p>}
     </>}
     {keywords && <ul>{keywords.map((term, i) => <li key={i}>
       {allowPublic && registryKeyword(term)
@@ -276,10 +314,16 @@ function FinderForm({ models, providers, run, finderId, task, change, publicSear
   </>;
 }
 
+export function finderAvailable(services) {
+  const { finder_models: models, finder_providers: providers } = services;
+  return !services.interrupted && !services.addition?.retry_sha256 &&
+    Array.isArray(models) && models.length > 0 && !!providers &&
+    models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]));
+}
+
 export function ColonyFinder({ services, run, finderId, drafts, transfer, draft, listed, change, requestedRead }) {
   const { finder_models: models, finder_providers: providers } = services;
-  if (!Array.isArray(models) || !models.length || !providers ||
-      !models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]))) return null;
+  if (!finderAvailable(services)) return null;
   const task = draft && readTask(draft, listed);
   if (draft && (!services.allow_public || !task)) return null;
   // The planner owns a single-use request. Never reuse it with a changed

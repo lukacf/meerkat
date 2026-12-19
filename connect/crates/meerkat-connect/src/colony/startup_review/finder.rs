@@ -230,6 +230,7 @@ impl Question {
                 .map(|found| match found {
                     Discovery::Read(lead) => suggestion(&lead),
                     Discovery::Connector(service) => json!({"connector":service}),
+                    Discovery::Hosted(service) => json!({"hosted":service}),
                 }),
             Task::Public { mode } => {
                 Box::pin(finder.ask_public(self.need, matches!(mode, Mode::Keywords)))

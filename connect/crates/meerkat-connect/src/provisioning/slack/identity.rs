@@ -160,19 +160,12 @@ impl<T: Send + Sync> McpOAuthAccountStrategy for Strategy<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Registration;
+    use super::super::tests::reviewed_app;
     use super::*;
     use meerkat_auth_core::connector_oauth::AccountSelection;
 
     fn app() -> Arc<App> {
-        Arc::new(App {
-            registration: Registration {
-                app_id: "ATEAM".into(),
-                client_id: "123.456".into(),
-                account: "T1:U1".into(),
-                callback_port: 3118,
-            },
-        })
+        Arc::new(reviewed_app("123.456"))
     }
 
     fn strategy() -> Strategy<()> {

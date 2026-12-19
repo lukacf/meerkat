@@ -586,10 +586,11 @@ test("a late review from another deployment cannot be confirmed", async t => {
 
 test("sign-in and member rebuild are independent reviews for the selected member and tool", async t => {
   const row = { ...read, server: "events", active: [grant] };
+  const phases = { login: "authorization_required", account: "authorized", logout: "authorized" };
   const { click, calls, text } = await mount(t, command => {
     if (command.action === "controls") return { ...controls, reads: [row] };
     if (command.action === "review") return { ...review, review_id: command.operation,
-      details: { ...review.details, operation: command.operation, read: row,
+      details: { ...review.details, operation: command.operation, read: { ...row, account_phase: phases[command.operation] },
         ...(command.operation === "revoke" && { grant_id: grant.grant_id }) } };
     return { message: "Checked." };
   });
@@ -605,6 +606,61 @@ test("sign-in and member rebuild are independent reviews for the selected member
     await click(decision);
     assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: operation }, { action: "controls" }]);
   }
+});
+
+const accountRead = { ...read, server: "events", complete: false, gated: false,
+  target: { kind: "mcp_server", server: "events", tools: ["calendar"] }, public_arguments: { day: 1 } };
+
+test("account reviews use the latest host phase and skip redundant changes even when grants are unavailable", async t => {
+  let phase;
+  const { click, calls, button, document } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [accountRead] };
+    if (command.action === "review") return { ...review, review_id: command.operation,
+      details: { ...review.details, operation: command.operation, read: { ...accountRead, account_phase: phase } } };
+    return { message: "Checked." };
+  });
+  const panel = () => document.querySelector('[aria-label="Host review"]');
+  for (const [operation, label, current, status] of [
+    ["login", "Review sign-in", "authorized", "Already signed in"],
+    ["logout", "Review sign-out", "authorization_required", "Already signed out"],
+  ]) {
+    phase = current;
+    await click(label);
+    assert.equal(panel().querySelector("h4").textContent, status);
+    assert.equal(panel().querySelectorAll("button").length, 1);
+    await click("Back to controls");
+    assert.deepEqual(calls.slice(-2), [{ action: "cancel", review_id: operation }, { action: "controls" }]);
+  }
+  phase = "reauth_required";
+  await click("Review sign-in");
+  assert.match(panel().querySelector("p").textContent, /Sign in again/);
+  await click("Cancel");
+  assert.ok(!calls.some(command => command.action === "confirm"));
+  await click("Review sign-in");
+  await click("Sign in again");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "login" }, { action: "controls" }]);
+  assert.ok(!button("Review 10-minute grant"));
+});
+
+test("account decisions require a known phase and one matching account-backed read", async t => {
+  const offer = (operation, change) => ({ ...review, details: { ...review.details, operation,
+    read: { ...accountRead, account_phase: "reauth_required", ...change } } });
+  const snapshot = { ...controls, reads: [accountRead] };
+  for (const operation of ["account", "login", "logout"]) {
+    const command = { action: "review", operation, identity: read.identity, tool: read.tool };
+    for (const change of [{ account_phase: undefined }, { account_phase: "unknown" }, { account_phase: "toString" },
+      { account_phase: ["authorized"] }, { server: "other" }, { resource: "tomorrow" }, { purpose: "other" },
+      { operation: "other" }, { public_arguments: { day: 2 } }, { target: read.target }])
+      assert.throws(() => checkedReview(offer(operation, change), command, snapshot), /Nothing was confirmed/);
+    for (const reads of [[], [accountRead, accountRead], [read]])
+      assert.throws(() => checkedReview(offer(operation, reads[0]), command, { ...controls, reads }), /Nothing was confirmed/);
+  }
+  const { click, button, calls, text } = await mount(t, command => command.action === "controls"
+    ? snapshot : offer(command.operation, { server: "other" }));
+  await click("Review sign-in");
+  assert.match(text(), /Nothing was confirmed/);
+  assert.ok(!button("Sign in again") && !button("Sign in"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "review"]);
 });
 
 const multiple = { ...read, server: "events", active: [grant, secondGrant] };
@@ -1303,6 +1359,113 @@ test("an uncertain start consumes its review, requires a status refresh and cann
   await click("Review one-time run");
   assert.deepEqual(calls.map(command => command.action), ["controls", "run_once", "confirm", "controls", "run_once"]);
   assert.equal(offered, 2);
+});
+
+const promptSetup = { ...accountRead, slack_prompt: true, can_set_slack: true };
+const promptReload = { ...accountRead, slack_prompt: true, can_reload_slack: true };
+
+test("cancelling the separate Slack window consumes the review and refreshes without signing in", async t => {
+  const { click, calls, text, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [promptSetup] };
+    if (command.action === "review") return { ...review, review_id: command.operation,
+      details: { ...review.details, operation: command.operation, read: { ...promptSetup, account_phase: "authorization_required" } } };
+    if (command.action === "confirm") return { message: "Slack client setup cancelled or expired. Review the account before retrying." };
+    assert.fail("Unexpected account action");
+  });
+  await click("Review Slack secret setup");
+  await click("Set Slack secret");
+  assert.match(text(), /Slack client setup cancelled or expired/);
+  assert.deepEqual(calls.map(c => c.action), ["controls", "review", "confirm", "controls"]);
+  assert.ok(button("Review Slack secret setup") && !button("Set Slack secret") && !button("Review sign-in"));
+});
+
+test("Slack browser setup and replacement open the host prompt only after separate confirmation", async t => {
+  let row = promptSetup, finish;
+  const { click, calls, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [row] };
+    if (command.action === "review") return { ...review, review_id: command.operation,
+      details: { ...review.details, operation: command.operation, read: { ...row, account_phase: "authorization_required" } } };
+    if (command.action === "cancel") return { message: "Cancelled." };
+    if (command.action === "confirm") return new Promise(resolve => { finish = resolve; });
+    assert.fail("Unexpected host action");
+  });
+  assert.ok(!button("Review sign-in") && !button("Review Slack secret reload"));
+  await click("Review Slack secret setup");
+  await click("Cancel");
+  assert.deepEqual(calls.slice(-2), [{ action: "cancel", review_id: "set_slack" }, { action: "controls" }]);
+  for (const [operation, label, decision] of [
+    ["set_slack", "Review Slack secret setup", "Set Slack secret"],
+    ["reload_slack", "Review Slack secret reload", "Reload Slack secret"],
+  ]) {
+    await click(label);
+    assert.deepEqual(calls.at(-1), { action: "review", operation, identity: row.identity, tool: row.tool });
+    const panel = document.querySelector('[aria-label="Host review"]');
+    assert.match(panel.textContent, /separate browser window/);
+    assert.doesNotMatch(panel.textContent, /private file/);
+    assert.equal(panel.querySelector("input,textarea,form") === null, true);
+    await click(decision);
+    assert.match(text(), /Complete Slack secret entry/);
+    assert.deepEqual(calls.at(-1), { action: "confirm", review_id: operation });
+    assert.ok(!button(decision) && !button("Review sign-in"));
+    row = promptReload;
+    await act(async () => finish({ message: "Saved." }));
+    assert.deepEqual(calls.at(-1), { action: "controls" });
+    assert.ok(button("Review sign-in") && button("Review Slack secret reload") && !button("Review Slack secret setup"));
+  }
+  assert.ok(calls.every(command => !["login", "grant"].includes(command.operation)));
+});
+
+test("Slack account decisions match the exact host source, setup state, access and account phase", () => {
+  const fileReload = { ...accountRead, can_reload_slack: true };
+  const check = (operation, selected, row, phase = "authorization_required") => checkedReview({
+    ...review, details: { ...review.details, operation, read: { ...row, account_phase: phase } },
+  }, { action: "review", operation, identity: selected.identity, tool: selected.tool },
+  { ...controls, reads: [selected] });
+  for (const [operation, selected] of [
+    ["set_slack", promptSetup], ["reload_slack", promptReload], ["reload_slack", fileReload],
+    ["account", promptReload], ["login", promptReload], ["logout", promptReload],
+  ]) {
+    assert.ok(check(operation, selected, selected));
+    for (const other of [accountRead, promptSetup, promptReload, fileReload].filter(row => row !== selected))
+      assert.throws(() => check(operation, selected, other));
+    for (const change of [{ server: "other" }, { public_arguments: { day: 2 } }, { purpose: "different" },
+      { client_secret: "unexpected" }, { prompt_url: "unexpected" }])
+      assert.throws(() => check(operation, selected, { ...selected, ...change }));
+    assert.throws(() => check(operation, selected, selected, "unknown"));
+    assert.throws(() => check(operation, { ...selected, account_phase: "authorized" }, selected));
+  }
+  assert.throws(() => check("login", promptSetup, promptSetup));
+  for (const row of [{ ...accountRead, can_set_slack: true }, { ...promptSetup, can_reload_slack: true },
+    { ...accountRead, slack_prompt: true }, { ...promptSetup, can_set_slack: "true" },
+    { ...promptReload, slack_prompt: false }, { ...promptReload, server: null }]) {
+    for (const operation of ["login", "set_slack", "reload_slack"]) {
+      assert.ok(!accessOperations(row).includes(operation));
+      assert.throws(() => check(operation, row, row));
+    }
+  }
+});
+
+test("Slack secret reload needs the saved client in both host observations and separate confirmation", async t => {
+  const saved = { ...accountRead, can_reload_slack: true };
+  const command = { action: "review", operation: "reload_slack", tool: saved.tool, identity: saved.identity };
+  const offer = { ...review, details: { ...review.details, operation: command.operation,
+    read: { ...saved, account_phase: "authorization_required" } } };
+  const snapshot = { ...controls, reads: [saved] };
+  assert.throws(() => checkedReview(offer, command, { ...controls, reads: [accountRead] }));
+  assert.throws(() => checkedReview({ ...offer, details: { ...offer.details,
+    read: { ...offer.details.read, can_reload_slack: false } } }, command, snapshot));
+  const { click, calls, document } = await mount(t, request => {
+    if (request.action === "controls") return snapshot;
+    if (request.action === "review") return offer;
+    return { message: "Reloaded." };
+  });
+  await click("Review Slack secret reload");
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.match(panel.textContent, /approved private file/);
+  assert.doesNotMatch(panel.textContent, /separate browser window/);
+  assert.deepEqual(calls.at(-1), command);
+  await click("Reload Slack secret");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: offer.review_id }, { action: "controls" }]);
 });
 
 test("Excel preview stays local to opened results and closing results clears it", async t => {

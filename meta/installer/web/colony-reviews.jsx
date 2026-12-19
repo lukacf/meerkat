@@ -2,17 +2,19 @@ import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit } from "./colony-services.mjs";
 import { PublicSearchDetails } from "./colony-services-fields.jsx";
-import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
+import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
   checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, replacementAvailable,
   replacementDraft, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
   account: "Review account status", login: "Review sign-in", logout: "Review sign-out",
+  set_slack: "Review Slack secret setup", reload_slack: "Review Slack secret reload",
 };
 const decisions = {
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
+  set_slack: "Set Slack secret", reload_slack: "Reload Slack secret",
   run_once: "Run once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
 
@@ -49,6 +51,13 @@ function ReadAccess({ row, disabled, review }) {
     </div>)}
     {server && active.length === 1 && gated && complete &&
       <p>If access takes effect on the next build, wait until the member is idle before rebuilding.</p>}
+    {operations.includes("set_slack") &&
+      <p>Set the Slack app’s client secret before signing in. The host opens a separate protected browser window for entry.</p>}
+    {server && !operations.includes("login") && !operations.includes("set_slack") &&
+      <p role="alert">The host could not confirm the Slack client setup. Choose Refresh to check again.</p>}
+    {operations.includes("reload_slack") && <p>{row.slack_prompt
+      ? "To replace the Slack client secret, enter the new value in the host’s separate browser window."
+      : "Reloading replaces the Slack client secret from the approved private file on this computer."}</p>}
     <div className="portable-export-actions">
       {operations.filter(action => action !== "revoke").map(action => <button key={action} type="button" className="setup-action"
         disabled={disabled} onClick={() => review({ action: "review", operation: action, identity, tool })}>
@@ -370,12 +379,25 @@ function WorkflowInputs({ details, messageText }) {
   </>;
 }
 
+function slackSecretReview(pending) {
+  return pending.operation === "set_slack" || pending.operation === "reload_slack";
+}
+
 function Decision({ pending, disabled, decide, replacement }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
   const workflow = pending.operation === "run_once" || pending.operation === "daily";
+  const phase = accountOperations.includes(pending.operation) && pending.details.read.account_phase;
+  const redundant = pending.operation === "login" && phase === "authorized" ? "Already signed in"
+    : pending.operation === "logout" && phase === "authorization_required" ? "Already signed out" : null;
+  const signInAgain = pending.operation === "login" && phase === "reauth_required";
   return <section className="portable-workflows" aria-label="Host review">
-    <h4 ref={heading} tabIndex={-1}>{pending.summary}</h4>
+    <h4 ref={heading} tabIndex={-1}>{redundant ?? pending.summary}</h4>
+    {redundant ? <p>Member grants stay unchanged.</p>
+      : phase && <p>Local account · <strong>{accountPhases[phase]}</strong></p>}
+    {slackSecretReview(pending) && <p>{pending.details.read.slack_prompt
+      ? "Enter the Slack app’s client secret only in the host’s separate browser window. Never paste it into Forge."
+      : "Check the new client secret in the approved private file before continuing."}</p>}
     {pending.details.read && <>
       <p><strong>{pending.details.read.identity}</strong> · {pending.details.read.operation}
         {" on "}{pending.details.read.resource} for {pending.details.read.purpose}</p>
@@ -402,17 +424,18 @@ function Decision({ pending, disabled, decide, replacement }) {
       <WorkflowRecipients steps={pending.details.steps} />
       <WorkflowInputs details={pending.details} messageText={pending.messageText} />
     </> : pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
-    <p>This review expires after five minutes.</p>
+    {!redundant && <p>This review expires after five minutes.</p>}
     {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open={!workflow}>
       <summary>{pending.operation === "daily" ? "Full schedule from the host" : "Full host review"}</summary>
       <pre tabIndex={0}>{pending.operation === "daily" ? pending.details.spec_json : JSON.stringify(pending.details, null, 2)}</pre>
     </details>}
     <div className="portable-export-actions">
-      <button type="button" className="setup-action" disabled={disabled}
-        onClick={() => decide("cancel")}>{pending.operation === "publish" ? "Reject build" : "Cancel"}</button>
-      <button type="button" className="setup-action primary" disabled={disabled}
+      <button type="button" className="setup-action" disabled={disabled} onClick={() => decide("cancel")}>
+        {redundant ? "Back to controls" : pending.operation === "publish" ? "Reject build" : "Cancel"}
+      </button>
+      {!redundant && <button type="button" className="setup-action primary" disabled={disabled}
         aria-label={pending.operation === "revoke" ? `Revoke access for grant ${pending.details.grant_id}` : undefined}
-        onClick={() => decide("confirm")}>{decisions[pending.operation]}</button>
+        onClick={() => decide("confirm")}>{signInAgain ? "Sign in again" : decisions[pending.operation]}</button>}
       {pending.draft && !replacement && <button type="button" className="setup-action" disabled={disabled}
         onClick={() => decide("confirm", true)}>Remove and prepare replacement</button>}
     </div>
@@ -484,8 +507,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         // Consume the review before submitting it, even if the reply is lost.
         setPending(null);
         if (action === "confirm") setControls(null);
-        setProgress(action === "confirm" && pending.operation === "login"
-          ? "Complete sign-in in your browser. Waiting for the host…" : "Sending your decision…");
+        if (action === "confirm" && slackSecretReview(pending) && pending.details.read.slack_prompt)
+          setProgress("Complete Slack secret entry in the host’s separate browser window. Waiting for the host…");
+        else if (action === "confirm" && pending.operation === "login")
+          setProgress("Complete sign-in in your browser. Waiting for the host…");
+        else setProgress("Sending your decision…");
         const result = await request(command);
         if (!panel.current) return;
         if (typeof result?.message !== "string" || !result.message.trim()) {

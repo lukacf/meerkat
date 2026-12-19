@@ -92,6 +92,8 @@ enum Operation {
     },
     Respawn {},
     Login {},
+    SetSlack {},
+    ReloadSlack {},
     Logout {},
     Account {},
 }
@@ -306,6 +308,28 @@ fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
     view
 }
 
+// Report only the action the account owner currently permits. Missing or
+// unverifiable profiles cannot authorize a login in browser prompt mode.
+async fn slack_action(
+    accounts: &Accounts<'_>,
+    server: &super::Id,
+    view: &mut Value,
+) -> Option<AccountAction> {
+    let prompt = accounts.slack_prompt(server);
+    if prompt {
+        view["slack_prompt"] = json!(true);
+    }
+    if accounts.can_reload_slack(server).await.ok()? {
+        view["can_reload_slack"] = json!(true);
+        Some(AccountAction::ReloadSlack)
+    } else if prompt && accounts.can_set_slack(server).await.ok()? {
+        view["can_set_slack"] = json!(true);
+        Some(AccountAction::SetSlack)
+    } else {
+        None
+    }
+}
+
 fn schedule_view(review: &Review, row: &Schedule) -> Value {
     let mut view = json!({
         "id":row.schedule_id, "revision":row.revision, "flow":row.config.name,
@@ -459,7 +483,13 @@ impl<'a> Host<'a> {
                 }
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             };
-            reads.push(read_view(self.review, row, list));
+            let mut view = read_view(self.review, row, list);
+            if let (Some(accounts), Some(server)) = (self.accounts, row.mcp_server.as_ref()) {
+                let _ =
+                    tokio::time::timeout_at(deadline, slack_action(accounts, server, &mut view))
+                        .await;
+            }
+            reads.push(view);
         }
         let mut schedules = Vec::new();
         if self.scheduler.is_some() {
@@ -580,12 +610,35 @@ impl<'a> Host<'a> {
                     Effect::Respawn(row, session.to_owned()),
                 )
             }
-            Operation::Login {} | Operation::Logout {} | Operation::Account {} => {
+            Operation::Login {}
+            | Operation::Logout {}
+            | Operation::Account {}
+            | Operation::SetSlack {}
+            | Operation::ReloadSlack {} => {
                 let server = http()?;
-                let status = self.accounts.ok_or(STALE)?.status(server).await?;
+                let accounts = self.accounts.ok_or(STALE)?;
+                let status = accounts.status(server).await?;
+                let slack = slack_action(accounts, server, &mut view).await;
+                let prompt = accounts.slack_prompt(server);
                 view["account_phase"] = json!(status.phase);
                 account = Some(Box::new(status));
                 let (summary, action) = match operation {
+                    Operation::SetSlack {} if slack == Some(AccountAction::SetSlack) => (
+                        "Open a separate protected browser window to set the Slack client secret. Sign-in and member grants require separate approval.",
+                        AccountAction::SetSlack,
+                    ),
+                    Operation::ReloadSlack {} if slack == Some(AccountAction::ReloadSlack) => (
+                        if prompt {
+                            "Open a separate protected browser window to replace the stored Slack client secret. Sign-in and grants stay unchanged."
+                        } else {
+                            "Replace the stored Slack client secret from the approved private file. Sign-in and grants stay unchanged."
+                        },
+                        AccountAction::ReloadSlack,
+                    ),
+                    Operation::SetSlack {} | Operation::ReloadSlack {} => return Err(STALE),
+                    Operation::Login {} if prompt && slack != Some(AccountAction::ReloadSlack) => {
+                        return Err("Set the Slack client secret before signing in.");
+                    }
                     Operation::Login {} => (
                         "Sign in through the local browser. Member grants stay unchanged.",
                         AccountAction::Login,
@@ -660,6 +713,11 @@ impl<'a> Host<'a> {
                         "Account authorized. Check member grants separately."
                     }
                     AccountAction::Logout => owner.try_command(server, action).await?,
+                    // As in startup, report the host's outcome even on prompt
+                    // cancellation so the browser refreshes the account state.
+                    AccountAction::SetSlack | AccountAction::ReloadSlack => {
+                        owner.command(server, action).await
+                    }
                     AccountAction::Status => match owner.phase(server).await? {
                         meerkat::HostMcpAuthPhase::Authorized => {
                             "Account authorized. Check member grants separately."

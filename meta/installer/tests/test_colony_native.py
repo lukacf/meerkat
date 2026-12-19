@@ -117,6 +117,61 @@ async def _expect_rejection(operation):
     raise AssertionError("Colony accepted a request that should have been rejected")
 
 
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_registered_channel_review_survives_restart_without_private_file_or_network(tmp_path):
+    for browser in (True, False):
+        home = tmp_path.resolve() / ("window" if browser else "file")
+        home.mkdir(mode=0o700)
+        await _registered_channel(home, browser)
+
+
+async def _registered_channel(home, browser):
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    team = _team()
+    settings = {"app_id": "AEXAMPLE", "client_id": "123.456", "callback_port": 3118,
+                **({"browser_prompt": True} if browser else {"secret_file": str(home / "missing-client-file")})}
+    slack = {"kind": "slack", "slack": settings, "account": "TWORK:UREADER",
+             "channel": "CNEWS", "limit": 30, "confirm": "read"}
+    plan = await client.plan(team)
+    try:
+        command = {"action": "prepare", "bindings": [slack, {"kind": "skip"}]}
+        preview = (await plan.setup(command))["result"]
+        route, = preview["review"]["startup_http_reads"]
+        assert route["url"] == "https://mcp.slack.com/mcp" and route["raw_operation"] == "slack_read_channel"
+        assert route["public_arguments"] == {"channel_id": "CNEWS", "limit": 30}
+        assert route["slack"] == settings and route["account"] == slack["account"]
+        await plan.setup({"action": "authorize", "review_id": preview["review_id"],
+                          "destination_sha256": preview["destination_sha256"], "confirm": team.project})
+        assert not plan.services["ready"]
+    finally:
+        await plan.close()
+
+    restored = await client.plan(team)
+    try:
+        services = restored.services
+        server = route["server"]
+        assert services["accounts"] == {server: "authorization_required"}
+        assert services["account_targets"][server]["can_reload_slack"] is False
+        assert not any(item in json.dumps(services) for item in ("missing-client-file", "UREADER", "AEXAMPLE"))
+        account = {"action": "account", "server": server}
+        await _expect_rejection(restored.setup({**account, "command": "reload_slack", "confirm": f"reload {server}"}))
+        login = {**account, "command": "login", "confirm": server}
+        if browser:
+            target = services["account_targets"][server]
+            assert target["can_set_slack"] is True and target["slack_prompt"] is True
+            await _expect_rejection(restored.setup(login))
+            await _expect_rejection(restored.setup({**account, "command": "set_slack", "confirm": server}))
+        else:
+            response = await restored.setup(login)
+            assert "private Slack client file" in response["result"]["message"]
+            assert not Path(settings["secret_file"]).exists()
+        assert not restored.services["ready"]
+        assert await client.control(team.digest, {"action": "status"}) == {"status": "absent"}
+    finally:
+        await restored.close()
+
+
 @skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_FINDER") == "1", "requires live Finder opt-in")
 async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
     home = tmp_path.resolve()

@@ -2475,15 +2475,15 @@ export function GuidedSetup({
     build_id: implementation.build_id, source_digest: implementation.source_digest,
     actions: progress.actions,
   } : null;
-  const statusText = colonyPrimary ? "Plan saved. Review service access and deploy on this computer."
+  const statusText = colonyPrimary ? "Plan saved. Connect services or manage an existing colony on this computer."
     : guideStatusText({ state, error, appError, busy, ready, review, question, progress: primaryProgress, agentTeamAvailable });
   const browserEntry = browserColony && setupColony && <section className="setup-current-status" aria-label="Local colony setup">
     <div className="setup-current-status-copy">
       <h2>{toolsPlan.project.name}</h2>
-      <p>Review access and deploy on this computer, or manage the running colony.</p>
+      <p>Review access before deploying on this computer, or check an existing colony’s status and reopen Meta Console.</p>
     </div>
     <button type="button" disabled={blocked || !active} onClick={setupColony}>
-      {packageBusy ? "Checking plan…" : "Connect services"} <Icon name="arrow" size={14} />
+      {packageBusy ? "Checking plan…" : "Connect services or manage colony"} <Icon name="arrow" size={14} />
     </button>
   </section>;
   const file =

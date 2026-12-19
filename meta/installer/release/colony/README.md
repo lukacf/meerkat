@@ -102,7 +102,7 @@ A bookmark of the local address does not grant access to colony controls.
    This sends the revised design to the Guide for review. Check that the
    read now appears under **Optional requests for operator review** before
    choosing **Use this plan**.
-3. **Connect services**. Set up the team's model access and choose
+3. Choose **Connect services or manage colony**. Set up the team's model access and choose
    **Review team and services**. For each requested source, check who
    receives what data. Verify the endpoint, operation and arguments.
    Approve service setup only after reviewing the exact destination.
@@ -192,7 +192,47 @@ extra pages share eight attempts across all reads in this setup. If a
 lookup fails, you can still choose a previous result or enter a verified
 address.
 
-For a service that needs an account, choose **MCP service with sign-in**
+For one public Slack channel, choose **Slack channel history**. Follow
+[Slack’s app setup instructions](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/).
+Use an eligible internal or Marketplace app with MCP enabled. Use a workspace
+user and the single user scope `channels:history`. This connector cannot use a
+bot or an enterprise-wide installation. Register the exact callback shown
+in the form. For port 3118 this is `http://127.0.0.1:3118/mcp/oauth/callback`.
+
+Enter the app and client IDs, workspace and member IDs together (for example
+`T123:U456`), a public channel ID and a message limit from 1 to 100. The
+destination supports one Slack read. It requests a single page and can miss
+older messages or replies in threads. Review what the member and its model
+will see, including the channel ID and any messages returned.
+
+If you have a channel link, choose **Use a Slack channel link**. Check the
+IDs before copying them. Forge reads the link locally. An archive link
+supplies only the channel ID. Enter the workspace ID separately in that
+case. The link cannot confirm visibility or grant access.
+
+For setup without a terminal, keep **Protected browser window** selected.
+
+1. Approve the source. For optional reads, deploy before continuing.
+2. Choose **Set Slack secret** in the account controls and confirm the
+   server. The local host opens a separate window for two minutes. Verify
+   the app, client ID and account before entering the app's client secret.
+   Keep it out of Guide messages, service arguments and the team export.
+3. Return to Forge and check the account. Core stores the registered client
+   on this computer. Choose **Sign in** separately. For optional reads,
+   review and grant the member's access after sign-in.
+
+If the window closes or a response is lost, check the account before
+trying again. To change an installed secret, choose **Reload Slack secret**
+at startup or **Review Slack secret reload** for a running colony. Confirm
+the replacement in the new window. Sign-in and grants stay unchanged.
+
+If your host already manages a private file, select **Private file on the
+host** during setup. Supply its absolute path. Use one line in a private
+file (0600) in your own private directory (0700). The host reads it at first
+sign-in. For replacement, update that same file before confirming reload.
+Each saved setup keeps its original method.
+
+For other services that need an account, choose **MCP service with sign-in**
 and **Find a service with sign-in**. If you already picked an address in
 the public search, choose **Use this address with sign-in** before selecting
 an operation. Only the address carries over. Check the publisher and your
@@ -236,7 +276,8 @@ account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name
 and review its setup from the beginning. The old project keeps its state.
 If you skipped an optional source, stop the current team, return to its
-saved plan and choose **Connect services**, **Review team and services**,
+saved plan and choose **Connect services or manage colony**,
+**Review team and services**,
 then **Add optional services**. Review the updated team before deploying
 again. Remove and replace any schedules for the earlier team revision.
 

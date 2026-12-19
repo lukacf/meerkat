@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
-import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, suggestedRows } from "./colony-services.mjs";
+import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows } from "./colony-services.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -1914,4 +1914,308 @@ test("a reviewed keyword reaches only an empty sign-in form and retains the sele
   assert.ok(button("Search public registry for “trains”"));
   assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] select').value, "oauth");
   assert.deepEqual(calls.map(row => row.action), ["finder_preview", "finder_query"]);
+});
+
+const slack = { app_id: "A123", client_id: "123.456", callback_port: 3118, secret_file: "/private/slack/client" };
+const slackDraft = { kind: "slack", ...slack, callback_port: "3118", account: "T123:U456",
+  channel: "C789", limit: "20", confirmed: true };
+const slackBinding = { kind: "slack", account: "T123:U456", slack, channel: "C789", limit: 20, confirm: "read" };
+const slackRow = { ...scope, url: "https://mcp.slack.com/mcp", raw_operation: "slack_read_channel",
+  public_arguments: { channel_id: "C789", limit: 20 }, account: "T123:U456", slack };
+
+test("Slack accepts one registered public channel read per destination and sends only the reviewed fields", () => {
+  const prepare = patch => prepareReads(services, [{ ...slackDraft, ...patch }]).bindings[0];
+  assert.deepEqual(prepare({ url: endpoint, operation, args: [], secret: "ignored" }), slackBinding);
+  assert.equal(prepare({ account: "T1:W2", limit: "1", callback_port: "1" }).limit, 1);
+  assert.equal(prepare({ client_id: "a._-".repeat(32), limit: "100", callback_port: "65535" }).slack.callback_port, 65535);
+  for (const [key, invalid] of Object.entries({
+    app_id: ["A", "A123a", "B123", "A".repeat(65)],
+    client_id: ["", "a".repeat(129), "abc/123", undefined],
+    account: ["T123", "T123:W", "U123:T123", "T123:U1:U2", "T12:U-Ab", "T1:B1"],
+    callback_port: ["", "0", "80", "65536", "3118.5", "31e2"],
+    secret_file: ["client", "/", "/client/", "/a/../b", "/a/./b", "/a//b", "/a\nb", "/" + "é".repeat(2048)],
+    channel: ["#announcements", "G123", "C", "C..", "C".repeat(65)],
+    limit: ["", "-1", "0", "101", "1.1", "1e1"],
+    confirmed: [false, "yes"],
+  })) for (const value of invalid) assert.throws(() => prepare({ [key]: value }), /trail-map/, key);
+  assert.throws(() => prepare({ kind: "oauth", url: slackRow.url, operation }), /Switch to Slack/);
+  assert.throws(() => prepareReads({ ...services, optional: [{ ...scope, tool: "extra" }] },
+    [slackDraft, slackDraft]), /only one Slack/);
+  assert.throws(() => prepareReads({ ...services, saved_sources: [{ kind: "account", origin: "https://mcp.slack.com" }] },
+    [slackDraft]), /only one Slack/);
+});
+
+test("Slack previews must preserve the assigned server, registration, account, operation, channel and limit", () => {
+  for (const optional of [false, true]) {
+    const choices = optional ? { ...services, required: [], optional: [scope] } : services;
+    const section = optional ? "http_reads" : "startup_http_reads";
+    const verify = (patch, key = section) => checkPreview({ ...preview,
+      review: { project: "trails", [key]: [{ ...slackRow, ...patch }] } }, choices, [slackBinding], "trails");
+    assert.ok(verify({}));
+    assert.throws(() => verify({}, optional ? "startup_http_reads" : "http_reads"), /does not match/);
+    for (const patch of [{ server: "slack" }, { raw_operation: "other" }, { url: endpoint }, { hosted },
+      { account: "T123:W456" }, { slack: undefined }, { slack: { ...slack, app_id: "A124" } },
+      { slack: { ...slack, client_id: "123.457" } }, { slack: { ...slack, callback_port: "3118" } },
+      { slack: { ...slack, secret_file: "/other/file" } }, { slack: { ...slack, extra: true } },
+      { public_arguments: { channel_id: "C788", limit: 20 } }, { public_arguments: { channel_id: "C789", limit: "20" } }])
+      assert.throws(() => verify(patch), /does not match/);
+  }
+});
+
+test("Slack sign-in starts with a blank registration and requires a fresh read review before separate approval", async t => {
+  const { edit, click, calls, button, document, ready, window } = await mount(t, { ...services, allow_public: false });
+  const check = () => document.querySelector('[type="checkbox"]');
+  await edit("Source", "oauth");
+  assert.match(document.body.textContent, /OIDC.*sub.*suggestions identify possible endpoints only/);
+  await edit("Read-only operation on the server", operation);
+  await edit("Verified account subject ID", "prior");
+  await click("Add argument");
+  await edit("Name", "channel_id");
+  await edit("Value", "C456");
+  await act(async () => check().click());
+  await edit("HTTPS MCP endpoint", slackRow.url);
+  assert.ok(!check());
+  await click("Review service access");
+  assert.match(document.body.textContent, /Switch to Slack/);
+  await click("Switch to Slack channel history");
+  assert.equal(document.querySelector("select").value, "slack");
+  assert.deepEqual([...document.querySelectorAll("input[type=text], input:not([type])")].map(node => node.value),
+    Array(6).fill(""));
+  assert.equal(check().checked, false);
+  assert.ok(!button("Add argument"));
+  assert.match(document.body.textContent, /Set Slack secret.*separate protected window/);
+  assert.doesNotMatch(document.body.textContent, /Absolute path to the client secret file/);
+  await edit("Slack client secret setup", "file");
+  assert.match(document.body.textContent, /0600.*0700.*Never paste a secret/);
+  assert.match(document.body.textContent, /channels:history.*one page.*older messages and thread replies/);
+  await edit("Slack app ID", slack.app_id);
+  await edit("Slack client ID", slack.client_id);
+  await edit("Workspace ID and user ID", slackRow.account);
+  await edit("Registered callback port", "3118");
+  assert.ok(document.body.textContent.includes("http://127.0.0.1:3118/mcp/oauth/callback"));
+  await edit("Absolute path to the client secret file", slack.secret_file);
+  await edit("Public Slack channel ID", "C789");
+  await edit("Message limit (1–100)", "10");
+  await act(async () => check().click());
+  await edit("Message limit (1–100)", "20");
+  assert.equal(check().checked, false);
+  await click("Review service access");
+  assert.deepEqual(calls, []);
+  await act(async () => check().click());
+  await click("Review service access", { ...preview, review: { project: "trails", startup_http_reads: [slackRow] } });
+  assert.deepEqual(calls, [{ action: "prepare", bindings: [slackBinding] }]);
+  const review = document.querySelector('[aria-label="Service access review"] .portable-workflows');
+  for (const item of [slackRow.url, slackRow.account, slack.app_id, slack.client_id, slack.secret_file,
+    "http://127.0.0.1:3118/mcp/oauth/callback", "channels:history", "slack_read_channel", "C789", "20"])
+    assert.ok(review.textContent.includes(item), item);
+  assert.ok(button("Approve service setup").disabled);
+  assert.ok(!ready.includes(true));
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("a public Slack address offers only a manual switch before any inspection", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", "https://mcp.slack.com.example/mcp");
+  assert.ok(!button("Switch to Slack channel history"));
+  assert.ok(button("List tools at mcp.slack.com.example"));
+  await edit("Public HTTPS MCP endpoint", "https://mcp.slack.com./mcp");
+  assert.ok(!button("List tools at mcp.slack.com."));
+  assert.ok(!button("Use this address with sign-in"));
+  await click("Switch to Slack channel history");
+  assert.equal(document.querySelector("select").value, "slack");
+  assert.deepEqual(calls, []);
+});
+
+test("a failed first sign-in can reload an installed Slack secret with a distinct confirmation", async t => {
+  const server = "existing";
+  const state = { ...services, ready: false, authorized: true, destination_sha256: preview.destination_sha256,
+    servers: [server], accounts: { existing: "authorization_required" },
+    account_targets: { existing: { ...need, origin: "https://mcp.slack.com", can_reload_slack: true } } };
+  const { edit, click, calls, button } = await mount(t, state);
+  const label = "Type existing to sign in or out, or reload existing to replace the secret";
+  await edit(label, server);
+  assert.ok(button("Reload Slack secret").disabled);
+  await edit(label, "reload existing");
+  assert.ok(button("Sign in").disabled);
+  await click("Reload Slack secret", { message: "Reloaded." });
+  assert.deepEqual(calls, [{ action: "account", command: "reload_slack", server, confirm: "reload existing" }]);
+});
+
+test("only exact Slack channel links yield IDs, with no inferred workspace from an archive", () => {
+  const client = "https://app.slack.com/client/T123/C789";
+  const archive = "https://my-team.slack.com/archives/C789";
+  assert.deepEqual(slackChannelIds(client), { workspace: "T123", channel: "C789" });
+  assert.deepEqual(slackChannelIds(archive), { channel: "C789" });
+  for (const invalid of [null, [client], " " + client, client + "\n", client + "#", client + "?token=x",
+    archive + "/p123", archive + "/", archive + "?thread_ts=1", client + "/../C123", client + "/thread",
+    client.replace("https:", "http:"), client.replace("app.", "user:pass@app."), client.replace("app.", "other."),
+    client.replace(".com", ".com:443"), client.replace(".com", ".com.example"),
+    client.replace("T123", "E123"), client.replace("C789", "C"), client.replace("C789", "C".repeat(65)),
+    client.replace("T123", "%54123"), archive.replace("C789", "G789"), archive.replace("C789", "Cabc"),
+    ...["a.b", "-x", "x-", "app", "mcp", "team@other"].map(host => archive.replace("my-team", host))])
+    assert.equal(slackChannelIds(invalid), null, String(invalid));
+});
+
+test("Slack link review is local and fills only explicitly chosen IDs without replacing an account or approval", async t => {
+  const { document, window, calls, edit, click, button } = await mount(t);
+  await edit("Source", "slack");
+  const account = document.querySelector('[placeholder="T123:U456"]');
+  const channel = document.querySelector('[placeholder="C123"]');
+  const check = document.querySelector('[type="checkbox"]');
+  const link = "https://app.slack.com/client/T123/C789";
+  assert.match(document.body.textContent, /Copy member ID/);
+  await act(async () => check.click());
+  await click("Use a Slack channel link");
+  await edit("Slack channel link", link);
+  assert.match(document.body.textContent, /Channel C789 · Workspace T123/);
+  assert.deepEqual([account.value, channel.value, check.checked], ["", "", true]);
+  await edit("Slack channel link", link + "?x=1");
+  assert.ok(!button("Fill channel and workspace IDs"));
+  await edit("Slack channel link", link);
+  await click("Fill channel and workspace IDs");
+  assert.deepEqual([account.value, channel.value, check.checked], ["T123:", "C789", false]);
+  assert.ok(!document.querySelector("textarea"));
+  await edit("Workspace ID and user ID", "T123:U456");
+  await click("Use a Slack channel link");
+  await edit("Slack channel link", link.replace("T123", "T124"));
+  assert.ok(!button("Fill channel ID"));
+  assert.match(document.body.textContent, /differs from your entries/);
+  await edit("Slack channel link", "https://my-team.slack.com/archives/C567");
+  assert.ok(!button("Fill channel ID"));
+  await edit("Public Slack channel ID", "");
+  await click("Fill channel ID");
+  assert.deepEqual([account.value, channel.value, check.checked], ["T123:U456", "C567", false]);
+  assert.deepEqual(calls, []);
+  await edit("Slack app ID", slack.app_id);
+  await edit("Slack client ID", slack.client_id);
+  await edit("Registered callback port", "3118");
+  await edit("Slack client secret setup", "file");
+  await edit("Absolute path to the client secret file", slack.secret_file);
+  await edit("Message limit (1–100)", "20");
+  await act(async () => check.click());
+  await click("Use a Slack channel link");
+  await edit("Slack channel link", link);
+  await click("Review service access", new Error("Review cancelled"));
+  assert.deepEqual(calls, [{ action: "prepare", bindings: [{ ...slackBinding, channel: "C567" }] }]);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+const browserSlack = { app_id: "A123", client_id: "123.456", callback_port: 3118, browser_prompt: true };
+const browserBinding = { ...slackBinding, slack: browserSlack };
+
+test("Slack secret setup pins exactly one mode through preparation and review", () => {
+  const { secret_file, ...draft } = slackDraft;
+  const prepare = settings => prepareReads(services, [{ ...draft, ...settings }]).bindings[0];
+  assert.deepEqual(prepare({ browser_prompt: true }), browserBinding);
+  const malformed = [{}, { browser_prompt: "true" }, { browser_prompt: false }, { browser_prompt: null },
+    { browser_prompt: true, secret_file }, { browser_prompt: false, secret_file }];
+  for (const patch of malformed) assert.throws(() => prepare(patch), /trail-map/);
+  for (const optional of [true, false]) {
+    const choices = optional ? { ...services, required: [], optional: [scope] } : services;
+    const review = (registration, selected = browserBinding) => checkPreview({ ...preview,
+      review: { project: "trails", [optional ? "http_reads" : "startup_http_reads"]:
+        [{ ...slackRow, slack: registration }] } }, choices, [selected], "trails");
+    assert.ok(review(browserSlack));
+    assert.throws(() => review(slack), /does not match/);
+    assert.throws(() => review(browserSlack, slackBinding), /does not match/);
+    for (const registration of [{ ...browserSlack, secret_file }, { ...browserSlack, browser_prompt: false },
+      { ...browserSlack, browser_prompt: "true" }, { ...browserSlack, extra: true }]) {
+      assert.throws(() => review(registration), /does not match/);
+      assert.throws(() => review(registration, { ...browserBinding, slack: registration }), /does not match/);
+    }
+  }
+});
+
+test("switching back to browser setup discards file selection and requires fresh scope and destination approvals", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  const confirm = () => document.querySelector('[type="checkbox"]');
+  await edit("Source", "slack");
+  await edit("Slack app ID", slack.app_id);
+  await edit("Slack client ID", slack.client_id);
+  await edit("Workspace ID and user ID", slackRow.account);
+  await edit("Registered callback port", "3118");
+  await edit("Public Slack channel ID", "C789");
+  await edit("Message limit (1–100)", "20");
+  await act(async () => confirm().click());
+  await edit("Slack client secret setup", "file");
+  assert.equal(confirm().checked, false);
+  await edit("Absolute path to the client secret file", slack.secret_file);
+  await act(async () => confirm().click());
+  await edit("Slack client secret setup", "browser");
+  assert.equal(confirm().checked, false);
+  await click("Review service access");
+  assert.deepEqual(calls, []);
+  await act(async () => confirm().click());
+  const response = registration => ({ ...preview, review: { project: "trails",
+    startup_http_reads: [{ ...slackRow, slack: registration }] } });
+  await click("Review service access", response(slack));
+  assert.ok(!button("Approve service setup"));
+  await click("Review service access", response(browserSlack));
+  assert.deepEqual(calls, Array(2).fill({ action: "prepare", bindings: [browserBinding] }));
+  assert.ok(button("Approve service setup").disabled);
+  assert.match(document.body.textContent, /Set Slack secret.*separate protected window/);
+  assert.doesNotMatch(document.body.textContent, /secret_file|private\/slack\/client/);
+  await edit("Type trails to approve this service setup", "trails");
+  await click("Approve service setup", {});
+  assert.deepEqual(calls.at(-1), { action: "authorize", review_id: preview.review_id,
+    destination_sha256: preview.destination_sha256, confirm: "trails" });
+});
+
+function slackStartup(flags) {
+  return { ...services, authorized: true, destination_sha256: preview.destination_sha256,
+    servers: ["existing"], accounts: { existing: "authorization_required" },
+    account_targets: { existing: { ...need, origin: "https://mcp.slack.com", ...flags } } };
+}
+
+test("browser Slack setup, reload and sign-in require distinct confirmations and fresh host status", async t => {
+  const state = slackStartup({ slack_prompt: true, can_set_slack: true, can_reload_slack: false });
+  const { edit, click, calls, render, ready, document, button } = await mount(t, state);
+  const setLabel = "Type set existing to set the Slack secret";
+  assert.ok(!button("Sign in") && !button("Reload Slack secret"));
+  assert.ok(!document.querySelector('input[type="password"]'));
+  for (const value of ["existing", "reload existing", "set other"]) {
+    await edit(setLabel, value);
+    assert.ok(button("Set Slack secret").disabled);
+  }
+  await edit(setLabel, "set existing");
+  await click("Set Slack secret", { message: "Saved." });
+  assert.ok(!button("Sign in"));
+  assert.ok(button("Set Slack secret").disabled);
+  assert.deepEqual(calls, [{ action: "account", command: "set_slack", server: "existing", confirm: "set existing" }]);
+  await render(slackStartup({ slack_prompt: true, can_set_slack: false, can_reload_slack: true }));
+  assert.ok(!button("Set Slack secret"));
+  assert.ok(button("Sign in").disabled);
+  assert.match(document.body.textContent, /separate protected window/);
+  assert.doesNotMatch(document.body.textContent, /private file/);
+  const label = "Type existing to sign in or out, or reload existing to replace the secret";
+  await edit(label, "reload existing");
+  assert.ok(button("Sign in").disabled);
+  await click("Reload Slack secret", {});
+  assert.deepEqual(calls.at(-1), { action: "account", command: "reload_slack", server: "existing", confirm: "reload existing" });
+  assert.ok(button("Sign in").disabled);
+  await edit(label, "existing");
+  assert.ok(button("Reload Slack secret").disabled);
+  await click("Sign in", {});
+  assert.deepEqual(calls.at(-1), { action: "account", command: "login", server: "existing", confirm: "existing" });
+  assert.equal(ready.includes(true), false);
+});
+
+test("ambiguous Slack account controls withhold setup and sign-in but preserve status and sign-out", async t => {
+  const { render, button, calls, ready, edit, click } = await mount(t, slackStartup({}));
+  assert.ok(button("Sign in") && !button("Set Slack secret"));
+  for (const flags of [{ can_set_slack: true }, { slack_prompt: true }, { slack_prompt: "true", can_set_slack: true },
+    { slack_prompt: true, can_set_slack: true, can_reload_slack: true },
+    { slack_prompt: true, can_set_slack: true, origin: "https://maps.example" }]) {
+    await render({ ...slackStartup(flags), ready: true });
+    assert.ok(!button("Set Slack secret") && !button("Reload Slack secret") && !button("Sign in"));
+    assert.ok(button("Check account"));
+  }
+  assert.deepEqual(calls, []);
+  assert.ok(!ready.includes(true));
+  await render({ ...slackStartup({ slack_prompt: true }), accounts: { existing: "unknown" } });
+  assert.ok(!button("Sign in") && button("Sign out").disabled);
+  await edit("Type existing to sign out", "existing");
+  await click("Sign out", {});
+  assert.deepEqual(calls, [{ action: "account", command: "logout", server: "existing", confirm: "existing" }]);
 });

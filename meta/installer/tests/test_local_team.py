@@ -74,7 +74,7 @@ async def test_browser_acceptance_separates_local_review_from_application_packag
     state = server.guide.store.get(proposal["id"])
     assert (await server.guide.package_availability(state))["available"] is False
     message = state["messages"][-1]["text"]
-    assert "Connect services" in message and "when to deploy" in message
+    assert "Connect services or manage colony" in message and "when to deploy" in message
     assert "optional application package" in message
     assert "compatible host" not in message
 

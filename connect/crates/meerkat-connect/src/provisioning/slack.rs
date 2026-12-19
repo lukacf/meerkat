@@ -1,6 +1,8 @@
 //! An account-backed Slack channel read for embedding hosts. Core owns
 //! the OAuth client, sign-in and grant. The host owns all operator choices.
+#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
 mod example;
+#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
 pub use example::{publisher_example, publisher_reference};
 mod identity;
 use super::{
@@ -51,6 +53,7 @@ struct Registration {
 /// Non-secret, host-reviewed app registration for one workspace user.
 pub struct SlackApp {
     registration: Registration,
+    server: Id,
 }
 
 /// One reviewed app and its host-side settings, published together. Core's
@@ -113,6 +116,7 @@ impl SlackApp {
     pub fn setup(&self) -> LocalSetup {
         LocalSetup {
             requires_registration: false,
+            server: self.server.clone(),
             ..research_lead()
         }
     }
@@ -128,6 +132,27 @@ impl SlackApp {
             return Err(invalid);
         }
         let registration: Registration = serde_json::from_value(value).map_err(|_| invalid)?;
+        Self::validated(registration)
+    }
+
+    /// Restore settings from a destination the host has already reviewed
+    /// and pinned. For a standalone registration file, use [Self::reviewed].
+    pub fn from_settings(
+        app_id: String,
+        client_id: String,
+        account: String,
+        callback_port: u16,
+    ) -> Result<Self, SlackError> {
+        Self::validated(Registration {
+            app_id,
+            client_id,
+            account,
+            callback_port,
+        })
+    }
+
+    fn validated(registration: Registration) -> Result<Self, SlackError> {
+        let invalid = SlackError::Registration;
         let (team, user) = registration.account.split_once(':').ok_or(invalid)?;
         if !slack_id(&registration.app_id, 'A')
             || !slack_id(team, 'T')
@@ -141,11 +166,24 @@ impl SlackApp {
         {
             return Err(invalid);
         }
-        Ok(Self { registration })
+        Ok(Self {
+            registration,
+            server: Id::new(SERVER).expect("valid Slack server"),
+        })
+    }
+
+    /// Bind the reviewed app to the destination's exact MCP server name.
+    /// The standalone host uses `slack` by default.
+    #[must_use]
+    pub fn for_server(self, server: Id) -> Self {
+        Self { server, ..self }
     }
 
     pub fn app_id(&self) -> &str {
         &self.registration.app_id
+    }
+    pub fn client_id(&self) -> &str {
+        &self.registration.client_id
     }
     pub fn account(&self) -> &str {
         &self.registration.account
@@ -181,9 +219,38 @@ impl SlackApp {
     }
 
     fn matches(&self, target: &McpServerIdentity) -> bool {
-        target.server_name() == SERVER
+        target.server_name() == self.server.as_str()
             && target.server_url() == ENDPOINT
             && target.expected_account() == Some(self.registration.account.as_str())
+    }
+
+    /// Check Core's stored client facts without requesting private input.
+    /// Only an empty slot returns false. A different profile is an error.
+    pub async fn installed(
+        &self,
+        auth: &HostAuthService,
+        target: &McpServerIdentity,
+    ) -> Result<bool, SlackError> {
+        if !self.matches(target) {
+            return Err(SlackError::Mismatch);
+        }
+        let Some(installed) = auth
+            .mcp_client_profile(target)
+            .await
+            .map_err(|_| SlackError::Profile)?
+        else {
+            return Ok(false);
+        };
+        if installed.client_id != self.registration.client_id
+            || installed.issuer != ISSUER
+            || installed.redirect_uri != self.redirect()
+            || installed.resource.as_deref() != Some(ISSUER)
+            || installed.auth_method != McpOAuthClientAuthMethod::ClientSecretPost
+            || installed.scopes != Some([SCOPE.to_owned()].into())
+        {
+            return Err(SlackError::Mismatch);
+        }
+        Ok(true)
     }
 
     /// Called only after the operator confirms browser login. Core owns the
@@ -194,26 +261,50 @@ impl SlackApp {
         target: &McpServerIdentity,
         secret: impl FnOnce() -> Option<McpOAuthClientSecret>,
     ) -> Result<(), SlackError> {
+        if self.installed(auth, target).await? {
+            return Ok(());
+        }
+        self.install_new(auth, target, secret().ok_or(SlackError::Secret)?)
+            .await
+    }
+
+    /// A confirmed initial setup must not report success if another caller
+    /// has filled the slot in the meantime. Core owns the atomic insertion.
+    pub async fn install_new(
+        &self,
+        auth: &HostAuthService,
+        target: &McpServerIdentity,
+        secret: McpOAuthClientSecret,
+    ) -> Result<(), SlackError> {
         if !self.matches(target) {
             return Err(SlackError::Mismatch);
         }
-        if let Some(installed) = auth
-            .mcp_client_profile(target)
+        auth.mcp_install_client_profile(target, self.client_profile(|| Some(secret))?)
             .await
-            .map_err(|_| SlackError::Profile)?
-        {
-            if installed.client_id != self.registration.client_id
-                || installed.issuer != ISSUER
-                || installed.redirect_uri != self.redirect()
-                || installed.resource.as_deref() != Some(ISSUER)
-                || installed.auth_method != McpOAuthClientAuthMethod::ClientSecretPost
-                || installed.scopes != Some([SCOPE.to_owned()].into())
-            {
-                return Err(SlackError::Mismatch);
-            }
-            return Ok(());
+            .map_err(|_| SlackError::Profile)
+    }
+
+    /// Rotate only the secret of the reviewed, installed client after
+    /// operator confirmation. The host must serialize updates to this slot.
+    pub async fn replace_secret(
+        &self,
+        auth: &HostAuthService,
+        target: &McpServerIdentity,
+        secret: impl FnOnce() -> Option<McpOAuthClientSecret>,
+    ) -> Result<(), SlackError> {
+        if !self.installed(auth, target).await? {
+            return Err(SlackError::Profile);
         }
-        let profile = McpOAuthClientProfile::new(
+        auth.mcp_replace_client_profile(target, self.client_profile(secret)?)
+            .await
+            .map_err(|_| SlackError::Profile)
+    }
+
+    fn client_profile(
+        &self,
+        secret: impl FnOnce() -> Option<McpOAuthClientSecret>,
+    ) -> Result<McpOAuthClientProfile, SlackError> {
+        Ok(McpOAuthClientProfile::new(
             ISSUER,
             &self.registration.client_id,
             self.redirect(),
@@ -221,11 +312,7 @@ impl SlackApp {
             secret().ok_or(SlackError::Secret)?,
         )
         .with_resource(ISSUER)
-        .with_scopes([SCOPE]);
-        auth.mcp_install_client_profile(target, profile)
-            .await
-            .map_err(|_| SlackError::Profile)?;
-        Ok(())
+        .with_scopes([SCOPE]))
     }
 
     /// Construct a candidate for review, with no grant or network effect.
@@ -234,7 +321,7 @@ impl SlackApp {
             return Err(SlackError::Channel);
         }
         let bytes = toolkit_package::canonical_json(&json!({
-            "server":SERVER, "operation":OPERATION, "tool":TOOL,
+            "server":self.server, "operation":OPERATION, "tool":TOOL,
             "url":ENDPOINT, "account":self.registration.account,
             "resource":channel, "purpose":"channel-history",
             "description":DESCRIPTION,
@@ -250,6 +337,192 @@ impl SlackApp {
 mod tests {
     use super::*;
 
+    pub(super) fn reviewed_app(client_id: &str) -> SlackApp {
+        let bytes = serde_json::to_vec(&json!({
+            "app_id":"ATEAM", "client_id":client_id, "account":"T1:U1", "callback_port":3118
+        }))
+        .unwrap();
+        SlackApp::reviewed(&bytes, &ContentDigest::of_bytes(&bytes)).unwrap()
+    }
+
+    #[test]
+    fn destination_settings_share_registration_checks_and_files_still_require_pins() {
+        for (app, client, account, port, valid) in [
+            ("ATEAM", "123.456", "T1:U1", 3118, true),
+            ("TTEAM", "123.456", "T1:U1", 3118, false),
+            ("ATEAM", "123 456", "T1:U1", 3118, false),
+            ("ATEAM", "123.456", "T1:B1", 3118, false),
+            ("ATEAM", "123.456", "T1:U1", 80, false),
+        ] {
+            let bytes = serde_json::to_vec(&json!({
+                "app_id":app, "client_id":client, "account":account, "callback_port":port
+            }))
+            .unwrap();
+            let pin = ContentDigest::of_bytes(&bytes);
+            assert_eq!(SlackApp::reviewed(&bytes, &pin).is_ok(), valid);
+            assert!(SlackApp::reviewed(&bytes, &ContentDigest::of_bytes(b"other")).is_err());
+            assert_eq!(
+                SlackApp::from_settings(app.into(), client.into(), account.into(), port).is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn server_selection_binds_setup_offer_and_account_strategy() {
+        use meerkat::{McpOAuthCeremonyContext, OidcUserInfoAccountStrategy};
+        use meerkat_auth_core::connector_oauth::AccountSelection;
+
+        let app = reviewed_app("123.456");
+        let standalone = app.offer("C1", 5).unwrap();
+        assert_eq!(standalone.offer().server.as_str(), "slack");
+        assert_eq!(app.setup().server, standalone.offer().server);
+        let server = Id::new("connect-2").unwrap();
+        let app = Arc::new(app.for_server(server.clone()));
+        let route = app.offer("C1", 5).unwrap();
+        assert_eq!(app.setup().server, server);
+        assert_eq!(route.offer().server, server);
+        assert_ne!(route.offer().manifest, standalone.offer().manifest);
+        assert!(route.public_arguments() == standalone.public_arguments());
+        let strategy = app.account_strategy(Arc::new(OidcUserInfoAccountStrategy::new()));
+        let context = McpOAuthCeremonyContext {
+            issuer: ISSUER,
+            resource: ISSUER,
+            client: "123.456",
+            redirect_uri: &app.redirect(),
+            account: &AccountSelection::Known(app.account().into()),
+        };
+        let accepts = |offer: &HttpOffer| {
+            strategy
+                .descriptor(offer.selected_read().unwrap().identity(), &context)
+                .is_ok()
+        };
+        assert!(accepts(&route));
+        assert!(!accepts(&standalone));
+    }
+
+    #[tokio::test]
+    async fn restored_client_must_match_and_never_requests_private_input() {
+        use meerkat::TokenStoreBackend;
+        use meerkat_runtime::MeerkatMachine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let backend = TokenStoreBackend::File {
+                root: dir.path().join("mcp-accounts"),
+            };
+            HostAuthService::new(
+                backend.open_with_refresh_authority().unwrap(),
+                MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
+            )
+            .with_mcp_realm(meerkat_core::mob_realm_id("launch-brief").unwrap())
+        };
+        let app = |client| reviewed_app(client).for_server(Id::new("connect-2").unwrap());
+        let reviewed = app("123.456");
+        let route = reviewed.offer("C1", 5).unwrap();
+        let target = route.selected_read().unwrap().identity();
+        let auth = open();
+        assert!(!reviewed.installed(&auth, target).await.unwrap());
+        reviewed
+            .install(&auth, target, || {
+                Some(McpOAuthClientSecret::new("synthetic"))
+            })
+            .await
+            .unwrap();
+        drop(auth);
+
+        let auth = open();
+        assert!(reviewed.installed(&auth, target).await.unwrap());
+        let unexpected =
+            || -> Option<McpOAuthClientSecret> { panic!("unexpected private input request") };
+        reviewed.install(&auth, target, unexpected).await.unwrap();
+        for other in [app("789.012"), reviewed_app("123.456")] {
+            assert!(matches!(
+                other.installed(&auth, target).await,
+                Err(SlackError::Mismatch)
+            ));
+            assert!(matches!(
+                other.install(&auth, target, unexpected).await,
+                Err(SlackError::Mismatch)
+            ));
+        }
+        assert!(auth.mcp_status(target).await.unwrap().account_id.is_none());
+    }
+
+    fn rotation_owner() -> HostAuthService {
+        HostAuthService::new(
+            meerkat::TokenStoreBackend::Ephemeral
+                .open_with_refresh_authority()
+                .unwrap(),
+            meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
+        )
+        .with_mcp_realm(meerkat_core::mob_realm_id("launch-brief").unwrap())
+    }
+
+    #[tokio::test]
+    async fn rotation_refuses_missing_or_mismatched_clients_before_private_input() {
+        let auth = rotation_owner();
+        let app = reviewed_app("123.456");
+        let route = app.offer("C1", 5).unwrap();
+        let target = route.selected_read().unwrap().identity();
+        let unexpected =
+            || -> Option<McpOAuthClientSecret> { panic!("unexpected private input request") };
+        assert!(matches!(
+            app.replace_secret(&auth, target, unexpected).await,
+            Err(SlackError::Profile)
+        ));
+        app.install(&auth, target, || {
+            Some(McpOAuthClientSecret::new("original"))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            app.install_new(&auth, target, McpOAuthClientSecret::new("different"))
+                .await,
+            Err(SlackError::Profile)
+        ));
+        let other = reviewed_app("789.012");
+        assert!(matches!(
+            other.replace_secret(&auth, target, unexpected).await,
+            Err(SlackError::Mismatch)
+        ));
+        assert!(app.installed(&auth, target).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rotation_uses_core_and_preserves_the_installed_client_facts() {
+        let auth = rotation_owner();
+        let app = reviewed_app("123.456").for_server(Id::new("connect-2").unwrap());
+        let route = app.offer("C1", 5).unwrap();
+        let target = route.selected_read().unwrap().identity();
+        app.install(&auth, target, || {
+            Some(McpOAuthClientSecret::new("original"))
+        })
+        .await
+        .unwrap();
+        let before = auth.mcp_client_profile(target).await.unwrap().unwrap();
+        assert!(matches!(
+            app.replace_secret(&auth, target, || None).await,
+            Err(SlackError::Secret)
+        ));
+        assert!(matches!(
+            app.replace_secret(&auth, target, || Some(McpOAuthClientSecret::new("")))
+                .await,
+            Err(SlackError::Profile)
+        ));
+        app.replace_secret(&auth, target, || {
+            Some(McpOAuthClientSecret::new("replacement"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            auth.mcp_client_profile(target).await.unwrap().unwrap(),
+            before
+        );
+        assert!(auth.mcp_status(target).await.unwrap().account_id.is_none());
+    }
+
+    #[cfg(feature = "agent-host")]
     #[test]
     fn direct_reference_requires_both_mentions_and_never_supplies_setup_or_content() {
         use crate::provisioning::research::publisher::{PublisherExample, PublisherReference};
@@ -326,6 +599,7 @@ mod tests {
         assert!(unrelated.get("publisher_reference").is_none());
     }
 
+    #[cfg(feature = "agent-host")]
     #[test]
     fn no_registration_yields_only_inert_research_metadata() {
         let mut response = json!({"candidates": [], "more": false});

@@ -330,12 +330,27 @@ async function manualExportRecovery(kind, scenario = null) {
       onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, local_team_browser: browser === true, architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
     if (browser) {
-      assert.deepEqual(commands, []);
-      await click(named('Connect services'));
+      const entry = document.querySelector('[aria-label="Local colony setup"]');
+      assert.match(entry.textContent, /Review access before deploying.*existing colony’s status.*Meta Console/);
+      assert.match(document.querySelector('.setup-visually-hidden[role="status"]').textContent,
+        /Plan saved\. Connect services or manage an existing colony/);
+      assert.equal(entry.querySelectorAll('button').length, 1);
+      assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Opening a saved plan does not poll the host');
+      if (scenario === 'browser-reopen') host = { ...selection, status: 'running', instance: 'existing' };
+      await click(named('Connect services or manage colony'));
       await observeRead(0);
+      assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Check the exact plan first');
       await finish(held[0]);
       const modal = document.querySelector('dialog[aria-label="Set up this colony"]');
       assert.ok(modal);
+      if (scenario === 'browser-reopen') {
+        await act(settle);
+        assert.match(modal.textContent, /Your colony is running/);
+        assert.equal(named('Open in Meta Console').disabled, false);
+        assert.deepEqual(commands, [{ ...selection, action: 'control', instance: 'existing', command: { action: 'controls' } }]);
+        assert.equal(calls.filter(call => call.url.startsWith(colony) && call.method === 'GET').length, 1);
+        return;
+      }
       assert.deepEqual(commands, [], 'No startup plan before provider settings review');
       if (!plainColony) {
         const key = modal.querySelector('input[type="password"]');
@@ -695,6 +710,7 @@ test('manual checked-application export recovers a held ZIP body without losing 
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
   ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
+  ['browser-reopen', 'offers management from a saved plan and reopens an existing colony without starting it again'],
   ['browser-service', 'requires startup services and allows canceling the review before deploy'],
   ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],
   ['terminal-plain', 'offers local setup even without a missing tool or a pending package'],

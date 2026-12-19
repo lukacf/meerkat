@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
   matchesInputs, prepareReads, publicResultLimit, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
+  hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
@@ -143,7 +144,7 @@ function LinkedSuggestion({ draft, change }) {
   </section>;
 }
 
-function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderId }) {
+function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSignIn, services, finderId, switchToSlack }) {
   const { url, profile, operation, inspection } = draft;
   const domain = endpointHost(url);
   const confirm = `inspect ${domain}`;
@@ -156,7 +157,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
       <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
     </>}
     <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>
-    {domain && !inspection && <>
+    {switchToSlack || (domain && !inspection && <>
       {!profile && !operation && <>
         <p>Does this service require an account? Switch to sign-in setup to keep the address and clear
           any public suggestion. Check the publisher and sign-in requirements first.</p>
@@ -187,7 +188,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
           })}>Review tool definition</Action>
         </>}
       </>}
-    </>}
+    </>)}
     {inspection && <>
       <h4>{operation}</h4>
       <p>Untrusted provider description and input schema</p>
@@ -196,23 +197,119 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
       <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [],
         publicSearch: undefined, resultKib: 16 })}>Choose again</Action>
     </>}
-    {!draft.publicSearch && !services.interrupted && !services.addition?.retry_sha256 &&
+    {!switchToSlack && !draft.publicSearch && !services.interrupted && !services.addition?.retry_sha256 &&
       <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
 }
 
+function SlackScope() {
+  return <p>Slack sign-in requests <code>channels:history</code>. This read returns one page of recent
+    messages from one public channel. It may omit older messages and thread replies.</p>;
+}
+
+function SlackChannelLink({ draft, change }) {
+  const [link, setLink] = useState(null);
+  if (link === null) return <Action onClick={() => setLink("")}>Use a Slack channel link</Action>;
+  const ids = slackChannelIds(link);
+  const fillWorkspace = ids?.workspace && !draft.account;
+  const conflict = ids && ((draft.channel && draft.channel !== ids.channel) ||
+    (ids.workspace && draft.account && !draft.account.startsWith(ids.workspace + ":")));
+  return <>
+    <p>Paste the address of a public channel open in Slack. Forge checks it in this browser only.
+      A channel link alone cannot verify access or visibility.</p>
+    <label className="field">
+      <span>Slack channel link</span>
+      <textarea autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+        rows={2} placeholder="https://app.slack.com/client/T123/C789"
+        value={link} onChange={event => setLink(event.target.value)} />
+    </label>
+    {link && !ids && <p role="alert">Use the exact channel address ending in /client/T…/C… on app.slack.com
+      or /archives/C… on your workspace’s slack.com domain. Remove message paths and extra parameters.</p>}
+    {ids && <>
+      <p role="status">Channel <code>{ids.channel}</code> · {ids.workspace
+        ? <>Workspace <code>{ids.workspace}</code></>
+        : "This link has no workspace ID. Enter it manually."}</p>
+      {conflict ? <p role="alert">This link differs from your entries. Check the workspace and channel
+        and clear any conflicting field before copying.</p> :
+        <Action onClick={() => {
+          change({ channel: ids.channel, ...(fillWorkspace && { account: ids.workspace + ":" }) });
+          setLink(null);
+        }}>{fillWorkspace ? "Fill channel and workspace IDs" : "Fill channel ID"}</Action>}
+    </>}
+    <Action onClick={() => setLink(null)}>Discard link</Action>
+  </>;
+}
+
+function SlackPrompt() {
+  return <p>Before the first sign-in, approve <strong>Set Slack secret</strong>. The destination opens a
+    separate protected window for the client secret. Never paste it here. Sign-in and member grants are separate.</p>;
+}
+
+function SlackRead({ draft, change, optional, scope }) {
+  const callback = slackCallback(draft.callback_port);
+  return <>
+    <h4>Registered Slack app</h4>
+    <p>Use a workspace’s internal app or an eligible Marketplace app with Slack MCP enabled. Follow <a href="https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/"
+      target="_blank" rel="noopener noreferrer">Slack’s registration instructions</a>.
+      Use a workspace user with exactly the <code>channels:history</code> user scope. Bot accounts and
+      enterprise-wide installs are unsupported. You can configure one Slack read per destination.</p>
+    <Field label="Slack app ID" value={draft.app_id} placeholder="A123" onChange={app_id => change({ app_id })} />
+    <Field label="Slack client ID" value={draft.client_id} placeholder="123.456" onChange={client_id => change({ client_id })} />
+    <SlackChannelLink draft={draft} change={change} />
+    <p>In your Slack profile, choose <strong>More → Copy member ID</strong>.
+      Enter it after the workspace ID, as in <code>T123:U456</code> or <code>T123:W456</code>.</p>
+    <Field label="Workspace ID and user ID" value={draft.account} placeholder="T123:U456"
+      onChange={account => change({ account })} />
+    <Field label="Registered callback port" inputMode="numeric" value={draft.callback_port}
+      placeholder="3118" onChange={callback_port => change({ callback_port })} />
+    <p>Register this exact callback URL in Slack{" "}
+      <code>{callback ?? "http://127.0.0.1:PORT/mcp/oauth/callback"}</code></p>
+    <Field label="Slack client secret setup" value={draft.browser_prompt ? "browser" : "file"}
+      onChange={value => change({ browser_prompt: value === "browser" ? true : undefined, secret_file: undefined })}>
+      <option value="browser">Protected browser window</option>
+      <option value="file">Private file on the host</option>
+    </Field>
+    {draft.browser_prompt ? <SlackPrompt /> : <>
+      <p>Supply the client secret in a private file on the host with permissions 0600 in a 0700 folder.
+        Never paste a secret or token here. The host reads the file when needed for sign-in or reload.</p>
+      <Field label="Absolute path to the client secret file" value={draft.secret_file} autoCapitalize="none"
+        autoCorrect="off" onChange={secret_file => change({ secret_file })} />
+    </>}
+    <h4>Public channel history</h4>
+    <p><code>{slackEndpoint}</code> · <code>{slackOperation}</code></p>
+    <SlackScope />
+    <p>Members and models can see the channel ID and message limit.
+      {" "}{optional ? "Sign in and grant access separately after deployment." : "Sign in separately after approval."}</p>
+    <Field label="Public Slack channel ID" value={draft.channel} placeholder="C123"
+      onChange={channel => change({ channel })} />
+    <Field label="Message limit (1–100)" inputMode="numeric" value={draft.limit} placeholder="20"
+      onChange={limit => change({ limit })} />
+    <p><label><input type="checkbox" checked={!!draft.confirmed}
+      onChange={event => change({ confirmed: event.target.checked })} />
+      I verified the app, account and callback URL. This public channel read matches <strong>{scope.resource}</strong>.
+    </label></p>
+  </>;
+}
+
 function Source({ scope, services, draft, replace, optional, selected, ...actions }) {
   const { kind, hosted } = draft;
+  const savedSlack = hasSavedSlack(services);
   const change = patch => replace({ ...draft, confirmed: false, ...patch });
   const choose = source => {
     const [type, index] = source.split(":");
     if (type === "hosted") replace({ source, kind: type, ...services.hosted[index] });
+    else if (type === "slack") replace({ source, kind: type, browser_prompt: true });
     else if (type === "profile") {
       const profile = services.profiles[index];
       replace({ source, kind: "public", profile, url: profile.endpoint, operation: profile.operation });
     } else replace({ source, kind: type });
   };
+  const switchToSlack = (kind === "oauth" || kind === "public") && slackAddress(draft.url) &&
+    (savedSlack ? <p>This destination already has its one Slack read.</p> : <>
+      <p>Slack requires a registered app. Switching clears these entries and opens a blank Slack form.</p>
+      <Action onClick={() => choose("slack")}>Switch to Slack channel history</Action>
+    </>);
   return <section className="portable-workflows" aria-label={`${scope.member} · ${scope.resource}`}>
     <h4>{selected && <><mark>Selected read</mark>{" "}</>}{scope.member} · {scope.resource}</h4>
     <p>{scope.operation} · {scope.purpose}</p>
@@ -221,6 +318,7 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
       {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
         <option key={i} value={`hosted:${i}`}>{identity.publisher}/{identity.name} {identity.version} · {strategy}</option>)}
       <option value="oauth">MCP service with sign-in</option>
+      <option value="slack" disabled={savedSlack}>Slack channel history{savedSlack && " (already configured)"}</option>
       {services.allow_public && services.profiles?.map(({ endpoint, operation }, i) =>
         <option key={i} value={`profile:${i}`}>{operation} · {endpoint}</option>)}
       {services.allow_public && <option value="public">Public MCP service or registry</option>}
@@ -237,23 +335,27 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
       <Field label="Absolute path on the host" value={draft.path} onChange={path => change({ path })} />
       <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
     </>}
-    {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services}
+    {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services} switchToSlack={switchToSlack}
       useSignIn={() => replace({ kind: "oauth", source: "oauth", url: draft.url })}
       selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
+    {kind === "slack" && <SlackRead draft={draft} change={change} optional={optional} scope={scope} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
         {services.allow_public && !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed &&
           <Registry signIn run={actions.run} registry={draft.registry} url={draft.url} remaining={services.registry_remaining}
             update={registry => change({ registry })} select={url => change({ url })} />}
-        <p>Use a verified address without credentials, query or fragment. Confirm that the service supports
-          your host’s sign-in method. A registry listing alone doesn’t establish compatibility.</p>
+        <p>Use a verified address without credentials, query or fragment. General sign-in requires a provider
+          that can verify your OpenID Connect (OIDC) subject ID (<code>sub</code>). Finder and registry
+          suggestions identify possible endpoints only. Check compatibility with the provider.</p>
         <Field label="HTTPS MCP endpoint" value={draft.url} maxLength={2048} onChange={url => change({ url })} />
       </>}
-      <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => change({ operation })} />
-      <p>{optional ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
-      <Field label="Verified account subject ID" value={draft.account} onChange={account => change({ account })} />
+      {switchToSlack || <>
+        <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => change({ operation })} />
+        <p>{optional ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
+        <Field label="Verified account subject ID" value={draft.account} onChange={account => change({ account })} />
+      </>}
     </>}
-    {(kind === "oauth" || kind === "hosted" || draft.inspection) && <>
+    {!switchToSlack && (kind === "oauth" || kind === "hosted" || draft.inspection) && <>
       <Arguments rows={draft.args} searching={!!draft.publicSearch} change={args => change({ args })} />
       {kind === "public" && <>
         <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
@@ -333,7 +435,13 @@ function ReviewedSources({ rows, services }) {
     {row.path && <p>Live report · <code>{row.path}</code> · Maximum age {row.max_age_seconds} seconds</p>}
     {row.server && <>
       <p>{row.server} · {row.url ?? hostedSource(services, row.hosted).endpoint} · {row.raw_operation}</p>
-      <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>
+      {row.slack ? <>
+        <p>Slack account · <code>{row.account}</code> · App <code>{row.slack.app_id}</code> · Client <code>{row.slack.client_id}</code></p>
+        <p>Registered callback · <code>{slackCallback(row.slack.callback_port)}</code></p>
+        {row.slack.browser_prompt ? <SlackPrompt /> :
+          <p>Private client secret file on the host · <code><bdi>{row.slack.secret_file}</bdi></code></p>}
+        <SlackScope />
+      </> : <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>}
       {row.public_definition_sha256 && <>
         <p>{publicResultLimit(row)}</p>
         <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>
@@ -395,10 +503,31 @@ const phases = {
   unknown: "Account status unknown",
 };
 
-function Account({ server, services, run }) {
+// Legacy file registrations can sign in immediately. A browser registration
+// needs the host to confirm installation before the sign-in control appears.
+function slackSecretStep(scope) {
+  if (!scope) return;
+  const { slack_prompt, can_set_slack, can_reload_slack } = scope;
+  const flags = [slack_prompt, can_set_slack, can_reload_slack];
+  if (flags.some(value => value !== undefined && typeof value !== "boolean")) return "unknown";
+  if (!flags.some(Boolean)) return;
+  if (scope.origin !== "https://mcp.slack.com") return "unknown";
+  if (can_set_slack) return slack_prompt && !can_reload_slack ? "set" : "unknown";
+  if (can_reload_slack) return slack_prompt ? "reload_browser" : "reload_file";
+  return "unknown";
+}
+
+function Account({ server, services, run, step }) {
   const [confirm, setConfirm] = useState("");
   const phase = services.accounts[server];
   const scope = services.account_targets?.[server];
+  const canReload = step === "reload_browser" || step === "reload_file";
+  const canSignIn = step !== "set" && step !== "unknown";
+  const canSignOut = phase !== "authorization_required";
+  let label = `Type ${server} to sign in or out`;
+  if (step === "set") label = `Type set ${server} to set the Slack secret` + (canSignOut ? `, or ${server} to sign out` : "");
+  else if (step === "unknown") label = `Type ${server} to sign out`;
+  else if (canReload) label += `, or reload ${server} to replace the secret`;
   const send = command => {
     setConfirm("");
     run({ action: "account", server, command, confirm: command === "status" ? server : confirm });
@@ -406,11 +535,19 @@ function Account({ server, services, run }) {
   return <section className="portable-workflows" aria-label={server}>
     <h4>{server} · {phases[phase] || phases.unknown}</h4>
     {scope && <p><code>{scope.origin}</code> · {scope.member} · {scope.resource} · {scope.operation} · {scope.purpose}</p>}
-    <Field label={`Type ${server} to sign in or out`} value={confirm} onChange={setConfirm} />
+    {step === "unknown" && <p role="alert">Check the account again. The host could not confirm the Slack client setup.</p>}
+    {step === "set" && <SlackPrompt />}
+    {canReload && <p>{step === "reload_browser"
+      ? "Reload Slack secret opens a separate protected window for the replacement."
+      : "Update the approved private file before reloading the Slack secret."}
+      {" "}Reloading replaces only the saved client secret. Sign-in and member grants stay unchanged.</p>}
+    {(step !== "unknown" || canSignOut) && <Field label={label} value={confirm} onChange={setConfirm} />}
     <div className="portable-export-actions">
       <Action onClick={() => send("status")}>Check account</Action>
-      {phase !== "authorized" && <Action primary disabled={confirm !== server} onClick={() => send("login")}>Sign in</Action>}
-      {phase !== "authorization_required" && <Action disabled={confirm !== server} onClick={() => send("logout")}>Sign out</Action>}
+      {step === "set" && <Action primary disabled={confirm !== `set ${server}`} onClick={() => send("set_slack")}>Set Slack secret</Action>}
+      {canReload && <Action disabled={confirm !== `reload ${server}`} onClick={() => send("reload_slack")}>Reload Slack secret</Action>}
+      {canSignIn && phase !== "authorized" && <Action primary disabled={confirm !== server} onClick={() => send("login")}>Sign in</Action>}
+      {canSignOut && <Action disabled={confirm !== server} onClick={() => send("logout")}>Sign out</Action>}
     </div>
   </section>;
 }
@@ -521,7 +658,10 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const choices = adding ? { ...services, required: [], optional: extension ? [extension] : addition.missing } : services;
   const { required, optional = [] } = choices;
   const skip = !required.length && !optional.some(row => drafts[scopeKey(row)]?.kind);
-  const ready = valid && authorized === true && services.ready === true && !creating && !adding && !uncertain && !checking;
+  const accounts = valid && authorized ? services.servers.map(server =>
+    ({ server, step: slackSecretStep(services.account_targets?.[server]) })) : [];
+  const ready = valid && authorized === true && services.ready === true && !creating && !adding && !uncertain && !checking &&
+    accounts.every(({ step }) => step !== "set" && step !== "unknown");
   useLayoutEffect(() => { onReady(ready); }, [ready, onReady]);
   useEffect(() => { if (error) alert.current?.focus(); }, [error]);
 
@@ -669,7 +809,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           <p>Wrong account or operation? Cancel setup and ask the Guide to copy the plan
             with a new project ID. You can then review fresh sources. The original project keeps its data.</p>
         </>}
-        {services.servers.map(server => <Account key={server} server={server} services={services} run={run} />)}
+        {accounts.map(({ server, step }) =>
+          <Account key={JSON.stringify([server, step])} server={server} step={step} services={services} run={run} />)}
         {ready && <p role="status">{proposal
           ? "Deploy now to keep the existing setup without adding the proposed read."
           : "Access setup is complete. The host checks live operations when you deploy."}</p>}

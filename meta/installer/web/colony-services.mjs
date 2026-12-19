@@ -105,6 +105,61 @@ export function publicResultLimit({ public_result_kib = 16 }) {
   return `Result text limit · ${public_result_kib} KiB per read`;
 }
 
+export const slackEndpoint = "https://mcp.slack.com/mcp";
+export const slackOperation = "slack_read_channel";
+export const slackAddress = url => endpointHost(url).replace(/\.+$/, "") === "mcp.slack.com";
+export const hasSavedSlack = services => services.saved_sources?.some(row =>
+  row.kind === "account" && slackAddress(row.origin));
+
+export function slackCallback(port) {
+  if (/^[1-9]\d{0,4}$/.test(port) && Number(port) !== 80 && Number(port) <= 65535)
+    return `http://127.0.0.1:${port}/mcp/oauth/callback`;
+}
+
+// Match the original spelling. URL normalization could discard path segments,
+// whitespace or a port before the operator sees the extracted IDs.
+export function slackChannelIds(link) {
+  if (typeof link !== "string") return null;
+  const client = /^https:\/\/app\.slack\.com\/client\/(T[A-Z0-9]{1,63})\/(C[A-Z0-9]{1,63})$/.exec(link);
+  if (client) return { workspace: client[1], channel: client[2] };
+  const archive = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.slack\.com\/archives\/(C[A-Z0-9]{1,63})$/.exec(link);
+  if (!archive || ["app", "api", "mcp", "www"].includes(archive[1])) return null;
+  return { channel: archive[2] };
+}
+
+function slackRegistration({ app_id, client_id, callback_port, browser_prompt, secret_file }) {
+  if (typeof app_id !== "string" || !/^A[A-Z0-9]{1,63}$/.test(app_id))
+    throw new Error("Enter a Slack app ID starting with A.");
+  if (typeof client_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(client_id))
+    throw new Error("Enter a Slack client ID of up to 128 letters, digits, periods, underscores or dashes.");
+  if (!slackCallback(callback_port))
+    throw new Error("Enter the registered callback port from 1 to 65535, excluding 80.");
+  const registration = { app_id, client_id, callback_port: Number(callback_port) };
+  if (browser_prompt !== undefined) {
+    if (browser_prompt !== true || secret_file !== undefined)
+      throw new Error("Choose exactly one way to supply the Slack client secret.");
+    return { ...registration, browser_prompt: true };
+  }
+  if (typeof secret_file !== "string" || !secret_file.startsWith("/") || /\p{Cc}/u.test(secret_file) ||
+      secret_file.slice(1).split("/").some(part => ["", ".", ".."].includes(part)) ||
+      new TextEncoder().encode(secret_file).length > 4096)
+    throw new Error("Enter the absolute path to the private Slack client secret file on the host.");
+  return { ...registration, secret_file };
+}
+
+function slackBinding(draft) {
+  const { account, channel, limit, confirmed } = draft;
+  const slack = slackRegistration(draft);
+  if (typeof account !== "string" || !/^T[A-Z0-9]{1,63}:[UW][A-Z0-9]{1,63}$/.test(account))
+    throw new Error("Enter the Slack workspace and user IDs together, such as T123:U456 or T123:W456.");
+  if (typeof channel !== "string" || !/^C[A-Z0-9]{1,63}$/.test(channel))
+    throw new Error("Enter one public Slack channel ID starting with C.");
+  if (!/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 100)
+    throw new Error("Enter a Slack message limit from 1 to 100.");
+  if (confirmed !== true) throw new Error("Verify the Slack app, account and public channel read.");
+  return { kind: "slack", account, slack, channel, limit: Number(limit), confirm: "read" };
+}
+
 function binding(draft, services, optional) {
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
   if (draft.publicSearch !== undefined && kind !== "public")
@@ -120,6 +175,9 @@ function binding(draft, services, optional) {
       throw new Error("Enter an absolute report path and an age between 1 and 604800 seconds.");
     return { kind, path, max_age_seconds: Number(age) };
   }
+  if (kind === "slack") return slackBinding(draft);
+  if ((kind === "oauth" || kind === "public") && slackAddress(url))
+    throw new Error("Switch to Slack channel history to review the registered app and channel.");
   if (!["public", "hosted", "oauth"].includes(kind))
     throw new Error("Choose a source for this read.");
   if (!operation) throw new Error("Choose a read-only operation.");
@@ -151,6 +209,9 @@ export function prepareReads(services, drafts) {
     try { return binding(drafts[index], services, index >= services.required.length); }
     catch (error) { throw new Error(`${member} · ${resource} — ${error.message}`); }
   });
+  const slackReads = bindings.filter(row => row.kind === "slack").length;
+  if (slackReads > 1 || (slackReads && hasSavedSlack(services)))
+    throw new Error("Choose only one Slack channel read per destination, including saved sources.");
   return { action: "prepare", bindings };
 }
 
@@ -287,6 +348,14 @@ function matchesSource(section, row, scope, selected, optional, services) {
   } else if (selected.kind === "report") {
     if (optional || section !== "startup_reports") return false;
     expected = { ...local, path: selected.path, max_age_seconds: selected.max_age_seconds };
+  } else if (selected.kind === "slack") {
+    if (section !== (optional ? "http_reads" : "startup_http_reads") || !server) return false;
+    try {
+      if (canonicalJson(slackRegistration(row.slack)) !== canonicalJson(row.slack)) return false;
+    } catch { return false; }
+    expected = { member, operation, resource, purpose, tool, server, url: slackEndpoint,
+      raw_operation: slackOperation, account: selected.account, slack: selected.slack,
+      public_arguments: { channel_id: selected.channel, limit: selected.limit } };
   } else {
     if (section !== (optional ? "http_reads" : "startup_http_reads") || !server || !selected.operation ||
         (selected.kind !== "hosted" && !selected.url)) return false;

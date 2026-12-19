@@ -149,6 +149,21 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
         result = await setup("finder_query", **challenge, confirm="find")
         assert result == {"public_arguments": {"query": "AzureFunctions"}}
         await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
+        # Only preview the public route. Increasing its text limit changes the
+        # operator's destination approval, never the provider definition pin.
+        public = {"kind": "public", "url": url, "operation": operation, "confirm": "read",
+                  "definition_sha256": inspected["definition_sha256"], **result}
+        legacy = await setup("prepare", bindings=[public, {"kind": "skip"}])
+        expanded = await setup("prepare", bindings=[{**public, "public_result_kib": 64}, {"kind": "skip"}])
+        default_row, = legacy["review"]["startup_http_reads"]
+        expanded_row, = expanded["review"]["startup_http_reads"]
+        assert "public_result_kib" not in default_row
+        assert expanded_row == {**default_row, "public_result_kib": 64}
+        assert expanded_row["public_definition_sha256"] == inspected["definition_sha256"]
+        assert expanded["destination_sha256"] != legacy["destination_sha256"]
+        await _expect_rejection(setup("authorize", review_id=expanded["review_id"],
+                                      destination_sha256=legacy["destination_sha256"],
+                                      confirm=expanded["review"]["project"]))
         assert not plan.services["authorized"] and not plan.services["ready"]
         assert plan.services["registry_remaining"] == 8
     finally:

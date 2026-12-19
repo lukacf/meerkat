@@ -23,8 +23,8 @@ test("only the chosen bindings travel in host order, with exact public argument 
     { name: "open", type: "boolean", value: "false" }, { name: "slug", type: "identifier", value: "a/b" }];
   const account = "subject", confirmed = true;
   const drafts = [{ kind: "report", path: "/private/report.json", age: "60", text: "unused" },
-    { kind: "hosted", hosted, account, operation, args, confirmed, url: "unused" },
-    { kind: "oauth", account, operation, confirmed, url: endpoint, hosted }];
+    { kind: "hosted", hosted, account, operation, args, confirmed, url: "unused", resultKib: 64 },
+    { kind: "oauth", account, operation, confirmed, url: endpoint, hosted, resultKib: 64 }];
   assert.deepEqual(prepareReads({ ...services, required: [scope, scope, scope] }, drafts), {
     action: "prepare",
     bindings: [{ kind: "report", path: "/private/report.json", max_age_seconds: 60 },
@@ -40,7 +40,8 @@ test("only the chosen bindings travel in host order, with exact public argument 
   for (const url of ["http://example.com/", endpoint + "?", endpoint + "#fragment", "https://x/a/../b"])
     assert.equal(endpointHost(url), "");
   for (const snapshots of [[], [scope, scope], [{ ...scope, member: "other:main" }]])
-    assert.throws(() => checkPreview({ ...preview, review: { project: "trails", snapshots } }, services), /does not match/);
+    assert.throws(() => checkPreview({ ...preview, review: { project: "trails", snapshots } },
+      services, [{ kind: "text", text: "Path closed" }]), /does not match/);
 });
 
 // Exercise the mounted controls at their host request boundary. No provider,
@@ -671,6 +672,72 @@ async function inspectPublic(ui, selected, input_schema) {
   await ui.click("Review tool definition", { url: endpoint, operation: selected, definition_sha256, input_schema });
 }
 
+const limitLabel = "Result text limit per read";
+
+for (const optional of [false, true]) {
+  test(`${optional ? "optional" : "required"} public reads need explicit confirmation of the chosen text limit`, async t => {
+    const ui = await mount(t, optional ? { ...services, required: [], optional: [scope] } : services);
+    const { document, edit, click, calls, button } = ui;
+    const host = limit => ({ ...preview, review: { project: "trails",
+      [optional ? "http_reads" : "startup_http_reads"]: [{ ...scope, raw_operation: operation, url: endpoint,
+        public_definition_sha256: definition_sha256, public_arguments: {}, ...limit }] } });
+    const binding = { kind: "public", url: endpoint, operation, definition_sha256, public_arguments: {}, confirm: "read" };
+    await edit("Source", "public");
+    await edit("Public HTTPS MCP endpoint", endpoint);
+    assert.ok(!document.body.textContent.includes(limitLabel));
+    await inspectPublic(ui, operation, { type: "object" });
+    assert.match(document.body.textContent, /16 KiB \(default\).*64 KiB.*truncates.*model costs/);
+    const check = () => document.querySelector('[type="checkbox"]');
+    await act(async () => check().click());
+    await edit(limitLabel, "64");
+    assert.equal(check().checked, false);
+    await click("Review service access");
+    assert.deepEqual(calls.map(c => c.action), ["discover", "inspect"]);
+    await act(async () => check().click());
+    await click("Review service access", host({}));
+    assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ ...binding, public_result_kib: 64 }] });
+    assert.ok(!button("Approve service setup"));
+    await click("Review service access", host({ public_result_kib: 64 }));
+    assert.match(document.body.textContent, /Result text limit · 64 KiB per read/);
+    assert.ok(button("Approve service setup").disabled);
+    await click("Edit sources");
+    await edit(limitLabel, "16");
+    assert.equal(check().checked, false);
+    await act(async () => check().click());
+    await click("Review service access", host({ public_result_kib: 64 }));
+    assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [binding] });
+    assert.ok(!button("Approve service setup"));
+    await click("Review service access", host({}));
+    assert.match(document.body.textContent, /Result text limit · 16 KiB per read/);
+  });
+}
+
+test("a larger result limit belongs only to the inspected public operation and endpoint", async t => {
+  const ui = await mount(t);
+  const { edit, click, document } = ui;
+  const limit = () => [...document.querySelectorAll("label")].find(label =>
+    label.firstElementChild.textContent === limitLabel)?.querySelector("select");
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  await inspectPublic(ui, operation, {});
+  await edit(limitLabel, "64");
+  await click("Choose again");
+  await inspectPublic(ui, "GET_MAP", {});
+  assert.equal(limit().value, "16");
+  await edit(limitLabel, "64");
+  const url = "https://maps.example/other";
+  await edit("Public HTTPS MCP endpoint", url);
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url, operations: ["GET_MAP"] });
+  await edit("Operation reported by the server", "GET_MAP");
+  await click("Review tool definition", { url, operation: "GET_MAP", definition_sha256 });
+  assert.equal(limit().value, "16");
+  for (const source of ["oauth", "hosted:0", "text", "report"]) {
+    await edit("Source", source);
+    assert.ok(!limit());
+  }
+});
+
 test("a linked lead uses no documentation address, needs an exact inspection and fills only a fresh editable draft", async t => {
   const ui = await mount(t, finderServices);
   const { click, edit, calls, button, document } = ui;
@@ -1034,12 +1101,23 @@ test("saved sources show only committed scopes, actual tools and safe source met
   assert.match(groups[0], /Available at startup \(2\).*writer:main.*map.read.*trail-map.*Purpose update.*Fixed excerpt.*Tool map/);
   assert.match(groups[0], /researcher:main.*alerts.*Local JSON report.*Maximum age 3600 seconds.*Tool alerts/);
   assert.match(groups[1], /Optional sources \(2\).*Service with sign-in.*https:\/\/maps.example:8443.*Tool routes_2/);
-  assert.match(groups[1], /Public service.*https:\/\/weather.example.*Tool forecast/);
+  assert.match(groups[1], /Public service.*https:\/\/weather.example.*Result text limit · 16 KiB per read.*Tool forecast/);
   assert.match(groups[2], /Skipped optional reads \(1\).*writer:main.*map.read.*traffic.*update/);
   assert.doesNotMatch(groups[2], /Tool/);
   assert.match(summary().textContent, /grants no access.*Earlier grants may still be active/);
   assert.equal(ready.at(-1), true);
   assert.deepEqual(calls, []);
+});
+
+test("only public sources can project an expanded result limit in the saved inventory", async t => {
+  const saved = { ...savedExcerpt, kind: "public", origin: "https://maps.example", public_result_kib: 64 };
+  const { document, ready } = await mount(t, { ...stopped, saved_sources: [saved] });
+  assert.match(document.body.textContent, /Public service.*Result text limit · 64 KiB per read/);
+  assert.equal(ready.at(-1), true);
+  assert.ok(savedSourceSummary({ ...stopped, saved_sources: [{ ...saved, public_result_kib: 16 }] }));
+  for (const public_result_kib of ["64", 128, null])
+    assert.equal(savedSourceSummary({ ...stopped, saved_sources: [{ ...saved, public_result_kib }] }), null);
+  assert.equal(savedSourceSummary({ ...stopped, saved_sources: [{ ...savedExcerpt, public_result_kib: 64 }] }), null);
 });
 
 test("malformed, incomplete or mismatched saved sources withhold readiness and expose no private fields", async t => {

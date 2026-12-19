@@ -92,8 +92,28 @@ fn public_routes_require_explicit_opt_in_and_unambiguous_pins() {
             None,
         )
     };
-    assert!(parse(&file).is_ok());
+    let legacy = parse(&file).unwrap();
+    let mut expanded = file.clone();
+    for (group, name) in [("startup_http_reads", HISTORY), ("http_reads", DECISION)] {
+        assert!(
+            legacy
+                .public_read(name)
+                .unwrap()
+                .get("public_result_kib")
+                .is_none()
+        );
+        expanded[group][0]["public_result_kib"] = json!(64);
+        assert_eq!(
+            parse(&expanded).unwrap().public_read(name).unwrap()["public_result_kib"],
+            64
+        );
+    }
     for (key, value) in [
+        ("public_result_kib", Value::Null),
+        ("public_result_kib", json!("64")),
+        ("public_result_kib", json!(32)),
+        ("public_result_kib", json!(65)),
+        ("public_result_kib", json!(0)),
         ("account", json!("reader")),
         ("account", Value::Null),
         ("public_definition_sha256", Value::Null),
@@ -137,6 +157,11 @@ fn public_routes_require_explicit_opt_in_and_unambiguous_pins() {
         .remove("public_definition_sha256");
     row["account"] = json!("reader");
     assert!(parse(&mixed).is_ok());
+    for kib in [16, 64] {
+        let mut invalid = mixed.clone();
+        invalid["http_reads"][0]["public_result_kib"] = json!(kib);
+        assert!(parse(&invalid).is_err());
+    }
     mixed["http_reads"][0]["server"] = json!("history");
     assert!(matches!(
         parse(&mixed),

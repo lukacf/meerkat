@@ -1372,6 +1372,7 @@ unreachable. Copy the file outside the repository and review these fields.
 | `hosted` | For a bundled route, choose the exact identity, strategy and library digest from `hosted-reads`. Supply exactly one of `hosted` and `url`. |
 | `account` | For OAuth, use the provider's stable subject ID. Keep passwords and tokens out of this file. |
 | `public_definition_sha256` | For a public HTTPS read, use the definition digest from inspection and omit `account`. Only direct URLs support this mode. |
+| `public_result_kib` | Optional for an account-free public read only. Use the number `16` (default) or `64` for the maximum UTF-8 text returned per call. Larger results may increase model costs. |
 | `raw_operation` | Review the actual server operation. It must be read-only and restrict the result to the declared resource for the reviewed arguments. |
 | `public_arguments` | Pin all arguments, or omit for `{}`. Treat the arguments as visible to the member and its model. Never include secrets, private data or account details. |
 

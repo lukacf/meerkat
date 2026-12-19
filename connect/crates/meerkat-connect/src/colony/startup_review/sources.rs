@@ -19,9 +19,17 @@ pub(super) struct SavedSource {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Source {
     Excerpt,
-    Report { max_age_seconds: u64 },
-    Public { origin: String },
-    Account { origin: String },
+    Report {
+        max_age_seconds: u64,
+    },
+    Public {
+        origin: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_result_kib: Option<super::PublicResultLimit>,
+    },
+    Account {
+        origin: String,
+    },
 }
 
 fn origin(url: &str) -> Result<String> {
@@ -45,6 +53,11 @@ pub(super) fn inventory(
                 Source::Report { max_age_seconds }
             } else if let Some(public) = records.public_read(name) {
                 Source::Public {
+                    public_result_kib: public
+                        .get("public_result_kib")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?,
                     origin: origin(
                         public["url"]
                             .as_str()

@@ -4,7 +4,7 @@ use super::{
     ContentDigest, DestinationError, DestinationReads, Id, PublicReadArguments, Route,
     ServiceAccess, SnapshotCatalog, SnapshotScope, ToolDispatchContext,
 };
-use crate::provisioning::http::{PublicInspection, endpoint};
+use crate::provisioning::http::{PublicInspection, PublicResultLimit, endpoint};
 use serde::Serialize;
 use serde_json::Value;
 use std::{num::NonZeroU64, sync::Arc};
@@ -16,6 +16,8 @@ pub(super) struct PublicRead {
     raw_operation: Id,
     public_arguments: PublicReadArguments,
     public_definition_sha256: ContentDigest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_result_kib: Option<PublicResultLimit>,
     #[serde(skip)]
     required: bool,
 }
@@ -39,6 +41,7 @@ impl PublicRead {
             url,
             raw_operation: Id::new(row.raw_operation).map_err(|_| DestinationError::Document)?,
             public_arguments: row.public_arguments,
+            public_result_kib: row.public_result_kib,
             public_definition_sha256: row
                 .public_definition_sha256
                 .ok_or(DestinationError::Document)?,
@@ -73,6 +76,7 @@ impl PublicRead {
                         read.raw_operation.clone(),
                         &read.public_definition_sha256,
                         &read.public_arguments,
+                        read.public_result_kib.unwrap_or_default(),
                     )
                     .await
                     .ok()

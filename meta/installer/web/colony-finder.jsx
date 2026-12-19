@@ -2,6 +2,7 @@ import React, { useRef, useState } from "react";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { endpointHost, matchesInputs, registryKeyword, scopeKey, suggestedRows } from "./colony-services.mjs";
 
+const serviceFallback = "If the operation or its inputs are unclear, Finder may suggest a service and registry keywords.";
 const modes = {
   keywords: {
     label: "Suggest registry keywords",
@@ -10,12 +11,12 @@ const modes = {
   },
   suggest: {
     label: "Suggest a service without web search",
-    notice: "The model uses its existing knowledge. Suggestions may be outdated.",
+    notice: "The model uses its existing knowledge. Suggestions may be outdated. " + serviceFallback,
     send: "Send to model",
   },
   web: {
     label: "Research with web search",
-    notice: "The model can share your request with a search provider. Web search availability depends on your host and provider. Results may be outdated.",
+    notice: "The model can share your request with a search provider. Web search availability depends on your host and provider. Results may be outdated. " + serviceFallback,
     send: "Send and allow web search",
   },
   exa: {
@@ -82,6 +83,17 @@ function checkRequest(request, fields) {
 }
 
 function checkResult(result, mode, task) {
+  const unusable = "No usable suggestion. Try another public description or choose a source below.";
+  if (result && Object.hasOwn(result, "connector")) {
+    const { connector } = result;
+    const terms = connector?.keywords;
+    if ((mode === "suggest" || mode === "web") && Object.keys(result).length === 1 &&
+        connector && typeof connector === "object" && !Array.isArray(connector) && Object.keys(connector).length === 4 &&
+        [connector.provider, connector.source, connector.rationale].every(visible) && endpointHost(connector.source) &&
+        Array.isArray(terms) && terms.length >= 1 && terms.length <= 3 && new Set(terms).size === terms.length &&
+        terms.every(term => registryKeyword(term) && term === term.toLowerCase())) return { connector };
+    throw new Error(unusable);
+  }
   if (visible(result?.finder_error)) throw new Error(result.finder_error);
   if (mode === "draft") {
     const values = result?.public_arguments;
@@ -102,10 +114,12 @@ function checkResult(result, mode, task) {
         endpointHost(lead.source) && lead.public_arguments && typeof lead.public_arguments === "object" &&
         !Array.isArray(lead.public_arguments)) return { lead };
   }
-  throw new Error("No usable suggestion. Try another public description or choose a source below.");
+  throw new Error(unusable);
 }
 
-function Suggestion({ keywords, lead, services, drafts, transfer }) {
+function Suggestion({ keywords: terms, lead, connector, services, drafts, transfer }) {
+  const service = lead ?? connector;
+  const keywords = connector?.keywords ?? terms;
   const { allow_public: allowPublic, required, optional = [] } = services;
   const reads = [...required, ...optional];
   const [target, setTarget] = useState(reads.length === 1 ? scopeKey(reads[0]) : "");
@@ -117,18 +131,23 @@ function Suggestion({ keywords, lead, services, drafts, transfer }) {
     : "";
   const canTransfer = target && !blocked;
   return <div>
+    {service && <>
+      <h4>Unverified suggestion · <bdi>{service.provider}</bdi></h4>
+      <p><bdi>{service.rationale}</bdi></p>
+      <p>Suggested documentation · <code><bdi>{service.source}</bdi></code></p>
+    </>}
     {lead ? <>
-      <h4>Unverified suggestion · <bdi>{lead.provider}</bdi></h4>
-      <p><bdi>{lead.rationale}</bdi></p>
-      <p>Suggested documentation · <code><bdi>{lead.source}</bdi></code></p>
       <p>Suggested operation · <code><bdi>{lead.operation}</bdi></code></p>
       <p>Suggested public arguments</p>
       <pre>{JSON.stringify(lead.public_arguments, null, 2)}</pre>
       <p>Verify the publisher, endpoint, operation and read scope independently. The documentation address
         may differ from the service endpoint. Linking only saves a suggestion in this form.</p>
     </> : <>
+      {connector && <p>Finder suggested a service only. Verify the publisher, endpoint, operation and inputs independently.</p>}
       <h4>Suggested keywords</h4>
-      <p>Review a keyword below before sending it to the public registry.</p>
+      <p>{!connector ? "Review a keyword below before sending it to the public registry."
+        : allowPublic ? "Choose a keyword to copy it into the search form. You decide whether to search the public registry."
+        : "Public registry search is unavailable for this setup."}</p>
     </>}
     {allowPublic && <>
       <Field label="Team read" value={target} onChange={setTarget}>

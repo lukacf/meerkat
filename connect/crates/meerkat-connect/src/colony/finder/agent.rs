@@ -44,22 +44,46 @@ pub(super) async fn keywords(
 }
 
 fn parse_keywords(text: &str) -> Result<Vec<String>, &'static str> {
-    use meerkat_connect::provisioning::research::registry::valid_keyword;
+    use meerkat_connect::provisioning::research::registry::valid_suggestions;
     const INVALID: &str = "No usable public registry keywords";
     if text.len() > 1024 {
         return Err(INVALID);
     }
     let terms: Vec<String> = serde_json::from_str(text).map_err(|_| INVALID)?;
-    if !(1..=3).contains(&terms.len())
-        || terms.iter().enumerate().any(|(i, term)| {
-            !valid_keyword(term)
-                || term.bytes().any(|b| b.is_ascii_uppercase())
-                || terms[..i].contains(term)
-        })
-    {
-        return Err(INVALID);
+    valid_suggestions(&terms).then_some(terms).ok_or(INVALID)
+}
+
+#[cfg(unix)]
+pub(in super::super) enum Discovery {
+    Read(ReadLead),
+    Connector(meerkat_connect::provisioning::lead::ConnectorLead),
+}
+
+#[cfg(unix)]
+impl super::Finder<'_> {
+    pub(in super::super) async fn discover(&self, need: &str) -> super::Result<Discovery> {
+        use meerkat_connect::provisioning::lead::ConnectorLead;
+        let web = match self.settings.search {
+            Search::Off => false,
+            Search::Core => true,
+            Search::Exa => return Err("Exa requires operation evidence".into()),
+        };
+        let prompt = ConnectorLead::discovery_prompt(need, web)
+            .ok_or("Expected a public description of 1–256 bytes")?;
+        let (text, _) = Box::pin(turn(
+            self.config,
+            self.settings,
+            prompt,
+            Some((self.settings.search, need)),
+        ))
+        .await?;
+        // Parse each strict shape from the original text. Never discard
+        // unknown fields or silently collapse duplicate argument names.
+        ReadLead::parse(need, &text)
+            .map(Discovery::Read)
+            .or_else(|| ConnectorLead::parse(need, &text).map(Discovery::Connector))
+            .ok_or_else(|| "No usable public suggestion".into())
     }
-    Ok(terms)
 }
 
 pub(super) async fn suggest(

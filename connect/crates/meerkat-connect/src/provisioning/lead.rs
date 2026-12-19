@@ -23,6 +23,7 @@ pub fn citation(source: &str) -> bool {
     })
 }
 
+#[cfg(feature = "connector-research")]
 pub(super) fn valid(
     need: &str,
     provider: &str,
@@ -30,6 +31,10 @@ pub(super) fn valid(
     operation: &str,
     rationale: &str,
 ) -> bool {
+    super::valid_public_operation(operation) && valid_service(need, provider, source, rationale)
+}
+
+fn valid_service(need: &str, provider: &str, source: &str, rationale: &str) -> bool {
     for (text, limit) in [
         (need, 256),
         (provider, 128),
@@ -40,7 +45,7 @@ pub(super) fn valid(
             return false;
         }
     }
-    provider_name(provider) && super::valid_public_operation(operation) && citation(source)
+    provider_name(provider) && citation(source)
 }
 
 pub(super) fn provider_name(provider: &str) -> bool {
@@ -122,18 +127,51 @@ Public need (quoted data)   {data}"#
             return None;
         }
         let row: Self = serde_json::from_str(raw).ok()?;
-        (valid(
+        (super::valid_public_operation(&row.operation)
+            && public_evidence(need, &row.provider, &row.source, &row.rationale))
+        .then_some(row)
+    }
+}
+
+fn public_evidence(need: &str, provider: &str, source: &str, rationale: &str) -> bool {
+    valid_service(need, provider, source, rationale)
+        && source.starts_with("https://")
+        && !source.contains('@')
+        && rationale
+            .chars()
+            .all(|c| c == '\'' || c == '"' || c == '\\' || c.escape_debug().count() == 1)
+}
+
+/// A browser Finder suggestion without an operation. Only a keyword can
+/// be copied to the registry form. The citation is never a server address.
+#[cfg(feature = "colony-host")]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorLead {
+    provider: String,
+    source: String,
+    rationale: String,
+    keywords: Vec<String>,
+}
+
+#[cfg(feature = "colony-host")]
+impl ConnectorLead {
+    /// Allow either a complete ReadLead or a service-only suggestion.
+    pub fn discovery_prompt(need: &str, web_search: bool) -> Option<String> {
+        ReadLead::request(
             need,
-            &row.provider,
-            &row.source,
-            &row.operation,
-            &row.rationale,
-        ) && row.source.starts_with("https://")
-            && !row.source.contains('@')
-            && row
-                .rationale
-                .chars()
-                .all(|c| c == '\'' || c == '"' || c == '\\' || c.escape_debug().count() == 1))
+            web_search,
+            "If asked to find a connector without a specific read, or if the exact operation or a required selector is missing, return a service suggestion INSTEAD. Use exactly four fields: provider, source and rationale as above, plus keywords (an array of one to three distinct lowercase public MCP Registry search terms, best first). Use the short hyphenated product name first, without words like MCP or server. Each term must be 2-80 ASCII letters, digits, dots, dashes or underscores starting with a letter or digit. Never include task details, selectors, private names, accounts, URLs or credentials in keywords. Omit operation and public_arguments entirely for a service suggestion. If unsure of the service or documentation, return null.",
+        )
+    }
+
+    pub fn parse(need: &str, raw: &str) -> Option<Self> {
+        if !public_need(need) || raw.len() > 16384 || !raw.trim_start().starts_with('{') {
+            return None;
+        }
+        let row: Self = serde_json::from_str(raw).ok()?;
+        (public_evidence(need, &row.provider, &row.source, &row.rationale)
+            && super::research::registry::valid_suggestions(&row.keywords))
         .then_some(row)
     }
 }
@@ -142,6 +180,50 @@ Public need (quoted data)   {data}"#
 mod tests {
     use super::*;
     const VALID: &str = r#"{"provider":"Calendar","source":"https://calendar.example.org/docs","operation":"get_date","rationale":"Reads one date","public_arguments":{"year":2026}}"#;
+    #[cfg(feature = "colony-host")]
+    #[test]
+    fn discovery_can_recommend_a_service_without_proposing_a_read() {
+        const SERVICE: &str = r#"{"provider":"Calendar","source":"https://calendar.example.org/docs","rationale":"Find a date","keywords":["calendar","date"]}"#;
+        let need = "public \"calendar\" connector";
+        for web in [false, true] {
+            let prompt = ConnectorLead::discovery_prompt(need, web).unwrap();
+            assert!(prompt.contains("Omit operation and public_arguments"));
+            assert_eq!(prompt.contains("Web search is disabled"), !web);
+            assert!(prompt.ends_with(r#""public \"calendar\" connector""#));
+            assert!(!ReadLead::prompt(need, web).unwrap().contains("keywords"));
+        }
+        assert!(ConnectorLead::discovery_prompt("abc\n", false).is_none());
+        let service = ConnectorLead::parse(need, SERVICE).unwrap();
+        assert_eq!(service.keywords, ["calendar", "date"]);
+        assert!(ReadLead::parse(need, SERVICE).is_none());
+        assert!(ConnectorLead::parse(need, VALID).is_none());
+        for extra in [
+            r#""operation":"get_date""#,
+            r#""public_arguments":{}"#,
+            r#""approved":true"#,
+            r#""keywords":["date"]"#,
+        ] {
+            let mixed = format!("{{{extra},{}", &SERVICE[1..]);
+            assert!(ConnectorLead::parse(need, &mixed).is_none());
+            assert!(ReadLead::parse(need, &mixed).is_none());
+        }
+        for bad in [
+            SERVICE.replace("Find", r#"\u202eFind"#),
+            SERVICE.replace("/docs", "/docs?x"),
+            SERVICE.replace("Calendar", "slash/name"),
+            SERVICE.replace("https://", "https://user@"),
+            SERVICE.replace("\"date\"", "\"calendar\""),
+            SERVICE.replace("\"date\"", "\"Date\""),
+            SERVICE.replace("\"date\"", "\"https://example.org\""),
+            SERVICE.replace("\"date\"", "\"a1\",\"b2\",\"c3\""),
+            format!("{SERVICE}{SERVICE}"),
+            format!("{SERVICE}{}", " ".repeat(16384)),
+            r#"["Calendar","https://calendar.example.org/docs","Find",["calendar"]]"#.into(),
+        ] {
+            assert!(ConnectorLead::parse(need, &bad).is_none());
+        }
+    }
+
     #[test]
     fn only_listing_selection_may_defer_missing_selectors() {
         for search in [true, false] {

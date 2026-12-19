@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Action, Field } from "./colony-services-fields.jsx";
-import { endpointHost, scopeKey } from "./colony-services.mjs";
+import { endpointHost, registryKeyword, scopeKey, suggestedRows } from "./colony-services.mjs";
 
 const modes = {
   keywords: {
@@ -43,27 +43,54 @@ function checkResult(result, mode) {
   throw new Error("No usable suggestion. Try another public description or choose a source below.");
 }
 
-function Suggestion({ keywords, lead, allowPublic }) {
-  if (keywords) return <div role="status">
-    <h4>Suggested keywords</h4>
-    <ul>{keywords.map((term, i) => <li key={i}><bdi>{term}</bdi></li>)}</ul>
-    <p>{allowPublic
-      ? "To search, choose Public MCP service or registry below, open Find a public server and enter a keyword."
-      : "Check the suggested terms with the service publisher."} No registry search has run.</p>
-  </div>;
-  return <div role="status">
-    <h4>Unverified suggestion · <bdi>{lead.provider}</bdi></h4>
-    <p><bdi>{lead.rationale}</bdi></p>
-    <p>Suggested documentation · <code><bdi>{lead.source}</bdi></code></p>
-    <p>Suggested operation · <code><bdi>{lead.operation}</bdi></code></p>
-    <p>Suggested public arguments</p>
-    <pre>{JSON.stringify(lead.public_arguments, null, 2)}</pre>
-    <p>Verify the publisher, endpoint, operation and read scope independently before choosing a source below.
-      The documentation address may differ from the service endpoint. No service has been configured.</p>
+function Suggestion({ keywords, lead, services, drafts, transfer }) {
+  const { allow_public: allowPublic, required, optional = [] } = services;
+  const reads = [...required, ...optional];
+  const [target, setTarget] = useState(reads.length === 1 ? scopeKey(reads[0]) : "");
+  const draft = drafts[target] ?? {};
+  const blocked = draft.kind && draft.kind !== "public" ? "Clear the existing source first or choose another read."
+    : keywords && (draft.profile || draft.url || draft.registry?.keyword) ? "Clear the existing source or search term first."
+    : lead && draft.finderLead ? "A suggestion is already linked. Remove it below before linking another."
+    : lead && (draft.args?.length || draft.confirmed) ? "This read already has arguments or confirmation. Review it below."
+    : "";
+  const canTransfer = target && !blocked;
+  return <div>
+    {lead ? <>
+      <h4>Unverified suggestion · <bdi>{lead.provider}</bdi></h4>
+      <p><bdi>{lead.rationale}</bdi></p>
+      <p>Suggested documentation · <code><bdi>{lead.source}</bdi></code></p>
+      <p>Suggested operation · <code><bdi>{lead.operation}</bdi></code></p>
+      <p>Suggested public arguments</p>
+      <pre>{JSON.stringify(lead.public_arguments, null, 2)}</pre>
+      <p>Verify the publisher, endpoint, operation and read scope independently. The documentation address
+        may differ from the service endpoint. Linking only saves a suggestion in this form.</p>
+    </> : <>
+      <h4>Suggested keywords</h4>
+      <p>Review a keyword below before sending it to the public registry.</p>
+    </>}
+    {allowPublic && <>
+      <Field label="Team read" value={target} onChange={setTarget}>
+        <option value="">Choose a read…</option>
+        {reads.map((scope, i) => <option key={scopeKey(scope)} value={scopeKey(scope)}>
+          {i < required.length ? "Required" : "Optional"} · {scope.member} · {scope.resource} · {scope.operation} · {scope.purpose} · {scope.tool}
+        </option>)}
+      </Field>
+      {blocked && <p role="status">{blocked}</p>}
+    </>}
+    {keywords && <ul>{keywords.map((term, i) => <li key={i}>
+      {allowPublic && registryKeyword(term)
+        ? <Action disabled={!canTransfer} onClick={() => transfer(target, { registry: { keyword: term, fromFinder: true } })}>
+          Review search for “{term}”
+        </Action>
+        : <bdi>{term}</bdi>}
+    </li>)}</ul>}
+    {lead && allowPublic && (suggestedRows(lead.public_arguments)?.length
+      ? <Action disabled={!canTransfer} onClick={() => transfer(target, { finderLead: lead })}>Link suggestion to read</Action>
+      : <p>No fixed public arguments to suggest. Review the server’s inputs manually.</p>)}
   </div>;
 }
 
-function FinderForm({ models, providers, allowPublic, run, finderId }) {
+function FinderForm({ models, providers, run, finderId, ...destination }) {
   const [model, setModel] = useState("");
   const [mode, setMode] = useState("");
   const [need, setNeed] = useState("");
@@ -128,13 +155,13 @@ function FinderForm({ models, providers, allowPublic, run, finderId }) {
         <Action primary onClick={send}>{route.send}</Action>
       </div>
     </section> : <Action disabled={!valid} onClick={preview}>Review Finder request</Action>}
-    {result && <Suggestion {...result} allowPublic={allowPublic} />}
+    {result && <Suggestion {...result} {...destination} />}
   </>;
 }
 
-export function ColonyFinder({ services, run, finderId }) {
+export function ColonyFinder({ services, run, finderId, drafts, transfer }) {
   const [open, setOpen] = useState(false);
-  const { finder_models: models, finder_providers: providers, allow_public: allowPublic } = services;
+  const { finder_models: models, finder_providers: providers } = services;
   if (!Array.isArray(models) || !models.length || !providers ||
       !models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]))) return null;
   // The planner owns a single-use request. Never reuse it with a changed
@@ -145,6 +172,7 @@ export function ColonyFinder({ services, run, finderId }) {
     <Action aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? "Close Finder" : "Help me find a service"}
     </Action>
-    {open && <FinderForm key={key} models={models} providers={providers} allowPublic={allowPublic} run={run} finderId={finderId} />}
+    {open && <FinderForm key={key} models={models} providers={providers} services={services}
+      run={run} finderId={finderId} drafts={drafts} transfer={transfer} />}
   </section>;
 }

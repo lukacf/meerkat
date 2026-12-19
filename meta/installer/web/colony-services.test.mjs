@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
-import { checkPreview, endpointHost, fixedArguments, prepareReads } from "./colony-services.mjs";
+import { checkPreview, endpointHost, fixedArguments, prepareReads, scopeKey, suggestedRows } from "./colony-services.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -481,4 +481,156 @@ test("another setup call retires the host's pending Finder request", async t => 
   await click("Search public registry for “maps”", { listings: [] });
   assert.ok(!button("Send to model"));
   assert.deepEqual(calls.map(call => call.action), ["finder_preview", "registry"]);
+});
+
+test("a Finder keyword opens just the selected read’s registry review and keeps every external call explicit", async t => {
+  const optional = { ...scope, tool: "later", purpose: "later", server: "connect-2" };
+  const ui = await mount(t, { ...finderServices, optional: [optional] });
+  const { click, edit, calls, button, document } = ui;
+  await edit("Source", "text");
+  await edit("One-line excerpt", "private");
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", finderReview("keywords"));
+  await click("Send to model", { keywords: ["trains", "times", "unsafe keyword"] });
+  const review = "Review search for “trains”";
+  assert.ok(button(review).disabled);
+  assert.ok(!button("Review search for “unsafe keyword”"));
+  await edit("Team read", scopeKey(scope));
+  assert.ok(button(review).disabled);
+  await edit("Team read", scopeKey(optional));
+  await click(review);
+  const [first, second] = document.querySelectorAll('[aria-label="writer:main · trail-map"]');
+  assert.equal(first.querySelector("input").value, "private");
+  assert.equal(second.querySelector("select").value, "public");
+  assert.ok(second.querySelector("details").open);
+  assert.equal(document.activeElement === second.querySelector("details input"), true);
+  assert.equal(document.activeElement.value, "trains");
+  assert.ok(button("Review search for “times”").disabled);
+  assert.deepEqual(calls.map(c => c.action), ["finder_preview", "finder_query"]);
+  await edit("Public keyword", "edited");
+  assert.ok(button(review).disabled);
+  await click("Search public registry for “edited”", { listings: [{ name: "Trains", version: "1", endpoint }] });
+  assert.deepEqual(calls.at(-1), { action: "registry", keyword: "edited", confirm: "search" });
+  await click("Use this address");
+  assert.equal(second.querySelector("details").open, false);
+  assert.equal(button("Use this address").disabled, true);
+  assert.equal(button("List tools at maps.example").disabled, true);
+  assert.equal(calls.length, 3);
+  await edit("Public keyword", "");
+  assert.ok(button(review).disabled);
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url: endpoint, operations: [operation] });
+  assert.deepEqual(calls.at(-1), { action: "discover", url: endpoint, confirm: "inspect maps.example" });
+  await edit("Public HTTPS MCP endpoint", "");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(!button("Review tool definition"));
+  assert.ok(button("List tools at maps.example").disabled);
+  await edit("Source", "", 1);
+  await click(review);
+  assert.equal(second.querySelector("details input").value, "trains");
+  assert.equal(first.querySelector("input").value, "private");
+});
+
+const suggestion = { provider: "Maps", source: "https://docs.example/maps", operation, rationale: "Public maps",
+  public_arguments: { region: "north/1", count: 0, open: false, id: "001" } };
+const fill = "I verified the endpoint and operation · Fill arguments";
+const link = "Link suggestion to read";
+
+async function inspectPublic(ui, selected, input_schema) {
+  await ui.edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await ui.click("List tools at maps.example", { url: endpoint, operations: [operation, "GET_MAP"] });
+  assert.ok(ui.button("Review tool definition").disabled);
+  await ui.edit("Operation reported by the server", selected);
+  await ui.click("Review tool definition", { url: endpoint, operation: selected, definition_sha256, input_schema });
+}
+
+test("a linked lead uses no documentation address, needs an exact inspection and fills only a fresh editable draft", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, calls, button, document } = ui;
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { lead: suggestion });
+  await click(link);
+  assert.ok(button(link).disabled);
+  assert.ok(!button(fill));
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] input[maxlength="2048"]').value, "");
+  assert.equal(calls.length, 2);
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(!button(fill));
+  await inspectPublic(ui, "GET_MAP", { type: "object" });
+  assert.ok(!button(fill));
+  assert.match(document.body.textContent, /does not match this suggestion/);
+  await click("Choose again");
+  await inspectPublic(ui, operation, { type: "object", required: ["missing"] });
+  assert.ok(!button(fill));
+  await click("Choose again");
+  await inspectPublic(ui, operation, { type: "object", properties: { id: { type: "integer" } } });
+  assert.ok(!button(fill));
+  await click("Choose again");
+  await inspectPublic(ui, operation, { type: "object", required: ["count"],
+    properties: { count: { type: "integer" }, id: { type: "string" }, open: { type: "boolean" } } });
+  assert.ok(button(fill));
+  await click("Add argument");
+  await edit("Name", "mine");
+  assert.ok(!button(fill));
+  await click("Remove");
+  const check = document.querySelector('[type="checkbox"]');
+  await act(async () => check.click());
+  assert.ok(!button(fill));
+  await act(async () => check.click());
+  const before = calls.length;
+  await click(fill);
+  assert.ok(!button(fill));
+  assert.ok(button(link).disabled);
+  assert.equal(check.checked, false);
+  await click("Review service access");
+  assert.equal(calls.length, before);
+  await edit("Value", "south/2");
+  await act(async () => check.click());
+  await click("Review service access", new Error("Host declined"));
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "public", url: endpoint, operation,
+    definition_sha256, public_arguments: { ...suggestion.public_arguments, region: "south/2" }, confirm: "read" }] });
+  assert.ok(calls.every(c => !JSON.stringify(c).includes(suggestion.source)));
+});
+
+test("linking after inspection stays with the selected read when another uses the same operation", async t => {
+  const other = { ...scope, member: "editor:main", tool: "edit", server: "connect-2" };
+  const ui = await mount(t, { ...finderServices, required: [scope, other] });
+  const { edit, click, button, document, render } = ui;
+  await edit("Source", "profile:0");
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url: endpoint, operations: [operation] });
+  await click("Review tool definition", { url: endpoint, operation, definition_sha256, input_schema: { type: "object" } });
+  await edit("Source", "profile:0", 1);
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { lead: suggestion });
+  await edit("Team read", scopeKey(other));
+  await click(link);
+  assert.ok(!button(fill));
+  await click("Remove suggestion");
+  await edit("Team read", scopeKey(scope));
+  await click(link);
+  await render({ ...finderServices, required: [other, scope] });
+  await click(fill);
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] input').value, "region");
+  assert.equal(document.querySelector('[aria-label="editor:main · trail-map"] input').value, "");
+});
+
+test("Finder cannot link malformed arguments or offer registry handoff without public setup", async t => {
+  for (const invalid of [null, {}, ["ok"], "a b", -1, 1.5, Number.MAX_SAFE_INTEGER + 1])
+    assert.equal(suggestedRows({ good: 1, bad: invalid }), null);
+  assert.equal(suggestedRows({ "bad key": "ok" }), null);
+  assert.equal(suggestedRows(Object.fromEntries(Array.from({ length: 17 }, (_, i) => ["k" + i, 0]))), null);
+  const ui = await mount(t, finderServices);
+  const { click, edit, render, button } = ui;
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { lead: { ...suggestion, public_arguments: { good: 1, bad: [1] } } });
+  assert.ok(!button(link));
+  await edit("Research method", "keywords");
+  await click("Review Finder request", finderReview("keywords"));
+  await click("Send to model", { keywords: ["maps"] });
+  await render({ ...finderServices, allow_public: false });
+  assert.ok(!button("Review search for “maps”"));
 });

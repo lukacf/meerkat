@@ -98,6 +98,14 @@ you would send. You can ask for keywords first, then decide whether to
 search the public registry. Check the suggested service against its
 publisher before choosing it. Sending a research request grants no access.
 
+Select the **Team read** that needs the service. **Review search** copies
+a keyword into that read’s search form. Check it before choosing **Search
+public registry**. To use a suggested operation, choose **Link suggestion
+to read**. The documentation link may differ from the server address.
+Verify the address independently, list its tools and review the operation.
+If the inputs match, you can copy the suggested arguments into the form.
+Check every value before requesting access.
+
 Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name

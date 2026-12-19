@@ -279,6 +279,18 @@ pause does no work. Resuming a template wakes only the children it paused.
 Changing a child’s selector and delivery settings together advances the
 revision once and moves the frontier only when the selector changes.
 
+A role template controls only the subscriptions it installed. An
+independent subscription can already occupy the proposed child ID, even
+for the same member. The proposal stays pending and the independent
+subscription keeps capturing under its own selector. Pausing, resuming,
+replacing or cancelling the template leaves that subscription alone.
+
+The subscription checkpoint records its issuer at creation. Reusing the
+ID after retention creates a new checkpoint with its own issuer. Older
+stores use their recorded role link and member, including any refusal
+that identified an independent occupant. The public subscription response
+keeps its existing shape.
+
 Declaration reconciliation distinguishes a cancelled subscription from a
 subscription that ended when its member or mobs left. A missing end reason
 is a storage fault. The reconciler leaves the declaration available for a

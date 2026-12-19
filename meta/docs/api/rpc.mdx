@@ -13153,8 +13153,11 @@ unresolved_batches}`: a paused template pauses its live children and makes
 no new ones, its resume resumes every child its pause paused (a child an
 operator paused itself stays paused), and its cancel cancels the template
 and its children as a subscription's cancel does.
-Children are subscriptions: `subscriptions/get` and `subscriptions/list`
-read them.
+The `children` array contains only subscriptions this template installed.
+When an independent subscription already holds a proposed child ID, the
+role child stays pending. The existing subscription keeps its selector
+and receives no template changes, even when it names the same member.
+Use `subscriptions/get` and `subscriptions/list` to read child subscriptions.
 
 ### Mob announcement health
 

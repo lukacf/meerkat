@@ -1918,7 +1918,7 @@ impl AnnouncementService {
             other => crate::mob_announcements::rpc::refusal_kind(&other),
         });
         let delivery = |state: Option<SubscriptionState>| match (&deliverable, state) {
-            (_, Some(state)) if state != SubscriptionState::Active => None,
+            (_, Some(state)) if !registration::delivery_ready(state) => None,
             (None, Some(_)) => Some(DeclaredDelivery::Ready),
             (Some(cause), Some(_)) => Some(DeclaredDelivery::Refused {
                 cause: cause.clone(),
@@ -1958,38 +1958,37 @@ impl AnnouncementService {
             }
             records.push(record);
         }
-        let children = self
-            .stored("role_children", |store| async move {
-                store.role_children().await
-            })
-            .await?;
-        for child in children {
-            if !templates.contains(child.template_id.as_str()) {
+        for template in templates {
+            let id = SubscriptionId::new(template)?;
+            let Some(found) = self
+                .stored("role_template_children", move |store| async move {
+                    store.role_template_children(&id).await
+                })
+                .await?
+            else {
                 continue;
+            };
+            for (child, state) in found.children {
+                let status = match child.status {
+                    RoleChildStatus::Applied => DeclarationStatus::Applied,
+                    RoleChildStatus::Pending => DeclarationStatus::Pending,
+                    RoleChildStatus::Left => DeclarationStatus::Left,
+                    RoleChildStatus::Suppressed => DeclarationStatus::Suppressed,
+                };
+                let delivery = if status == DeclarationStatus::Applied {
+                    delivery(state)
+                } else {
+                    None
+                };
+                records.push(DeclarationRecordView {
+                    kind: DeclarationRecordKind::RoleChild,
+                    id: child.subscription_id.to_string(),
+                    status,
+                    refusal: child.refusal,
+                    collection: None,
+                    delivery,
+                });
             }
-            let status = match child.status {
-                RoleChildStatus::Applied => DeclarationStatus::Applied,
-                RoleChildStatus::Pending => DeclarationStatus::Pending,
-                RoleChildStatus::Left => DeclarationStatus::Left,
-                RoleChildStatus::Suppressed => DeclarationStatus::Suppressed,
-            };
-            let delivery = if status == DeclarationStatus::Applied {
-                let state = self
-                    .subscription(&child.subscription_id)
-                    .await?
-                    .map(|found| found.state);
-                delivery(state)
-            } else {
-                None
-            };
-            records.push(DeclarationRecordView {
-                kind: DeclarationRecordKind::RoleChild,
-                id: child.subscription_id.to_string(),
-                status,
-                refusal: child.refusal,
-                collection: None,
-                delivery,
-            });
         }
         Ok(DeclarationsView {
             revision,

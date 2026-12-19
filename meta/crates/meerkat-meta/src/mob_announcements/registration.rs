@@ -4,7 +4,7 @@
 
 mod machine;
 use super::{
-    declarations::{DeclarationStatus, RoleTemplate},
+    declarations::{DeclarationStatus, RoleTemplate, role_child_id},
     sources::{AnnouncementSource, SourceChange, SourceState},
     store::{DeclarationMark, RoleChild, RoleChildStatus},
     types::{
@@ -18,6 +18,19 @@ use machine::{
     RegistrationPhase as Phase,
 };
 
+/// Creation takes an explicit issuer. Only a role template can install
+/// its member as a child.
+pub(super) enum InstallationBy<'a> {
+    Independent,
+    Template(&'a RoleTemplate),
+}
+
+/// A compatibility read from a database written before issuer receipts.
+pub(super) enum LegacyBinding {
+    RoleLink,
+    Independent,
+}
+
 pub(super) fn inconsistent() -> Error {
     Error::Storage("inconsistent announcement registration or disposition".into())
 }
@@ -25,9 +38,7 @@ pub(super) fn inconsistent() -> Error {
 #[must_use]
 pub(super) struct Decision {
     effect: Effect,
-    phase: Phase,
-    revision: u64,
-    generation: u64,
+    state: State,
     template: Option<SubscriptionId>,
 }
 
@@ -36,14 +47,48 @@ impl Decision {
         &self.effect
     }
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.state.revision
     }
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.state.generation
     }
 
     pub fn subscription_state(&self) -> Result<SubscriptionState> {
-        SubscriptionState::from_registration_phase(self.phase)
+        if self.state.source {
+            return Err(inconsistent());
+        }
+        SubscriptionState::from_registration_phase(self.state.registration_phase)
+    }
+
+    /// Installation is a fact of the original creation. The same id may
+    /// be proposed by a role and an independent subscription, even for
+    /// the same member. Only a successful creation binds a child.
+    pub fn install(
+        self,
+        subscription: Subscription,
+        role: InstallationBy<'_>,
+    ) -> Result<MemberRecord> {
+        if self.effect != Effect::Created
+            || self.state.template
+            || self.state.source
+            || subscription.revision != self.revision()
+            || subscription.state != self.subscription_state()?
+        {
+            return Err(inconsistent());
+        }
+        let issuer = match role {
+            InstallationBy::Independent => Issuer::Independent,
+            InstallationBy::Template(template) => {
+                if role_child_id(&template.id, &subscription.member)? != subscription.id {
+                    return Err(inconsistent());
+                }
+                Issuer::Template(template.id.clone())
+            }
+        };
+        Ok(MemberRecord {
+            subscription,
+            issued_by: issuer,
+        })
     }
 
     /// Only the parent effect can authorize a cascade. The original host
@@ -62,7 +107,76 @@ impl Decision {
     }
 
     pub fn source_state(&self) -> Result<SourceState> {
-        SourceState::from_registration_phase(self.phase)
+        if !self.state.source {
+            return Err(inconsistent());
+        }
+        SourceState::from_registration_phase(self.state.registration_phase)
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Issuer {
+    Independent,
+    Template(SubscriptionId),
+    // Only the absence of the field can select the previous format.
+    #[default]
+    #[serde(skip)]
+    PriorFormat,
+}
+
+impl Issuer {
+    fn prior_format(&self) -> bool {
+        matches!(self, Self::PriorFormat)
+    }
+}
+
+/// Private storage envelope. The issuer is immutable for the lifetime
+/// of the subscription. It disappears when retention removes the row.
+/// Public subscriptions and operation receipts retain their wire shape.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct MemberRecord {
+    #[serde(flatten)]
+    pub(super) subscription: Subscription,
+    #[serde(default, skip_serializing_if = "Issuer::prior_format")]
+    issued_by: Issuer,
+}
+
+impl MemberRecord {
+    pub fn state(&self) -> SubscriptionState {
+        self.subscription.state
+    }
+
+    /// A pending request can name an occupied id. Recover only the
+    /// registration installed for this particular child. An unrelated
+    /// occupant is still present when the transaction tries a fresh put.
+    pub fn linked_to(
+        &mut self,
+        child: &RoleChild,
+        legacy: impl FnOnce() -> Result<LegacyBinding>,
+    ) -> Result<bool> {
+        if self.issued_by.prior_format() {
+            self.issued_by = match legacy()? {
+                LegacyBinding::RoleLink => Issuer::Template(child.template_id.clone()),
+                LegacyBinding::Independent => Issuer::Independent,
+            };
+        }
+        Ok(self.child_owner(child)?.is_some())
+    }
+
+    fn child_owner(&self, child: &RoleChild) -> Result<Option<Owner>> {
+        if child.subscription_id != self.subscription.id {
+            return Err(inconsistent());
+        }
+        match &self.issued_by {
+            Issuer::Template(template)
+                if *template == child.template_id && child.member == self.subscription.member =>
+            {
+                Row::Member(Some(&self.subscription)).owner().map(Some)
+            }
+            Issuer::Template(_) | Issuer::Independent => Ok(None),
+            Issuer::PriorFormat => Err(inconsistent()),
+        }
     }
 }
 
@@ -103,6 +217,10 @@ macro_rules! checkpoint_states {
 
 checkpoint_states!(SubscriptionState => Active, Paused, Cancelled, Ended);
 checkpoint_states!(SourceState => Active, Paused, Ended);
+
+pub(super) fn delivery_ready(state: SubscriptionState) -> bool {
+    state.registration_phase().ready()
+}
 
 pub(super) fn retains_subscription(state: SubscriptionState) -> bool {
     state.registration_phase().retains_registration()
@@ -218,12 +336,9 @@ impl Row<'_> {
         if let Effect::Stale = effect {
             return Err(self.refusal(effect));
         }
-        let state = owner.state();
         Ok(Decision {
             effect,
-            phase: state.registration_phase,
-            revision: state.revision,
-            generation: state.generation,
+            state: owner.state().clone(),
             template: match self {
                 Self::Template(Some(template)) => Some(template.id.clone()),
                 _ => None,
@@ -319,25 +434,8 @@ impl Row<'_> {
     }
 }
 
-/// Verify the member and the registration together. Neither the child
-/// link alone nor a decoded terminal phase proves an end.
-fn child_owner(child: &RoleChild, row: Option<&Subscription>) -> Result<Owner> {
-    if row.is_some_and(|s| s.id != child.subscription_id || s.member != child.member) {
-        return Err(inconsistent());
-    }
-    Row::Member(row).owner()
-}
-
-pub(super) fn child_state(
-    child: &RoleChild,
-    row: Option<&Subscription>,
-) -> Result<Option<SubscriptionState>> {
-    child_owner(child, row)?;
-    Ok(row.map(|member| member.state))
-}
-
-/// A template's instruction for its children. Each member still decides
-/// whether to accept it using its own pause provenance and checkpoint.
+/// Only an issued template instruction can construct a cascade.
+#[must_use]
 pub(super) struct Cascade {
     template: SubscriptionId,
     change: SubscriptionChange,
@@ -348,7 +446,7 @@ impl Cascade {
         &self.template
     }
 
-    pub fn child(&self, child: &RoleChild, row: Option<&Subscription>) -> Result<Child> {
+    pub fn child(&self, child: &RoleChild, row: Option<&MemberRecord>) -> Result<Child> {
         if self.template != child.template_id {
             return Err(inconsistent());
         }
@@ -358,10 +456,11 @@ impl Cascade {
             SubscriptionChange::Resume => Input::ParentResume { held },
             SubscriptionChange::Cancel => Input::ParentCancel,
         };
-        match child_owner(child, row)?
-            .step(input)
-            .ok_or_else(inconsistent)?
-        {
+        let mut owner = match row {
+            Some(stored) => stored.child_owner(child)?.ok_or_else(inconsistent)?,
+            None => Owner::new(),
+        };
+        match owner.step(input).ok_or_else(inconsistent)? {
             Effect::Child {
                 issue,
                 retain_pause,

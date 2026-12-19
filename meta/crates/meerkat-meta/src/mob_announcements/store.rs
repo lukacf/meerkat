@@ -1241,7 +1241,8 @@ pub enum SubscriptionVerbOutcome {
 }
 
 /// A role template with its children, each with its subscription's state
-/// now (`None`: no subscription has its id).
+/// now. A proposal has no subscription until this template installs it.
+/// A row occupying the id independently still gives `None` here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateChildren {
     pub template: RoleTemplate,

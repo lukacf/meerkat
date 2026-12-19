@@ -53230,7 +53230,7 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
             .expect_err("materialization prepare caller must be cancelled")
             .is_cancelled()
     );
-    let phase_while_persistence_is_gated = {
+    let aborting_while_persistence_is_gated = {
         let sessions = machine.sessions.read().await;
         let entry = sessions
             .get(&session_id)
@@ -53239,18 +53239,17 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
             .materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .phase
+            .is_aborting()
     };
-    assert_ne!(
-        phase_while_persistence_is_gated,
-        crate::RuntimeActorMaterializationClaimPhase::Aborting,
+    assert!(
+        !aborting_while_persistence_is_gated,
         "caller cancellation must not begin rollback while revive persistence is unresolved"
     );
 
     release_lifecycle_commit.notify_one();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let phase = {
+            let vacant = {
                 let sessions = machine.sessions.read().await;
                 let entry = sessions
                     .get(&session_id)
@@ -53259,9 +53258,9 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .phase
+                    .is_vacant()
             };
-            if phase == crate::RuntimeActorMaterializationClaimPhase::Vacant {
+            if vacant {
                 break;
             }
             tokio::task::yield_now().await;

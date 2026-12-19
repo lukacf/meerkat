@@ -3287,11 +3287,7 @@ async fn every_live_caller_is_refused_while_the_settlement_task_holds_the_regist
             .materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(claim_state.current.is_none());
-        assert!(matches!(
-            claim_state.phase,
-            crate::RuntimeActorMaterializationClaimPhase::Vacant
-        ));
+        assert!(claim_state.is_vacant());
     }
     publisher.release.notify_one();
 

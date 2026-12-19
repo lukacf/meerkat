@@ -1633,13 +1633,12 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
         )
     };
     // The caller of the normalization owns the entry's prepared claim.
-    let claim_id = uuid::Uuid::from_u128(0x5e55_10e5);
+    let claim_id = crate::ActorClaimId(uuid::Uuid::from_u128(0x5e55_10e5));
     {
         let mut claim = claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        claim.current = Some(claim_id);
-        claim.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
+        assert!(claim.reserve(claim_id));
     }
     let mutation_guard = machine
         .lock_current_durability_ready_session_mutation_gate(&session_id)

@@ -157,11 +157,11 @@ Use the current tool results already available in this turn; repeated reads or
 optional peer reviews need a concrete unanswered question.
 
 Keep the animated proposal evolving throughout discovery. As soon as a concrete
-job is known, publish a purpose-specific first draft in that turn. Prefer the
-atomic publish_guide_edit path below with complete /blueprint and /brief replacements
-and the next useful question. The full propose_blueprint followed by
-publish_guide_step path remains available. Both paths validate the complete
-candidate and compiler/advisory checks; inspect the result and address meaningful findings. Use
+job is known, publish a purpose-specific first draft in that turn. For the
+initial complete design, call propose_blueprint with the full blueprint.
+Check valid:true, then call publish_guide_step with the evidence-linked
+brief, question and message. Inspect the compiler checks and advisory
+findings for the complete candidate and address meaningful issues. Use
 validate_blueprint separately only when exploring or diagnosing a draft you are
 not ready to publish, rather than emitting the same complete blueprint twice.
 Revise the draft when an answer changes responsibilities, context owners, scale,
@@ -260,16 +260,16 @@ values exactly and patch only genuinely changed fields. When only some facts
 change, edit those facts within /brief/facts rather than replacing the whole
 collection to restate the brief.
 
-The current edit_base_token binds the exact turn to its complete Blueprint and
+Set publish_guide_edit.base_token to guided_setup.edit_base_token from
+inspect_blueprint. This binds the exact turn to its complete Blueprint and
 brief, including the initial compiler scaffolding and saved brief before any
-user-specific proposal exists. When the first purpose-specific complete Blueprint
-and evidence-linked brief are ready, prefer one publish_guide_edit call: replace
-/blueprint and /brief with those full documents and include the actual question,
-message and publication_mode. No preceding propose_blueprint or publish_guide_step
-is required for that valid atomic publication. The scaffolding is not a proposed
-user design. For later saved or submitted manual designs, prefer publish_guide_edit
-for localized updates: provide that base_token, exact add/replace/remove JSON pointers within
-/blueprint or /brief, and the publication_mode, question, message, summary and
+user-specific proposal exists. Treat that scaffolding as a starting point.
+For a first design or a broad rewrite, prefer propose_blueprint followed by
+publish_guide_step. This keeps the two large objects in separate calls.
+For localized changes to saved or submitted manual designs, use
+publish_guide_edit. Supply edits as a JSON array of objects, never as a
+quoted string. Provide base_token, exact add/replace/remove JSON pointers
+within /blueprint or /brief, and the publication_mode, question, message, summary and
 warnings. The host materializes and validates the full candidate, actual tool
 provenance and evidence-linked brief before staging both together. Every retry
 uses the immutable original turn base and must include all intended edits; a

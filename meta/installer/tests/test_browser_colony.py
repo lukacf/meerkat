@@ -712,3 +712,24 @@ async def test_closing_forge_during_stop_preserves_uncertainty(api):
     api.app.state.browser = browser_colony.BrowserColony(api.client)
     api.client.control.side_effect = None
     assert (await api.get()).json()["status"] == "unconfirmed"
+
+async def test_account_lookup_stays_in_setup_and_never_binds_or_persists_the_reply(api):
+    plan_id = (await api.post("plan")).json()["review_id"]
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+    for patch in ({"account": "other"}, {"callback": "other"}, {"confirm": True}, {"operation": "read"}, {"inputs": []}):
+        assert (await api.post("setup", review_id=plan_id, command={**command, **patch})).status_code == 422
+    api.plan.setup.assert_not_called()
+    result = {
+        "url": command["url"],
+        "account": "verified-operator",
+        "operations": ["get_map"],
+        "inputs": [{"operation": "get_map", "fields": [{"name": "map_region", "type": "string", "required": True}]}],
+    }
+    api.plan.setup.return_value = {"services": api.plan.services, "result": result}
+    response = await api.post("setup", review_id=plan_id, command=command)
+    assert response.status_code == 200 and response.json()["result"] == result
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()
+    saved = (await api.get()).text
+    assert "verified-operator" not in saved and "map_region" not in saved
+    assert api.store.get(api.state["id"]) == api.state

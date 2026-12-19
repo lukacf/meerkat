@@ -199,6 +199,8 @@ function binding(draft, services, optional) {
       ...(draft.resultKib === 64 && { public_result_kib: 64 }) };
   }
   if (!account?.trim()) throw new Error("Enter the verified account subject ID.");
+  if (kind === "oauth" && new URL(url).href !== url)
+    throw new Error("Add a trailing slash to the root endpoint before continuing.");
   if (kind === "oauth") return { ...fixed, url, account };
   const pin = hostedSource(services, draft.hosted);
   if (!pin) throw new Error("Choose an available hosted service.");

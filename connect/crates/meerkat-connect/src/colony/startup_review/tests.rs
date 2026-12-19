@@ -635,6 +635,10 @@ async fn public_discovery_obeys_the_destination_host_before_touching_any_service
             confirm: "search".into(),
             after: Some(ContentDigest::of_bytes(b"disabled")),
         },
+        Action::LookupAccount {
+            url: "https://example.invalid/mcp".into(),
+            confirm: "sign in example.invalid".into(),
+        },
         Action::Discover {
             url: "https://example.invalid/mcp".into(),
             confirm: "cancel".into(),
@@ -960,5 +964,79 @@ async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<(
     assert_eq!(status["saved_sources"][0]["tool"], excerpt["tool"]);
     assert!(!status.to_string().contains("private local evidence"));
     assert!(team.plan.requirements()?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_requires_its_own_domain_confirmation_and_never_accepts_slack_or_private_inputs()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, dir.path()).await?;
+    let preview = review
+        .act(&team, TEAM, &config, dir.path(), prepare())
+        .await?;
+    for (url, confirm, reason) in [
+        (
+            "https://example.invalid",
+            "sign in example.invalid",
+            "trailing slash",
+        ),
+        (
+            "https://example.invalid/mcp",
+            "inspect example.invalid",
+            "Confirm the exact domain",
+        ),
+        (
+            "https://example.invalid/mcp",
+            "sign in other.invalid",
+            "Confirm the exact domain",
+        ),
+        (
+            "https://mcp.slack.com/mcp",
+            "sign in mcp.slack.com",
+            "registered Slack",
+        ),
+        (
+            "https://mcp.slack.com./mcp",
+            "sign in mcp.slack.com.",
+            "registered Slack",
+        ),
+        (
+            "https://example.invalid/mcp?a=b",
+            "sign in example.invalid",
+            "HTTPS service",
+        ),
+        (
+            "https://127.0.0.1/mcp",
+            "sign in 127.0.0.1",
+            "public domain",
+        ),
+    ] {
+        let action = Action::LookupAccount {
+            url: url.into(),
+            confirm: confirm.into(),
+        };
+        let error = review
+            .act(&team, TEAM, &config, dir.path(), action)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    assert!(
+        review
+            .act(&team, TEAM, &config, dir.path(), authorize(&preview))
+            .await
+            .is_err()
+    );
+    assert!(dir.path().read_dir()?.next().is_none());
+    let request = json!({"action":"lookup_account", "url":"https://example.invalid/mcp", "confirm":"sign in example.invalid"});
+    assert!(serde_json::from_value::<Action>(request.clone()).is_ok());
+    for field in ["account", "callback", "token", "operation", "server"] {
+        let mut extra = request.clone();
+        extra[field] = json!("unexpected");
+        assert!(serde_json::from_value::<Action>(extra).is_err());
+    }
     Ok(())
 }

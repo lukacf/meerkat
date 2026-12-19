@@ -69,6 +69,10 @@ pub(super) enum Action {
         #[serde(default, deserialize_with = "registry_after")]
         after: Option<ContentDigest>,
     },
+    LookupAccount {
+        url: String,
+        confirm: String,
+    },
     Discover {
         url: String,
         confirm: String,
@@ -311,6 +315,23 @@ async fn unchanged(
         (Directory::Empty, false) | (Directory::Interrupted, true) => Ok(()),
         _ => Err("Destination state changed. Review the selected team again.".into()),
     }
+}
+
+fn account_endpoint(value: &str) -> Result<url::Url> {
+    if value.len() > 2048 || !citation(value) {
+        return Err("Expected an HTTPS service URL without credentials, query or fragment.".into());
+    }
+    let parsed = url::Url::parse(value)?;
+    if parsed.as_str() != value {
+        return Err("Use the canonical endpoint with a trailing slash for the root path.".into());
+    }
+    if parsed
+        .host_str()
+        .is_some_and(|host| host.trim_end_matches('.') == "mcp.slack.com")
+    {
+        return Err("Choose the registered Slack channel source for this service.".into());
+    }
+    Ok(parsed)
 }
 
 fn line(text: &str) -> Result<()> {
@@ -734,6 +755,31 @@ impl Review {
                     Err(reason) => Err(reason.into()),
                 }
             }
+            Action::LookupAccount { url, confirm } => {
+                if self.interrupted
+                    || self
+                        .addition
+                        .as_ref()
+                        .is_some_and(|a| a.retrying() || !a.has_choices())
+                {
+                    return Err(
+                        "Finish the existing selection before discovering an account.".into(),
+                    );
+                }
+                let parsed = account_endpoint(&url)?;
+                let domain = parsed.domain().ok_or("Expected a public domain.")?;
+                if confirm != format!("sign in {domain}") {
+                    return Err("Confirm the exact domain before signing in.".into());
+                }
+                // Keep this ephemeral inventory out of public discovery, Finder
+                // and the destination. A later Prepare pins the operator's choice.
+                Ok(Box::pin(http::lookup_account(
+                    team.definition.id.as_str(),
+                    config,
+                    &url,
+                ))
+                .await)
+            }
             Action::Discover { url, confirm } => {
                 self.inventory = None;
                 if url.len() > 2048 || !citation(&url) {
@@ -875,20 +921,7 @@ impl Review {
                     public_arguments,
                     confirm,
                 } => {
-                    if url.len() > 2048 || !citation(&url) {
-                        return Err(
-                            "Expected an HTTPS service URL without credentials, query or fragment."
-                                .into(),
-                        );
-                    }
-                    if url::Url::parse(&url)?
-                        .host_str()
-                        .is_some_and(|host| host.trim_end_matches('.') == "mcp.slack.com")
-                    {
-                        return Err(
-                            "Choose the registered Slack channel source for this service.".into(),
-                        );
-                    }
+                    account_endpoint(&url)?;
                     line(&account)?;
                     route["url"] = json!(url);
                     route["account"] = json!(account);

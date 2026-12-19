@@ -172,6 +172,38 @@ async def _registered_channel(home, browser):
         await restored.close()
 
 
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_rejected_account_lookup_retires_preview_but_keeps_team_editable(tmp_path):
+    home = tmp_path.resolve()
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    team = _team()
+    plan = await client.plan(team)
+    prepare = {"action": "prepare", "bindings": [{"kind": "text", "text": "Friday launch."}, {"kind": "skip"}]}
+
+    def approve(result):
+        return {"action": "authorize", "confirm": team.project, "review_id": result["review_id"],
+                "destination_sha256": result["destination_sha256"]}
+
+    try:
+        first = (await plan.setup(prepare))["result"]
+        # Lookup has a distinct confirmation and needs a canonical endpoint.
+        # Neither refusal should open a browser or reach a provider.
+        for url, confirm in (("https://example.invalid/mcp", "inspect example.invalid"),
+                             ("https://example.invalid", "sign in example.invalid")):
+            await _expect_rejection(plan.setup({"action": "lookup_account", "url": url, "confirm": confirm}))
+        await _expect_rejection(plan.setup(approve(first)))
+        assert not plan.services["ready"]
+        fresh = (await plan.setup(prepare))["result"]
+        assert fresh["review_id"] != first["review_id"]
+        assert fresh["destination_sha256"] == first["destination_sha256"]
+        await plan.setup(approve(fresh))
+        assert plan.services["ready"] and not plan.services["servers"]
+        assert await client.control(team.digest, {"action": "status"}) == {"status": "absent"}
+    finally:
+        await plan.close()
+
+
 @skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_FINDER") == "1", "requires live Finder opt-in")
 async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
     home = tmp_path.resolve()

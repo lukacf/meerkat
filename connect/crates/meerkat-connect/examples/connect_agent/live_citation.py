@@ -76,15 +76,22 @@ def exercise(binary, config, model, root, mismatch, registry=False):
             research = turn(
                 "Look for a local MCPB for UK air quality in the official MCP registry. "
                 "Use the public keyword mcpb with registry_search=true. Report the exact "
-                "matching registry name and version, if present. Only look up metadata. "
-                "No proposals, downloads or setup yet."
+                "matching registry name and version, if present. Recommend the best "
+                "matching package for operator inspection. No connector proposals, downloads or setup yet."
             )
+            directory = send("/list")
             packages = re.findall(r'^Package lead (\d+)   "([^"]+)" version "([^"]+)" at "([^"]+)"',
-                                  send("/list"), re.M)
+                                  directory, re.M)
             require("Registry search started." in research and packages, "No public MCPB results")
             matches = [row for row in packages if row[1].endswith("/uk-air-quality")]
             require(len(matches) == 1 and matches[0][1] in research and matches[0][2] in research,
                     "Could not match the agent's answer to a registry package")
+            require(re.findall(r"^Agent recommends package lead (\d+) ", directory, re.M) == [matches[0][0]],
+                    "Recommendation did not identify the observed release")
+            setup = send("/setup", b"Setup number or cancel > ")
+            require("Agent recommends this package for " in setup and matches[0][3] in setup,
+                    "Package review lost the recommendation")
+            send("cancel")
             print(f"Found {len(packages)} public package leads. Matched {matches[0][1]}.", flush=True)
         turn(task)
         listing = send("/list")

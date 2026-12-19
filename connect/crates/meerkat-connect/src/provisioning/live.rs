@@ -2,8 +2,8 @@
 
 use super::{Connector, mcpb::StagedMcpb};
 use meerkat_core::{
-    AgentToolDispatcher, McpAccountDeclaration, McpOperationObservation, McpServerAccess,
-    SessionRuntimeBindings, ToolGrantId, ToolGrantIssuer, ToolGrantSubject, ToolSourceKind,
+    AgentToolDispatcher, McpOperationObservation, McpServerAccess, SessionRuntimeBindings,
+    ToolGrantId, ToolGrantIssuer, ToolGrantSubject, ToolSourceKind,
     approval::decision::{Sha256Digest, StoredDecision},
 };
 use meerkat_mcp::McpRouterAdapter;
@@ -153,8 +153,7 @@ pub(super) async fn attach_reviewed(
             config
                 .tool_names
                 .insert(operation.into(), offer.tool.clone());
-            config.account = Some(McpAccountDeclaration::NoAccount);
-            config
+            super::mcpb::account_free(config).map_err(|_| AttachError::Software)?
         }
         #[cfg(feature = "agent-host")]
         Source::Http(route) => {

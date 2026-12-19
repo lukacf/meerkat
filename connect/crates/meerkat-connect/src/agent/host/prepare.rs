@@ -4,7 +4,7 @@ use meerkat_connect::provisioning::{
     ContentDigest, DeclaredEffect, Id,
     acquisition::{
         Selection,
-        preview::{Release, ReviewInputs},
+        preview::{Preview, Release, ReviewInputs},
     },
     proposal::{BundleLead, Proposal},
     research::registry::PackageListing,
@@ -76,12 +76,12 @@ pub(super) fn show_packages(packages: &[PackageListing]) {
         }
     }
     eprintln!(
-        "During /prepare of a matching operation citation, enter package N at the archive prompt. Verify its URL, contents and SHA-256 independently."
+        "For a self-contained, account-free Node MCPB, use /setup to review a one-time launch to list tools. With an operation citation, enter package N at the /prepare archive prompt. Verify its URL, contents and SHA-256 independently."
     );
 }
 
 // An exact menu choice selects a URL and an additional consistency check.
-// Only the operator supplies the trusted digest and the operation schema.
+// Only the operator supplies the trusted digest.
 fn archive_choice(
     answer: String,
     packages: &[PackageListing],
@@ -112,7 +112,7 @@ fn archive_choice(
     Ok((answer, None))
 }
 
-fn checked_release<'a>(
+pub(super) fn checked_release<'a>(
     proposal: &'a Proposal,
     digest: &ContentDigest,
     supplied: Option<&'a BundleLead>,
@@ -250,6 +250,15 @@ pub(super) async fn confirm_attachment(
     Ok(continuation.answer(command, &answer))
 }
 
+pub(super) async fn publisher_details(terminal: &Terminal) -> Result<(Id, String)> {
+    let publisher = Id::new(terminal.ask("Verified publisher ID").await?)?;
+    let license = terminal.ask("Verified license").await?;
+    if license.trim().is_empty() {
+        return Err("Missing license".into());
+    }
+    Ok((publisher, license))
+}
+
 impl Session<'_> {
     pub(super) async fn prepare(
         &mut self,
@@ -275,7 +284,7 @@ impl Session<'_> {
                 return Err("Use /setup for this built-in integration".into());
             }
             eprintln!(
-                "Supply a self-contained Node MCPB and the exact public input schema for {:?}. Keep credentials and private settings out of both.",
+                "Supply a self-contained Node MCPB for {:?}. Keep credentials and private settings out of both.",
                 proposal.operation
             );
             eprintln!(
@@ -285,7 +294,15 @@ impl Session<'_> {
             show_packages(&packages);
             let (url, registry_pin) =
                 archive_choice(terminal.ask("Verified HTTPS archive URL").await?, &packages)?;
+            eprintln!(
+                "Enter the path to the exact public input schema or type list to review a one-time launch to look up this operation. Listing runs trusted software as your OS user and requires a package without settings or arguments."
+            );
             let path = terminal.ask("Public input schema JSON file").await?;
+            if path == "list" {
+                return self
+                    .list_citation(terminal, proposal, url, registry_pin)
+                    .await;
+            }
             if matches!(path.as_str(), "" | "cancel") {
                 return Err("Cancelled".into());
             }
@@ -328,6 +345,18 @@ impl Session<'_> {
             Ok((preview, archive))
         })
         .await??;
+        self.review_release(terminal, proposal, preview, archive, None)
+            .await
+    }
+
+    pub(super) async fn review_release(
+        &mut self,
+        terminal: &Terminal,
+        proposal: &Proposal,
+        preview: Preview,
+        archive: File,
+        verified: Option<(Id, String)>,
+    ) -> Result<AfterAcceptance> {
         let manifest = preview.manifest();
         let name = Id::new(&manifest.name)?;
         let operation = &proposal.operation;
@@ -349,11 +378,10 @@ impl Session<'_> {
         eprintln!(
             "Independently review the code and license at this exact archive digest. Confirm it is self-contained and needs no account. Public settings must contain no secrets."
         );
-        let publisher = Id::new(terminal.ask("Verified publisher ID").await?)?;
-        let license = terminal.ask("Verified license").await?;
-        if license.trim().is_empty() {
-            return Err("Missing license".into());
-        }
+        let (publisher, license) = match verified {
+            Some(details) => details,
+            None => publisher_details(terminal).await?,
+        };
         let mut configuration = BTreeMap::new();
         for key in manifest.user_config.keys() {
             let value = terminal.ask(&format!("Public setting {key}")).await?;

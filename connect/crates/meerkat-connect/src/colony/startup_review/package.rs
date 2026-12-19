@@ -37,20 +37,6 @@ pub(super) enum Step {
     Install(Box<Pending>),
 }
 
-fn check_version(runtime: &Runtime, minimum: [u32; 3]) -> Result<()> {
-    let version = runtime
-        .version()
-        .strip_prefix('v')
-        .ok_or("Invalid Node version.")?
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if version.as_slice() < minimum.as_slice() {
-        return Err("This release requires a newer Node runtime.".into());
-    }
-    Ok(())
-}
-
 fn validate_input(
     url: &str,
     host: &str,
@@ -220,7 +206,7 @@ impl Request {
         local_mirror: bool,
     ) -> Result<(Pending, Value)> {
         let preview = self.release()?.inspect(&mut archive)?;
-        check_version(&runtime, preview.minimum_node())?;
+        toolkit_package::check_mcpb_node_version(runtime.version(), preview.minimum_node())?;
         let draft = preview.draft(self.inputs)?;
         let digest = ContentDigest::of_bytes(&draft);
         let software = ReviewedBundle::from_review(&draft, &digest, &self.proposal)?;

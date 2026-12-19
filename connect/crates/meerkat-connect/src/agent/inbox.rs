@@ -22,6 +22,7 @@ enum Suggestion {
     Connector(Box<Proposal>),
     Server(String, HostedLead),
     Registry(Listing, String, String),
+    Package(PackageListing, String, String),
 }
 
 struct Entry {
@@ -36,7 +37,7 @@ impl Entry {
     fn proposal(&self) -> Option<(&Proposal, Option<&str>)> {
         match &self.suggestion {
             Suggestion::Connector(proposal) => Some((proposal, self.observation.as_deref())),
-            Suggestion::Server(..) | Suggestion::Registry(..) => None,
+            Suggestion::Server(..) | Suggestion::Registry(..) | Suggestion::Package(..) => None,
         }
     }
 }
@@ -150,7 +151,9 @@ impl Inbox {
             .iter()
             .filter_map(|entry| match &entry.suggestion {
                 Suggestion::Server(need, lead) => Some((need.clone(), lead.clone())),
-                Suggestion::Connector(_) | Suggestion::Registry(..) => None,
+                Suggestion::Connector(_) | Suggestion::Registry(..) | Suggestion::Package(..) => {
+                    None
+                }
             })
             .collect())
     }
@@ -183,7 +186,7 @@ impl Inbox {
         // Later searches and replays must not change the original evidence.
         let observation = match &suggestion {
             Suggestion::Connector(proposal) => self.evidence(proposal)?,
-            Suggestion::Server(..) | Suggestion::Registry(..) => None,
+            Suggestion::Server(..) | Suggestion::Registry(..) | Suggestion::Package(..) => None,
         };
         if self.publisher.is_some() && observation.is_some() {
             eprintln!(

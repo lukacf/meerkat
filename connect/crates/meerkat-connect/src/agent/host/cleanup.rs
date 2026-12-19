@@ -20,6 +20,18 @@ fn release(dir: Dir) -> io::Result<()> {
     Ok(())
 }
 
+/// A listing may seal the extraction tree before returning an error. Unseal
+/// it on every exit and let the ordinary session sweep retry if necessary.
+pub(super) struct Scratch(pub(super) tempfile::TempDir);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Ok(dir) = Dir::open_ambient_dir(self.0.path(), cap_std::ambient_authority()) {
+            let _ = release(dir);
+        }
+    }
+}
+
 pub(super) fn remove(state: tempfile::TempDir) -> io::Result<()> {
     let root = Dir::open_ambient_dir(state.path(), cap_std::ambient_authority())?;
     for entry in root.entries()? {
@@ -37,6 +49,19 @@ pub(super) fn remove(state: tempfile::TempDir) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    #[test]
+    fn listing_scratch_is_removed_before_session_shutdown() -> io::Result<()> {
+        let state = tempfile::tempdir()?;
+        let scratch = Scratch(tempfile::tempdir_in(state.path())?);
+        let tree = scratch.0.path().join("tree");
+        std::fs::create_dir(&tree)?;
+        std::fs::write(tree.join("server.mjs"), b"fixture")?;
+        std::fs::set_permissions(&tree, Permissions::from_mode(0o500))?;
+        drop(scratch);
+        assert!(state.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
     #[test]
     fn removes_nested_sealed_slots_without_following_links() -> io::Result<()> {
         let state = tempfile::tempdir()?;

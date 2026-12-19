@@ -1,6 +1,6 @@
 //! A recommendation annotates one existing, untrusted directory listing.
 //! The host never follows an address supplied by this tool.
-use super::{Inbox, Listing, ProposalError, Suggestion};
+use super::{Inbox, Listing, PackageListing, ProposalError, Suggestion};
 use async_trait::async_trait;
 use meerkat_connect::provisioning::slack;
 use meerkat_core::{
@@ -13,6 +13,21 @@ use serde_json::json;
 use std::sync::Arc;
 
 pub(crate) const NAME: &str = "recommend_registry_server";
+pub(crate) const PACKAGE: &str = "recommend_registry_package";
+
+pub(crate) fn reserved(name: &str) -> bool {
+    matches!(name, NAME | PACKAGE)
+}
+
+fn valid_text(need: &str, rationale: &str) -> bool {
+    [(need, 256), (rationale, 1024)]
+        .into_iter()
+        .all(|(text, limit)| {
+            !text.trim().is_empty()
+                && text.chars().count() <= limit
+                && !text.chars().any(char::is_control)
+        })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,13 +41,8 @@ struct Selection {
 
 impl Selection {
     fn resolve(self, listings: &[Listing]) -> Option<Suggestion> {
-        for (text, limit) in [(&self.need, 256), (&self.rationale, 1024)] {
-            if text.trim().is_empty()
-                || text.chars().count() > limit
-                || text.chars().any(char::is_control)
-            {
-                return None;
-            }
+        if !valid_text(&self.need, &self.rationale) {
+            return None;
         }
         // The model sees page-local results, never the operator's numbering.
         // A second match with different website metadata would be ambiguous.
@@ -51,7 +61,88 @@ impl Selection {
     }
 }
 
+// A model can identify a directory entry but cannot provide the checksum
+// the operator must verify independently.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageSelection {
+    name: String,
+    version: String,
+    archive_url: String,
+    need: String,
+    rationale: String,
+}
+
+fn conflicting(item: &PackageListing, packages: &[PackageListing]) -> bool {
+    packages.iter().any(|other| {
+        other.archive_url == item.archive_url && other.archive_sha256 != item.archive_sha256
+    })
+}
+
+impl PackageSelection {
+    fn resolve(self, packages: &[PackageListing]) -> Option<Suggestion> {
+        if !valid_text(&self.need, &self.rationale)
+            || [&self.need, &self.rationale].iter().any(|text| {
+                text.split(|c: char| !c.is_ascii_hexdigit())
+                    .any(|part| part.len() >= 64)
+            })
+        {
+            return None;
+        }
+        let item = packages.iter().find(|item| {
+            item.name == self.name
+                && item.version == self.version
+                && item.archive_url == self.archive_url
+        })?;
+        if conflicting(item, packages) {
+            return None;
+        }
+        Some(Suggestion::Package(item.clone(), self.need, self.rationale))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PackageReview {
+    pub item: PackageListing,
+    pub conflict: bool,
+    pub notes: Vec<String>,
+}
+
 impl Inbox {
+    pub(crate) fn package_review(
+        &self,
+        packages: &[PackageListing],
+    ) -> super::super::Result<Vec<PackageReview>> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Proposal inbox unavailable")?;
+        Ok(packages
+            .iter()
+            .map(|item| {
+                // A later search can reveal conflicting evidence. Preserve the
+                // original receipt without endorsing either digest in that case.
+                let conflict = conflicting(item, packages);
+                let notes = entries
+                    .iter()
+                    .filter_map(|entry| match &entry.suggestion {
+                        Suggestion::Package(package, need, rationale)
+                            if !conflict && package == item =>
+                        {
+                            Some(format!("for {need:?} · Unverified rationale {rationale:?}"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                PackageReview {
+                    item: item.clone(),
+                    conflict,
+                    notes,
+                }
+            })
+            .collect())
+    }
+
     pub(crate) fn registry_review(&self) -> super::super::Result<Vec<(Listing, Vec<String>)>> {
         self.annotate(self.listings()?)
     }
@@ -102,25 +193,37 @@ struct Recommender {
 
 impl Recommender {
     fn new(inbox: Arc<Inbox>) -> Self {
-        let definition = ToolDef::new(
+        let definition = |name, description, address: &str| {
+            ToolDef::new(
+                name,
+                description,
+                json!({
+                    "type":"object",
+                    "properties":{
+                        "name":{"type":"string","minLength":1,"maxLength":334},
+                        "version":{"type":"string","minLength":1,"maxLength":80},
+                        (address):{"type":"string","minLength":1,"maxLength":512},
+                        "need":{"type":"string","minLength":1,"maxLength":256},
+                        "rationale":{"type":"string","minLength":1,"maxLength":1024}
+                    },
+                    "required":["name","version",address,"need","rationale"],
+                    "additionalProperties":false
+                }),
+            )
+        };
+        let hosted = definition(
             NAME,
             "Recommend the best matching public MCP Registry listing for operator inspection. Copy name, version and endpoint exactly from one registry result. Explain the fit, alternatives and uncertainty. Use only public details. No inspection or access.",
-            json!({
-                "type":"object",
-                "properties":{
-                    "name":{"type":"string","minLength":1,"maxLength":334},
-                    "version":{"type":"string","minLength":1,"maxLength":80},
-                    "endpoint":{"type":"string","minLength":1,"maxLength":512},
-                    "need":{"type":"string","minLength":1,"maxLength":256},
-                    "rationale":{"type":"string","minLength":1,"maxLength":1024}
-                },
-                "required":["name","version","endpoint","need","rationale"],
-                "additionalProperties":false
-            }),
+            "endpoint",
+        );
+        let package = definition(
+            PACKAGE,
+            "Recommend a local MCPB for operator review before listing operations. Copy name, version and archive_url exactly from one registry.packages result. Explain the fit, alternatives and uncertainty using public details. Omit checksums. No download, launch or access.",
+            "archive_url",
         );
         Self {
             inbox,
-            tools: Arc::from([Arc::new(definition)]),
+            tools: Arc::from([Arc::new(hosted), Arc::new(package)]),
         }
     }
 }
@@ -139,7 +242,7 @@ impl AgentToolDispatcher for Recommender {
     }
 
     fn tool_mutation_class(&self, name: &str) -> ToolMutationClass {
-        if name == NAME {
+        if reserved(name) {
             ToolMutationClass::Mutating
         } else {
             ToolMutationClass::Unknown
@@ -147,7 +250,7 @@ impl AgentToolDispatcher for Recommender {
     }
 
     fn review_entry_support(&self, name: &str) -> ReviewEntrySupport {
-        if name == NAME {
+        if reserved(name) {
             ReviewEntrySupport::ConsumesAtEntry
         } else {
             ReviewEntrySupport::Unsupported
@@ -164,7 +267,7 @@ impl AgentToolDispatcher for Recommender {
         context: &ToolDispatchContext,
     ) -> Result<ToolDispatchOutcome, ToolError> {
         let denied = || ToolError::access_denied(call.name);
-        if call.name != NAME
+        if !reserved(call.name)
             || context.origin_session_id() != Some(&self.inbox.session)
             || call.id.trim().is_empty()
             || call.id.len() > 512
@@ -175,19 +278,26 @@ impl AgentToolDispatcher for Recommender {
         let run = context.run_id().ok_or_else(denied)?;
         let invalid = || {
             ToolError::invalid_arguments(
-                NAME,
-                "Copy name, version and endpoint from one eligible public registry listing in this session. Include a short public need and rationale.",
+                call.name,
+                if call.name == PACKAGE {
+                    "Copy name, version and archive_url from one observed registry package without conflicting digests. Include a short public need and rationale. Omit checksums."
+                } else {
+                    "Copy name, version and endpoint from one eligible public registry listing in this session. Include a short public need and rationale."
+                },
             )
         };
         if !call.args.get().trim_start().starts_with('{') {
             return Err(invalid());
         }
-        let selection: Selection = call.parse_args().map_err(|_| invalid())?;
-        let listings = self
-            .inbox
-            .listings()
-            .map_err(|_| ToolError::execution_failed("Registry evidence unavailable"))?;
-        let suggestion = selection.resolve(&listings).ok_or_else(invalid)?;
+        let unavailable = |_| ToolError::execution_failed("Registry evidence unavailable");
+        let suggestion = if call.name == PACKAGE {
+            let selection: PackageSelection = call.parse_args().map_err(|_| invalid())?;
+            selection.resolve(&self.inbox.packages().map_err(unavailable)?)
+        } else {
+            let selection: Selection = call.parse_args().map_err(|_| invalid())?;
+            selection.resolve(&self.inbox.listings().map_err(unavailable)?)
+        }
+        .ok_or_else(invalid)?;
         let _entered = context.enter_reviewed_effect(call, None)?;
         self.inbox
             .record(&self.inbox.session, run, call.id, suggestion)
@@ -199,7 +309,11 @@ impl AgentToolDispatcher for Recommender {
             })?;
         let receipt = json!({
             "status":"recommended_for_inspection",
-            "next":"Recorded for operator review. This did not contact or approve the server. Wait for the host to share live operation names for this service."
+            "next": if call.name == PACKAGE {
+                "Recorded for operator review only. No download, launch or access was approved. Wait for the operator to choose a package and independently verify the release. Never supply a digest."
+            } else {
+                "Recorded for operator review. This did not contact or approve the server. Wait for the host to share live operation names for this service."
+            }
         });
         Ok(ToolResult::new(call.id.into(), receipt.to_string(), false).into())
     }
@@ -208,7 +322,129 @@ impl AgentToolDispatcher for Recommender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meerkat_connect::provisioning::ContentDigest;
     use meerkat_core::{RunId, SessionId};
+
+    fn package(name: &str) -> PackageListing {
+        PackageListing {
+            name: format!("org.example/{name}"),
+            version: "1".into(),
+            archive_url: format!("https://downloads.example.org/{name}.mcpb"),
+            archive_sha256: ContentDigest::of_bytes(name.as_bytes()),
+        }
+    }
+
+    fn pick(package: &PackageListing) -> PackageSelection {
+        PackageSelection {
+            name: package.name.clone(),
+            version: package.version.clone(),
+            archive_url: package.archive_url.clone(),
+            need: "Train times".into(),
+            rationale: "Rail seems relevant. Verify coverage.".into(),
+        }
+    }
+
+    #[test]
+    fn package_recommendations_only_annotate_the_exact_observed_release() {
+        let session = SessionId::new();
+        let run = RunId::new();
+        let inbox = Inbox::new(session.clone(), None);
+        let flights = package("flights");
+        let rail = package("rail");
+        let mut packages = vec![flights.clone(), rail.clone()];
+        let choice = || pick(&rail).resolve(&packages).unwrap();
+        assert!(
+            inbox
+                .record(&SessionId::new(), &run, "pick", choice())
+                .is_err()
+        );
+        for _ in 0..2 {
+            inbox.record(&session, &run, "pick", choice()).unwrap();
+        }
+        let other = pick(&flights).resolve(&packages).unwrap();
+        assert_eq!(
+            inbox.record(&session, &run, "pick", other),
+            Err(ProposalError::Refused)
+        );
+        assert!(inbox.proposals().unwrap().is_empty());
+        assert!(inbox.servers().unwrap().is_empty());
+        assert!(
+            inbox.annotate(vec![listing("rail")]).unwrap()[0]
+                .1
+                .is_empty()
+        );
+        let rows = inbox.package_review(&packages).unwrap();
+        assert_eq!(rows[0].item, flights);
+        assert!(rows[0].notes.is_empty());
+        assert_eq!(rows[1].item, rail);
+        assert_eq!(rows[1].notes.len(), 1);
+        assert!(rows[1].notes[0].contains("Train times"));
+        assert!(rows[1].notes[0].contains("Verify coverage"));
+
+        let replaced = PackageListing {
+            archive_sha256: ContentDigest::of_bytes(b"changed"),
+            ..rail.clone()
+        };
+        assert!(
+            inbox
+                .package_review(std::slice::from_ref(&replaced))
+                .unwrap()[0]
+                .notes
+                .is_empty()
+        );
+        packages.push(replaced);
+        assert!(pick(&rail).resolve(&packages).is_none());
+        assert!(
+            inbox.package_review(&packages).unwrap()[1..]
+                .iter()
+                .all(|row| row.conflict && row.notes.is_empty())
+        );
+        packages[2].name.clone_from(&flights.name);
+        assert!(pick(&rail).resolve(&packages).is_none());
+    }
+
+    #[test]
+    fn reject_invented_mixed_and_operator_supplied_fields_in_package_recommendations() {
+        let rail = package("rail");
+        let packages = [rail.clone(), package("flights")];
+        assert!(pick(&rail).resolve(&[]).is_none());
+        let mut mixed = pick(&rail);
+        mixed.archive_url.clone_from(&packages[1].archive_url);
+        assert!(mixed.resolve(&packages).is_none());
+        let mut wrong = pick(&rail);
+        wrong.version = "2".into();
+        assert!(wrong.resolve(&packages).is_none());
+        for text in [
+            "\n".to_owned(),
+            "x".repeat(1025),
+            format!("Use {}", rail.archive_sha256),
+        ] {
+            let mut selection = pick(&rail);
+            selection.rationale = text;
+            assert!(selection.resolve(&packages).is_none());
+        }
+        let args = json!({
+            "name":rail.name,"version":rail.version,"archive_url":rail.archive_url,
+            "need":"Times","rationale":"Nearest match"
+        });
+        assert!(serde_json::from_value::<Selection>(args.clone()).is_err());
+        assert!(
+            serde_json::from_value::<PackageSelection>(args.clone())
+                .unwrap()
+                .resolve(&packages)
+                .is_some()
+        );
+        for (key, value) in [
+            ("archive_sha256", json!(rail.archive_sha256)),
+            ("approve", json!(true)),
+            ("operation", json!("run")),
+            ("endpoint", json!("https://example.org/rail")),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            assert!(serde_json::from_value::<PackageSelection>(invalid).is_err());
+        }
+    }
 
     fn listing(name: &str) -> Listing {
         Listing {

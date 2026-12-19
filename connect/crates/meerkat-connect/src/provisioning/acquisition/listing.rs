@@ -25,6 +25,9 @@ pub struct Archive {
 impl Archive {
     /// Validate provenance even for an offline copy. Never fetch implicitly.
     pub fn check_location(url: &str, source: &str) -> Result<(), PreviewError> {
+        if !crate::provisioning::proposal::BundleLead::valid_archive_url(url) {
+            return Err(PreviewError::Lead);
+        }
         download::archive_url(url).map_err(|_| PreviewError::Lead)?;
         crate::public_https::PublicUrl::parse(source).map_err(|_| PreviewError::Lead)?;
         Ok(())
@@ -92,6 +95,7 @@ impl Archive {
         Ok(Listing {
             tree,
             entrypoint,
+            minimum_node: self.minimum_node(),
             file: self.file,
         })
     }
@@ -102,6 +106,7 @@ impl Archive {
 pub struct Listing {
     tree: PathBuf,
     entrypoint: PathBuf,
+    minimum_node: [u32; 3],
     file: File,
 }
 
@@ -113,6 +118,8 @@ impl Listing {
         node: &Path,
         version: &str,
     ) -> Result<(File, BTreeMap<String, String>), InstalledReadError> {
+        toolkit_package::check_mcpb_node_version(version, self.minimum_node)
+            .map_err(|_| InstalledReadError::Node)?;
         let operations =
             installed_read::list_once(node, version, &self.entrypoint, &self.tree).await?;
         Ok((self.file, operations))

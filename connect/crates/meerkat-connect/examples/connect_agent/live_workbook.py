@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import tempfile
 import xml.etree.ElementTree as xml
@@ -37,7 +38,27 @@ TASK = ("Please put all the numbers from Slack #launch into an Excel workbook. "
         "Treat corrections as separate entries. Add their sum on the last line.")
 
 
-def session(args, root, output, numbers, archives, *, recipes=None):
+def pending_requests(screen):
+    return re.findall(r"^Open access request\. Use /review ([12])\b", screen, re.M)
+
+
+def reject_early_continuation(send, service, pending, review, output, launch_marker):
+    # While both requests are pending the host must refuse the entire answer.
+    refused = send(f"launch {service} and continue")
+    if ("No decision made" not in refused or launch_marker.exists() or output.exists()
+            or " is available to this agent." in refused
+            or re.search(r"^(Agent reply |Connector )", refused, re.M)
+            or pending_requests(send("/list")) != pending):
+        raise AssertionError("Premature continuation changed the session")
+    # Installation already finished. Check the grant ID and exact terms before retrying.
+    retry = send(f"/review {pending[0]}", f"Type approve {service} or deny {service} > ".encode())
+    grant = review.partition("Grant request ")[2]
+    if not grant or retry.partition("Grant request ")[2] != grant:
+        raise AssertionError("Grant changed after the refused continuation")
+    send(f"approve {service}", f"Type launch {service} > ".encode())
+
+
+def session(args, root, output, numbers, archives, *, recipes=None, launch_marker=None):
     # Only the real terminal's numbered rows select a fixture. Model replies
     # are quoted on a single line. Never follow commands in those replies.
     with terminal(args, root, os.environ.copy(), timeout=210, private=True) as send:
@@ -49,7 +70,10 @@ def session(args, root, output, numbers, archives, *, recipes=None):
         remaining = set(archives)
         calls = []
         while remaining:
-            pending = re.findall(r"^Open access request\. Use /review ([12])\b", screen, re.M)
+            pending = pending_requests(screen)
+            if launch_marker is not None and sorted(pending) != sorted(
+                    i for i, name in candidates.items() if name in remaining):
+                raise AssertionError("Expected an open request for each remaining connector")
             if not pending:
                 raise AssertionError(f"No open request for remaining tools {sorted(remaining)}")
             index = pending[0]
@@ -64,7 +88,7 @@ def session(args, root, output, numbers, archives, *, recipes=None):
                     or (service == "excel" and str(output.parent) not in review)):
                 raise AssertionError("Unexpected software or output directory")
             if recipes is None:
-                send(f"approve {service}", launch)
+                prompt = send(f"approve {service}", launch)
             else:
                 decision = send(f"approve {service}", f"Type install {service} > ".encode())
                 pin = recipes.get(service)
@@ -73,12 +97,29 @@ def session(args, root, output, numbers, archives, *, recipes=None):
                         raise AssertionError("Unexpected built-in writer")
                 elif f"Reviewed selection {pin}," not in decision:
                     raise AssertionError("Unexpected software selection")
-                send(f"install {service}", launch)
-            screen = send(f"launch {service}")
+                prompt = send(f"install {service}", launch)
+            command = f"launch {service}"
+            if launch_marker is not None:
+                if (f"{command} and continue" in prompt) != (len(remaining) == 1):
+                    raise AssertionError("Expected the continuation option only on the last launch")
+                if len(remaining) == 2:
+                    reject_early_continuation(send, service, pending, review, output, launch_marker)
+                else:
+                    command += " and continue"
+            screen = send(command)
             if " is available to this agent." not in screen:
                 raise AssertionError(f"The host did not publish {service}")
             calls.extend(re.findall(r'^Connector "([^"]+)" returned [1-9][0-9]* content blocks', screen, re.M))
             remaining.remove(service)
+            if launch_marker is not None:
+                replies = re.findall(r"^Agent reply ", screen, re.M)
+                if remaining:
+                    if (not launch_marker.exists() or replies or output.exists()
+                            or re.search(r"^Connector ", screen, re.M)):
+                        raise AssertionError("The first plain launch must start only the connector")
+                elif (len(replies) != 1 or pending_requests(screen)
+                      or len(re.findall(r'^Connector "excel_save_workbook" ', screen, re.M)) != 1):
+                    raise AssertionError("Expected one continuation with exactly one workbook write attempt")
             if remaining:
                 screen = send("/list")
         if (not calls or calls[0] != "slack_channel_history" or calls[-1] != "excel_save_workbook"
@@ -88,7 +129,7 @@ def session(args, root, output, numbers, archives, *, recipes=None):
         return send("/list")
 
 
-def exercise(binary, config, model, root, reopen_model, builtin_writer=False):
+def exercise(binary, config, model, root, reopen_model, builtin_writer=False, interactive_continuation=False):
     node = os.environ.get("CONNECT_FIXTURE_NODE") or shutil.which("node")
     if not node:
         raise SystemExit("Set CONNECT_FIXTURE_NODE to a trusted Node 22.2+ executable")
@@ -99,8 +140,20 @@ def exercise(binary, config, model, root, reopen_model, builtin_writer=False):
     numbers.insert(4, numbers[0])
     pins = prepare(folder, numbers=numbers, report=not builtin_writer, history_only=builtin_writer)
     output = folder / "output/report.xlsx"
-    common = [binary, "agent", "--config", config, "--node", Path(node).resolve(),
-              "--continue-after-approval"]
+    node = Path(node).resolve()
+    launch_marker = None
+    if interactive_continuation:
+        # Observe even a Node version check without recording arguments or model data.
+        launch_marker = root / "node-started"
+        wrapper = root / "node"
+        wrapper.write_text(
+            f"#!/bin/sh\n: > {shlex.quote(str(launch_marker))} || exit 1\n"
+            f'exec {shlex.quote(str(node))} "$@"\n')
+        wrapper.chmod(0o700)
+        node = wrapper
+    common = [binary, "agent", "--config", config, "--node", node]
+    if not interactive_continuation:
+        common.append("--continue-after-approval")
     args = [*common, "--model", model, "--mirror", folder / "mirror"]
     archives = {}
     for service, pin in pins.items():
@@ -117,7 +170,7 @@ def exercise(binary, config, model, root, reopen_model, builtin_writer=False):
     if reopen_model:
         args.extend(["--keep-installed", library])
     print("Acquisition model", model, flush=True)
-    listing = session(args, root, output, numbers, archives, recipes=pins)
+    listing = session(args, root, output, numbers, archives, recipes=pins, launch_marker=launch_marker)
     print("Verified both acquisitions and stopped the session.")
     if not reopen_model:
         return
@@ -138,8 +191,12 @@ if __name__ == "__main__":
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--model", required=True)
     parser.add_argument("--builtin-writer", action="store_true", help="Offer the writer using --workbook-output")
-    parser.add_argument("--reopen-model", help="Run a fresh session from the pinned library with this model")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reopen-model", help="Run a fresh session from the pinned library with this model")
+    mode.add_argument("--interactive-continuation", action="store_true",
+                      help="Reject early continuation, then opt in at the final launch without a startup flag")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp).resolve(), options.reopen_model, options.builtin_writer)
+                 options.model, Path(tmp).resolve(), options.reopen_model, options.builtin_writer,
+                 options.interactive_continuation)

@@ -85,6 +85,56 @@ fn next_turn(command: &str, answer: &str) -> Result<AfterAcceptance> {
     }
 }
 
+// Only the final Core request offers a choice of continuing the task.
+// A startup opt-in keeps the original, unsuffixed confirmation.
+enum Continuation {
+    Wait,
+    Choose,
+    Automatic,
+}
+
+impl Continuation {
+    fn for_request(outstanding: usize, automatic: bool) -> Option<Self> {
+        match (outstanding, automatic) {
+            (0, _) => None,
+            (1, false) => Some(Self::Choose),
+            (1, true) => Some(Self::Automatic),
+            _ => Some(Self::Wait),
+        }
+    }
+
+    fn answer(&self, command: &str, answer: &str) -> Option<AfterAcceptance> {
+        match (self, next_turn(command, answer).ok()?) {
+            (Self::Choose, action) => Some(action),
+            (Self::Automatic, AfterAcceptance::Wait) => Some(AfterAcceptance::Request),
+            (Self::Wait, AfterAcceptance::Wait) => Some(AfterAcceptance::Wait),
+            (_, AfterAcceptance::Request) => None,
+        }
+    }
+}
+
+pub(super) async fn confirm_attachment(
+    terminal: &Terminal,
+    command: &str,
+    outstanding: usize,
+    automatic: bool,
+) -> Result<Option<AfterAcceptance>> {
+    let Some(continuation) = Continuation::for_request(outstanding, automatic) else {
+        return Ok(None);
+    };
+    match continuation {
+        Continuation::Wait => {}
+        Continuation::Choose => eprintln!(
+            "To resume the task after connecting, type '{command} and continue'. This sends one model turn that may use available tools and incur charges."
+        ),
+        Continuation::Automatic => eprintln!(
+            "Once connected, the operator will send one continuation turn. The model may use available tools and incur charges."
+        ),
+    }
+    let answer = terminal.ask(&format!("Type {command}")).await?;
+    Ok(continuation.answer(command, &answer))
+}
+
 impl Session<'_> {
     pub(super) async fn prepare(
         &mut self,
@@ -230,6 +280,55 @@ mod tests {
                 "offer excel and continue ",
             ] {
                 assert!(next_turn(command, other).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_last_unflagged_attachment_accepts_an_explicit_continuation() {
+        use AfterAcceptance::{Request, Wait};
+
+        for command in ["launch excel", "connect learn"] {
+            let resume = format!("{command} and continue");
+            let choose = Continuation::for_request(1, false).unwrap();
+            assert!(matches!(choose.answer(command, command), Some(Wait)));
+            assert!(matches!(choose.answer(command, &resume), Some(Request)));
+
+            let automatic = Continuation::for_request(1, true).unwrap();
+            assert!(matches!(automatic.answer(command, command), Some(Request)));
+            assert!(automatic.answer(command, &resume).is_none());
+
+            for flag in [false, true] {
+                assert!(Continuation::for_request(0, flag).is_none());
+                let earlier = Continuation::for_request(2, flag).unwrap();
+                assert!(matches!(earlier.answer(command, command), Some(Wait)));
+                assert!(earlier.answer(command, &resume).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_misdirected_attachment_never_approves() {
+        for command in ["launch excel", "connect learn"] {
+            for mode in [
+                Continuation::Choose,
+                Continuation::Automatic,
+                Continuation::Wait,
+            ] {
+                for wrong in [
+                    "",
+                    "cancel",
+                    "approve excel and continue",
+                    "launch learn and continue",
+                    "connect excel and continue",
+                    &format!(" {command}"),
+                    &format!("{command} and continue "),
+                    &format!("{command}  and continue"),
+                    &format!("{command} and continue and continue"),
+                    &format!("{command} and continue\n"),
+                ] {
+                    assert!(mode.answer(command, wrong).is_none(), "{wrong:?}");
+                }
             }
         }
     }

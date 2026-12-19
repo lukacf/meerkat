@@ -13,6 +13,36 @@ this from the workspace root.
   --no-default-features --features agent-cli --bin meerkat-connect
 ```
 
+## Choose a missing tool during a task
+
+After the agent proposes a tool or finds a registry entry, type `/setup`.
+Choose a number from the menu that opens. Press Enter to cancel. The menu
+combines available suggestions and registry entries, with fresh numbers
+for this prompt only. A listing or citation can be wrong. Check the publisher,
+operation and destination independently.
+
+- For the built-in Excel writer, supply a private output directory. Local
+  software needs a trusted Node.js executable supplied with `--node`.
+- For Slack channel history, review the app registration and the account
+  and channel scope. A registry listing alone cannot start a Slack sign-in.
+- For a hosted read without a known profile, select `public` or `account`
+  when prompted. Public drafts stay account-free. Check the exact inputs.
+- For a registry lead, confirm the hostname before inspection. Review the
+  operation the agent proposes before it becomes a candidate.
+
+The setup choice grants no access. Where offered, append `and continue` to
+the named offer or acceptance to have the agent request the tool now.
+Use `/review` to check each access request. You can deny it or proceed
+through the separate installation, launch or connection prompts.
+
+On the last outstanding request, type the displayed `launch NAME and continue`
+or `connect NAME and continue` to resume the task once attachment succeeds.
+The plain command waits for your next message unless you started Connect
+with `--continue-after-approval`. With that flag use the plain command.
+Each continuation sends a model turn, can use available tools and may incur
+charges. A premature or mistyped suffix cancels that attachment. Installation
+or sign-in already completed during review can remain in place.
+
 ## Check a real model
 
 For acceptance, use a real model provider with tool calling enabled.
@@ -52,6 +82,10 @@ sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL" --builtin-writer
 ```
+
+Add `--interactive-continuation` to exercise two simultaneous requests,
+an early refusal and a single continuation at the final launch. This mode
+requires the model to request both tools together and a fresh session.
 
 The simulated Slack messages contain six numbers including a duplicate
 and a negative correction. The model receives the task without the values,
@@ -445,6 +479,10 @@ sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL" --registry
 ```
+
+Add `--guided` to the registry command above to exercise `/setup`, cancel
+and reopen the menu, and opt in to continuation at the final connection.
+Run that check without workbook options.
 
 ### Check a live departure board against a spreadsheet
 

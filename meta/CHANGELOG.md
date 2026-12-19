@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- **Stop all WorkGraph writers and back up the whole store before upgrading.**
+  Upgrade readers and writers together before resuming work. A 0.9.27 reader
+  can show an earlier order as current after the same worker reclaims an item.
+  A 0.9.27 writer can erase the new claim revision, leaving that order
+  apparently current even after returning to 0.9.28. To roll back, stop
+  writers, restore the matching pre-upgrade backup and reconcile later work.
+
 - Upgrade all readers of a shared WorkGraph store before the first unblock.
   Older readers cannot decode the new `unblocked` event.
 

@@ -231,17 +231,54 @@ function matchesSchedule(details, command) {
   }
 }
 
-function matchesGrantChange(details, command, controls) {
+export const accountPhases = {
+  authorized: "Signed in",
+  authorization_required: "Sign-in required",
+  reauth_required: "Sign in again",
+};
+
+// The running host emits only true flags. A missing prompt flag on a reload
+// means the operator approved a private file, a different source of the secret.
+const slackFlags = ["slack_prompt", "can_set_slack", "can_reload_slack"];
+const slackReviewFields = new Set([...readFields, ...slackFlags, "tool", "target", "server", "public_arguments",
+  "account_phase", "gated", "running_build", "complete", "active"]);
+
+function slackAction(row) {
+  if (!slackFlags.some(key => Object.hasOwn(row, key))) return undefined;
+  if (!text(row.server) || row.public_read != null ||
+      slackFlags.some(key => Object.hasOwn(row, key) && row[key] !== true)) return null;
+  if (row.can_set_slack) return row.slack_prompt && !row.can_reload_slack ? "set_slack" : null;
+  // A timed-out profile check can leave just the prompt flag. The host
+  // can still review status or sign-out, but cannot offer sign-in.
+  return row.can_reload_slack ? "reload_slack" : "unknown";
+}
+
+export const accountOperations = ["account", "login", "logout", "set_slack", "reload_slack"];
+
+function matchesAccess(details, command, controls) {
   const read = details.read;
   const candidates = controls?.reads?.filter(row => row.identity === command.identity && row.tool === command.tool);
-  if (candidates?.length !== 1 || !read.complete) return false;
+  if (candidates?.length !== 1) return false;
   const [selected] = candidates;
-  if (!readScope(selected) || !selected.complete || selected.active.length !== read.active.length) return false;
   const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target,
     row.public_arguments, row.public_read]);
-  if (scope(selected) !== scope(read)) return false;
+  if (!readScope(selected) || scope(selected) !== scope(read)) return false;
+  // A local sign-in review can proceed even when the host cannot list grants.
+  // Only the fresh host review carries the account phase.
+  if (accountOperations.includes(command.operation)) {
+    if (!text(read.server) || read.public_read != null || !text(read.account_phase) ||
+        !Object.hasOwn(accountPhases, read.account_phase) ||
+        (Object.hasOwn(selected, "account_phase") && selected.account_phase !== read.account_phase)) return false;
+    // The full review is visible in Forge. A Slack action carries flags, never
+    // client configuration, a secret value, or a URL for entering it.
+    if (slackAction(read) && (!Object.keys(details).every(key => ["deployment", "operation", "read"].includes(key)) ||
+        !Object.keys(read).every(key => slackReviewFields.has(key)))) return false;
+    return slackFlags.every(key => selected[key] === read[key]) &&
+      accessOperations(selected).includes(command.operation) && accessOperations(read).includes(command.operation);
+  }
+  if (!read.complete || !selected.complete || selected.active.length !== read.active.length) return false;
   if (command.operation === "grant") return selected.gated && read.gated && read.active.length === 0;
-  if (details.grant_id !== command.grant_id) return false;
+  if (command.operation !== "revoke" || details.grant_id !== command.grant_id) return false;
   const deadlines = new Map(selected.active.map(grant => [grant.grant_id, grant.expires_at_ms]));
   return deadlines.has(command.grant_id) &&
     read.active.every(grant => deadlines.get(grant.grant_id) === grant.expires_at_ms);
@@ -290,7 +327,7 @@ function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
       details.read.identity === command.identity && details.read.tool === command.tool &&
-      (!["grant", "revoke"].includes(command.operation) || matchesGrantChange(details, command, controls));
+      (command.operation === "respawn" || matchesAccess(details, command, controls));
   }
   if (command.action === "run_once" || command.action === "daily") {
     if (command.action === "daily" && !matchesSchedule(details, command)) return false;
@@ -316,14 +353,21 @@ export function checkedReview(value, command, controls) {
   return value;
 }
 
-export function accessOperations({ server, complete, gated, active }) {
+export function accessOperations(row) {
+  const { server, complete, gated, active } = row;
   const operations = [];
   if (complete && gated && active.length === 0) operations.push("grant");
   if (complete && active.length && validGrants(active)) {
     if (server && gated && active.length === 1) operations.push("respawn");
     operations.push("revoke");
   }
-  if (server) operations.push("account", "login", "logout");
+  const slack = slackAction(row);
+  if (server && slack !== null) {
+    operations.push("account");
+    if (!slack || slack === "reload_slack") operations.push("login");
+    operations.push("logout");
+    if (slack && slack !== "unknown") operations.push(slack);
+  }
   return operations;
 }
 

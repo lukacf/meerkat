@@ -16,6 +16,7 @@ use meerkat_connect::{
     embedded::ReadRequirement,
     fixed_http_read::PublicReadArguments,
     hosted_read::HostedReadPin,
+    portable::destination::SlackSettings,
     portable::local::{awaiting_first_selection, pinned_additions, sole_destination_pin},
     provisioning::{
         http::{
@@ -96,6 +97,8 @@ pub(super) enum Action {
 pub(super) enum Command {
     Status,
     Login,
+    SetSlack,
+    ReloadSlack,
     Logout,
 }
 
@@ -119,6 +122,14 @@ pub(super) enum Binding {
         public_arguments: PublicReadArguments,
         #[serde(default, deserialize_with = "selected_search")]
         public_search: Option<PublicSearch>,
+        confirm: String,
+    },
+    Slack {
+        #[serde(deserialize_with = "SlackSettings::from_object")]
+        slack: SlackSettings,
+        account: String,
+        channel: String,
+        limit: u32,
         confirm: String,
     },
     Oauth {
@@ -154,12 +165,32 @@ struct Proposal {
 struct Account {
     #[serde(skip)]
     phase: Option<HostMcpAuthPhase>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    slack_prompt: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    can_set_slack: bool,
+    can_reload_slack: bool,
     member: Id,
     operation: Id,
     resource: Id,
     purpose: Id,
     tool: String,
     origin: String,
+}
+
+impl Account {
+    fn confirms(&self, server: &Id, command: &Command, confirm: &str) -> bool {
+        match command {
+            Command::SetSlack => {
+                self.slack_prompt && self.can_set_slack && confirm == format!("set {server}")
+            }
+            Command::ReloadSlack => self.can_reload_slack && confirm == format!("reload {server}"),
+            Command::Login => {
+                (!self.slack_prompt || self.can_reload_slack) && confirm == server.as_str()
+            }
+            Command::Status | Command::Logout => confirm == server.as_str(),
+        }
+    }
 }
 
 enum State {
@@ -521,7 +552,7 @@ impl Review {
             };
             let target = accounts
                 .get_mut(&server)
-                .filter(|_| confirm == server.as_str())
+                .filter(|target| target.confirms(&server, &command, &confirm))
                 .ok_or("Confirm the exact required startup server.")?;
             target.phase = None;
             return Box::pin(self.activate(team, bytes, config, root, Some((server, command))))
@@ -814,6 +845,21 @@ impl Review {
                     }
                     (operation.to_string(), public_arguments, confirm)
                 }
+                Binding::Slack {
+                    slack,
+                    account,
+                    channel,
+                    limit,
+                    confirm,
+                } => {
+                    use meerkat_connect::provisioning::slack::{ENDPOINT, OPERATION};
+                    route["url"] = json!(ENDPOINT);
+                    route["account"] = json!(account);
+                    route["slack"] = json!(slack);
+                    let arguments =
+                        serde_json::from_value(json!({"channel_id":channel,"limit":limit}))?;
+                    (OPERATION.to_owned(), arguments, confirm)
+                }
                 Binding::Oauth {
                     url,
                     account,
@@ -825,6 +871,14 @@ impl Review {
                         return Err(
                             "Expected an HTTPS service URL without credentials, query or fragment."
                                 .into(),
+                        );
+                    }
+                    if url::Url::parse(&url)?
+                        .host_str()
+                        .is_some_and(|host| host.trim_end_matches('.') == "mcp.slack.com")
+                    {
+                        return Err(
+                            "Choose the registered Slack channel source for this service.".into(),
                         );
                     }
                     line(&account)?;
@@ -920,6 +974,8 @@ impl Review {
                 let command = match command {
                     Command::Status => http::AccountAction::Status,
                     Command::Login => http::AccountAction::Login,
+                    Command::SetSlack => http::AccountAction::SetSlack,
+                    Command::ReloadSlack => http::AccountAction::ReloadSlack,
                     Command::Logout => http::AccountAction::Logout,
                 };
                 message = Some(Box::pin(accounts.command(&server, command)).await);
@@ -930,10 +986,18 @@ impl Review {
                 let origin = url::Url::parse(binding.read.identity().server_url())?
                     .origin()
                     .ascii_serialization();
+                let slack_prompt = accounts.slack_prompt(server);
+                let can_reload_slack = accounts.can_reload_slack(server).await.unwrap_or(false);
+                let can_set_slack = slack_prompt
+                    && !can_reload_slack
+                    && accounts.can_set_slack(server).await.unwrap_or(false);
                 phases.insert(
                     server.clone(),
                     Account {
                         phase: accounts.phase(server).await.ok(),
+                        slack_prompt,
+                        can_set_slack,
+                        can_reload_slack,
                         member: binding.member.clone(),
                         operation: request.access.operation,
                         resource: request.access.resource,

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src ws://@@HOST@@; script-src 'nonce-@@NONCE@@'; style-src 'nonce-@@NONCE@@'; base-uri 'none'; form-action 'none'">
+<title>@@ACTION@@ Slack client secret · Meerkat</title>
+<style nonce="@@NONCE@@">
+  * { box-sizing: border-box }
+  body { background: #f5f6f3; color: #202c2a; font: 1rem/1.55 system-ui, sans-serif; margin: 0 }
+  main { max-width: 34rem; margin: clamp(1rem, 8vh, 6rem) auto; padding: 2rem }
+  header { font-weight: 650; color: #206654 }
+  h1 { font-size: 1.7rem; line-height: 1.2 }
+  dl { background: white; border: 1px solid #d8dfdb; border-radius: .6rem; padding: 1rem; display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem }
+  dt { color: #4d5d58 }
+  dd { font-family: ui-monospace, monospace; margin: 0; overflow-wrap: anywhere }
+  label { font-weight: 600 }
+  input, button { font: inherit; border-radius: .4rem; border: 1px solid #7e938a; padding: .55rem .9rem }
+  input { display: block; width: 100%; margin: .4rem 0 1rem }
+  button { background: white; color: inherit; cursor: pointer; margin: 0 .4rem .5rem 0 }
+  #save { background: #155847; color: white; border-color: #155847 }
+  #save:disabled { opacity: .55; cursor: default }
+</style>
+<main>
+  <header>Meerkat · Local colony</header>
+  <h1>@@ACTION@@ Slack client secret</h1>
+  <p>Check the registered app and account before continuing. Only enter the client secret from this app’s settings.</p>
+  <dl>
+    <dt>App ID</dt><dd>@@APP@@</dd>
+    <dt>Client ID</dt><dd>@@CLIENT@@</dd>
+    <dt>Account</dt><dd>@@ACCOUNT@@</dd>
+  </dl>
+  <p role="status" id="status">Connecting to the local host…</p>
+  <section hidden>
+    <p>Core stores the secret on this computer. Sign-in and member access stay unchanged.</p>
+    <label>Client secret<input type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="4096" disabled></label>
+    <button type="button" id="save" disabled>@@ACTION@@ secret</button>
+    <button type="button" id="cancel">Cancel</button>
+  </section>
+</main>
+<script nonce="@@NONCE@@">
+"use strict";
+const field = document.querySelector("input");
+const panel = document.querySelector("section");
+const statusLine = document.querySelector("#status");
+const save = document.querySelector("#save");
+const closed = "This window has closed. Return to Forge to check the account.";
+const socket = new WebSocket("ws://@@HOST@@/input");
+let sending = false;
+let finished = false;
+const timer = setTimeout(() => finish(closed), 120000);
+function clearInput() {
+  field.value = "";
+  field.disabled = save.disabled = panel.hidden = true;
+}
+function finish(message) {
+  if (finished) return;
+  finished = true;
+  clearTimeout(timer);
+  clearInput();
+  statusLine.textContent = message;
+  socket.onclose = socket.onmessage = null;
+  socket.close();
+}
+socket.onopen = () => socket.send("@@TICKET@@");
+socket.onclose = () => finish(closed);
+socket.onmessage = event => {
+  if (sending && event.data === "received") return finish("Received by the local host. Return to Forge to confirm the result.");
+  if (sending || !panel.hidden || event.data !== "@@PROOF@@") return finish(closed);
+  statusLine.textContent = "This window expires in two minutes.";
+  panel.hidden = field.disabled = false;
+  field.focus();
+};
+field.oninput = () => save.disabled = !/^[!-~]{1,4096}$/.test(field.value);
+save.onclick = () => {
+  if (save.disabled || sending || socket.readyState !== WebSocket.OPEN) return finish(closed);
+  sending = true;
+  socket.send(field.value);
+  clearInput();
+  statusLine.textContent = "Sending to the local host…";
+};
+document.querySelector("#cancel").onclick = () => finish("Cancelled. Return to Forge.");
+window.addEventListener("pagehide", () => finish(closed));
+</script>
+</html>

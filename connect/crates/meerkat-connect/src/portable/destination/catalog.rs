@@ -46,6 +46,11 @@ impl StartupCatalog {
                 return Err(DestinationError::ServerConflict);
             }
             row.clone().reviewed()?;
+            // Never carry a private client file locator into another team's draft.
+            #[cfg(feature = "colony-host")]
+            if row.slack_registration()?.is_some() {
+                continue;
+            }
             routes.push(row);
         }
         Ok(Self {

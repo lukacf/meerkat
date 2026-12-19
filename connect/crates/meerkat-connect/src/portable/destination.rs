@@ -8,8 +8,12 @@
 
 mod catalog;
 mod public;
+#[cfg(feature = "colony-host")]
+mod slack;
 pub use catalog::{StartupCatalog, StartupMatch};
 use public::PublicRead;
+#[cfg(feature = "colony-host")]
+pub use slack::{SlackSecretSource, SlackSettings};
 
 use super::{Object, PortableTeam, host::HostReads};
 use crate::{
@@ -46,6 +50,9 @@ pub enum DestinationError {
         "live reports need a host source, a canonical absolute path and a maximum age of 1 to 604800 seconds"
     )]
     Report,
+    #[cfg(feature = "colony-host")]
+    #[error("choose one registered Slack app, account and public channel read per destination")]
+    Slack,
     #[error("invalid destination document")]
     Document,
     #[error("destination project differs from the reviewed project")]
@@ -171,6 +178,13 @@ struct Route {
         skip_serializing_if = "Option::is_none"
     )]
     account: Option<String>,
+    #[cfg(feature = "colony-host")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    slack: Option<Object<SlackSettings>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -370,6 +384,8 @@ pub struct DestinationReads {
     report_ages: BTreeMap<String, u64>,
     public: BTreeMap<String, Arc<PublicRead>>,
     routes: BTreeMap<Id, HttpBinding>,
+    #[cfg(feature = "colony-host")]
+    slack: Option<slack::Registration>,
     startup_servers: BTreeSet<Id>,
     hosted: Vec<HostedSelection>,
     discovery: BTreeSet<Id>,
@@ -435,6 +451,8 @@ impl DestinationReads {
             Id::new(team.definition.id.as_str()).map_err(|_| DestinationError::Project)?;
         let mut local = SnapshotCatalog::default();
         let mut routes = BTreeMap::new();
+        #[cfg(feature = "colony-host")]
+        let mut slack = None;
         let mut startup_servers = BTreeSet::new();
         let mut hosted = Vec::new();
         let mut discovery = BTreeSet::new();
@@ -464,6 +482,12 @@ impl DestinationReads {
                 }
                 if !servers.insert(row.server.clone()) {
                     return Err(DestinationError::ServerConflict);
+                }
+                #[cfg(feature = "colony-host")]
+                if let Some(registration) = row.slack_registration()?
+                    && slack.replace(registration).is_some()
+                {
+                    return Err(DestinationError::Slack);
                 }
                 if row.public_definition_sha256.is_some() {
                     let tool = row.tool.clone();
@@ -565,6 +589,8 @@ impl DestinationReads {
             report_ages,
             public,
             routes,
+            #[cfg(feature = "colony-host")]
+            slack,
             startup_servers,
             hosted,
             discovery,

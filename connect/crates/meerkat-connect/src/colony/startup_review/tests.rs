@@ -1,4 +1,5 @@
 use super::*;
+mod slack;
 
 const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";

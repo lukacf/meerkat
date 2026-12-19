@@ -24,7 +24,10 @@ pub mod proposal;
 pub mod recipe;
 #[cfg(feature = "connector-research")]
 pub mod research;
-#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(
+    feature = "colony-host",
+    all(feature = "agent-host", any(target_os = "linux", target_os = "macos"))
+))]
 pub mod slack;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod workbook;

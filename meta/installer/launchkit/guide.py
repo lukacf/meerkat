@@ -1086,7 +1086,8 @@ infer retention or a causal win from visits.
 
 BROWSER_GUIDANCE = """
 This person is using Forge in a browser. Keep setup in this window.
-For an eligible plan, explain Use this plan, then Connect services.
+For an eligible plan, explain Use this plan, then Connect services or manage colony.
+This button checks the destination before offering setup or management.
 Guide settings are separate from the team's model settings. The operator
 can select a fixed excerpt, a supported local JSON report or a specific
 service read. Ask them to review exact sources and access before Deploy.
@@ -1098,7 +1099,17 @@ model can see them and the service receives the selection. If approved
 choices cannot answer a question, report the gap. Do not promise arbitrary
 queries, editing an approved source in place or adding a second grant to
 expand the phrase list.
-If a read requires sign-in, explain this order. In Connect services, choose
+For Slack, offer one public channel history read per destination using
+Slack channel history in Connect services. This requires a registered
+Slack MCP app and user sign-in. The operator can paste a channel link in
+Connect services and review extracted IDs. Use the destination's protected
+window to set the app secret separately before sign-in. A managed private
+file is optional. Keep member grant approval separate.
+Never ask for IDs, file paths, tokens or secrets in the conversation.
+The operator selects a channel ID and one page of 1 to 100 recent messages.
+Be clear this may miss older messages and thread replies. If they need all
+messages or private channels, explain the limit before design acceptance.
+For other services needing sign-in, in Connect services choose
 MCP service with sign-in. Find a service with sign-in can search the public
 registry. Verify provider compatibility, operation, arguments and account
 subject ID in the service form. Never ask for these in chat. A registry
@@ -1672,7 +1683,7 @@ class GuideService:
                 from .local_team import preview_check
                 local = preview_check(state["blueprint"])
                 if local["status"] == "available":
-                    message = ("Your plan is saved. Choose Connect services to review this team on this computer. "
+                    message = ("Your plan is saved. Choose “Connect services or manage colony” to review this team. "
                                "You still decide what it can access and when to deploy.")
                     if state["readiness"]["implementation_blockers"]:
                         message += " Custom application work remains open."

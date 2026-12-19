@@ -212,13 +212,13 @@ function ScheduleList({ schedules, disabled, review }) {
   </li>)}</ul>;
 }
 
-function RunOutput({ output, disabled, onPrepareRead }) {
+function RunOutput({ output, disabled, onPrepareRead, history }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
       <p>Untrusted model output</p>
       <CopyableText text={output.text} label="Copy result" />
-      <WorkbookExport output={output} disabled={disabled} />
+      <WorkbookExport output={output} disabled={disabled} history={history} />
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
@@ -242,7 +242,11 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
   if (!Object.keys(controls.workflows).length) return null;
-  const { runs, runs_complete } = controls;
+  const { runs, runs_complete, public_read_tools } = controls;
+  const history = public_read_tools?.length ? {
+    members: [...new Set(public_read_tools.map(row => row.identity))],
+    recent: identity => perform({ action: "public_read_fingerprints", identity }),
+  } : null;
   function row(run) {
     const failed = run.steps.filter(step => step.status === "failed");
     const open = results?.run_id === run.run_id;
@@ -265,7 +269,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
-      {open && results.outputs.map(output => <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
+      {open && results.outputs.map(output => <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output} history={history}
         disabled={disabled} onPrepareRead={onPrepareRead} />)}
     </li>;
   }
@@ -489,17 +493,24 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
     const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
     locked.current = true;
-    if (action !== "run_results") setFound(null);
-    setResults(null);
+    // A comparison is scoped to the open preview. Preserve its run (including
+    // a run found by ID) and return only the validated receipt projection.
+    const comparing = action === "public_read_fingerprints";
+    if (!comparing) {
+      if (action !== "run_results") setFound(null);
+      setResults(null);
+    }
     setObservation(null);
     setError("");
     setMessage("");
     try {
-      if (action === "recent_public_reads") {
+      if (comparing || action === "recent_public_reads") {
         setProgress("Checking recent public reads…");
         const reply = await request(command);
         if (panel.current) {
-          setObservation({ result: checkedPublicReads(reply, command.identity, controls.public_read_tools) });
+          const result = checkedPublicReads(reply, command.identity, controls.public_read_tools);
+          if (comparing) return result;
+          setObservation({ result });
         }
         return;
       }
@@ -578,9 +589,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
       }
       setControls(next);
     } catch (failure) {
-      if (action === "recent_public_reads") {
+      if (comparing || action === "recent_public_reads") {
         // Never display unverified response details, including error bodies.
-        if (panel.current) setObservation({ result: null });
+        if (panel.current && !comparing) setObservation({ result: null });
         return;
       }
       const detail = failure?.code === "read_timeout"

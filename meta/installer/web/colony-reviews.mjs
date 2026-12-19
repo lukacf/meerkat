@@ -113,7 +113,13 @@ export function checkedPublicReads(value, identity, tools) {
       typeof value.more_reads !== "boolean" || !Array.isArray(value.reads) ||
       value.reads.length > 8 || (value.more_reads && value.reads.length !== 8)) return null;
   for (const row of value.reads) {
-    if (!exactFields(row, ["tool", "returned_bytes", "total_bytes", "truncated"])) return null;
+    const fields = ["tool", "returned_bytes", "total_bytes", "truncated"];
+    // Older hosts supply counts only. A partial result can never attest to the full text.
+    if (object(row) && Object.hasOwn(row, "text_sha256")) {
+      if (row.truncated !== false || !sha256(row.text_sha256)) return null;
+      fields.push("text_sha256");
+    }
+    if (!exactFields(row, fields)) return null;
     const { tool, returned_bytes, total_bytes, truncated } = row;
     const limit = limits.get(tool);
     if (!limit || !Number.isSafeInteger(returned_bytes) || !Number.isSafeInteger(total_bytes) ||

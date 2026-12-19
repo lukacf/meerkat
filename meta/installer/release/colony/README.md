@@ -191,6 +191,28 @@ Each cell can hold up to 4,096 UTF-16 code units. If the result is too large,
 copy the original or ask for a smaller report. This workbook preserves
 the member's output, which can omit messages or contain mistakes.
 
+#### Compare a table with a public read
+
+For a public service that returns one record per line, ask the writer to
+include an exact **Source** column, one line per row in the original order.
+Keep duplicate and empty lines. If the first line is a title, you can
+instead repeat that line in **Heading** and put the remaining lines in
+**Source**. Keep all source cells as strings.
+
+In the Excel preview, choose the member who read the service and select
+**Compare source lines**. The host supplies SHA-256 fingerprints of
+complete public results from that member’s recent reads. Forge joins the
+copied lines with line feeds, including the heading once, and compares
+their UTF-8 bytes by length and fingerprint in your browser. The workbook
+stays in the browser. This check makes no new request to the service.
+
+A match identifies identical text in the member’s current session. It
+cannot establish which workflow used it, whether the service omitted
+records, or whether the writer interpreted the data correctly. Check
+other columns and totals separately. Truncated results, account-backed
+services such as Slack, and hosts that return only counts cannot supply
+this comparison.
+
 ### Finding a service
 
 Choose **Help me find a service** for a missing read. Describe the public

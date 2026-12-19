@@ -1610,3 +1610,72 @@ test("Excel preview stays local to opened results and closing results clears it"
   await click("View results");
   assert.ok(!button("Download Excel workbook"));
 });
+
+test("public text fingerprints are optional and only valid on complete receipts", () => {
+  const check = row => checkedPublicReads({ ...receipts, reads: [row] }, read.identity, publicTools);
+  const complete = receipts.reads[1];
+  const text_sha256 = "a".repeat(64);
+  assert.ok(check(complete));
+  assert.ok(check({ ...complete, text_sha256 }));
+  assert.equal(check({ ...partial, text_sha256 }), null);
+  for (const value of [null, undefined, 7, [text_sha256], text_sha256.toUpperCase(), text_sha256.slice(1)])
+    assert.equal(check({ ...complete, text_sha256: value }), null);
+  assert.equal(check({ ...complete, text_sha256, content: "private" }), null);
+});
+
+test("Excel compares only copied source lines against selected local receipts without sharing the workbook", async t => {
+  const data = { headers: ["Heading", "Source", "Derived"], rows: [["Bern", "Zürich", 7], ["Bern", "Biel", 999]] };
+  const source = "Bern\nZürich\nBiel";
+  const bytes = Buffer.byteLength(source);
+  const fingerprint = text => createHash("sha256").update(text).digest("hex");
+  const receipt = { tool: publicTool.tool, truncated: false, total_bytes: bytes, returned_bytes: bytes,
+    text_sha256: fingerprint(source) };
+  let reply = { ...receipts, reads: [partial, receipt] };
+  const { calls, click, button, edit, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, public_read_tools: publicTools };
+    if (command.action === "run_results") return { ...results, outputs: [{ ...outputs[0], text: JSON.stringify(data) }, outputs[1]] };
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  const compare = "Compare source lines";
+  const selector = '[aria-label="Compare workbook source"] select';
+  async function check() {
+    await click(compare);
+    for (let i = 0; i < 100 && button(compare)?.disabled; i++) {
+      await act(async () => new Promise(resolve => setTimeout(resolve, 5)));
+    }
+    assert.ok(!button(compare).disabled && button("Download Excel workbook"));
+    assert.deepEqual(calls.at(-1), { action: "public_read_fingerprints", identity: read.identity });
+  }
+  await click("View results");
+  await click("Review Excel download");
+  assert.ok(button(compare).disabled);
+  await edit(selector, read.identity);
+  assert.equal(calls.length, 2);
+  await check();
+  assert.match(text(), /Exact source text match for analyst:main · learn_docs/);
+  assert.match(text(), /Compared 1 of 2.*Earlier history was outside this check/);
+  assert.match(text(), /different run.*other columns/);
+  assert.ok(!text().includes(receipt.text_sha256));
+  await edit(selector, expandedTool.identity);
+  assert.doesNotMatch(text(), /Exact source text match/);
+  await edit(selector, read.identity);
+  for (const changed of [{ text_sha256: fingerprint("Bern\nBiel\nZürich") }, { total_bytes: bytes + 1, returned_bytes: bytes + 1 }]) {
+    reply = { ...receipts, reads: [{ ...receipt, ...changed }] };
+    await check();
+    assert.match(text(), /No exact match/);
+  }
+  reply = receipts;
+  await check();
+  assert.match(text(), /No complete public read/);
+  for (reply of [{ ...receipts, identity: "private" }, new Error("private response")]) {
+    await check();
+    assert.match(text(), /Source comparison unavailable/);
+    assert.doesNotMatch(document.querySelector('[aria-label="Compare workbook source"]').textContent, /private/);
+  }
+  await click("Close preview");
+  assert.ok(!button(compare));
+  await click("Review Excel download");
+  assert.equal(document.querySelector(selector).value, "");
+  assert.doesNotMatch(text(), /Source comparison unavailable/);
+});

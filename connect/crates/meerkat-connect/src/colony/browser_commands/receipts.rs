@@ -1,6 +1,7 @@
 //! Read-only projection of completed public reads from the current session.
 //! A workflow step and a transcript receipt have no reliable retained join.
 use super::{Host, Result, STALE, operator::Review};
+use crate::ContentDigest;
 use meerkat_connect::provisioning::http::PublicResultLimit;
 use meerkat_core::types::{ContentBlock, Message};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,7 @@ async fn member_session(host: &Host<'_>, identity: &str) -> Result<String> {
         .ok_or(UNAVAILABLE)
 }
 
-pub(super) async fn recent(host: &Host<'_>, identity: &str) -> Result<Value> {
+pub(super) async fn recent(host: &Host<'_>, identity: &str, fingerprints: bool) -> Result<Value> {
     let selected: BTreeMap<_, _> = tools(host.review)
         .filter(|row| row.identity == identity)
         .map(|row| (row.tool, row.result_kib))
@@ -89,7 +90,7 @@ pub(super) async fn recent(host: &Host<'_>, identity: &str) -> Result<Value> {
             return Err(UNAVAILABLE);
         }
         host.check()?;
-        let mut reads = observations(&tail.messages, &selected)?;
+        let mut reads = observations(&tail.messages, &selected, fingerprints)?;
         let more = reads.len() > COUNT;
         reads.truncate(COUNT);
         Ok(json!({"identity":identity,"earlier_messages":offset>0,"more_reads":more,"reads":reads}))
@@ -115,6 +116,7 @@ fn receipt(
     tool: &str,
     limit: PublicResultLimit,
     result: &meerkat_core::ToolResult,
+    fingerprints: bool,
 ) -> Result<Value> {
     let [ContentBlock::Text { text }] = result.content.as_slice() else {
         return Err(UNAVAILABLE);
@@ -137,14 +139,22 @@ fn receipt(
     {
         return Err(UNAVAILABLE);
     }
-    Ok(
-        json!({"tool":tool,"returned_bytes":row.returned_bytes,"total_bytes":row.total_bytes,"truncated":row.truncated}),
-    )
+    let mut receipt = json!({
+        "tool": tool,
+        "returned_bytes": row.returned_bytes,
+        "total_bytes": row.total_bytes,
+        "truncated": row.truncated,
+    });
+    if fingerprints && !row.truncated {
+        receipt["text_sha256"] = json!(ContentDigest::of_bytes(row.text.as_bytes()));
+    }
+    Ok(receipt)
 }
 
 fn observations(
     messages: &[Message],
     selected: &BTreeMap<&str, PublicResultLimit>,
+    fingerprints: bool,
 ) -> Result<Vec<Value>> {
     let mut calls = BTreeMap::new();
     let mut results = BTreeMap::new();
@@ -180,7 +190,7 @@ fn observations(
                 continue;
             }
             if let Some(&limit) = selected.get(tool) {
-                reads.push(receipt(tool, limit, result)?);
+                reads.push(receipt(tool, limit, result, fingerprints)?);
                 if reads.len() > COUNT {
                     return Ok(reads);
                 }
@@ -216,9 +226,9 @@ mod tests {
     }
 
     #[test]
-    fn reports_only_outer_byte_counts_newest_first() {
+    fn reports_counts_and_only_complete_text_digests_newest_first() {
         let selected = BTreeMap::from([("docs", PublicResultLimit::Standard)]);
-        let plain = r#"{"truncated":true,"secret":"ignore"}"#;
+        let plain = "{\"truncated\":true,\r\n \"text_sha256\":\"fake\",\"text\":\"🌱\"}\n";
         let messages = [
             call("1", "docs"),
             batch("1", envelope(plain, plain.len()), false),
@@ -227,12 +237,17 @@ mod tests {
             call("3", "docs"),
             batch("3", envelope("å", 2), false),
         ];
+        let counts = observations(&messages, &selected, false).unwrap();
+        assert_eq!(counts.len(), 3);
+        assert!(counts.iter().all(|row| row.get("text_sha256").is_none()));
         assert_eq!(
-            json!(observations(&messages, &selected).unwrap()),
+            json!(observations(&messages, &selected, true).unwrap()),
             json!([
-                {"tool":"docs","returned_bytes":2,"total_bytes":2,"truncated":false},
+                {"tool":"docs","returned_bytes":2,"total_bytes":2,"truncated":false,
+                 "text_sha256":"e83979df9d36090142f23051f8e8d7ad48e5c20dff5c9e7b92ca3454f67469f9"},
                 {"tool":"docs","returned_bytes":16381,"total_bytes":16385,"truncated":true},
-                {"tool":"docs","returned_bytes":plain.len(),"total_bytes":plain.len(),"truncated":false}
+                {"tool":"docs","returned_bytes":57,"total_bytes":57,"truncated":false,
+                 "text_sha256":"231c19ab50b764b8540c0fdbc2eacf55db493cad3b72ad8fd2376f1dacc36e3e"}
             ])
         );
     }
@@ -250,7 +265,7 @@ mod tests {
             vec![call("x", "docs"), batch("x", envelope("abc", 3), true)],
             vec![row(), call("x", "docs")],
         ] {
-            assert!(observations(&messages, &selected).unwrap().is_empty());
+            assert!(observations(&messages, &selected, true).unwrap().is_empty());
         }
     }
 
@@ -262,16 +277,17 @@ mod tests {
             ("total_bytes", json!(1)),
             ("trust", json!("trusted")),
             ("truncated", json!(true)),
+            ("text_sha256", json!("fake")),
             ("extra", json!(1)),
         ] {
             let mut value = envelope("å", 2);
             value[key] = bad;
             let messages = [call("x", "docs"), batch("x", value, false)];
-            assert_eq!(observations(&messages, &selected), Err(UNAVAILABLE));
+            assert_eq!(observations(&messages, &selected, true), Err(UNAVAILABLE));
         }
         for bad in [envelope("abc", 18000), envelope(&"z".repeat(16385), 16385)] {
             let messages = [call("x", "docs"), batch("x", bad, false)];
-            assert_eq!(observations(&messages, &selected), Err(UNAVAILABLE));
+            assert_eq!(observations(&messages, &selected, true), Err(UNAVAILABLE));
         }
     }
 }

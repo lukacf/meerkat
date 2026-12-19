@@ -264,8 +264,11 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
         lookup = {"action": "run_status", "run_id": invalid}
         assert (await api.post("control", instance=host["instance"], command=lookup)).status_code == 422
     history = {"action": "recent_public_reads", "identity": "researcher:main"}
-    for extra in ({"session_id": str(uuid4())}, {"offset": 0}, {"tool": "any"}, {"identity": 123}):
-        assert (await api.post("control", instance=host["instance"], command={**history, **extra})).status_code == 422
+    fingerprints = {**history, "action": "public_read_fingerprints"}
+    for command in (history, fingerprints):
+        for extra in ({"session_id": str(uuid4())}, {"offset": 0}, {"tool": "any"}, {"identity": 123},
+                      {"text": "no workbook here"}, {"text_sha256": "a" * 64}):
+            assert (await api.post("control", instance=host["instance"], command={**command, **extra})).status_code == 422
     for name in ("delivery", "publish", "run_status", "run_results"):
         command = {**output, "action": name, "path": "/private"}
         assert (await api.post("control", instance=host["instance"], command=command)).status_code == 422
@@ -281,7 +284,7 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
         assert (await api.post("control", instance=host["instance"], command={**once, **extra})).status_code == 422
     assert (await api.post("control", instance=str(uuid4()), command=once)).status_code == 409
     # Preserve the original JSON, including duplicates, for the host's strict parser.
-    for command in (history, revoke, {**read, "operation": "grant"}, once, {**once, "params_json": '{"text":"a","text":"b"}'},
+    for command in (history, fingerprints, revoke, {**read, "operation": "grant"}, once, {**once, "params_json": '{"text":"a","text":"b"}'},
                     {"action": "delivery", **output}, {"action": "publish", **output},
                     {"action": "run_status", "run_id": output["run_id"]},
                     {"action": "run_results", "run_id": output["run_id"]},

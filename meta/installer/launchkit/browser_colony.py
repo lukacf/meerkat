@@ -51,6 +51,7 @@ _COMMANDS = {
     "control": {
         "controls": set(),
         "recent_public_reads": {"identity"},
+        "public_read_fingerprints": {"identity"},
         "run_status": {"run_id"},
         "run_results": {"run_id"},
         "run_once": {"flow"},

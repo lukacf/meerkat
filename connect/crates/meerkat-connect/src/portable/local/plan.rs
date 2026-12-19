@@ -46,10 +46,42 @@ pub fn local_read_preview<'a>(
     Ok(resolve(project, team_bytes, additions, Some(scope))?.team)
 }
 
+/// A read-only snapshot for filtering unsolicited member suggestions.
+/// Contains only the effective declarations and original team, never local
+/// bindings, excerpts or accounts. Do not use this as deployment approval.
+pub struct LocalReadProposals {
+    project: String,
+    team: Vec<u8>,
+}
+
+impl LocalReadProposals {
+    /// Reconstruct the reviewed scope set from the same ordered pins used
+    /// by the stopped destination. Do not retain the pin contents.
+    pub fn new<'a>(
+        project: &str,
+        team_bytes: &[u8],
+        additions: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        let resolved = resolve(project, team_bytes, additions, None)?;
+        Ok(Self {
+            project: project.to_owned(),
+            team: resolved
+                .extended_document
+                .unwrap_or_else(|| team_bytes.to_vec()),
+        })
+    }
+
+    /// Check the full importer before inviting the operator to stop a team.
+    /// The stopped host still has to review the current files and epoch.
+    pub fn accepts(&self, scope: &Value) -> bool {
+        local_read_preview(&self.project, &self.team, [], scope).is_ok()
+    }
+}
+
 pub(super) struct Resolved<'a> {
     pub team: PortableTeam,
     pub sources: Vec<&'a [u8]>,
-    pub extended: bool,
+    pub extended_document: Option<Vec<u8>>,
 }
 
 pub(super) fn resolve<'a>(
@@ -98,8 +130,8 @@ pub(super) fn resolve<'a>(
     }
     drop(available);
     extra.extend(preview);
-    let extended = !extra.is_empty();
-    if extended {
+    let mut extended_document = None;
+    if !extra.is_empty() {
         let mut document: Value = serde_json::from_slice(team_bytes)?;
         let requests = document["requirements"]["may_request"]
             .as_array_mut()
@@ -113,12 +145,14 @@ pub(super) fn resolve<'a>(
         }));
         // Replay the complete importer, including per-member limits, conflicting
         // scopes/effects, roster checks and v2 publication partitioning.
-        team = PortableTeam::parse(project, &serde_json::to_vec(&document)?)?;
+        let bytes = serde_json::to_vec(&document)?;
+        team = PortableTeam::parse(project, &bytes)?;
+        extended_document = Some(bytes);
     }
     Ok(Resolved {
         team,
         sources,
-        extended,
+        extended_document,
     })
 }
 
@@ -304,6 +338,10 @@ mod tests {
         let full = serde_json::to_vec(&full)?;
         PortableTeam::parse(PROJECT, &full)?;
         assert!(local_read_preview(PROJECT, &full, [], &scope).is_err());
+        assert!(!LocalReadProposals::new(PROJECT, &full, [])?.accepts(&scope));
+        assert!(LocalReadProposals::new(PROJECT, TEAM.as_bytes(), [])?.accepts(&scope));
+        let previous = LocalReadProposals::new(PROJECT, TEAM.as_bytes(), [extension().as_bytes()])?;
+        assert!(!previous.accepts(&scope));
         Ok(())
     }
 }

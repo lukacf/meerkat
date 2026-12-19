@@ -33,6 +33,7 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         for field in [
             "missing_reads",
             "missing_read",
+            "proposed_read",
             "public_search",
             "idempotency_key",
             "duration_ms",

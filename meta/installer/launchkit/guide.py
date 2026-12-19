@@ -1009,6 +1009,9 @@ startup, put this in the Blueprint, using the actual member and resource:
 "operation":"documents.read","effect":"read","resource":"official-docs",
 "purpose":"evidence"}]}}
 Give a reviewer who only checks the resulting brief no direct read.
+Omit members with no operations from Blueprint requirements. If no one
+needs a service, use "requirements": {}. Empty per-member entries fail
+validation.
 For handoffs use depends_on. The runtime passes each step's final reply
 to dependent steps. Do not instruct members to message or wait for one
 another. Assign the reviewed result to the final step.
@@ -1082,7 +1085,12 @@ From My deployments the operator can manage that colony, review service
 requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message
 or a JSON object, choose Review one-time run, check recipients and confirm
-Run once. Check Recent workflow runs for the outcome. Open in Meta Console
+Run once. Check Recent workflow runs for the outcome. In View results, a
+member can propose a new optional read even when the plan began without
+services. The operator can review a stop, copy and edit the proposal,
+choose a source, approve the update and redeploy. Access needs a separate
+grant. Keep any known required services in the original design.
+Open in Meta Console
 is for talking directly to members. A chat message does not start a workflow.
 For private build review, require a workflow with a producer and a separate
 reviewer. The browser cannot approve chat-only builds, run an automated

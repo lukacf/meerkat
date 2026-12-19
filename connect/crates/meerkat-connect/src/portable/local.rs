@@ -9,7 +9,7 @@
 mod additions;
 mod plan;
 pub use additions::AdditionReview;
-pub use plan::{local_plan, local_read_preview};
+pub use plan::{LocalReadProposals, local_plan, local_read_preview};
 
 use super::{
     PortableTeam,
@@ -104,6 +104,7 @@ pub struct LocalDeployment<'a> {
     base: Option<ReviewedFile<'a>>,
     additions: Vec<ReviewedFile<'a>>,
     extended_plan: Option<crate::embedded::ReadPlan>,
+    browser_read_proposals: bool,
     records: DestinationReads,
     reports: Option<Arc<dyn ReportSource>>,
 }
@@ -308,10 +309,22 @@ impl<'a> LocalDeployment<'a> {
             team,
             base,
             additions,
-            extended_plan: resolved.extended.then_some(resolved.team.plan),
+            extended_plan: resolved
+                .extended_document
+                .is_some()
+                .then_some(resolved.team.plan),
+            browser_read_proposals: false,
             records,
             reports,
         })
+    }
+
+    /// Teach members how to suggest an undeclared read in a workflow result.
+    /// Only use this when the operator can review new reads in Forge. This
+    /// changes roster guidance only, never the team definition or read plan.
+    pub fn with_browser_read_proposals(mut self) -> Self {
+        self.browser_read_proposals = true;
+        self
     }
 
     fn prefix(&self, count: usize) -> Result<(PortableTeam, Vec<&'a [u8]>)> {
@@ -524,6 +537,23 @@ impl<'a> LocalDeployment<'a> {
                 additions::require_deployed(&state).await?;
             }
             team.plan = plan;
+        }
+        if self.browser_read_proposals {
+            for member in &mut team.roster {
+                member.additional_instructions.push(
+                    concat!(
+                        "If a workflow needs a new service read outside your declared reads, explain ",
+                        "the gap. You may suggest one new read for yourself. For declared reads use ",
+                        "their instructions instead. Never bypass a denied grant, suggest a write, ",
+                        "or change a required output format. Use only public labels without private ",
+                        "details, credentials, account IDs or user queries. For a known public service, ",
+                        "optionally write 'Public search <product> MCP connector' on the penultimate ",
+                        "line. End with this plain line, replacing the labels with lowercase words ",
+                        "and hyphens and keeping the .read suffix:\n",
+                        "Please add read documents.read on learn-docs for fact-check."
+                    ).into()
+                );
+            }
         }
         let previous = |count: usize| self.prefix_definition(count, preview);
         let auth = http.then(|| resolver(Some(&state))).transpose()?;

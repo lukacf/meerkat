@@ -59,8 +59,10 @@ function SetupNotice({ canPrepare }) {
     {canPrepare && " The next step opens the stop review only."}</p>;
 }
 
-function ReadSetup({ scope, disabled, onPrepareRead, suggested = false }) {
+function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup" }) {
   const { identity, operation, resource, purpose, public_search } = scope;
+  const proposed = kind === "proposal";
+  const suggested = kind !== "setup";
   return <>
     <strong><bdi>{identity}</bdi></strong> · <bdi>{operation}</bdi> on <bdi>{resource}</bdi>
     <p>Purpose · <bdi>{purpose}</bdi></p>
@@ -71,8 +73,8 @@ function ReadSetup({ scope, disabled, onPrepareRead, suggested = false }) {
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
-      onClick={() => onPrepareRead(scope)}>
-      {suggested ? "Review stop for suggested read" : "Review stop for setup"}
+      onClick={() => onPrepareRead(proposed ? { ...scope, proposal: true } : scope)}>
+      {proposed ? "Review stop for proposed read" : suggested ? "Review stop for suggested read" : "Review stop for setup"}
     </button>}
   </>;
 }
@@ -179,7 +181,13 @@ function RunOutput({ output, disabled, onPrepareRead }) {
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
-      <ReadSetup scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} suggested />
+      <ReadSetup scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
+    </section>}
+    {output.proposed_read && <section aria-label="Proposed service read">
+      <h4>Untrusted member proposal · New optional read</h4>
+      <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
+        The host must check the proposed scope.</p>
+      <ReadSetup scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
     </section>}
   </div>;
 }

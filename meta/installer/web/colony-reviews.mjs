@@ -44,6 +44,24 @@ export function validReadHint(hint) {
     (visibleLine(hint.public_search) && new TextEncoder().encode(hint.public_search).length <= 256);
 }
 
+const readName = value => typeof value === "string" && /^[a-z][a-z0-9_-]*$/.test(value);
+export const validReadOperation = value => typeof value === "string" && value.length <= 192 &&
+  value.includes(".") && value.split(".").every(readName);
+export const validReadLabel = value => readName(value) && value.length <= 80;
+
+function proposalScope(scope) {
+  return validReadHint(scope) && validReadOperation(scope.operation) && scope.operation.endsWith(".read") &&
+    validReadLabel(scope.resource) && validReadLabel(scope.purpose);
+}
+
+// Only the browser attaches this marker when the operator opens stop review.
+// A result carrying the marker itself fails the wire scope check above.
+export function validProposedRead(hint) {
+  if (!object(hint) || !Object.hasOwn(hint, "proposal")) return false;
+  const { proposal, ...scope } = hint;
+  return proposal === true && proposalScope(scope);
+}
+
 // Older hosts don't report missing reads. An inconsistent inventory disables
 // setup suggestions without taking away the calendar or configured grants.
 function checkedMissingReads({ missing_reads, reads }) {
@@ -61,11 +79,22 @@ function checkedMissingReads({ missing_reads, reads }) {
 
 // Only a verified step can suggest a read for its own member. Keep model
 // text out of controls and carry it only as an optional, unsent Finder draft.
-function suggestedRead(hint, member, missing) {
-  if (!missing?.length || !validReadHint(hint) || hint.identity !== member) return;
+function suggestedRead(output, member, missing, controls) {
+  if (!missing || !text(output.text)) return;
+  if (Object.hasOwn(output, "proposed_read")) {
+    const hint = output.proposed_read;
+    if (Object.hasOwn(output, "missing_read") || !proposalScope(hint) || hint.identity !== member) return;
+    // The host treats the same operation on the same resource as a conflict
+    // for this member, even with a different purpose.
+    const conflicts = row => row.identity === member && row.operation === hint.operation && row.resource === hint.resource;
+    if (controls.reads.some(conflicts) || missing.some(conflicts)) return;
+    return { proposed_read: hint };
+  }
+  const hint = output.missing_read;
+  if (!validReadHint(hint) || hint.identity !== member) return;
   const selected = missing.find(row => readFields.every(field => row[field] === hint[field]));
-  if (!selected) return;
-  return Object.hasOwn(hint, "public_search") ? { ...selected, public_search: hint.public_search } : selected;
+  if (selected) return { missing_read: Object.hasOwn(hint, "public_search")
+    ? { ...selected, public_search: hint.public_search } : selected };
 }
 
 function workflow([flow, definition]) {
@@ -149,8 +178,7 @@ export function checkedRunResults(value, run, controls) {
   return { run_id: run.run_id, outputs: expected.map(({ step, member }) => {
     const output = outputs.get(step);
     if (output?.member !== member || typeof output.text !== "string") throw invalid;
-    const missing_read = text(output.text) && suggestedRead(output.missing_read, member, missing);
-    return { step, member, text: output.text, ...(missing_read && { missing_read }) };
+    return { step, member, text: output.text, ...suggestedRead(output, member, missing, controls) };
   }) };
 }
 

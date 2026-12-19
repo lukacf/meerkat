@@ -758,6 +758,9 @@ async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<(
     assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
     drop(runtime);
     let mut stopped = Review::open(&team, &bytes, &config, root).await?;
+    let empty = stopped.view(&team, &config)?;
+    assert!(empty["addition"].is_null());
+    assert!(empty["extend_epoch"].is_string());
     let mut unknown = request.clone();
     unknown["member"] = json!("outsider:main");
     assert!(
@@ -778,6 +781,8 @@ async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<(
     let status = stopped.view(&team, &config)?;
     assert_eq!(status["optional"], json!([]));
     assert_eq!(status["addition"]["missing"], json!([]));
+    assert_eq!(status["addition"]["epoch"], empty["extend_epoch"]);
+    assert!(status.get("extend_epoch").is_none());
     assert_eq!(
         status["addition"]["extension"]["resource"],
         "tool-catalog-search"

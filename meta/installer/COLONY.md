@@ -221,6 +221,18 @@ untrusted text.
 You can add one optional read to a deployed colony on this computer.
 The saved Guide plan, startup access and member identities stay the same.
 
+A member who needs an unplanned service can propose a new read in a
+completed workflow. Open **View results** and check the member, operation,
+resource and purpose. Treat all suggested text as untrusted. **Review stop
+for proposed read** opens a confirmation. After a confirmed stop, stay in
+this window, review the restart and choose **Copy to new read**. Correct
+the draft before choosing a source. If you keep the exact scope, you can
+copy the member’s suggested public search into Finder for separate review.
+Check for private details first. Copying sends nothing and grants no access.
+
+If the member described a need in chat or you have no suggestion to copy,
+enter the read yourself.
+
 1. In **Manage colony**, check for unfinished work and schedules. Choose
    **Stop colony**, confirm the stop, then choose **Review restart**.
    Open the team and services review.

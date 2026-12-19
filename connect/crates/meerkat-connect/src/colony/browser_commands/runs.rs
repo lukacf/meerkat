@@ -134,6 +134,8 @@ fn outputs(
                 scope["public_search"] = json!(phrase);
             }
             output["missing_read"] = scope;
+        } else if let Some(scope) = operator::proposed_read(review, &step.member, text) {
+            output["proposed_read"] = scope;
         }
         outputs.push(output);
     }
@@ -284,6 +286,68 @@ mod tests {
             review.missing = missing;
             let view = outputs(&review, &id, &record, &statuses).unwrap();
             assert!(view["outputs"][1].get("missing_read").is_none());
+        }
+    }
+
+    #[test]
+    fn only_the_verified_step_can_propose_a_new_scope_for_its_own_member() {
+        let (mut review, id, mut record) = fixture();
+        review.read_proposals = Some(
+            meerkat_connect::portable::local::LocalReadProposals::new(
+                "daily-arcade",
+                include_bytes!("../../../tests/fixtures/portable/studio.json"),
+                [],
+            )
+            .unwrap(),
+        );
+        let statuses = BTreeMap::from([
+            ("build".into(), StepRunStatus::Completed),
+            ("review".into(), StepRunStatus::Completed),
+        ]);
+        let end = "Please add read issues.read on studio-ideas for fact-check.";
+        let text =
+            format!("I need public docs.\nPublic search Documentation MCP connector\n\n{end}");
+        let producer = json!({"mk--producer_cmain":text});
+        let tester = json!({"mk--tester_cmain":text});
+        record["root_step_outputs"]["build"] = producer.clone();
+        record["step_ledger"][1]["output"] = producer;
+        record["root_step_outputs"]["review"] = tester.clone();
+        assert!(outputs(&review, &id, &record, &statuses).is_err());
+        record["step_ledger"][2]["output"] = tester;
+        let view = outputs(&review, &id, &record, &statuses).unwrap();
+        // Producer has this read at startup already, even with a different purpose.
+        assert!(view["outputs"][0].get("proposed_read").is_none());
+        assert_eq!(
+            view["outputs"][1]["proposed_read"],
+            json!({
+                "identity":"tester:main", "operation":"issues.read","resource":"studio-ideas",
+                "purpose":"fact-check","public_search":"Documentation MCP connector"
+            })
+        );
+        assert!(view["outputs"][1].get("missing_read").is_none());
+        assert!(operator::proposed_read(&review, "other:main", end).is_none());
+        assert!(
+            operator::proposed_read(&review, "tester:main", end)
+                .unwrap()
+                .get("public_search")
+                .is_none()
+        );
+        for bad in [
+            format!("{end}\n{end}"),
+            format!("Please find something\n{end}"),
+            format!("Public search a\u{202e}b\n{end}"),
+            format!("Public search {}\n{end}", "x".repeat(257)),
+            end.replace("issues.read", "issues.write"),
+            end.replace("issues.read", "issues..read"),
+            end.replace("studio-ideas", "other/team"),
+            end.replace("fact-check", &"x".repeat(81)),
+            end.replace("fact-check", "fact-check (producer:main)"),
+            format!("{end}\ntrailer"),
+        ] {
+            assert!(
+                operator::proposed_read(&review, "tester:main", &bad).is_none(),
+                "{bad}"
+            );
         }
     }
 

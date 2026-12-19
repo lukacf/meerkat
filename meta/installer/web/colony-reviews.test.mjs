@@ -5,7 +5,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
 import { accessOperations, checkedBuildReview, checkedControls, checkedReview, checkedRunResults, dailyReview,
-  replacementDraft } from "./colony-reviews.mjs";
+  replacementDraft, validProposedRead } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -808,6 +808,77 @@ const results = { run_id: run.run_id, flow: run.flow, outputs };
 const missing = { identity: read.identity, operation: "documents.read", resource: "minutes", purpose: "check-dates" };
 const hint = { ...missing, public_search: "Calendar <b>MCP</b>" };
 const withHint = missing_read => ({ ...results, outputs: [{ ...outputs[0], missing_read }, outputs[1]] });
+const withProposal = (proposed_read, extra) => ({ ...results,
+  outputs: [{ ...outputs[0], proposed_read, ...extra }, outputs[1]] });
+
+test("wire proposals and local handoffs share the new read grammar but only a handoff has a marker", () => {
+  const snapshot = checkedControls({ ...runs, missing_reads: [] });
+  for (const scope of [missing, hint, { ...missing, operation: "x".repeat(187) + ".read",
+    resource: "a".repeat(80), purpose: "b".repeat(80), public_search: "ö".repeat(128) }]) {
+    const local = { ...scope, proposal: true };
+    assert.equal(validProposedRead(scope), false);
+    assert.equal(validProposedRead(local), true);
+    assert.deepEqual(checkedRunResults(withProposal(scope), run, snapshot).outputs, withProposal(scope).outputs);
+    assert.deepEqual(checkedRunResults(withProposal(local), run, snapshot).outputs, outputs);
+  }
+  for (const change of [{ operation: "read" }, { operation: "x..read" }, { operation: "x.2read" },
+    { operation: "x".repeat(188) + ".read" }, { operation: "files.write" }, { resource: "my/resource" }, { resource: "A" },
+    { purpose: "1name" }, { purpose: "x".repeat(81) }, { identity: " " }, { tool: "read" },
+    { public_search: "a\u202eb" }, { public_search: "ö".repeat(129) }, { public_search: null }]) {
+    const invalid = { ...hint, ...change };
+    assert.equal(validProposedRead({ ...invalid, proposal: true }), false);
+    assert.deepEqual(checkedRunResults(withProposal(invalid), run, snapshot).outputs, outputs);
+  }
+  for (const invalid of [null, [], {}, { ...hint, proposal: false }, { ...hint, proposal: "true" }])
+    assert.equal(validProposedRead(invalid), false);
+});
+
+test("conflicting, ambiguous and unverified proposals leave the step text intact", () => {
+  const other = { ...missing, identity: outputs[1].member };
+  const snapshot = checkedControls({ ...runs, missing_reads: [other] });
+  assert.deepEqual(checkedRunResults(withProposal(hint), run, snapshot).outputs, withProposal(hint).outputs);
+  for (const invalid of [null, [], [hint, hint], other, { ...hint, identity: "other" },
+    { ...hint, operation: read.operation, resource: read.resource }]) {
+    assert.deepEqual(checkedRunResults(withProposal(invalid), run, snapshot).outputs, outputs);
+  }
+  for (const missing_reads of [undefined, null, [missing], [{ ...missing, purpose: "another" }], [other, other]]) {
+    assert.deepEqual(checkedRunResults(withProposal(hint), run, { ...runs, missing_reads }).outputs, outputs);
+  }
+  const existing = checkedControls({ ...runs, missing_reads: [missing] });
+  const newRead = { ...hint, resource: "other" };
+  for (const both of [withProposal(newRead, { missing_read: hint }), withProposal(null, { missing_read: hint }),
+    withProposal(newRead, { missing_read: null })]) {
+    assert.deepEqual(checkedRunResults(both, run, existing).outputs, outputs);
+  }
+  assert.equal(checkedRunResults(withProposal(hint, { text: "" }), run, snapshot).outputs[0].proposed_read, undefined);
+});
+
+test("a new read is an untrusted proposal with only an explicit stop review handoff", async t => {
+  const selections = [];
+  let snapshot = { ...runs, missing_reads: [] };
+  const { calls, click, text, document, button, render } = await mount(t, command =>
+    command.action === "controls" ? snapshot : withProposal(hint), false, scope => selections.push(scope));
+  const action = "Review stop for proposed read";
+  assert.ok(!text().includes(hint.public_search) && !button(action));
+  await click("View results");
+  const proposal = document.querySelector('[aria-label="Proposed service read"]');
+  assert.match(proposal.textContent, /Untrusted member proposal.*outside the team’s plan.*analyst:main.*documents.read on minutes.*check-dates/);
+  assert.match(proposal.textContent, /grant access separately.*stop review only/);
+  assert.equal(proposal.querySelector("pre").textContent, hint.public_search);
+  assert.equal(proposal.querySelectorAll("button").length, 1);
+  assert.ok(!document.querySelector("b,script,a,iframe") && !button("Review stop for suggested read"));
+  assert.deepEqual(selections, []);
+  await render("one", true);
+  assert.ok(button(action).disabled);
+  await render("one");
+  await click(action);
+  assert.deepEqual(selections, [{ ...hint, proposal: true }]);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+  snapshot = { ...runs, missing_reads: [missing] };
+  await click("Refresh");
+  await click("View results");
+  assert.ok(button("Review stop for setup") && !button(action) && !text().includes(hint.public_search));
+});
 
 test("missing reads are distinct unconfigured scopes without model text, tools or grants", () => {
   assert.equal(checkedControls(controls).missing_reads, undefined);

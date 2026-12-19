@@ -509,6 +509,128 @@ const emptyTeam = { ...stoppedFinder, required: [], optional: [], saved_sources:
 const extending = { ...emptyTeam, ready: false, addition: { ...emptyTeam.addition, extension } };
 const excerpt = { ...localRead, tool: extension.tool, operator_reviewed: true, data: { text: "Read this" } };
 const proposal = { ...update, review: { local_read_v1: localRead, source: { project: "trails", snapshots: [excerpt] } } };
+const proposedRead = { identity: localRead.member, operation: localRead.operation, resource: localRead.resource,
+  purpose: localRead.purpose, public_search: "Find <b>public</b> documentation", proposal: true };
+// Actual stopped host projection with no unresolved declared reads.
+const noSlots = { ...emptyTeam, addition: null, extend_epoch: epoch };
+const copyRead = "Copy to new read";
+
+test("a member proposal takes two explicit copies and keeps Finder out of the local read command", async t => {
+  const { render, click, edit, button, document, calls, ready, window } = await mount(t, noSlots);
+  await render(noSlots, proposedRead);
+  assert.match(document.querySelector('[aria-label="Proposed new read"]').textContent,
+    /Untrusted member proposal.*writer:main · documents.read on learn-docs for fact-check/);
+  assert.ok(button("Add a read") && !button("Choose a source"));
+  assert.match(document.body.textContent, /without adding the proposed read/);
+  assert.equal(ready.at(-1), true);
+  await click(copyRead);
+  assert.equal(ready.at(-1), false);
+  const draft = document.querySelector('[aria-label="Add a read"]');
+  assert.deepEqual([...draft.querySelectorAll("input, select")].map(field => field.value), Object.values(localRead));
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  assert.deepEqual(calls, []);
+  await click("Choose a source", {});
+  await render(extending, { ...proposedRead });
+  assert.deepEqual(calls, [{ action: "extend_read", ...localRead }]);
+  assert.ok(button("Review additional services").disabled);
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  await click("Help me find a service");
+  const form = document.querySelector('[aria-label="Connect Finder"]');
+  assert.equal(form.querySelector("pre").textContent, proposedRead.public_search);
+  assert.ok(!form.querySelector("b"));
+  assert.ok([...form.querySelectorAll("input, select")].every(field => !field.value));
+  await edit("Public request", "My own draft");
+  assert.ok(!button(copySearch));
+  await edit("Public request", "");
+  await click(copySearch);
+  assert.deepEqual([...form.querySelectorAll("input, select")].map(field => field.value),
+    [proposedRead.public_search, "", ""]);
+  assert.ok(button("Review Finder request").disabled && button("Review additional services").disabled);
+  assert.equal(calls.length, 1);
+  await click("Discard service update", {});
+  await render(noSlots, proposedRead);
+  await click("Add a read");
+  assert.ok([...document.querySelectorAll("input, select")].every(field => !field.value));
+  assert.deepEqual(calls.at(-1), { action: "skip" });
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("canceled, manual and edited new reads never inherit a member search", async t => {
+  const { render, click, edit, button, document, calls } = await mount(t, emptyTeam);
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await click("Cancel new read");
+  await click("Add a read");
+  assert.ok([...document.querySelectorAll("input, select")].every(field => !field.value));
+  assert.ok(button("Choose a source").disabled && !button(copyRead));
+  for (const [field, value] of Object.entries(localRead)) await edit(field[0].toUpperCase() + field.slice(1), value);
+  await click("Choose a source", {});
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  await click("Discard service update", {});
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await edit("Purpose", "my-purpose");
+  await click("Choose a source", {});
+  assert.deepEqual(calls.at(-1), { action: "extend_read", ...localRead, purpose: "my-purpose" });
+  await render({ ...extending, addition: { ...extending.addition, extension: { ...extension, purpose: "my-purpose" } } }, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+});
+
+test("a new read proposal must still be eligible for this stopped team and cannot reuse any existing target", async t => {
+  const { render, button, click, document, calls } = await mount(t, emptyTeam);
+  for (const patch of [{ proposal: false }, { identity: "absent:main" }, { resource: "not valid" },
+    { public_search: "hidden\u202e" }, { public_search: "é".repeat(129) }, { tool: extension.tool }]) {
+    await render(emptyTeam, { ...proposedRead, ...patch });
+    assert.ok(!button(copyRead));
+  }
+  const conflict = { ...extension, purpose: "other" };
+  const eligible = { ...stoppedFinder, extend_members: emptyTeam.extend_members };
+  for (const patch of [{ addition: null }, { addition: null, extend_epoch: 1 }, { addition: null, extend_epoch: "0" }, { extend_members: [] }, { interrupted: true },
+    { addition: { ...eligible.addition, pending: true } },
+    { addition: { ...eligible.addition, retry_sha256: proposal.destination_sha256 } },
+    { required: [conflict] }, { optional: [...eligible.optional, conflict] }]) {
+    await render({ ...eligible, ...patch }, proposedRead);
+    assert.ok(!button(copyRead));
+    assert.doesNotMatch(document.body.textContent, /Untrusted member proposal/);
+  }
+  await render(eligible, proposedRead);
+  assert.ok(button("Add optional services") && button(copyRead));
+  await click(copyRead);
+  await render({ ...eligible, extend_members: ["editor:main"] }, proposedRead);
+  assert.ok(!button("Choose a source") && !button(copyRead));
+  assert.deepEqual(calls, []);
+});
+
+test("a mismatched, interrupted or stale host extension drops the copied search", async t => {
+  const { render, click, button, document } = await mount(t, emptyTeam);
+  const { addition } = extending;
+  for (const patch of [{ epoch: "10" }, { pending: true }, { retry_sha256: proposal.destination_sha256 },
+    { extension: { ...extension, member: "editor:main" } }, { extension: { ...extension, purpose: "changed" } }]) {
+    await render(emptyTeam, proposedRead);
+    await click(copyRead);
+    await click("Choose a source", {});
+    await render({ ...extending, addition: { ...addition, ...patch } }, proposedRead);
+    if (button("Help me find a service")) await click("Help me find a service");
+    assert.ok(!button(copySearch));
+    assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  }
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await click("Choose a source", {});
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  await click(copySearch);
+  // Even an identical host projection cannot resume a withdrawn choice.
+  await render(emptyTeam, proposedRead);
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.equal(document.querySelector('[aria-label="Connect Finder"] input').value, "");
+});
 
 test("a stopped team without services can add one local read, then review its source without granting it", async t => {
   const { edit, click, render, button, ready, calls, document, window } = await mount(t, emptyTeam);

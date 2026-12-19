@@ -466,6 +466,11 @@ impl Review {
         });
         if let Some(update) = &self.addition {
             if !update.retrying() || update.extension.is_some() {
+                // The no-slot projection has no addition object. Carry the
+                // same epoch for matching a copied proposal after preview.
+                if !update.has_choices() {
+                    view["extend_epoch"] = json!(update.epoch());
+                }
                 view["extend_members"] = json!(
                     team.roster
                         .iter()

@@ -136,10 +136,14 @@ function RunningColony({ instance, teamSha256, detail, control, busy, onConsole,
         <div ref={question} tabIndex={-1} role="group" aria-label="Review colony stop">
           <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
           {stop.read && <>
-            <p>Set up <strong>{stop.read.operation}</strong> on <strong>{stop.read.resource}</strong> for {stop.read.identity}
+            <p>{stop.read.proposal ? "Untrusted proposal for a new optional read" : "Set up"}{" "}
+              <strong>{stop.read.operation}</strong> on <strong>{stop.read.resource}</strong> for {stop.read.identity}
               {" "}· Purpose {stop.read.purpose}</p>
-            <p>After stopping, review the team and choose Add optional services. The suggestion stays in this
-              window. Nothing is sent to Finder or granted by stopping.</p>
+            {stop.read.proposal
+              ? <p>This read is outside the team’s plan. After stopping, review the team and choose Copy to new read
+                  to check the proposal. Adding the read requires a separate review for this deployment.</p>
+              : <p>After stopping, review the team and choose Add optional services.</p>}
+            <p>The suggestion stays in this window. Nothing is sent to Finder or granted by stopping.</p>
             <p>Check for unfinished work before stopping. If you add a service, replace the old daily schedules
               after deployment.</p>
           </>}

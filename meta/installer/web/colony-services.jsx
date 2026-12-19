@@ -326,8 +326,13 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
       {!optional && services.allow_report && <option value="report">Local JSON report</option>}
     </Field>
     {kind === "text" && <>
-      <p>This text never refreshes. Omit secrets.</p>
-      <Field label="One-line excerpt" value={draft.text} onChange={text => change({ text })} />
+      <p>This text keeps line breaks, tabs and spaces. It never refreshes. The member and its model
+        can read the full excerpt when they have access. Omit secrets.</p>
+      <label className="field">
+        <span>Fixed excerpt</span>
+        <textarea rows={6} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+          value={draft.text ?? ""} onChange={event => change({ text: event.target.value })} />
+      </label>
     </>}
     {kind === "report" && <>
       <p>Every fresh version is readable. Choose a trusted private JSON file up to 64 KiB with permissions

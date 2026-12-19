@@ -797,7 +797,15 @@ impl Review {
                 Binding::Skip {} if scope.operator_reviewed => continue,
                 Binding::Skip {} => return Err("A required read cannot be skipped.".into()),
                 Binding::Text { text } => {
-                    line(&text)?;
+                    // Browser textareas normalize pasted line endings to LF.
+                    // Keep row and column boundaries in the approved snapshot.
+                    if text.trim().is_empty()
+                        || text
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                    {
+                        return Err("Enter a nonempty excerpt. Only line breaks and tabs are allowed as control characters.".into());
+                    }
                     snapshots.push(StartupDraft::excerpt(scope, &tool, &text));
                     continue;
                 }

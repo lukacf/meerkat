@@ -166,8 +166,10 @@ function binding(draft, services, optional) {
     throw new Error("Search phrases require a public service without sign-in.");
   if (optional && !kind && !services.addition?.extension) return { kind: "skip" };
   if (kind === "text") {
-    if (!text || text.trim() !== text || /\p{Cc}/u.test(text))
-      throw new Error("Enter one line without surrounding spaces.");
+    if (typeof text !== "string" || !text.trim())
+      throw new Error("Enter an excerpt with more than whitespace.");
+    if (/(?![\n\t])\p{Cc}/u.test(text))
+      throw new Error("Remove control characters other than line feeds and tabs.");
     return { kind, text };
   }
   if (kind === "report" && !optional && services.allow_report) {

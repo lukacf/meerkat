@@ -59,9 +59,24 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 ### WorkGraph shared stores
 
-**Upgrade every reader of the shared store before the first unblock.**
-Older readers cannot decode the new `unblocked` event. Existing claims need
-no migration. Upgrading alone does not lift a manual block.
+**Stop all writers and back up the entire store, files and configuration
+before upgrading.** Upgrade every reader and writer of the shared store
+together before resuming writes or unblocking any item. Do not run mixed
+versions, even if you never use **Unblock**.
+
+- A 0.9.27 writer adding evidence after a 0.9.28 reclaim can erase the
+  claim revision. An old order may then appear current again.
+- Older readers cannot decode the `unblocked` event.
+- Existing claims need no conversion. Review older assignments against the
+  item history before acting. For claims made before the upgrade, the owner
+  alone cannot distinguish the original claim from a later claim by the same
+  worker.
+
+To roll back, stop writers, restore the complete pre-upgrade backup and
+reconcile changes made since the backup. Do not point older binaries at the
+upgraded store.
+
+Upgrading alone does not lift a manual block. To resume work:
 
 1. **Check access.** Unblocking requires the same management access as
    blocking. If you use an explicit tool allowlist, grant `workgraph_unblock`
@@ -79,8 +94,8 @@ no migration. Upgrading alone does not lift a manual block.
    fresh turn. Check `workgraph_ready` and claim only if the item appears,
    using its latest revision. If another write wins, reload the item.
 
-A new claim does not revive an accepted order whose original claim ended,
-even for the same worker. Check the order’s standing and obtain a new order
+With all writers upgraded, a new claim does not revive an accepted order
+whose original claim ended, even for the same worker. Check the order’s standing and obtain a new order
 if the work requires one.
 
 **Rust hosts:** Update `WorkClaim` literals and exhaustive patterns for

@@ -14,15 +14,73 @@ import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
 BUILTIN_ARCHIVE = "b8b8ce3a95569844e072919f92bb352ed11b8ca9d773807ea4f2719cafd32a33"
+DIRECTORY = b"Private directory for a new report.xlsx > "
+RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
+CONFIRM_NODE = b"Type use node > "
+
+
+def choose_runtime(send, node, output):
+    """Choose a trusted local runtime without publishing a tool or making a model turn."""
+    from agent_terminal import CONNECT
+
+    def step(line, expected=CONNECT):
+        screen = send(line, (CONNECT, RUNTIME, CONFIRM_NODE, DIRECTORY, b"Setup number or cancel > "))
+        if not screen.endswith(expected.decode()):
+            raise AssertionError(f"Expected {expected!r} during runtime review")
+        selected = re.search(r"^Node selected for this session\.\r?$", screen, re.M)
+        if bool(selected) != (expected == DIRECTORY):
+            raise AssertionError("Unexpected Node selection outcome")
+        if output.exists() or re.search(r"^(Candidate 2 |Offer published\.|Open access request\.|"
+                                        r"Grant request |Connector |Agent reply |Model usage )", screen, re.M):
+            raise AssertionError("Runtime selection affected the task or granted access")
+        return screen
+
+    def begin():
+        menu = step("/setup", b"Setup number or cancel > ")
+        # Use only a current host-issued number for the built-in writer.
+        choice = re.search(r'^Setup ([1-9][0-9]*)   Built-in Excel writer · "(?i:meerkat)" via "save_workbook" for ',
+                           menu, re.M)
+        if not choice:
+            raise AssertionError("No built-in Excel setup choice")
+        step(choice[1], RUNTIME)
+
+    def review():
+        begin()
+        confirmation = step(str(node), CONFIRM_NODE)
+        displayed = json.dumps(str(node), ensure_ascii=False)
+        if not re.search(r"^Use " + re.escape(displayed) + r" for local packages in this session\.", confirmation, re.M):
+            raise AssertionError("Unexpected Node path presented for confirmation")
+
+    if not str(node).isprintable():
+        raise ValueError("Choose a printable Node executable path")
+    # The terminal runs in the temporary root. Even a relative path to
+    # the actual trusted executable must be refused before confirmation.
+    for rejected in ("cancel", os.path.relpath(node, output.parents[2])):
+        begin()
+        if not re.search(r"^Setup stopped\.", step(rejected), re.M):
+            raise AssertionError("Expected Node selection to stop")
+        step("/list")
+    review()
+    if not re.search(r'^Setup stopped\. "Cancelled"', step("use nod"), re.M):
+        raise AssertionError("Expected cancellation after mistyped approval")
+    step("/list")
+    review()
+    step("use node", DIRECTORY)
+    print("Checked Node selection, cancellation and refusal before the workbook offer.", flush=True)
 
 
 class Report:
-    def __init__(self, root, args, *, builtin=False):
+    def __init__(self, root, args, *, builtin=False, choose_node=False):
         node = os.environ.get("CONNECT_FIXTURE_NODE") or shutil.which("node")
         if not node:
             raise SystemExit("Set CONNECT_FIXTURE_NODE to a trusted Node 22.2+ executable")
         folder = root / "writer"
-        args.extend(["--node", Path(node).resolve(strict=True)])
+        node = Path(node).resolve(strict=True)
+        if choose_node and not builtin:
+            raise ValueError("Runtime selection requires the built-in Excel writer")
+        self.pending_node = node if choose_node else None
+        if not choose_node:
+            args.extend(["--node", node])
         self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
         self.output = folder / "output/report.xlsx"
         self.builtin = builtin
@@ -47,7 +105,14 @@ class Report:
 
     def offer(self, send, *, wrong_pin=False):
         if self.builtin:
-            send("/workbook", b"Private directory for a new report.xlsx > ")
+            if self.pending_node is not None:
+                choose_runtime(send, self.pending_node, self.output)
+                self.pending_node = None
+            else:
+                # An existing --node or previous selection lasts through offer cancellation.
+                prompt = send("/workbook", (DIRECTORY, RUNTIME))
+                if not prompt.endswith(DIRECTORY.decode()):
+                    raise AssertionError("Unexpected second runtime review")
             review = send(str(self.output.parent), b"Type offer excel > ")
             if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
                 raise AssertionError("Unexpected built-in writer or output")

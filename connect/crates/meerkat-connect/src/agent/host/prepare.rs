@@ -142,9 +142,6 @@ impl Session<'_> {
         terminal: &Terminal,
     ) -> Result<AfterAcceptance> {
         let proposal = &self.inbox.software_proposal(index)?;
-        if self.options.node.is_none() {
-            return Err("Start with --node to use local packages".into());
-        }
         let lead = proposal.bundle.as_ref().ok_or(
             "Missing public bundle evidence. Use /install with a separately reviewed recipe instead"
         )?;
@@ -159,6 +156,7 @@ impl Session<'_> {
         eprintln!(
             "Verify the publisher, release URL and archive independently. Do not copy a checksum from the agent."
         );
+        self.select_node(terminal).await?;
         if self.options.mirror.is_some() {
             eprintln!(
                 "Entering the digest authorizes inspection of the corresponding local mirror file."

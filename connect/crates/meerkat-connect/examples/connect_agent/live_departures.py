@@ -89,10 +89,10 @@ def select(send, first):
     print("Verified the proposed operation, live definition, selectors and grant.", flush=True)
 
 
-def exercise(binary, config, model, root):
+def exercise(binary, config, model, root, *, choose_node=False):
     args = [binary, "agent", "--config", config, "--model", model, "--registry-search",
             "--continue-after-approval", "--public-result-digests", "--report-model-usage"]
-    writer = Report(root, args, builtin=True)
+    writer = Report(root, args, builtin=True, choose_node=choose_node)
     print("Live departure board and Excel with", model, flush=True)
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as terminal_send:
         providers = set()
@@ -151,7 +151,9 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--choose-node", action="store_true",
+                        help="Start without --node and select the trusted runtime during Excel setup")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(work).resolve())
+                 options.model, Path(work).resolve(), choose_node=options.choose_node)

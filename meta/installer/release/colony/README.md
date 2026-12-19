@@ -236,23 +236,25 @@ model on that route. Use a standalone configuration without
 preconfigured MCP servers, governance or confinement. Keep governed
 workloads on their native host.
 
-Try a spreadsheet with no tools installed in the session. Set `NODE` to
-the absolute path of a trusted Node.js 22.2+ executable. The built-in
-writer runs as your user. The numbers below go to your model provider.
+Try a spreadsheet with no tools installed in the session. Have a trusted
+Node.js 22.2+ installation available. The built-in writer runs as your user. The numbers below go to your model provider.
 External connector search stays off for this exercise.
 
 ```sh
 reports=$(mktemp -d) &&
   reports=$(cd "$reports" && pwd -P) &&
   printf 'Private output directory: %s\n' "$reports" &&
-  ./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
-    --node "${NODE:?}"
+  ./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
 1. Ask “Can you put these shipments in Excel and total the units?
    North shipped 42 units, South 37, Central 81.”
 2. When the agent suggests the writer, type `/setup` and choose the built-in
-   Excel writer. You can also type `/workbook` directly. Paste the private
+   Excel writer. You can also type `/workbook` directly. At the Node prompt,
+   enter the absolute path of your trusted executable. Never take a path
+   from the model or a service. Verify the resolved path and type `use node`
+   to select it for this session. If you supplied `--node` at startup,
+   Connect skips this prompt. At the directory prompt, paste the private
    directory printed above. Check the path and the built-in
    package details. Type `offer excel and continue` to let the agent
    request the tool. At this point nothing has been installed.

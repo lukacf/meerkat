@@ -66,6 +66,10 @@ impl Addition {
         Ok(())
     }
 
+    pub(super) fn epoch(&self) -> String {
+        self.revision.epoch.to_string()
+    }
+
     pub(super) fn has_choices(&self) -> bool {
         !self.slots.is_empty() || self.extension.is_some()
     }
@@ -102,7 +106,7 @@ impl Addition {
             .into_iter()
             .map(|(scope, tool, server)| row(scope, &tool, &server))
             .collect::<Vec<_>>();
-        let mut status = json!({"epoch":self.revision.epoch.to_string(),"missing":missing,
+        let mut status = json!({"epoch":self.epoch(),"missing":missing,
             "retry_sha256":self.retry,"pending":self.proposal.is_some()});
         if let Some(extension) = &self.extension {
             let (scope, tool, server) = extension.read()?;

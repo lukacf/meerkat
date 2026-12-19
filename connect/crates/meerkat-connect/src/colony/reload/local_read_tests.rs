@@ -76,15 +76,22 @@ fn local_read_survives_preflight_and_only_missing_bindings_can_be_added_live() -
     assert!(inputs.preview_report(&review, &extension("other")).is_err());
 
     // Even a change in the wrapper's whitespace invalidates the schedule.
-    let binding = daily::binding(&inputs);
+    let (binding, earlier) = daily::bindings(&inputs);
+    let (base, empty) = daily::bindings(&Inputs {
+        additions: &[],
+        ..inputs
+    });
+    assert!(empty.is_empty());
+    assert_eq!(earlier, [base]);
     let mut changed = additions.clone();
     changed[0].push(b' ');
     assert_ne!(
         binding,
-        daily::binding(&Inputs {
+        daily::bindings(&Inputs {
             additions: &changed,
             ..inputs
         })
+        .0
     );
     Ok(())
 }

@@ -55,11 +55,13 @@ export function matchesInputs(schema, values, { hostChecked = false } = {}) {
   });
 }
 
+const argumentName = value => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value);
+
 export function fixedArguments(rows = []) {
   if (rows.length > 16) throw new Error("Use at most 16 arguments.");
   const result = {};
   for (const { name, type, value } of rows) {
-    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) || Object.hasOwn(result, name))
+    if (!argumentName(name) || Object.hasOwn(result, name))
       throw new Error("Use distinct argument names starting with a letter, up to 64 letters, digits, underscores or dashes.");
     if (type === "integer" && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)))
       result[name] = Number(value);
@@ -73,6 +75,26 @@ export function fixedArguments(rows = []) {
   return result;
 }
 
+// Keep the operator's exact order and spelling. Both are part of the
+// destination the host saves and checks again on interrupted setup.
+export function publicSearchError(search, fixed) {
+  if (!search || typeof search !== "object" || Array.isArray(search) ||
+      Object.keys(search).length !== 2 || !argumentName(search.parameter))
+    return "Start the search parameter with a letter. Use up to 64 letters, digits, underscores or dashes.";
+  if (!fixed || typeof fixed !== "object" || Array.isArray(fixed) || Object.keys(fixed).length >= 16)
+    return "Use at most 15 fixed arguments with a search parameter.";
+  if (Object.hasOwn(fixed, search.parameter))
+    return "The search parameter must be different from every fixed argument name.";
+  const { phrases } = search;
+  if (!Array.isArray(phrases) || !phrases.length || phrases.length > 8 || new Set(phrases).size !== phrases.length)
+    return "Enter 1 to 8 distinct public search phrases.";
+  for (const [index, phrase] of phrases.entries()) {
+    if (typeof phrase !== "string" || !phrase.length || phrase.length > 120 ||
+        !phrase.split(" ").every(word => /^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(word)))
+      return `Check phrase ${index + 1}. Use 1 to 120 characters from the allowed set, single spaces and no blank lines.`;
+  }
+}
+
 export function hostedSource(services, hosted) {
   return services.hosted?.find(item => item.hosted.library_digest === hosted?.library_digest &&
     item.hosted.strategy === hosted.strategy);
@@ -84,6 +106,8 @@ export function publicResultLimit({ public_result_kib = 16 }) {
 
 function binding(draft, services, optional) {
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
+  if (draft.publicSearch !== undefined && kind !== "public")
+    throw new Error("Search phrases require a public service without sign-in.");
   if (optional && !kind && !services.addition?.extension) return { kind: "skip" };
   if (kind === "text") {
     if (!text || text.trim() !== text || /\p{Cc}/u.test(text))
@@ -105,6 +129,11 @@ function binding(draft, services, optional) {
     if (!services.allow_public || !inspection || inspection.url !== url ||
       inspection.operation !== operation || !/^[a-f0-9]{64}$/.test(inspection.definition_sha256))
       throw new Error("Inspect the selected public operation again.");
+    if (draft.publicSearch !== undefined) {
+      const error = publicSearchError(draft.publicSearch, fixed.public_arguments);
+      if (error) throw new Error(error);
+      fixed.public_search = draft.publicSearch;
+    }
     return { ...fixed, url, definition_sha256: inspection.definition_sha256,
       ...(draft.resultKib === 64 && { public_result_kib: 64 }) };
   }
@@ -163,7 +192,7 @@ export function matchesOptionalReads({ addition, required, optional, authorized,
 }
 
 const savedFields = new Set(["member", "operation", "resource", "purpose", "tool", "operator_reviewed", "kind",
-  "origin", "max_age_seconds", "public_result_kib"]);
+  "origin", "max_age_seconds", "public_result_kib", "public_search_count"]);
 
 function validSavedSource(row) {
   if (!row || typeof row !== "object" || Array.isArray(row) ||
@@ -174,6 +203,8 @@ function validSavedSource(row) {
   const remote = row.kind === "account" || row.kind === "public";
   if (Object.hasOwn(row, "origin") !== remote ||
       (Object.hasOwn(row, "public_result_kib") && (row.kind !== "public" || ![16, 64].includes(row.public_result_kib))) ||
+      (Object.hasOwn(row, "public_search_count") && (row.kind !== "public" ||
+        !Number.isInteger(row.public_search_count) || row.public_search_count < 1 || row.public_search_count > 8)) ||
       Object.hasOwn(row, "max_age_seconds") !== (row.kind === "report")) return false;
   if (remote) {
     if (typeof row.origin !== "string") return false;
@@ -262,6 +293,7 @@ function matchesExtension(review, extension, bindings, project) {
     else remote.url = binding.url;
     if (binding.kind === "public") {
       remote.public_definition_sha256 = binding.definition_sha256;
+      if (binding.public_search !== undefined) remote.public_search = binding.public_search;
       if (binding.public_result_kib !== undefined) remote.public_result_kib = binding.public_result_kib;
     } else remote.account = binding.account;
     source.http_reads = [remote];
@@ -288,16 +320,22 @@ export function checkPreview(prepared, services, bindings, project) {
     const pending = new Map();
     scopes.forEach((scope, i) => {
       const selected = bindings[optional ? services.required.length + i : i];
-      if (!optional || selected.kind !== "skip") pending.set(scopeKey(scope), selected);
+      if (!optional || selected.kind !== "skip") pending.set(scopeKey(scope), { selected, server: scope.server });
     });
     return rows.every(row => {
       const key = scopeKey(row);
-      const selected = pending.get(key);
-      if (!selected) return false;
+      if (!pending.has(key)) return false;
+      const { selected, server } = pending.get(key);
       pending.delete(key);
-      if (selected.kind !== "public") return !row.public_definition_sha256 && row.public_result_kib === undefined;
+      if (selected.kind !== "public") return !row.public_definition_sha256 &&
+        row.public_result_kib === undefined && !Object.hasOwn(row, "public_search");
       const { public_result_kib = 16 } = row;
-      return row.server && row.public_definition_sha256 === selected.definition_sha256 &&
+      return row.server && row.server === server && row.url === selected.url && row.raw_operation === selected.operation &&
+        !Object.hasOwn(row, "account") && !Object.hasOwn(row, "hosted") &&
+        canonicalJson(row.public_arguments) === canonicalJson(selected.public_arguments) &&
+        Object.hasOwn(row, "public_search") === Object.hasOwn(selected, "public_search") &&
+        canonicalJson(row.public_search) === canonicalJson(selected.public_search) &&
+        row.public_definition_sha256 === selected.definition_sha256 &&
         public_result_kib === (selected.public_result_kib ?? 16);
     }) && !pending.size;
   }

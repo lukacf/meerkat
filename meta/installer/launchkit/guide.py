@@ -1009,6 +1009,9 @@ startup, put this in the Blueprint, using the actual member and resource:
 "operation":"documents.read","effect":"read","resource":"official-docs",
 "purpose":"evidence"}]}}
 Give a reviewer who only checks the resulting brief no direct read.
+Omit members with no operations from Blueprint requirements. If no one
+needs a service, use "requirements": {}. Empty per-member entries fail
+validation.
 For handoffs use depends_on. The runtime passes each step's final reply
 to dependent steps. Do not instruct members to message or wait for one
 another. Assign the reviewed result to the final step.
@@ -1077,12 +1080,30 @@ For an eligible plan, explain Use this plan, then Connect services.
 Guide settings are separate from the team's model settings. The operator
 can select a fixed excerpt, a supported local JSON report or a specific
 service read. Ask them to review exact sources and access before Deploy.
+When a public search needs several queries, use one logical read. During
+Connect services the operator can choose Add public search phrases for an
+inspected account-free operation. Each call can select one of up to eight
+exact phrases. Keep the phrases out of the Blueprint. Explain that the
+model can see them and the service receives the selection. If approved
+choices cannot answer a question, report the gap. Do not promise arbitrary
+queries, editing an approved source in place or adding a second grant to
+expand the phrase list.
 Deployment starts a local background host. Closing Forge leaves it running.
+When you explain a workflow using an optional service, always include this
+step between Deploy and Run once. Under Service access choose Review
+10-minute grant for the correct member and tool, inspect the scope and
+choose Grant access. Deploy alone leaves that read off. Scheduling does
+not renew a grant. A different phrase list needs a newly reviewed source.
 From My deployments the operator can manage that colony, review service
 requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message
 or a JSON object, choose Review one-time run, check recipients and confirm
-Run once. Check Recent workflow runs for the outcome. Open in Meta Console
+Run once. Check Recent workflow runs for the outcome. In View results, a
+member can propose a new optional read even when the plan began without
+services. The operator can review a stop, copy and edit the proposal,
+choose a source, approve the update and redeploy. Access needs a separate
+grant. Keep any known required services in the original design.
+Open in Meta Console
 is for talking directly to members. A chat message does not start a workflow.
 For private build review, require a workflow with a producer and a separate
 reviewer. The browser cannot approve chat-only builds, run an automated

@@ -1,4 +1,5 @@
 import { canonicalJson } from "./state.mjs";
+import { endpointHost, publicSearchError } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -20,11 +21,19 @@ function validGrants(active, ids = new Set()) {
   return true;
 }
 
+function validPublicRead({ public_read: read, server }) {
+  if (read == null) return true;
+  if (!object(read) || ![undefined, 16, 64].includes(read.public_result_kib)) return false;
+  if (!Object.hasOwn(read, "public_search")) return true;
+  // Account-free tools run locally. An account-backed MCP grant has a server.
+  return server === null && !Object.hasOwn(read, "account") && !Object.hasOwn(read, "hosted") &&
+    endpointHost(read.url) && !publicSearchError(read.public_search, read.public_arguments);
+}
+
 function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
-    (row.public_read == null || (object(row.public_read) &&
-      [undefined, 16, 64].includes(row.public_read.public_result_kib))) &&
+    !Object.hasOwn(row, "public_search") && validPublicRead(row) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids);
 }
@@ -44,6 +53,24 @@ export function validReadHint(hint) {
     (visibleLine(hint.public_search) && new TextEncoder().encode(hint.public_search).length <= 256);
 }
 
+const readName = value => typeof value === "string" && /^[a-z][a-z0-9_-]*$/.test(value);
+export const validReadOperation = value => typeof value === "string" && value.length <= 192 &&
+  value.includes(".") && value.split(".").every(readName);
+export const validReadLabel = value => readName(value) && value.length <= 80;
+
+function proposalScope(scope) {
+  return validReadHint(scope) && validReadOperation(scope.operation) && scope.operation.endsWith(".read") &&
+    validReadLabel(scope.resource) && validReadLabel(scope.purpose);
+}
+
+// Only the browser attaches this marker when the operator opens stop review.
+// A result carrying the marker itself fails the wire scope check above.
+export function validProposedRead(hint) {
+  if (!object(hint) || !Object.hasOwn(hint, "proposal")) return false;
+  const { proposal, ...scope } = hint;
+  return proposal === true && proposalScope(scope);
+}
+
 // Older hosts don't report missing reads. An inconsistent inventory disables
 // setup suggestions without taking away the calendar or configured grants.
 function checkedMissingReads({ missing_reads, reads }) {
@@ -61,11 +88,22 @@ function checkedMissingReads({ missing_reads, reads }) {
 
 // Only a verified step can suggest a read for its own member. Keep model
 // text out of controls and carry it only as an optional, unsent Finder draft.
-function suggestedRead(hint, member, missing) {
-  if (!missing?.length || !validReadHint(hint) || hint.identity !== member) return;
+function suggestedRead(output, member, missing, controls) {
+  if (!missing || !text(output.text)) return;
+  if (Object.hasOwn(output, "proposed_read")) {
+    const hint = output.proposed_read;
+    if (Object.hasOwn(output, "missing_read") || !proposalScope(hint) || hint.identity !== member) return;
+    // The host treats the same operation on the same resource as a conflict
+    // for this member, even with a different purpose.
+    const conflicts = row => row.identity === member && row.operation === hint.operation && row.resource === hint.resource;
+    if (controls.reads.some(conflicts) || missing.some(conflicts)) return;
+    return { proposed_read: hint };
+  }
+  const hint = output.missing_read;
+  if (!validReadHint(hint) || hint.identity !== member) return;
   const selected = missing.find(row => readFields.every(field => row[field] === hint[field]));
-  if (!selected) return;
-  return Object.hasOwn(hint, "public_search") ? { ...selected, public_search: hint.public_search } : selected;
+  if (selected) return { missing_read: Object.hasOwn(hint, "public_search")
+    ? { ...selected, public_search: hint.public_search } : selected };
 }
 
 function workflow([flow, definition]) {
@@ -149,8 +187,7 @@ export function checkedRunResults(value, run, controls) {
   return { run_id: run.run_id, outputs: expected.map(({ step, member }) => {
     const output = outputs.get(step);
     if (output?.member !== member || typeof output.text !== "string") throw invalid;
-    const missing_read = text(output.text) && suggestedRead(output.missing_read, member, missing);
-    return { step, member, text: output.text, ...(missing_read && { missing_read }) };
+    return { step, member, text: output.text, ...suggestedRead(output, member, missing, controls) };
   }) };
 }
 
@@ -210,6 +247,44 @@ function matchesGrantChange(details, command, controls) {
     read.active.every(grant => deadlines.get(grant.grant_id) === grant.expires_at_ms);
 }
 
+function sameWorkflow(selected, candidate) {
+  return selected?.all_steps_receive_parameters === true &&
+    candidate.definition_digest === selected.definition_digest &&
+    Array.isArray(candidate.steps) && candidate.steps.length === selected.steps.length &&
+    candidate.steps.every((step, index) => {
+      const expected = selected.steps[index];
+      return step?.step === expected.step && step.member === expected.member &&
+        JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
+    });
+}
+
+// Only a stale schedule selected in this calendar can supply a draft. An
+// absent or unusable draft never takes away the ordinary removal decision.
+export function replacementDraft(details, controls) {
+  const { id, flow, time, timezone, revision, replacement, deployment } = details;
+  const rows = controls.schedules.filter(row => row.id === id);
+  if (rows.length !== 1 || details.current !== false || details.phase !== "active" ||
+      !["flow", "time", "timezone", "current", "phase", "revision"].every(key => rows[0][key] === details[key]) ||
+      !Number.isSafeInteger(revision) || revision < 1 ||
+      !text(deployment) || !text(flow) || !text(time) || !text(timezone) ||
+      !/^[a-zA-Z][a-zA-Z0-9_+/-]{0,127}$/.test(timezone) || timezone.split("/").includes("") ||
+      !dailyReview({ flow, time, timezone, inputs: "" }) ||
+      !object(replacement) || !sameWorkflow(controls.workflows[flow], replacement)) return null;
+  const { params_json, definition_digest, steps } = replacement;
+  // Check the container only. The original text is the sole source for
+  // display and submission, including integers beyond browser precision.
+  if (!text(params_json) || new TextEncoder().encode(params_json).length > 16 * 1024) return null;
+  try {
+    if (!object(JSON.parse(params_json))) return null;
+  } catch { return null; }
+  return { id, flow, time, timezone, params_json, definition_digest, steps, deployment };
+}
+
+export function replacementAvailable(draft, controls) {
+  return !controls.schedules.some(row => row.id === draft.id || row.flow === draft.flow) &&
+    sameWorkflow(controls.workflows[draft.flow], draft);
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls) {
   if (command.action === "review") {
@@ -222,12 +297,7 @@ function matchesSelection(details, command, controls) {
     const selected = controls?.workflows[command.flow];
     return details.operation === command.action && details.flow === command.flow &&
       details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&
-      workflow([command.flow, details]) && details.definition_digest === selected?.definition_digest &&
-      details.steps.length === selected.steps.length && details.steps.every((step, index) => {
-        const expected = selected.steps[index];
-        return step.step === expected.step && step.member === expected.member &&
-          JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
-      });
+      workflow([command.flow, details]) && sameWorkflow(selected, details);
   }
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }

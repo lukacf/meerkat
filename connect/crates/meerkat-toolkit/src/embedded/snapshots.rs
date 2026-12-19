@@ -3,8 +3,8 @@
 //! account export to a scope that should only expose a single record.
 
 use super::{
-    Id, PreparedRead, ReadIntent, ReadRequirement, ReadResolver, RegistrationError, ServiceAccess,
-    valid_tool_name,
+    Id, Object, PreparedRead, ReadIntent, ReadRequirement, ReadResolver, RegistrationError,
+    ServiceAccess, valid_tool_name,
 };
 use async_trait::async_trait;
 use meerkat_core::{SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError};
@@ -45,6 +45,17 @@ type LoadFuture = Pin<Box<dyn Future<Output = Option<Value>> + Send>>;
 enum Source {
     Fixed(Value),
     Live(Box<dyn Fn() -> LoadFuture + Send + Sync>),
+    Choices {
+        choices: Vec<String>,
+        load: Box<dyn Fn(String) -> LoadFuture + Send + Sync>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Arguments {
+    Empty {},
+    Selected { choice: String },
 }
 
 struct Record {
@@ -119,6 +130,43 @@ impl SnapshotCatalog {
         )
     }
 
+    /// Like [`Self::insert_live`], with one required selection from one to
+    /// eight distinct, nonblank, operator-approved strings. The choices are
+    /// visible to the model and part of the revision. Match them exactly
+    /// and pass the host's value to the loader, never a free-form argument.
+    pub fn insert_live_choices<Fut>(
+        &mut self,
+        scope: SnapshotScope,
+        name: &str,
+        description: &str,
+        revision: NonZeroU64,
+        (choices, load): (Vec<String>, impl Fn(String) -> Fut + Send + Sync + 'static),
+        permits: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
+    ) -> Result<(), RegistrationError>
+    where
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        if !(1..=8).contains(&choices.len())
+            || choices
+                .iter()
+                .enumerate()
+                .any(|(i, choice)| choice.trim().is_empty() || choices[..i].contains(choice))
+        {
+            return Err(RegistrationError::InvalidCatalog);
+        }
+        self.register(
+            scope,
+            name,
+            description,
+            revision,
+            Source::Choices {
+                choices,
+                load: Box::new(move |choice| Box::pin(load(choice))),
+            },
+            permits,
+        )
+    }
+
     fn register(
         &mut self,
         scope: SnapshotScope,
@@ -134,12 +182,19 @@ impl SnapshotCatalog {
         let Entry::Vacant(slot) = self.records.entry(scope) else {
             return Err(RegistrationError::InvalidCatalog);
         };
+        let schema = match &source {
+            Source::Choices { choices, .. } => json!({
+                "type": "object",
+                "properties": {"choice": {"type": "string", "enum": choices}},
+                "required": ["choice"],
+                "additionalProperties": false
+            }),
+            Source::Fixed(_) | Source::Live(_) => {
+                json!({"type":"object","properties":{},"additionalProperties":false})
+            }
+        };
         slot.insert(Arc::new(Record {
-            definition: ToolDef::new(
-                name,
-                description,
-                json!({"type":"object","properties":{},"additionalProperties":false}),
-            ),
+            definition: ToolDef::new(name, description, schema),
             revision,
             source: Mutex::new(Some(Arc::new(source))),
             permits: Box::new(permits),
@@ -247,12 +302,8 @@ impl PreparedRead for SessionRead {
         {
             return Err(denied());
         }
-        if !matches!(call.parse_args::<Value>(), Ok(Value::Object(fields)) if fields.is_empty()) {
-            return Err(ToolError::invalid_arguments(
-                call.name,
-                "expected an empty object",
-            ));
-        }
+        // Decode the raw object directly so duplicate fields cannot collapse.
+        let args = call.parse_args::<Object<Arguments>>();
         // Pin this exact source, releasing the lock before calling host code.
         let source = self
             .record
@@ -261,18 +312,35 @@ impl PreparedRead for SessionRead {
             .map_err(|_| denied())?
             .clone()
             .ok_or_else(denied)?;
-        match source.as_ref() {
-            Source::Fixed(data) => Ok(data.clone()),
-            Source::Live(load) => {
-                let data = load().await.ok_or_else(denied)?;
-                // The record cannot be rebound. Withdrawal or a changed
-                // caller policy during the fetch must suppress the result.
-                if !self.permits(context) {
-                    return Err(denied());
-                }
-                Ok(data)
+        let pending = match (source.as_ref(), args) {
+            (Source::Fixed(data), Ok(Object(Arguments::Empty {}))) => return Ok(data.clone()),
+            (Source::Live(load), Ok(Object(Arguments::Empty {}))) => load(),
+            (Source::Choices { choices, load }, args) => {
+                let invalid =
+                    || ToolError::invalid_arguments(call.name, "expected an approved choice");
+                let Ok(Object(Arguments::Selected { choice })) = args else {
+                    return Err(invalid());
+                };
+                let approved = choices
+                    .iter()
+                    .find(|item| **item == choice)
+                    .ok_or_else(invalid)?;
+                load(approved.clone())
             }
+            _ => {
+                return Err(ToolError::invalid_arguments(
+                    call.name,
+                    "expected an empty object",
+                ));
+            }
+        };
+        let data = pending.await.ok_or_else(denied)?;
+        // The record cannot be rebound. Withdrawal or a changed
+        // caller policy during the fetch must suppress the result.
+        if !self.permits(context) {
+            return Err(denied());
         }
+        Ok(data)
     }
 }
 
@@ -358,31 +426,161 @@ mod tests {
         assert_eq!(read.current_revision(), Some(1));
     }
 
+    #[test]
+    fn choices_must_be_distinct_nonblank_and_bounded() {
+        let mut catalog = SnapshotCatalog::default();
+        let mut register = |choices| {
+            catalog.insert_live_choices(
+                scope(),
+                "tickets",
+                "Read tickets",
+                NonZeroU64::MIN,
+                (choices, |_| std::future::ready(None)),
+                |_| true,
+            )
+        };
+        for choices in [
+            vec![],
+            vec![String::new()],
+            vec!["a".into(), " \t".into()],
+            vec!["a".into(), "b".into(), "a".into()],
+            (0..9).map(|i| i.to_string()).collect(),
+        ] {
+            assert!(matches!(
+                register(choices),
+                Err(RegistrationError::InvalidCatalog)
+            ));
+        }
+        register((0..8).map(|i| i.to_string()).collect()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn choice_reads_accept_exactly_one_approved_string_after_authorization() {
+        let mut catalog = SnapshotCatalog::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let loads = calls.clone();
+        catalog
+            .insert_live_choices(
+                scope(),
+                "tickets",
+                "Read tickets",
+                NonZeroU64::MIN,
+                (vec!["launch".into(), "Open issues".into()], move |choice| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Some(json!(choice)))
+                }),
+                |_| true,
+            )
+            .unwrap();
+        let (read, context) = bind(&catalog);
+        assert_eq!(
+            read.definition().input_schema,
+            json!({
+                "type": "object",
+                "properties": {"choice": {"type": "string", "enum": ["launch", "Open issues"]}},
+                "required": ["choice"],
+                "additionalProperties": false
+            })
+        );
+        let call = ToolCallView {
+            id: "read",
+            name: "tickets",
+            args: serde_json::from_str(r#"{"choice":"Open issues"}"#).unwrap(),
+        };
+        for raw in [
+            r#"{}"#,
+            r#"["launch"]"#,
+            r#"{"choice":null}"#,
+            r#"{"choice":1}"#,
+            r#"{"choice":"other"}"#,
+            r#"{"choice":"launch "}"#,
+            r#"{"choice":"open issues"}"#,
+            r#"{"choice":"launch","resource":"other"}"#,
+            r#"{"choice":"other","choice":"launch"}"#,
+            r#"{"choice":"launch","\u0063hoice":"launch"}"#,
+        ] {
+            let args = serde_json::from_str(raw).unwrap();
+            assert!(
+                matches!(
+                    read.read(1, ToolCallView { args, ..call }, &context).await,
+                    Err(ToolError::InvalidArguments { .. })
+                ),
+                "{raw}"
+            );
+        }
+        assert!(read.read(2, call, &context).await.is_err());
+        assert!(
+            read.read(1, call, &ToolDispatchContext::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            read.read(
+                1,
+                ToolCallView {
+                    name: "other",
+                    ..call
+                },
+                &context
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            read.read(1, call, &context).await.unwrap(),
+            json!("Open issues")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn a_pending_read_discards_results_after_policy_or_record_withdrawal() {
+        check_withdrawal(false).await;
+        check_withdrawal(true).await;
+    }
+
+    async fn check_withdrawal(with_choices: bool) {
         let mut catalog = SnapshotCatalog::default();
         let allowed = Arc::new(AtomicBool::new(true));
         let policy = allowed.clone();
         let ready = Arc::new(Notify::new());
         let release = ready.clone();
-        catalog
-            .insert_live(
-                scope(),
-                "tickets",
-                "Read tickets",
-                NonZeroU64::MIN,
-                move || {
-                    let release = release.clone();
-                    async move {
-                        release.notified().await;
-                        Some(json!("held"))
-                    }
-                },
-                move |_| policy.load(Ordering::SeqCst),
-            )
-            .unwrap();
+        let load = move || {
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                Some(json!("held"))
+            }
+        };
+        let permits = move |_: &ToolDispatchContext| policy.load(Ordering::SeqCst);
+        let args = if with_choices {
+            catalog
+                .insert_live_choices(
+                    scope(),
+                    "tickets",
+                    "Read tickets",
+                    NonZeroU64::MIN,
+                    (vec!["launch".into()], move |_| load()),
+                    permits,
+                )
+                .unwrap();
+            json!({"choice":"launch"})
+        } else {
+            catalog
+                .insert_live(
+                    scope(),
+                    "tickets",
+                    "Read tickets",
+                    NonZeroU64::MIN,
+                    load,
+                    permits,
+                )
+                .unwrap();
+            json!({})
+        };
         let (read, context) = bind(&catalog);
-        let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+        let args = serde_json::value::to_raw_value(&args).unwrap();
         let call = ToolCallView {
             id: "read",
             name: "tickets",

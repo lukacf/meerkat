@@ -184,6 +184,24 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
         await _expect_rejection(setup("authorize", review_id=expanded["review_id"],
                                       destination_sha256=legacy["destination_sha256"],
                                       confirm=expanded["review"]["project"]))
+        # Only operator-selected public phrases can vary. Each complete
+        # selection has to fit the inspected operation before approval.
+        phrases = ["Azure Functions Flex Consumption", "Azure Functions Premium plan"]
+        search = {"parameter": "query", "phrases": phrases}
+        binding = {**public, "public_arguments": {}, "public_search": search}
+        await _expect_rejection(setup("prepare", bindings=[
+            {**public, "public_search": search}, {"kind": "skip"}]))
+        choices = await setup("prepare", bindings=[binding, {"kind": "skip"}])
+        chosen_row, = choices["review"]["startup_http_reads"]
+        assert chosen_row == {**default_row, "public_arguments": {}, "public_search": search}
+        changed = {**search, "phrases": [phrases[0], "Azure Functions scaling"]}
+        revised = await setup("prepare", bindings=[
+            {**binding, "public_search": changed}, {"kind": "skip"}])
+        assert len({legacy["destination_sha256"], choices["destination_sha256"],
+                    revised["destination_sha256"]}) == 3
+        await _expect_rejection(setup("authorize", review_id=revised["review_id"],
+                                      destination_sha256=choices["destination_sha256"],
+                                      confirm=revised["review"]["project"]))
         assert not plan.services["authorized"] and not plan.services["ready"]
         assert plan.services["registry_remaining"] == 8
     finally:
@@ -219,7 +237,48 @@ async def _exercise_revocation(client, digest, instance, read, *, restart=None):
     assert "error" in await command("review", operation="revoke", grant_id=grant_id, **read)
 
 
-async def _extend_stopped(client, team, plan, original, remember_child):
+async def _replace_stale_schedule(client, digest, instance, controls, previous, original):
+    async def command(action, **fields):
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    stale, = controls["schedules"]
+    assert stale["current"] is False and stale["id"] == previous["id"]
+    assert not controls["runs"] and controls["runs_complete"]
+    workflow = controls["workflows"][stale["flow"]]
+    daily = {key: stale[key] for key in ("flow", "time", "timezone")}
+    assert daily == {key: previous[key] for key in daily}
+    offer = await command("unschedule", id=stale["id"])
+    replacement = offer["details"]["replacement"]
+    assert replacement == {"params_json": original["effective_params_json"],
+                           "definition_digest": workflow["definition_digest"], "steps": workflow["steps"]}
+    assert json.loads(replacement["params_json"])["id"] == 2**64 - 1
+    assert "message" in await command("cancel", review_id=offer["review_id"])
+    assert "error" in await command("confirm", review_id=offer["review_id"])
+    assert (await command("controls"))["schedules"] == [stale]
+    daily["params_json"] = replacement["params_json"]
+    assert "error" in await command("daily", **daily)
+
+    removal = await command("unschedule", id=stale["id"])
+    assert removal["details"]["replacement"] == replacement
+    assert "message" in await command("confirm", review_id=removal["review_id"])
+    assert "error" in await command("confirm", review_id=removal["review_id"])
+    proposal = await command("daily", **daily)
+    details = proposal["details"]
+    assert details["deployment"] != original["deployment"]
+    assert details["steps"] == replacement["steps"]
+    assert details["definition_digest"] == replacement["definition_digest"]
+    assert details["params_json"] == details["effective_params_json"] == replacement["params_json"]
+    assert details["spec"]["target"]["params"]["request"] == original["spec"]["target"]["params"]["request"]
+    assert (await command("controls"))["schedules"] == []
+    assert proposal["review_id"] != removal["review_id"]
+    assert "message" in await command("confirm", review_id=proposal["review_id"])
+    scheduled, = (await command("controls"))["schedules"]
+    assert scheduled["current"] and scheduled["id"] != stale["id"]
+    assert scheduled["next_due_at_utc"] == previous["next_due_at_utc"]
+    return scheduled
+
+
+async def _extend_stopped(client, team, plan, original, remember_child, schedule, details):
     scope = EXTRA_READ
     extend = {"action": "extend_read", **scope}
     excerpt = {"kind": "text", "text": "Blockers cleared on Wednesday."}
@@ -313,8 +372,16 @@ async def _extend_stopped(client, team, plan, original, remember_child):
         finally:
             await fresh.close()
 
+    # The existing grant restart also reopens the same Core calendar.
+    replacement = await _replace_stale_schedule(client, team.digest, instance, controls, schedule, details)
     read = {"identity": scope["member"], "tool": extension["tool"]}
     await _exercise_revocation(client, team.digest, instance, read, restart=restart)
+    reloaded = await client.control(team.digest, {"action": "controls"}, instance)
+    assert reloaded["schedules"] == [replacement] and not reloaded["runs"] and reloaded["runs_complete"]
+    remove = await client.control(team.digest, {"action": "unschedule", "id": replacement["id"]}, instance)
+    decision = {"action": "confirm", "review_id": remove["review_id"]}
+    assert "message" in await client.control(team.digest, decision, instance)
+    assert (await client.control(team.digest, {"action": "controls"}, instance))["schedules"] == []
     await stop(instance, exited)
 
 
@@ -440,13 +507,14 @@ async def _exercise(home, binary, config, *, extend=False):
         saved, = state["schedules"]
         assert saved["current"] and saved["flow"] == daily["flow"] and saved["time"] == clock
         assert saved["timezone"] == "UTC" and saved["next_due_at_utc"] and not state["runs"]
-        remove = {"action": "unschedule", "id": saved["id"]}
-        offer = await reopened.control(team.digest, remove, instance)
-        assert offer["details"]["id"] == saved["id"]
-        decision = {"action": "confirm", "review_id": offer["review_id"]}
-        assert "message" in await reopened.control(team.digest, decision, instance)
-        state = await reopened.control(team.digest, {"action": "controls"}, instance)
-        assert not state["schedules"] and not state["runs"]
+        if not extend:
+            remove = {"action": "unschedule", "id": saved["id"]}
+            offer = await reopened.control(team.digest, remove, instance)
+            assert offer["details"]["id"] == saved["id"]
+            decision = {"action": "confirm", "review_id": offer["review_id"]}
+            assert "message" in await reopened.control(team.digest, decision, instance)
+            state = await reopened.control(team.digest, {"action": "controls"}, instance)
+            assert not state["schedules"] and not state["runs"]
         if config is not None:
             await _live_run(reopened, team.digest, instance, exited)
         stopped = await reopened.control(team.digest, {"action": "stop"}, instance)
@@ -463,7 +531,7 @@ async def _exercise(home, binary, config, *, extend=False):
             assert "Calendar reviewed on Thursday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
             if extend:
-                await _extend_stopped(reopened, team, restored, running, remember_child)
+                await _extend_stopped(reopened, team, restored, running, remember_child, saved, proposal["details"])
         finally:
             await restored.close()
     finally:

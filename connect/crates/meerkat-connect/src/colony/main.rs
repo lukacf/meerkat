@@ -463,6 +463,12 @@ async fn run_team(
             report::source(),
         )?
     };
+    #[cfg(unix)]
+    let inputs = if matches!(mode, Mode::Browser(_)) {
+        inputs.with_browser_read_proposals()
+    } else {
+        inputs
+    };
     let account_action = options
         .startup
         .selected()
@@ -609,7 +615,7 @@ async fn serve(
     let review = if inputs.options.interactive || inputs.unattended {
         let (team, sources) = inputs.reviewed_plan()?;
         let mut flows = operator::Workflows::from_team(&team)?;
-        flows.binding = daily::binding(inputs);
+        (flows.binding, flows.earlier_bindings) = daily::bindings(inputs);
         let managed = guided && cfg!(unix) && inputs.managed();
         let finder = if managed {
             inputs.options.finder.clone()
@@ -623,6 +629,16 @@ async fn serve(
         };
         Some(Arc::new(operator::Review {
             roster: operator::Roster::reviewed(&team, destination)?,
+            #[cfg(unix)]
+            read_proposals: if inputs.browser() {
+                Some(meerkat_connect::portable::local::LocalReadProposals::new(
+                    &inputs.options.project,
+                    inputs.team,
+                    inputs.additions.iter().map(Vec::as_slice),
+                )?)
+            } else {
+                None
+            },
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
             managed,

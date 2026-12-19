@@ -33,6 +33,7 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         for field in [
             "missing_reads",
             "missing_read",
+            "proposed_read",
             "public_search",
             "idempotency_key",
             "duration_ms",
@@ -129,6 +130,71 @@ fn direct_grant(row: &Read, id: &str) -> Value {
         "status":"active","grant_id":id,"expires_at_ms":1000,
         "target":row.target(),"reason":"must not cross the operator channel"
     })
+}
+
+#[test]
+fn reloaded_public_search_is_visible_in_review_and_keeps_the_tool_grant() -> crate::Result<()> {
+    let scope = json!({"member":"researcher:main","operation":"documents.read",
+        "resource":"learn-docs","purpose":"fact-check"});
+    let public = json!({
+        "server":"connect-2","url":"https://example.org/mcp","raw_operation":"search",
+        "public_definition_sha256":crate::ContentDigest::of_bytes(b"test"),
+        "public_arguments":{"locale":"en"},"public_result_kib":64,
+        "public_search":{"parameter":"query","phrases":["Azure Functions hosting","Azure Functions containers"]}
+    });
+    let mut route = scope.clone();
+    route
+        .as_object_mut()
+        .unwrap()
+        .extend(public.as_object().unwrap().clone());
+    route["tool"] = json!("learn_docs");
+    let mut addition = json!({"local_read_v1":scope,
+        "source":{"project":"launch-brief","http_reads":[route]}});
+    let bytes = crate::draft::document_bytes(&addition)?;
+    let digest = crate::ContentDigest::of_bytes(&bytes);
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    crate::managed::save(root, &bytes, &digest)?;
+    let path = crate::managed::verify(root, &digest)?;
+    let (team, records) = crate::local_catalog(
+        "launch-brief",
+        include_bytes!("../../../tests/fixtures/portable/team.json"),
+        Some(include_bytes!(
+            "../../../examples/portable_team/launch-brief.history.json"
+        )),
+        &[std::fs::read(&path)?],
+    )?;
+    let prepared = team.prepare_meta(Some(
+        records.host_reads(None)?.allow_unconfigured_optional(),
+    ))?;
+    let row = &prepared.optional_reads[0];
+    assert_eq!(row.name.as_str(), "learn_docs");
+    assert!(row.mcp_server.is_none());
+    assert_eq!(
+        operator::report_with_destination(row, &records)["public_read"],
+        public
+    );
+    let mut review = Review::default();
+    review.public_reads.insert(
+        row.name.to_string(),
+        records.public_read(row.name.as_str()).unwrap(),
+    );
+    let grants = json!({"gate":{"next_build":{"gated":{"tools":["learn_docs"]}}},"grants":[]});
+    let view = read_view(&review, row, &grants);
+    let operation = Operation::Grant {};
+    check_grants(&operation, &view)?;
+    assert_eq!(
+        access_details(&operation, view)["read"]["public_read"],
+        public
+    );
+    let request = operator::grant_request(row);
+    assert_eq!(request["target"], json!(row.target()));
+    assert!(!request.to_string().contains("Azure Functions"));
+
+    addition["source"]["http_reads"][0]["public_search"]["phrases"][1] = json!("Other search");
+    std::fs::write(path, crate::draft::document_bytes(&addition)?)?;
+    assert!(crate::managed::verify(root, &digest).is_err());
+    Ok(())
 }
 
 #[test]
@@ -364,8 +430,43 @@ async fn daily_review_round_trips_through_the_destination_calendar() {
     assert_eq!(view["time"], "09:02");
     assert_eq!(view["timezone"], "Europe/Stockholm");
     assert_eq!(view["phase"], "active");
+    assert!(removal_details(&review, &row).get("replacement").is_none());
     review.flows.binding = "changed".into();
     assert_eq!(schedule_view(&review, &row)["current"], false);
+    assert!(removal_details(&review, &row).get("replacement").is_none());
+    review.flows.earlier_bindings.push("original".to_owned());
+    assert!(schedule_view(&review, &row).get("replacement").is_none());
+    let draft = &removal_details(&review, &row)["replacement"];
+    assert_eq!(draft["params_json"], details["effective_params_json"]);
+    assert_eq!(draft["steps"], details["steps"]);
+    assert_eq!(draft["definition_digest"], details["definition_digest"]);
+    assert!(!daily::current(&review, &row.target));
+    let mut changed = row.clone();
+    changed.config.planning_horizon_days += 1;
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
+    changed = row.clone();
+    changed.config.name = Some("other".into());
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
+    let mut changed = row.clone();
+    let meerkat::TargetBinding::HostRunnable(binding) = &mut changed.target else {
+        panic!()
+    };
+    let mut redirected = stored;
+    redirected["request"]["role_targets"]["research"] = json!(["editor:main"]);
+    binding.params = Some(meerkat::HostRunnableParams::try_from(redirected).unwrap());
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
     owner.delete(&row.schedule_id).await.unwrap();
     assert!(owner.list().await.unwrap().is_empty());
 }

@@ -82,7 +82,7 @@ async function mount(t, initial = services) {
   const edit = async (label, value, index = 0) => {
     const field = [...document.querySelectorAll("label")].filter(node => node.firstElementChild.textContent === label)[index];
     assert.ok(field, label);
-    const input = field.querySelector("input, select");
+    const input = field.querySelector("input, select, textarea");
     await act(async () => {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
       input.dispatchEvent(new window.Event(input.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
@@ -509,6 +509,128 @@ const emptyTeam = { ...stoppedFinder, required: [], optional: [], saved_sources:
 const extending = { ...emptyTeam, ready: false, addition: { ...emptyTeam.addition, extension } };
 const excerpt = { ...localRead, tool: extension.tool, operator_reviewed: true, data: { text: "Read this" } };
 const proposal = { ...update, review: { local_read_v1: localRead, source: { project: "trails", snapshots: [excerpt] } } };
+const proposedRead = { identity: localRead.member, operation: localRead.operation, resource: localRead.resource,
+  purpose: localRead.purpose, public_search: "Find <b>public</b> documentation", proposal: true };
+// Actual stopped host projection with no unresolved declared reads.
+const noSlots = { ...emptyTeam, addition: null, extend_epoch: epoch };
+const copyRead = "Copy to new read";
+
+test("a member proposal takes two explicit copies and keeps Finder out of the local read command", async t => {
+  const { render, click, edit, button, document, calls, ready, window } = await mount(t, noSlots);
+  await render(noSlots, proposedRead);
+  assert.match(document.querySelector('[aria-label="Proposed new read"]').textContent,
+    /Untrusted member proposal.*writer:main · documents.read on learn-docs for fact-check/);
+  assert.ok(button("Add a read") && !button("Choose a source"));
+  assert.match(document.body.textContent, /without adding the proposed read/);
+  assert.equal(ready.at(-1), true);
+  await click(copyRead);
+  assert.equal(ready.at(-1), false);
+  const draft = document.querySelector('[aria-label="Add a read"]');
+  assert.deepEqual([...draft.querySelectorAll("input, select")].map(field => field.value), Object.values(localRead));
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  assert.deepEqual(calls, []);
+  await click("Choose a source", {});
+  await render(extending, { ...proposedRead });
+  assert.deepEqual(calls, [{ action: "extend_read", ...localRead }]);
+  assert.ok(button("Review additional services").disabled);
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  await click("Help me find a service");
+  const form = document.querySelector('[aria-label="Connect Finder"]');
+  assert.equal(form.querySelector("pre").textContent, proposedRead.public_search);
+  assert.ok(!form.querySelector("b"));
+  assert.ok([...form.querySelectorAll("input, select")].every(field => !field.value));
+  await edit("Public request", "My own draft");
+  assert.ok(!button(copySearch));
+  await edit("Public request", "");
+  await click(copySearch);
+  assert.deepEqual([...form.querySelectorAll("input, select")].map(field => field.value),
+    [proposedRead.public_search, "", ""]);
+  assert.ok(button("Review Finder request").disabled && button("Review additional services").disabled);
+  assert.equal(calls.length, 1);
+  await click("Discard service update", {});
+  await render(noSlots, proposedRead);
+  await click("Add a read");
+  assert.ok([...document.querySelectorAll("input, select")].every(field => !field.value));
+  assert.deepEqual(calls.at(-1), { action: "skip" });
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("canceled, manual and edited new reads never inherit a member search", async t => {
+  const { render, click, edit, button, document, calls } = await mount(t, emptyTeam);
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await click("Cancel new read");
+  await click("Add a read");
+  assert.ok([...document.querySelectorAll("input, select")].every(field => !field.value));
+  assert.ok(button("Choose a source").disabled && !button(copyRead));
+  for (const [field, value] of Object.entries(localRead)) await edit(field[0].toUpperCase() + field.slice(1), value);
+  await click("Choose a source", {});
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  await click("Discard service update", {});
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await edit("Purpose", "my-purpose");
+  await click("Choose a source", {});
+  assert.deepEqual(calls.at(-1), { action: "extend_read", ...localRead, purpose: "my-purpose" });
+  await render({ ...extending, addition: { ...extending.addition, extension: { ...extension, purpose: "my-purpose" } } }, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+});
+
+test("a new read proposal must still be eligible for this stopped team and cannot reuse any existing target", async t => {
+  const { render, button, click, document, calls } = await mount(t, emptyTeam);
+  for (const patch of [{ proposal: false }, { identity: "absent:main" }, { resource: "not valid" },
+    { public_search: "hidden\u202e" }, { public_search: "é".repeat(129) }, { tool: extension.tool }]) {
+    await render(emptyTeam, { ...proposedRead, ...patch });
+    assert.ok(!button(copyRead));
+  }
+  const conflict = { ...extension, purpose: "other" };
+  const eligible = { ...stoppedFinder, extend_members: emptyTeam.extend_members };
+  for (const patch of [{ addition: null }, { addition: null, extend_epoch: 1 }, { addition: null, extend_epoch: "0" }, { extend_members: [] }, { interrupted: true },
+    { addition: { ...eligible.addition, pending: true } },
+    { addition: { ...eligible.addition, retry_sha256: proposal.destination_sha256 } },
+    { required: [conflict] }, { optional: [...eligible.optional, conflict] }]) {
+    await render({ ...eligible, ...patch }, proposedRead);
+    assert.ok(!button(copyRead));
+    assert.doesNotMatch(document.body.textContent, /Untrusted member proposal/);
+  }
+  await render(eligible, proposedRead);
+  assert.ok(button("Add optional services") && button(copyRead));
+  await click(copyRead);
+  await render({ ...eligible, extend_members: ["editor:main"] }, proposedRead);
+  assert.ok(!button("Choose a source") && !button(copyRead));
+  assert.deepEqual(calls, []);
+});
+
+test("a mismatched, interrupted or stale host extension drops the copied search", async t => {
+  const { render, click, button, document } = await mount(t, emptyTeam);
+  const { addition } = extending;
+  for (const patch of [{ epoch: "10" }, { pending: true }, { retry_sha256: proposal.destination_sha256 },
+    { extension: { ...extension, member: "editor:main" } }, { extension: { ...extension, purpose: "changed" } }]) {
+    await render(emptyTeam, proposedRead);
+    await click(copyRead);
+    await click("Choose a source", {});
+    await render({ ...extending, addition: { ...addition, ...patch } }, proposedRead);
+    if (button("Help me find a service")) await click("Help me find a service");
+    assert.ok(!button(copySearch));
+    assert.ok(!document.body.textContent.includes(proposedRead.public_search));
+  }
+  await render(emptyTeam, proposedRead);
+  await click(copyRead);
+  await click("Choose a source", {});
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  await click(copySearch);
+  // Even an identical host projection cannot resume a withdrawn choice.
+  await render(emptyTeam, proposedRead);
+  await render(extending, proposedRead);
+  await click("Help me find a service");
+  assert.ok(!button(copySearch));
+  assert.equal(document.querySelector('[aria-label="Connect Finder"] input').value, "");
+});
 
 test("a stopped team without services can add one local read, then review its source without granting it", async t => {
   const { edit, click, render, button, ready, calls, document, window } = await mount(t, emptyTeam);
@@ -954,6 +1076,112 @@ async function inspectPublic(ui, selected, input_schema) {
 }
 
 const limitLabel = "Result text limit per read";
+const search = { parameter: "query", phrases: ["Azure Functions hosting", "Azure Functions containers"] };
+const publicDraft = { kind: "public", url: endpoint, operation, confirmed: true, publicSearch: search,
+  inspection: { url: endpoint, operation, definition_sha256 } };
+
+test("public search keeps the exact words, order and case and shares the fixed argument budget", () => {
+  const prepare = (publicSearch, patch) => prepareReads(services, [{ ...publicDraft, publicSearch, ...patch }]);
+  const args = Array.from({ length: 15 }, (_, i) => ({ name: "x" + i, type: "integer", value: String(i) }));
+  const maximum = { parameter: "A" + "_".repeat(63),
+    phrases: ["a", "A", "A".repeat(120), "C++ 2.0", "a_b-c", "0", "zero", "one"] };
+  const [binding] = prepare(maximum, { args }).bindings;
+  assert.deepEqual(binding.public_search, maximum);
+  assert.equal(Object.keys(binding.public_arguments).length, 15);
+  assert.throws(() => prepare(search, { args: [...args, { ...args[0], name: "extra" }] }), /15 fixed/);
+  assert.throws(() => prepare({ ...search, parameter: "x1" }, { args }), /different/);
+  for (const parameter of ["", "2q", "q.", " query", "a".repeat(65), null])
+    assert.throws(() => prepare({ ...search, parameter }), /parameter/);
+  for (const phrases of [[], null, "one", [...maximum.phrases, "nine"], ["same", "same"],
+    ...["", "one ", " two", "a  b", "a\tb", "one\n", "a ü", "C .NET", "1 /", "a".repeat(121), 42]
+      .map(phrase => ["first", phrase])])
+    assert.throws(() => prepare({ ...search, phrases }), /phrase/);
+  for (const kind of ["text", "report", "oauth", "hosted", ""])
+    assert.throws(() => prepare(search, { kind }), /without sign-in/);
+});
+
+test("only an inspected public tool offers manual search phrases and edits invalidate scope confirmation", async t => {
+  const ui = await mount(t, finderServices);
+  const { document, edit, click, calls, button, window } = ui;
+  const add = "Add public search phrases", phrases = "Exact phrases, one per line";
+  for (const source of ["oauth", "hosted:0", "public"]) {
+    await edit("Source", source);
+    assert.ok(!button(add));
+  }
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  await inspectPublic(ui, operation, { type: "object", properties: { query: { type: "string" } } });
+  assert.ok(button("Help me draft arguments"));
+  const check = () => document.querySelector('[type="checkbox"]');
+  await act(async () => check().click());
+  await click(add);
+  assert.ok(!check().checked && !button("Help me draft arguments"));
+  assert.match(document.body.textContent, /agent can choose one approved phrase.*confidential data/);
+  assert.equal(document.querySelector("textarea").value, "");
+  await edit("Search parameter name", search.parameter);
+  await edit(phrases, search.phrases.join("\n") + "\n");
+  await act(async () => check().click());
+  await click("Review service access");
+  assert.deepEqual(calls.map(c => c.action), ["discover", "inspect"]);
+  assert.match(document.body.textContent, /no blank lines/);
+  await edit(phrases, search.phrases.join("\n"));
+  assert.equal(check().checked, false);
+  await click("Add argument");
+  await edit("Name", "max");
+  await edit("Type", "integer");
+  await edit("Value", "3");
+  await act(async () => check().click());
+  const row = { ...scope, url: endpoint, raw_operation: operation, public_definition_sha256: definition_sha256,
+    public_arguments: { max: 3 }, public_search: search };
+  await click("Review service access", { ...preview, review: { project: "trails", startup_http_reads: [row] } });
+  assert.deepEqual(calls.at(-1).bindings, [{ kind: "public", url: endpoint, operation, definition_sha256,
+    confirm: "read", public_arguments: { max: 3 }, public_search: search }]);
+  const review = document.querySelector('[aria-label="Service access review"]');
+  assert.deepEqual([...review.querySelectorAll("ol li")].map(li => li.textContent), search.phrases);
+  assert.match(review.textContent, /Only these phrases can be sent as query to https:\/\/maps.example\/mcp/);
+  assert.ok(button("Approve service setup").disabled);
+  await click("Edit sources");
+  await click("Remove public search phrases");
+  assert.ok(!check().checked && !document.querySelector("textarea"));
+  await act(async () => check().click());
+  await click("Review service access", new Error("Try again"));
+  assert.deepEqual(calls.at(-1).bindings[0].public_arguments, { max: 3 });
+  assert.ok(!Object.hasOwn(calls.at(-1).bindings[0], "public_search"));
+  await click(add);
+  await edit(phrases, search.phrases[0]);
+  await click("Choose again");
+  await inspectPublic(ui, operation, {});
+  assert.ok(button(add) && !document.querySelector("textarea") && !check().checked);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("public reviews pin the full ordered phrase list, operation, endpoint and fixed arguments through retries", () => {
+  for (const mode of ["required", "optional", "extension"]) {
+    const local = mode === "extension";
+    const selected = local ? extension : scope;
+    const choices = local ? { ...extending, optional: [extension],
+      addition: { ...extending.addition, retry_sha256: proposal.destination_sha256 } }
+      : mode === "required" ? services : { ...services, required: [], optional: [scope] };
+    const row = { ...selected, url: endpoint, raw_operation: operation,
+      public_definition_sha256: definition_sha256, public_arguments: {} };
+    const check = (patch, draft = publicDraft) => {
+      const source = { project: "trails", [mode === "required" ? "startup_http_reads" : "http_reads"]: [{ ...row, ...patch }] };
+      const result = local ? { ...proposal, review: { local_read_v1: localRead, source } } : { ...preview, review: source };
+      return checkPreview(result, choices, prepareReads(choices, [draft]).bindings, "trails");
+    };
+    const exact = { public_search: search };
+    assert.ok(check(exact));
+    assert.throws(() => check(exact, { ...publicDraft, publicSearch: undefined }), /does not match/);
+    assert.throws(() => check({}), /does not match/);
+    for (const patch of [{ public_search: null }, { public_search: { ...search, parameter: "other" } },
+      { public_search: { ...search, phrases: search.phrases.toReversed() } }, { public_search: { ...search, extra: true } },
+      { public_arguments: { id: 2 } }, { raw_operation: "other" }, { url: "https://other.example" },
+      { account: "subject" }, { server: "other" }])
+      assert.throws(() => check({ ...exact, ...patch }), /does not match/);
+  }
+  const [snapshot] = preview.review.snapshots;
+  assert.throws(() => checkPreview({ ...preview, review: { ...preview.review,
+    snapshots: [{ ...snapshot, public_search: search }] } }, services, [{ kind: "text" }]), /does not match/);
+});
 
 for (const optional of [false, true]) {
   test(`${optional ? "optional" : "required"} public reads need explicit confirmation of the chosen text limit`, async t => {
@@ -1066,6 +1294,24 @@ test("a linked lead uses no documentation address, needs an exact inspection and
   assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "public", url: endpoint, operation,
     definition_sha256, public_arguments: { ...suggestion.public_arguments, region: "south/2" }, confirm: "read" }] });
   assert.ok(calls.every(c => !JSON.stringify(c).includes(suggestion.source)));
+});
+
+test("Finder cannot link a suggested operation over a manual public search", async t => {
+  const ui = await mount(t, finderServices);
+  const { button, edit, click, document } = ui;
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  await inspectPublic(ui, operation, { type: "object", properties: { query: { type: "string" } } });
+  await click("Add public search phrases");
+  await edit("Search parameter name", "query");
+  await edit("Exact phrases, one per line", "Rail routes");
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { lead: suggestion });
+  assert.match(document.body.textContent, /This read already has arguments/);
+  assert.ok(!button(link) || button(link).disabled);
+  await click("Remove public search phrases");
+  assert.ok(button(link) && !button(link).disabled);
 });
 
 test("linking after inspection stays with the selected read when another uses the same operation", async t => {
@@ -1410,6 +1656,16 @@ test("only public sources can project an expanded result limit in the saved inve
   for (const public_result_kib of ["64", 128, null])
     assert.equal(savedSourceSummary({ ...stopped, saved_sources: [{ ...saved, public_result_kib }] }), null);
   assert.equal(savedSourceSummary({ ...stopped, saved_sources: [{ ...savedExcerpt, public_result_kib: 64 }] }), null);
+});
+
+test("saved public sources expose only a validated search phrase count", async t => {
+  const saved = { ...savedExcerpt, kind: "public", origin: "https://maps.example", public_search_count: 2 };
+  const { document, ready } = await mount(t, { ...stopped, saved_sources: [saved] });
+  assert.equal(ready.at(-1), true);
+  assert.match(document.body.textContent, /2 approved search phrases/);
+  for (const patch of [{ kind: "account" }, { public_search: search },
+    ...[0, 9, 1.2, null, "2"].map(public_search_count => ({ public_search_count }))])
+    assert.equal(savedSourceSummary({ ...stopped, saved_sources: [{ ...saved, ...patch }] }), null);
 });
 
 test("malformed, incomplete or mismatched saved sources withhold readiness and expose no private fields", async t => {

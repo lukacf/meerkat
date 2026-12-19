@@ -102,6 +102,17 @@ inputs and the host’s values. Quote long IDs as strings to preserve them.
 Choose **Schedule daily run** to confirm. Every run uses the same inputs.
 Keep secrets out of them. Runs can overlap and incur model charges.
 
+Adding a service changes the reviewed deployment. An old schedule can no
+longer start the workflow. Under **Daily schedules**, choose **Review
+removal**. When the host can match the earlier team, workflow and recipients,
+you can copy the saved JSON inputs before removing the schedule. Choose
+**Remove and prepare replacement** to remove the old schedule and fill in
+the daily form with its time, time zone and inputs. This draft lives only
+in this tab. Check the inputs and who will receive them, then choose
+**Review daily schedule** and **Schedule daily run**. Until you save,
+there is no new schedule. This does not renew access grants or run missed
+occurrences.
+
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows
 up to 12 recent runs that match the reviewed team and workflow, including
@@ -164,6 +175,28 @@ charges. You can also choose the operation and enter arguments yourself.
 Confirm that the read is limited to the intended resource before reviewing
 access.
 
+For a public search with more than one useful query, choose **Add public
+search phrases**. Enter the parameter name from the inspected definition,
+such as `query`, and one exact public phrase per line. For example, a
+researcher comparing hosting plans could use these two searches.
+
+```text
+Azure Functions Flex Consumption
+Azure Functions Premium plan
+```
+
+The member can choose one phrase per call and repeat the search with
+another approved phrase. The host sends it under the named parameter
+alongside any fixed arguments. Leave that parameter out of the fixed
+arguments. Check the whole list before you approve it. Every phrase is
+visible to the model and may be sent to the service. Keep private
+information out of the list.
+
+Use one to eight distinct phrases of up to 120 characters each. Start each
+word with an ASCII letter or digit. You can also use dots, underscores,
+plus signs and hyphens within a word. Separate words with single spaces.
+For optional reads, the member still needs a separate access grant.
+
 For a public read, **Result text limit per read** starts at 16 KiB. Choose
 64 KiB before approval if the member needs longer results. More text may
 increase model costs. The host tells the member when it returns only a
@@ -209,6 +242,18 @@ untrusted text.
 
 You can add one optional read to a deployed colony on this computer.
 The saved Guide plan, startup access and member identities stay the same.
+
+A member who needs an unplanned service can propose a new read in a
+completed workflow. Open **View results** and check the member, operation,
+resource and purpose. Treat all suggested text as untrusted. **Review stop
+for proposed read** opens a confirmation. After a confirmed stop, stay in
+this window, review the restart and choose **Copy to new read**. Correct
+the draft before choosing a source. If you keep the exact scope, you can
+copy the member’s suggested public search into Finder for separate review.
+Check for private details first. Copying sends nothing and grants no access.
+
+If the member described a need in chat or you have no suggestion to copy,
+enter the read yourself.
 
 1. In **Manage colony**, check for unfinished work and schedules. Choose
    **Stop colony**, confirm the stop, then choose **Review restart**.

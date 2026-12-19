@@ -124,6 +124,8 @@ struct Client<F>(F);
 #[derive(Default)]
 pub(super) struct Workflows {
     pub(super) binding: String,
+    // Only for recovering inputs as a draft. Never accept a prior binding for execution.
+    pub(super) earlier_bindings: Vec<String>,
     pub(super) project: String,
     pub(super) reviewed: BTreeMap<String, ReviewedWorkflow>,
 }
@@ -132,6 +134,7 @@ impl Workflows {
     pub(super) fn from_team(team: &PortableTeam) -> super::Result<Self> {
         Ok(Self {
             binding: String::new(),
+            earlier_bindings: Vec::new(),
             project: team.definition.id.as_str().to_owned(),
             reviewed: team.workflows()?,
         })
@@ -545,6 +548,8 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Default)]
 pub(super) struct Review {
     pub roster: Roster,
+    #[cfg(unix)]
+    pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,
     pub flows: Workflows,
     pub finder: Option<super::finder::Settings>,
     pub managed: bool,
@@ -661,6 +666,20 @@ pub(super) fn find_hint<'a>(
     member: &str,
     text: &'a str,
 ) -> Option<FindHint<'a>> {
+    let (last, public_search) = hint_lines(text)?;
+    let mut rows = missing.iter().enumerate().filter(|(_, row)| {
+        row.identity.as_str() == member && meerkat_connect::portable::host::find_line(row) == last
+    });
+    let (index, _) = rows.next()?;
+    rows.next().is_none().then_some(FindHint {
+        index,
+        public_search,
+    })
+}
+
+// Neither format can fall back to the other when the output contains
+// multiple requests. Only the verified step supplies the member identity.
+fn hint_lines(text: &str) -> Option<(&str, Option<&str>)> {
     // A blank Markdown paragraph between the two lines changes neither
     // the offered phrase nor the member's exact required scope.
     let mut lines = text
@@ -669,7 +688,7 @@ pub(super) fn find_hint<'a>(
         .filter(|line| !line.is_empty())
         .peekable();
     let last = lines.next()?;
-    if !last.starts_with("Please find ") {
+    if !last.starts_with("Please find ") && !last.starts_with("Please add read ") {
         return None;
     }
     let public_search = lines
@@ -679,7 +698,9 @@ pub(super) fn find_hint<'a>(
     // plain request. As in the finder, exclude invisible and bidi controls.
     if lines.any(|line| {
         let line = line.trim_start();
-        line.starts_with("Public search") || line.starts_with("Please find")
+        line.starts_with("Public search")
+            || line.starts_with("Please find")
+            || line.starts_with("Please add read")
     }) || public_search.is_some_and(|phrase| {
         phrase.is_empty()
             || phrase.len() > 256
@@ -690,14 +711,27 @@ pub(super) fn find_hint<'a>(
     }) {
         return None;
     }
-    let mut rows = missing.iter().enumerate().filter(|(_, row)| {
-        row.identity.as_str() == member && meerkat_connect::portable::host::find_line(row) == last
-    });
-    let (index, _) = rows.next()?;
-    rows.next().is_none().then_some(FindHint {
-        index,
-        public_search,
-    })
+    Some((last, public_search))
+}
+
+// This is an editable suggestion, never an input to the service plan. The
+// destination validates the operator's selection again via local_read_preview.
+#[cfg(unix)]
+pub(super) fn proposed_read(review: &Review, member: &str, text: &str) -> Option<Value> {
+    let (last, public_search) = hint_lines(text)?;
+    let (operation, rest) = last.strip_prefix("Please add read ")?.split_once(" on ")?;
+    let (resource, purpose) = rest.strip_suffix('.')?.split_once(" for ")?;
+    if !operation.ends_with(".read") || !review.read_proposals.as_ref()?.accepts(
+        &json!({"member":member, "operation":operation, "resource":resource, "purpose":purpose})
+    ) {
+        return None;
+    }
+    let mut hint =
+        json!({"identity":member,"operation":operation,"resource":resource,"purpose":purpose});
+    if let Some(phrase) = public_search {
+        hint["public_search"] = json!(phrase);
+    }
+    Some(hint)
 }
 
 pub(super) fn run_local<B: BufRead>(

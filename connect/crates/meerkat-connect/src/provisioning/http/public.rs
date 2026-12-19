@@ -253,6 +253,24 @@ impl PublicInspection {
         Ok(())
     }
 
+    /// Check *every* selection before offering the tool, even if one works.
+    #[cfg(feature = "meta-host")]
+    pub fn check_search(
+        &self,
+        fixed: &PublicReadArguments,
+        search: Option<&PublicSearch>,
+    ) -> Result<(), HttpOfferError> {
+        let Some(search) = search else {
+            return self.check_arguments(fixed);
+        };
+        for phrase in search.phrases() {
+            if !self.validator.is_valid(&search.arguments(fixed, phrase)?) {
+                return Err(HttpOfferError::Arguments);
+            }
+        }
+        Ok(())
+    }
+
     /// Use only after checking the caller's scope and grant. Re-list and call
     /// on the same account-free connection. The provider never chooses inputs.
     #[cfg(feature = "meta-host")]
@@ -261,18 +279,25 @@ impl PublicInspection {
         url: String,
         operation: Id,
         expected: &ContentDigest,
-        arguments: &PublicReadArguments,
+        fixed: &PublicReadArguments,
+        selection: Option<(&PublicSearch, &str)>,
         limit: PublicResultLimit,
     ) -> Result<Value, HttpOfferError> {
+        let args = match selection {
+            None => json!(fixed),
+            Some((search, choice)) => search.arguments(fixed, choice)?,
+        };
         let (inspection, connection) = Self::open(server, url, operation).await?;
         let response = async {
             if inspection.definition_digest() != expected {
                 return Err(HttpOfferError::Operation);
             }
-            inspection.check_arguments(arguments)?;
+            if !inspection.validator.is_valid(&args) {
+                return Err(HttpOfferError::Arguments);
+            }
             let text = tokio::time::timeout(
                 Duration::from_secs(30),
-                connection.call_tool_text(inspection.operation.as_str(), &json!(arguments)),
+                connection.call_tool_text(inspection.operation.as_str(), &args),
             )
             .await
             .map_err(|_| HttpOfferError::Inspection)?
@@ -577,6 +602,27 @@ mod tests {
             HttpOffer::read_description(&"a".repeat(max + 1), &args),
             Err(HttpOfferError::Description)
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "meta-host")]
+    fn every_approved_phrase_must_fit_the_inspected_operation() {
+        let fixed = PublicReadArguments::default();
+        let search = serde_json::from_value(
+            json!({"parameter":"query","phrases":["Azure Docs","Azure Functions deployment"]}),
+        )
+        .unwrap();
+        let mut def = tool();
+        assert!(
+            select(&[def.clone()])
+                .unwrap()
+                .check_search(&fixed, Some(&search))
+                .is_ok()
+        );
+        def.input_schema["properties"]["query"]["maxLength"] = json!(10);
+        let inspection = select(&[def]).unwrap();
+        assert!(inspection.check_search(&fixed, Some(&search)).is_err());
+        assert!(inspection.check_search(&fixed, None).is_err());
     }
 
     #[test]

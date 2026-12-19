@@ -181,6 +181,15 @@ charges. You can also choose the operation and enter arguments yourself.
 Confirm that the read is limited to the intended resource before reviewing
 access.
 
+For a public operation that takes a search string, choose **Add public
+search phrases**. Enter the parameter name from the inspected schema,
+such as `query`, and one to eight exact phrases, one per line. Leave this
+parameter out of the fixed arguments. For example, a researcher comparing
+hosting plans could choose between `Azure Functions Flex Consumption`
+and `Azure Functions Premium plan`. Each call sends one approved phrase
+and the fixed arguments. Keep confidential data out of every phrase.
+Check the full list and the result limit before approval.
+
 Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name
@@ -189,6 +198,27 @@ If you skipped an optional source, stop the current team, return to its
 saved plan and choose **Connect services**, **Review team and services**,
 then **Add optional services**. Review the updated team before deploying
 again. Remove and replace any schedules for the earlier team revision.
+
+### Adding a service after deployment
+
+If a member proposes a read in a completed workflow, open **View results**.
+Check the member, operation, resource and purpose. Check for unfinished
+work before confirming a stop. For a new read, choose **Review stop for
+proposed read**, confirm and stay in the same window. Review the restart
+and choose **Copy to new read**. A suggestion is an editable draft. Check
+it for private information before sending anything to Finder.
+
+You can also stop the team yourself and choose **Add a read** in the team
+and services review. Choose the member and enter an operation, resource
+and purpose. Review the source, deploy the updated team and grant access
+separately in **Manage colony**.
+
+Adding a service changes the deployment. To replace an earlier daily
+schedule, open **Daily schedules** and choose **Review removal**. When
+the host can still match the workflow and recipients, **Remove and prepare
+replacement** fills the form with the old time, time zone and inputs.
+Check the draft in this tab, choose **Review daily schedule** and confirm
+with **Schedule daily run**. Until you do, there is no replacement.
 
 ### Returning to your colony
 

@@ -1655,25 +1655,33 @@ async fn unsupported_level_is_refused_before_any_provider_request() {
 }
 
 const HYDROGEN: &str = "gemini-4-hydrogen";
+const HELIUM: &str = "gemini-helium";
 
-/// Gemini 4 Hydrogen on the generateContent route of `backend`, against the
-/// stub at `base`: the session's model, the real Gemini client of that
-/// backend, and `supported`, the levels the route takes for the model.
 fn hydrogen_fixture(backend: GoogleBackendKind, supported: &[EffortLevel], base: &str) -> Fixture {
+    gemini_fixture(HYDROGEN, backend, supported, base)
+}
+
+/// Exercise the real Gemini client of this backend against the local stub.
+fn gemini_fixture(
+    model: &str,
+    backend: GoogleBackendKind,
+    supported: &[EffortLevel],
+    base: &str,
+) -> Fixture {
     let mut fixture = Param::GeminiDirect
         .fixture(Stage::Stated, base)
         .expect("staged");
-    fixture.model = HYDROGEN.to_string();
-    fixture.wire_model = HYDROGEN.to_string();
+    fixture.model = model.to_string();
+    fixture.wire_model = model.to_string();
     fixture.route =
         ReasoningRoute::new(ReasoningBackend::Google(backend), ModelApi::GenerateContent);
     fixture.supported = supported.to_vec();
-    fixture.catalog = match catalog_facts(Provider::Gemini, HYDROGEN) {
+    fixture.catalog = match catalog_facts(Provider::Gemini, model) {
         ReasoningLevelFacts::Stated {
             levels,
             source: ReasoningFactsSource::Catalog,
         } => Some(levels),
-        other => panic!("the catalog row of {HYDROGEN} states levels: {other:?}"),
+        other => panic!("the catalog row of {model} states levels: {other:?}"),
     };
     let client = meerkat::GeminiClient::new_with_base_url(stub_key(), base.to_string());
     fixture.client = Arc::new(match backend {
@@ -1683,6 +1691,105 @@ fn hydrogen_fixture(backend: GoogleBackendKind, supported: &[EffortLevel], base:
         | GoogleBackendKind::Copilot => client.with_google_backend_kind(backend),
     });
     fixture
+}
+
+#[tokio::test]
+async fn gemini_helium_sends_all_five_levels_only_on_the_native_api() {
+    let levels = [
+        EffortLevel::Minimal,
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::Xhigh,
+    ];
+    let stub = Stub::spawn(&[Reply::Text]).await;
+    let fixture = gemini_fixture(HELIUM, GoogleBackendKind::GoogleGenAi, &levels, &stub.base);
+    assert_eq!(fixture.catalog.as_deref(), Some(levels.as_slice()));
+    for level in levels {
+        let mut agent = build(&fixture, Build::level(level))
+            .await
+            .unwrap_or_else(|error| panic!("building Helium at {level:?}: {error}"));
+        let (result, events) = run(&mut agent, "Hello.").await;
+        result.unwrap_or_else(|error| panic!("running Helium at {level:?}: {error}"));
+        assert_eq!(request_reports(&events), [fixture.resolution(level)]);
+    }
+    let requests = stub.recorded();
+    assert_eq!(requests.len(), levels.len());
+    for (request, level) in requests.iter().zip(levels) {
+        assert!(request.path.contains(HELIUM), "{}", request.path);
+        assert_eq!(
+            request.body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": level.as_wire_str()}),
+        );
+    }
+
+    for backend in [
+        GoogleBackendKind::VertexAi,
+        GoogleBackendKind::GoogleCodeAssist,
+    ] {
+        let fixture = gemini_fixture(HELIUM, backend, &[], &stub.base);
+        for level in [EffortLevel::Minimal, EffortLevel::Xhigh] {
+            let refusal = refused(&fixture, level_params(level)).await;
+            assert_eq!(
+                refusal,
+                expected_refusal(
+                    &fixture,
+                    level,
+                    ReasoningEffortRefusalReason::SupportedLevelsUnknown,
+                    None,
+                    None,
+                ),
+                "{backend:?} at {level:?}"
+            );
+        }
+    }
+    assert_eq!(stub.recorded().len(), levels.len());
+}
+
+#[test]
+fn gemini_helium_never_supplies_copilot_account_levels() {
+    use meerkat_core::{
+        AccountLevelStatement, ReasoningResolveInput, ReasoningResolveMode,
+        resolve_reasoning_effort, supported_reasoning_levels,
+    };
+
+    let row = meerkat_models::canonical().capabilities_for(Provider::Gemini, HELIUM);
+    let mut observation = ReasoningRouteObservation {
+        backend: ReasoningBackend::Google(GoogleBackendKind::Copilot),
+        api: ModelApi::ChatCompletions,
+        account: AccountLevelStatement::Stated(ENTRY_LEVELS.to_vec()),
+        operator_levels: None,
+    };
+    assert_eq!(
+        supported_reasoning_levels(Provider::Gemini, Some(&observation), row),
+        ReasoningLevelFacts::Stated {
+            levels: ENTRY_LEVELS.to_vec(),
+            source: ReasoningFactsSource::Account,
+        }
+    );
+    for account in [
+        AccountLevelStatement::NotStated,
+        AccountLevelStatement::ListUnavailable,
+    ] {
+        observation.account = account;
+        let input = ReasoningResolveInput::new(
+            EffortLevel::Minimal,
+            Provider::Gemini,
+            HELIUM,
+            Some(&observation),
+            row,
+            ReasoningEffortDecidedBy::Preference,
+        );
+        let mut params = None;
+        let refusal =
+            resolve_reasoning_effort(input, &mut params, ReasoningResolveMode::Preference)
+                .expect_err("Helium's native levels cannot stand in for a silent account");
+        assert_eq!(
+            refusal.reason,
+            ReasoningEffortRefusalReason::SupportedLevelsUnknown
+        );
+        assert!(params.is_none());
+    }
 }
 
 /// Gemini 4 Hydrogen on the generateContent routes Google documents its
@@ -2082,7 +2189,7 @@ async fn a_stored_xhigh_level_is_refused_when_resumed_on_code_assist() {
     );
 }
 
-/// The fourth level of Gemini 4 Hydrogen leaves every other Gemini model as
+/// The xhigh support of Hydrogen and Helium leaves every other Gemini model as
 /// it was. For each of them, on the Gemini API: a session that asks for
 /// `xhigh` is refused when it is built, as `unsupported_level` with the
 /// levels the model's row states, and a session at each of those levels
@@ -2112,14 +2219,15 @@ async fn every_other_gemini_model_keeps_its_levels_and_refuses_xhigh() {
     ];
 
     // The list is every Gemini model of the catalog that states levels,
-    // but Hydrogen.
+    // except Hydrogen and Helium.
     for model in catalog_models(Provider::Gemini) {
         if matches!(
             catalog_facts(Provider::Gemini, model),
             ReasoningLevelFacts::Stated { ref levels, .. } if !levels.is_empty()
         ) {
             assert!(
-                model == HYDROGEN || SIBLINGS.iter().any(|(sibling, _)| *sibling == model),
+                matches!(model, HYDROGEN | HELIUM)
+                    || SIBLINGS.iter().any(|(sibling, _)| *sibling == model),
                 "{model} states levels and is not in this row's list"
             );
         }

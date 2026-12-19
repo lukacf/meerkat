@@ -59,9 +59,10 @@ Gemini API tier. [Google deprecated `gemini-4-argon`](https://aistudio.google.co
 the earlier default. Since December 15, 2026, the Gemini API routes Argon
 requests from existing projects to `gemini-4-carbon` at Carbon rates. New
 projects cannot call Argon, even if `rkat models` lists it. Use Carbon
-directly on a paid tier. On the free tier, select `gemini-3.8-flash` or, from 0.9.15,
-`gemini-4-hydrogen` explicitly (`--model gemini-3.8-flash`) or keep one as
-the Gemini default with `[models] gemini = "gemini-3.8-flash"` in config.
+directly on a paid tier. On the free tier, select `gemini-3.8-flash`,
+`gemini-4-hydrogen` (from 0.9.15), or `gemini-helium` on the native Gemini
+API. Choose one explicitly with `--model gemini-helium` or set the Gemini
+default with `[models] gemini = "gemini-3.8-flash"` in config.
 Catalog-default changes alone do not rewrite configured models, binding
 defaults, or the model an existing session recorded (a resumed session keeps
 its recorded model). The CLI has a separate, narrow built-in OAuth repair.
@@ -174,6 +175,7 @@ Use `rkat models` for every supported ID and its current limits.
     | `gemini-4-carbon` | 1M (shared by input, thinking, and output) | 64K | Google's strongest Gemini 4 reasoning model; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
     | `gemini-4-argon` | 1M (shared by input, thinking, and output) | 64K | Gemini default from 0.9.1 through 0.9.17. [Deprecated on the Gemini API](https://aistudio.google.com/docs/changelog#12-15-2026): existing projects route to Carbon at Carbon rates; new projects cannot call Argon. |
     | `gemini-4-neon` | 1M (shared by input, thinking, and output) | 64K | Meerkat catalog entry and Gemini default from 0.9.18; stable upstream; paid Gemini API tiers; Meerkat thinking levels `low`/`medium`/`high` (Google defaults to `high`; `xhigh` is not yet supported by Meerkat) |
+    | `gemini-helium` | 1M (shared by input, thinking, and output) | 64K | Opt in to [Gemini Helium](https://aistudio.google.com/docs/models/gemini-helium) on the native Gemini API, free or paid tier. Use [`reasoning_effort`](#reasoning-effort) for `minimal`, `low`, `medium`, `high` (Google's default), or `xhigh`. |
     | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`), and from 0.9.23 `xhigh` through [`reasoning_effort`](#reasoning-effort) |
     | `gemini-3.8-flash` | 1M | 64K | Recommended Flash model; also available on the free tier |
     | `gemini-3.7-flash` | 1M | 64K | Deprecated upstream; Google serves it with `gemini-3.8-flash` |
@@ -491,8 +493,8 @@ exactly one source:
 
 - the model catalog, on routes that forward to the provider's own API and
   validation (the OpenAI, Anthropic and Gemini APIs and the cloud routes that
-  serve them); the levels a model's catalog row lists. One level of a row is
-  narrower than the row: `xhigh` on `gemini-4-hydrogen` is taken on the
+  serve them). The `gemini-helium` catalog entry applies only to the native
+  Gemini API. The `xhigh` level on `gemini-4-hydrogen` is taken on the
   Gemini API and on Vertex AI (the Gemini tab of
   [Provider Parameters](#provider-parameters) says what Google documents
   for each), and not on the Code Assist backend, whose `supported` is `low`,
@@ -1001,7 +1003,15 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
     request is sent (when the agent is built, for build parameters). A
     request that names no level carries none, so the model thinks at
     Google's default for it: `medium` on `gemini-4-carbon`, `high` on
-    `gemini-4-hydrogen` and `gemini-4-neon`.
+    `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-helium`.
+
+    On the native Gemini API (`google_genai`), select `gemini-helium` by
+    its exact ID. Its [five thinking levels](https://aistudio.google.com/docs/thinking?generate-content=true)
+    range from `minimal` through `xhigh`. Use [`reasoning_effort`](#reasoning-effort)
+    to select any of them. The Gemini tag's `thinking_level` stops at `high`.
+    Vertex AI and Code Assist have no catalog levels for Helium. Requests
+    for it on either backend are refused locally. Copilot requires an
+    entry in the account's own model list to use Helium.
 
     Google also documents a fourth level, `xhigh`, for `gemini-4-hydrogen`
     and [Gemini 4 Neon](https://aistudio.google.com/docs/whats-new-gemini-4-neon).

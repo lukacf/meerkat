@@ -54,7 +54,7 @@ Key invariants:
 `ModelCapabilities.realtime: bool` is set per model in the curated catalog (`meerkat-models`; the `ModelCapabilities` type lives in `meerkat_core::model_profile`). Capability is catalog data, not prefix inference:
 
 - **OpenAI Realtime**: `gpt-realtime-2` — the model for the ordinary shipped Realtime adapter, with still-image input advertised as `capabilities.image_in == true`.
-- **Public GPT Live**: `gpt-live-1.1` (the default in Meerkat 0.9.20) and `gpt-live-1` (the default in Meerkat 0.9.19) also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
+- **Public GPT Live** models `gpt-live-1.2` (opt-in), `gpt-live-1.1` (default) and `gpt-live-1` also advertise `realtime == true`. They require the host-composed `openai-live` WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api).
 - **Private experimental GPT Live**: `gpt-live-1-codex` is a separate experimental catalog row on the deprecated `experimental-gpt-live` path, not an ordinary Realtime model.
 - **Gemini**: reserved for future `*-live*` endpoints — no production models today.
 - **Anthropic**: no realtime-capable models today.
@@ -644,48 +644,51 @@ methods do not proxy a placed member's host-local session in multi-host v1.
 
 ## GPT Live (public OpenAI Live API)
 
-`gpt-live-1.1` is OpenAI's continuous voice model on the public Live API, and
-the default in Meerkat 0.9.20. Meerkat 0.9.19 defaults to `gpt-live-1`; a Rust host
-on 0.9.20 can still pin that model. The Live API is a
-different protocol from Realtime: audio runs continuously with provider-owned
-speech scheduling, and the voice model does not run tools. Instead the session is
-started with a *client delegation*: when the voice model decides a request
-needs tools, files, or reasoning, Meerkat runs the work through the channel's
-ordinary durable executor and returns the result as commentary that the voice
-model speaks from. The canonical conversation persists through Meerkat's normal
-transcript authority.
+A Rust host can opt in to [`gpt-live-1.2`](https://developers.openai.com/api/docs/models/gpt-live-1.2)
+for continuous voice over WebRTC. Meerkat's public Live path still defaults to
+`gpt-live-1.1`, and hosts can keep a `gpt-live-1` pin. This path carries audio
+only. It does not enable camera input.
+
+OpenAI's Live API schedules speech continuously. When a request needs tools,
+files, or reasoning, the voice model delegates it to Meerkat. The channel's
+ordinary durable executor performs the work and returns the result as commentary
+for the voice model to speak from. Meerkat persists the canonical conversation
+through its normal transcript authority.
 
 <Warning>
 Known issue, noted 2026-11-14: in Meerkat 0.8.38 through 0.9.14, after a text turn is sent to a GPT Live voice session during a call, if the voice model then delegates without the user having said anything new, the last spoken request that was delegated can be delegated a second time, so its action can run twice. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for when it happens and what to do.
 </Warning>
 
-The path is compiled with the `openai-live` feature (`meerkat`, `meerkat-rpc`,
-`meerkat-mob`, `meerkat-mob-mcp`; `meerkat-openai/live`). The host composes
+Build with the `openai-live` feature in `meerkat`, `meerkat-rpc`, `meerkat-mob`
+and `meerkat-mob-mcp` (`meerkat-openai/live` in the adapter). The host composes
 `ExperimentalGptLiveOpenAuthority::new_public(PublicGptLiveOpenAuthorityConfig)`
-with an OpenAI API-key binding in the realm, the model, a voice, and optional
-trusted session instructions. The model is `gpt-live-1.1`
-(`meerkat::GPT_LIVE_PUBLIC_MODEL`); the host identity may name any released
-`gpt-live` catalog row instead, so a host keeps the original model by naming
-`gpt-live-1`. No operator, Gate0, or realm admission applies: the catalog row
-and the configured binding are the admission. The `gpt-live` model family
-never selects the Realtime WebSocket factory.
+with an OpenAI API-key binding in the realm, a voice and optional trusted
+session instructions. The catalog row and configured binding determine
+admission. The public path requires no operator or Gate0 approval and never
+uses the Realtime WebSocket factory.
 
-The execution profile id below, `openai.gpt-live-1.client-context.v1`, is the
-same for both models. It names the client-context profile, not the model
-revision: the host identity owns the model, so a consumer's `live/open` does
-not change when the host moves to `gpt-live-1.1`.
+To opt in, set `PublicGptLiveOpenAuthorityConfig.execution_identity.model` to
+`"gpt-live-1.2"` before composing the authority. Hosts using
+`meerkat::GPT_LIVE_PUBLIC_MODEL` stay on `gpt-live-1.1`. Consumers keep the same
+`live/open` request across all three revisions. The profile ID
+`openai.gpt-live-1.client-context.v1` selects client delegation, and the host
+owns the model choice.
 
-Known released public Live voice choices include `alloy`, `ash`, `ballad`,
-`beacon`, `bossa`, `brise`, `calandria`, `cedar`, `cinder`, `compas`, `coral`,
-`delta`, `destello`, `echo`, `flitz`, `gleam`, `halo`, `harema`, `hornero`,
-`juni`, `luciernaga`, `marin`, `meridian`, `nira`, `noeul`, `nuri`, `pearl`,
-`quartz`, `ripple`, `sage`, `shida`, `shimmer`, `sillage`, `stone`, `tempo`,
-`verse`, `vesper`, `willow`. This is not a closed set enforced by Meerkat:
-the broker warns for other nonempty names and forwards them to the provider.
-Acceptance still depends on the service and account; the warning does not
-prove that a custom voice is available. For HTTP 403 "Voice session access
-denied", check both the selected voice and the organization's Live access
-rather than ruling out an entitlement failure.
+Set `PublicGptLiveOpenAuthorityConfig.voice` before opening the session. The
+broker recognizes the new [Live voice names](https://developers.openai.com/api/docs/guides/live-conversations#voice-options)
+`aabha`, `bailin`, `lino`, `nader`, `orkun`, `sandeul`, `senda`, `tanyang`,
+`yaz` and `yomna`. Start a new session to change voices.
+
+Existing recognized names include `alloy`, `ash`, `ballad`, `beacon`, `bossa`,
+`brise`, `calandria`, `cedar`, `cinder`, `compas`, `coral`, `delta`, `destello`,
+`echo`, `flitz`, `gleam`, `halo`, `harema`, `hornero`, `juni`, `luciernaga`,
+`marin`, `meridian`, `nira`, `noeul`, `nuri`, `pearl`, `quartz`, `ripple`, `sage`,
+`shida`, `shimmer`, `sillage`, `stone`, `tempo`, `verse`, `vesper` and `willow`.
+
+The broker rejects blank names and forwards unknown nonempty names unchanged
+with a warning. Availability depends on the service and account. For HTTP 403
+"Voice session access denied", check both the selected voice and the
+organization's Live access.
 
 Consumers open the channel through the existing execution-identity seam:
 

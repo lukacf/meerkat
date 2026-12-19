@@ -35,6 +35,22 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- Rust embedders constructing `meerkat_core::model_profile::capabilities::ModelCapabilities`
+  must supply the new `google_backend_scope` field. Set it to `None` to keep
+  the previous route policy. A Gemini row can restrict its catalog facts to
+  specific backends with `Some(&[GoogleBackendKind::GoogleGenAi])`, for example.
+
+### Added
+
+- Hosts using the public OpenAI Live WebRTC voice route can select
+  `gpt-live-1.2`. The default remains `gpt-live-1.1`. This change covers
+  audio only.
+- The native Gemini API supports explicit selection of `gemini-helium`.
+  Use `reasoning_effort` to choose from `minimal`, `low`, `medium`, `high`
+  and `xhigh`. The Gemini default remains `gemini-4-neon`.
+
 ## [0.9.28] - 2026-12-19
 
 ### Added

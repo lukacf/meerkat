@@ -165,7 +165,7 @@ contains dots), it runs as a model id with no catalog row, without the
 | `gpt-5.4-mini` | S | 128K / 16,384 | none..xhigh |
 | `gpt-5.3-codex` | S | 400K / 128K | low..xhigh |
 | `gpt-realtime-2` | R | 128K / 32K | minimal..xhigh |
-| `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
+| `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
 | `gpt-live-1-codex` (experimental) | S | not published | - |
 
 [Gemini API change, December 15, 2026](https://aistudio.google.com/docs/changelog#12-15-2026):
@@ -181,7 +181,9 @@ paid Gemini API tiers only; levels `low`, `medium`, `high`, default
 Google's fast Gemini 4 model, on the free tier and the paid Gemini API
 tiers; levels `low`, `medium`, `high`, and from 0.9.23 `xhigh` through
 `reasoning_effort`; Google's default for it is `high`,
-which applies when a request names no level), `gemini-4-neon` (default, R; stable,
+which applies when a request names no level), `gemini-helium` (R, native
+Gemini API only, default `high`, all five levels through `reasoning_effort`
+including `minimal` and `xhigh`), `gemini-4-neon` (default, R; stable,
 paid Gemini API tiers; low/medium/high, provider default high), `gemini-3.8-flash` (R; the
 recommended Flash model, also on the free tier), then `gemini-3.7-flash`,
 `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`,
@@ -244,12 +246,12 @@ controls.
 Capability flags come from the catalog row, never from the model name:
 
 - `vision` / `image_input` (images in user messages): every built-in row
-  except `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`.
+  except `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`.
 - `image_tool_results`: images inside tool results. All built-in text rows;
   not the realtime rows. Self-hosted aliases only with `api_style =
   "responses"`.
 - `inline_video`: Gemini rows only.
-- `realtime`: `gpt-realtime-2`, `gpt-live-1.1`, `gpt-live-1`, `gpt-live-1-codex`.
+- `realtime`: `gpt-realtime-2`, `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1`, `gpt-live-1-codex`.
 - `image_generation` through the chat model: OpenAI GPT-5.x rows and
   `gpt-realtime-2`; not the GPT-6 rows.
 - Provider-native web search: every text row except `gpt-5.3-codex`.
@@ -262,13 +264,14 @@ Capability flags come from the catalog row, never from the model name:
   `gemini-3.5-flash-lite` take no
   `temperature`, `top_p` or `top_k` (`supports_temperature: false`). The Anthropic and
   OpenAI clients drop a generic `temperature` for them. The
-  `gemini-4-hydrogen` and `gemini-4-neon` rows carry the same three flags false,
+  `gemini-helium`, `gemini-4-hydrogen` and `gemini-4-neon` rows carry the same three flags false,
   so each catalog profile reports `supports_temperature: false`.
 - Default per-call timeout (catalog `call_timeout_secs`): 300 s for Claude
   Opus and Fable rows, 120 s for Sonnet rows, `claude-haiku-5-5` and the
   Gemini Flash and Flash-Lite rows, 60 s for Haiku 4.5, 600 s for OpenAI rows
   and `gemini-3.1-pro-preview`, 900 s for `gemini-4-carbon`,
-  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon`, 7200 s for `gpt-5.5-pro`. Custom
+  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon`, 1200 s for `gemini-helium`,
+  7200 s for `gpt-5.5-pro`. Custom
   and self-hosted entries set their own.
 
 Thinking and effort are typed per model (tables above); `between_tools`, and
@@ -438,9 +441,9 @@ run with `rkat run --no-web-search`, or in config with
   `live/open` with an execution identity over WebRTC and an OpenAI API-key
   binding. Requires the opt-in `openai-live` build feature, which default
   binaries do not enable. It is the model the public Live path opens since
-  0.9.20 (`meerkat::GPT_LIVE_PUBLIC_MODEL`); a host keeps the original model
-  by naming `gpt-live-1` in its identity. The execution profile id is the
-  same for both: `openai.gpt-live-1.client-context.v1`.
+  0.9.20 (`meerkat::GPT_LIVE_PUBLIC_MODEL`). A host can select `gpt-live-1.2`
+  or `gpt-live-1` in its identity. All three use the execution profile
+  `openai.gpt-live-1.client-context.v1`.
 - `gpt-live-1-codex`: experimental private path (`experimental-gpt-live`),
   deprecated since 0.8.38; use `gpt-live-1.1`.
 - Image generation (`generate_image` builtin) models: OpenAI

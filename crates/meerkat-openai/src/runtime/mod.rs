@@ -2004,9 +2004,9 @@ mod tests {
             meerkat_models::canonical(),
         )
         .expect("canonical model registry");
-        let live_row = registry
+        let live_rows = registry
             .entries_for_provider(Provider::OpenAI)
-            .find(|entry| {
+            .filter(|entry| {
                 registry
                     .profile_for_provider(Provider::OpenAI, &entry.id)
                     .is_some_and(|profile| {
@@ -2014,30 +2014,33 @@ mod tests {
                             && profile.release_stage == meerkat_core::ModelReleaseStage::Stable
                     })
             })
-            .map(|entry| entry.id.clone())
-            .expect("released gpt-live catalog row");
-        let identity = meerkat_core::SessionLlmIdentity {
-            model: live_row,
-            provider: Provider::OpenAI,
-            self_hosted_server_id: None,
-            provider_params: None,
-            auth_binding: None,
-        };
-        let witness = registry
-            .profile_witness_for_provider(Provider::OpenAI, &identity.model)
-            .expect("gpt-live witness");
-        let connection = resolved_openai_connection();
-        let target = meerkat_llm_core::provider_runtime::ResolvedRealtimeTarget::new(
-            identity, witness, connection,
-        )
-        .expect("matching target");
-        let err = OpenAiProviderRuntime
-            .build_realtime_session_factory(target)
-            .err()
-            .expect("gpt-live rows never reach the Realtime WebSocket factory");
-        assert!(
-            matches!(err, ProviderClientError::ClientInit(message) if message.contains("gpt-live"))
-        );
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        assert!(live_rows.contains(&"gpt-live-1.2"));
+        for model in live_rows {
+            let identity = meerkat_core::SessionLlmIdentity {
+                model: model.to_string(),
+                provider: Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                auth_binding: None,
+            };
+            let witness = registry
+                .profile_witness_for_provider(Provider::OpenAI, &identity.model)
+                .expect("gpt-live witness");
+            let connection = resolved_openai_connection();
+            let target = meerkat_llm_core::provider_runtime::ResolvedRealtimeTarget::new(
+                identity, witness, connection,
+            )
+            .expect("matching target");
+            let err = OpenAiProviderRuntime
+                .build_realtime_session_factory(target)
+                .err()
+                .expect("gpt-live rows never reach the Realtime WebSocket factory");
+            assert!(
+                matches!(err, ProviderClientError::ClientInit(message) if message.contains("gpt-live"))
+            );
+        }
     }
 
     #[test]

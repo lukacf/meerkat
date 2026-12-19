@@ -62,13 +62,11 @@ use crate::session_runtime::live_orchestration::RealtimeSessionOpenProjection;
 /// delegated work and returns commentary. Consumers select this identity
 /// through `live/open { execution_identity: { version: "v1", profile_id } }`.
 ///
-/// The id names the profile, not the model revision: the host identity owns
-/// the model, so the id is the same for `gpt-live-1.1` as it was for
-/// `gpt-live-1` and no consumer changes its selection.
+/// The host identity selects the model revision. Consumers use this same
+/// profile id for every released public Live model.
 pub const GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID: &str = "openai.gpt-live-1.client-context.v1";
-/// Catalog model row the public Live path serves by default: the current
-/// public Live model. A host identity may name any released public Live row
-/// instead (`gpt-live-1`, to keep the original model's behaviour); see
+/// Default public Live catalog row. Hosts can select `gpt-live-1.2` or
+/// pin `gpt-live-1` through the execution identity. See
 /// [`ExperimentalGptLiveOpenAuthority::new_public`].
 pub const GPT_LIVE_PUBLIC_MODEL: &str = "gpt-live-1.1";
 
@@ -417,8 +415,7 @@ pub struct ExperimentalGptLiveOpenAuthorityConfig {
 /// Host composition for the public Live open authority.
 ///
 /// `execution_identity` is the host-owned voice identity: provider OpenAI,
-/// a released public Live model ([`GPT_LIVE_PUBLIC_MODEL`], `gpt-live-1.1`,
-/// by default; `gpt-live-1` to keep the original model), and a configured
+/// a released public Live model (default [`GPT_LIVE_PUBLIC_MODEL`]), and a configured
 /// auth binding in `realm` that resolves to an OpenAI API key. Session
 /// instructions default to the platform client-context guidance; hosts may
 /// replace them with their own trusted voice guidance. No operator, Gate0,
@@ -1024,11 +1021,9 @@ impl ExperimentalGptLiveOpenAuthority {
 
     /// Compose the public Live authority.
     ///
-    /// The host identity names a released public Live catalog row:
-    /// [`GPT_LIVE_PUBLIC_MODEL`] (`gpt-live-1.1`) or, for a host that pins
-    /// the original model, `gpt-live-1`. Any other model, the experimental
-    /// `gpt-live-1-codex` row included, is refused here, before an authority
-    /// exists.
+    /// The host identity names a released public Live catalog row. Other
+    /// models, including the experimental `gpt-live-1-codex` row, are refused
+    /// before an authority exists.
     pub fn new_public(
         config: PublicGptLiveOpenAuthorityConfig,
     ) -> Result<Self, ExperimentalGptLiveOpenAuthorityError> {
@@ -12612,7 +12607,7 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Public GPT Live (`gpt-live-1.1`) open path. These tests never touch the
+    // Public GPT Live open path. These tests never touch the
     // network or real credentials: the host identity carries an inline API
     // key binding and any provider destination is a local listener.
     // ----------------------------------------------------------------------
@@ -13126,7 +13121,12 @@ mod tests {
             Some(ExperimentalGptLiveOpenAuthorityError::InvalidExecutionIdentity),
             "the deprecated gpt-live-1-codex row is not a public model"
         );
-        for refused in ["gpt-realtime-2", "gpt-5.5", "gpt-live-2"] {
+        for refused in [
+            "gpt-realtime-2",
+            "gpt-5.5",
+            "gpt-live-2",
+            "gpt-live-1.2-preview",
+        ] {
             assert_eq!(
                 compose(
                     "marin",
@@ -13140,10 +13140,9 @@ mod tests {
                 "{refused} is not a released public Live catalog row"
             );
         }
-        // The default is the current public Live model; a host may pin the
-        // original one. Both are released `gpt-live` catalog rows.
+        // Admitting a new model must preserve the host default and older pins.
         assert_eq!(GPT_LIVE_PUBLIC_MODEL, "gpt-live-1.1");
-        for admitted in [GPT_LIVE_PUBLIC_MODEL, "gpt-live-1"] {
+        for admitted in [GPT_LIVE_PUBLIC_MODEL, "gpt-live-1", "gpt-live-1.2"] {
             assert!(
                 compose(
                     "marin",
@@ -14230,6 +14229,7 @@ mod tests {
         .await;
     }
 
+    #[cfg(feature = "test-realtime-fixtures")]
     async fn run_public_broker_seed_end_to_end_with(
         seed_case: PublicSeedCase,
         late_tail: bool,

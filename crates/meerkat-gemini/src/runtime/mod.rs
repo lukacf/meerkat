@@ -368,6 +368,24 @@ struct CopilotGeminiRouteTarget {
     supports_image_tool_results: bool,
 }
 
+/// A native-only catalog row cannot establish availability while the
+/// account list is missing. A listed model uses its account endpoint.
+#[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
+fn optimistic_gemini_endpoint(
+    model: &str,
+) -> Result<meerkat_copilot::CopilotEndpoint, ProviderClientError> {
+    if meerkat_models::capabilities_for(Provider::Gemini, model)
+        .is_some_and(|row| !row.covers_google_backend(GoogleBackendKind::Copilot))
+    {
+        return Err(ProviderClientError::ClientInit(format!(
+            "Copilot must list Gemini model '{model}' before it can be used"
+        )));
+    }
+    meerkat_copilot::CopilotEndpoint::optimistic_for_provider(Provider::Gemini).ok_or_else(|| {
+        ProviderClientError::ClientInit("Copilot has no optimistic Gemini route".to_string())
+    })
+}
+
 /// The client that serves a Gemini model's GitHub Copilot route: the shared
 /// Chat Completions client behind the Gemini adapter. `wire_model` is the id
 /// the account lists the model under; it is the spec's model, the one the
@@ -1518,14 +1536,7 @@ impl ProviderRuntime for GoogleProviderRuntime {
                     let endpoint = match route.access {
                         meerkat_copilot::CopilotModelAccess::Available { endpoint } => endpoint,
                         meerkat_copilot::CopilotModelAccess::Unknown => {
-                            meerkat_copilot::CopilotEndpoint::optimistic_for_provider(
-                                Provider::Gemini,
-                            )
-                            .ok_or_else(|| {
-                                ProviderClientError::ClientInit(
-                                    "Copilot has no optimistic Gemini route".to_string(),
-                                )
-                            })?
+                            optimistic_gemini_endpoint(&model)?
                         }
                         meerkat_copilot::CopilotModelAccess::Unavailable => {
                             return Err(ProviderClientError::ClientInit(
@@ -1683,6 +1694,18 @@ mod copilot_wire_model_tests {
     use meerkat_llm_core::{LlmClient, LlmError, LlmRequest, LlmStream};
 
     use super::{CopilotGeminiRouteTarget, copilot_gemini_route_client};
+
+    #[test]
+    fn an_unavailable_account_list_does_not_admit_helium() {
+        assert!(matches!(
+            super::optimistic_gemini_endpoint("gemini-helium"),
+            Err(ProviderClientError::ClientInit(message)) if message.contains("gemini-helium")
+        ));
+        assert_eq!(
+            super::optimistic_gemini_endpoint("gemini-4-hydrogen").expect("unchanged fallback"),
+            meerkat_copilot::CopilotEndpoint::ChatCompletions
+        );
+    }
 
     /// Stands in for the shared Chat Completions client: records the model
     /// of every request it is asked to stream.

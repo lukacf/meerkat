@@ -5681,7 +5681,7 @@ impl AgentFactory {
         Ok(auth_binding)
     }
 
-    /// Materialize the public Live (`gpt-live-1.1`) realtime target for the
+    /// Materialize the public Live realtime target for the
     /// host identity, honoring the exact authorized binding-use witness and
     /// the generated AuthMachine lease for the same durable session.
     ///
@@ -15819,6 +15819,11 @@ mod tests {
             65_536,
             "Gemini 4 Hydrogen defaults to its synchronous output cap, as Gemini 4 Argon"
         );
+        assert_eq!(
+            model_aware_default_max_tokens(&registry, Provider::Gemini, "gemini-helium"),
+            65_536,
+            "Gemini Helium defaults to its synchronous output cap"
+        );
     }
 
     #[test]
@@ -16597,6 +16602,8 @@ mod tests {
             (None, "gpt-6-astra", "", "gemini-4-neon"),
             (None, "", "gemini-4-argon", "gemini-4-argon"),
             (None, "", "gemini-4-hydrogen", "gemini-4-hydrogen"),
+            (None, "", "gemini-helium", "gemini-helium"),
+            (Some("gemini-helium"), "", "gemini-4-neon", "gemini-helium"),
             (
                 None,
                 "gemini-4-argon",

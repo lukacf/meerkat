@@ -17,8 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "specs/machines/meerkat_machine"
 PINS = {
-    "model.tla": "f01f5876d3afd79f84c025823bec5b9c1ad951373b346b7f03d02eb3b2461747",
-    "exclusivity.tla": "569dd987c967266befd6337ee648c8c4c69b29bc27bf92eda6973441dcfbb846",
+    "model.tla": "b7515336fc79b372f5d5217b04cb6cf6a18761a57585df154075f124d749a214",
+    "exclusivity.tla": "1c3bdfd1334ce2e3280a428b2b91e6f48e3d87c97345040a1aca6dd1461bf8a0",
     "exclusivity-deep.cfg": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
 }
 JAR = "c2fe4e56e43bde19f213b4a7e441d037297fda733e503579623e859b79348239"
@@ -140,7 +140,7 @@ def clauses(model, companion):
         require([k for k, rhs in by_field.items() if uses(rhs)] == targets, field)
     require(model.count("    /\\ max_stage_attempts = 3\n") == 1, "attempt limit")
     require(
-        len(re.findall(r"^Checked_\w+", companion, re.MULTILINE)) == 3278,
+        len(re.findall(r"^Checked_\w+", companion, re.MULTILINE)) == 3287,
         "wrapper count",
     )
     return guards, by_field

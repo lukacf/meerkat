@@ -885,6 +885,41 @@ mod tests {
     }
 
     #[test]
+    fn session_bridge_keeps_required_string_literals_local_to_their_input_fields() {
+        let artifacts =
+            render_machine_verification_artifacts(&meerkat_machine()).expect("render Meerkat");
+        for (model, next) in [
+            (&artifacts.model, "Next"),
+            (&artifacts.exclusivity_model, "ExclusivityNext"),
+        ] {
+            let branches = model
+                .split_once(&format!("\n{next} ==\n"))
+                .expect("next relation")
+                .1
+                .split_once("\n\n")
+                .expect("end of next relation")
+                .0;
+            let extended = r#"\E replacement_channel_id \in (StringValues \cup {""}) : "#;
+            // Include the ambiguous siblings of each non-ambiguous resolution.
+            let mut count = 0;
+            for branch in branches.lines() {
+                let resolution = branch.contains("ResolveLiveContextAppend")
+                    || branch.contains("ResolveLiveDelegationResultDelivery");
+                assert_eq!(branch.contains(extended), resolution, "{branch}");
+                if resolution {
+                    assert!(branch.contains(r"\E channel_id \in StringValues : "));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 21);
+            assert_eq!(
+                branches.matches(r#"(StringValues \cup {""})"#).count(),
+                count
+            );
+        }
+    }
+
+    #[test]
     fn mob_deep_cfg_does_not_inflate_unrelated_string_domains() {
         let schema = mob_machine();
         assert!(!machine_uses_session_id_string_bridge(&schema));

@@ -1906,9 +1906,11 @@ The lower bound of 16 exceeded the ceiling of 12 on that revision.
 The current structural baseline excludes all sixteen of those pairs.
 The earlier lower bound therefore does not apply to the current pair
 count. Both checked actions of each pair remain in the model. In particular,
-the empty string still lies outside the replacement channel domain, so
-waiting longer cannot supply the missing delivered replay. The full Deep
-requirement for checked successors remains unsatisfied.
+the earlier configuration could never supply the empty replacement
+channel ID. The current generator adds the required string literal only
+to the corresponding field of the two Live resolution inputs. It keeps
+the shared string pool, original choices, guards and step limit intact.
+The full Deep requirement for checked successors remains unsatisfied.
 
 ### Which recovery inputs share a successor?
 
@@ -1964,7 +1966,7 @@ widen the attempt domain, omit a frame field and duplicate a census row.
 This is a local feasibility result. Equal successor states give the same
 state predicates, including at the outgoing boundary. This check neither
 runs the optimized dispatcher nor explores the states. It cannot measure
-the speed of a full run or supply coverage for any of the 3,278 actions. The
+the speed of a full run or supply coverage for any of the 3,287 actions. The
 canonical verifier still enumerates its original inputs and retains all
 coverage requirements.
 
@@ -1984,14 +1986,18 @@ make -C proofs/recovery verify TLA2TOOLS=/path/to/tla2tools.jar
 - Lean checks that the three groupings above preserve the labelled
   results for the supplied tables. The source extraction, TLC observations
   and mapping into those tables remain outside the Lean proof.
-- TLC follows three paths through the checked actions. Allowing an empty
-  replacement channel only on the delivery input and extending the trace
-  horizon reaches delivered replay in Attached, Running and Idle. Each
-  replay advances the clock and leaves the remaining state unchanged.
+- TLC follows 27 paths through the checked actions. With the generated
+  domains and an extended horizon it witnesses all 21 Live append and
+  result resolution actions that bind the replacement channel. Delivered
+  appends replay at steps 12, 13 and 14 in Attached, Running and Idle.
+  Each replay advances the clock and leaves the remaining state unchanged.
+  A control using the earlier domain keeps the 18 non-ambiguous cases
+  pending. The nine ambiguous cases still resolve.
 
-The canonical Deep configuration still lacks that input. The separate
-traces do not count toward its coverage. The proofs and traces leave the
-full state exploration open.
+The original step limit of eight checks outgoing step nine. None of the
+selected paths resolves that early. These traces retain the Deep size
+limits and invariants. Their counters stay separate from canonical
+coverage. Full Deep exploration remains open.
 
 ### State option reads
 

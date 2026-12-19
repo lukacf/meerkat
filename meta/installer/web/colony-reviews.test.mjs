@@ -1679,3 +1679,100 @@ test("Excel compares only copied source lines against selected local receipts wi
   assert.equal(document.querySelector(selector).value, "");
   assert.doesNotMatch(text(), /Source comparison unavailable/);
 });
+
+const extraction = {
+  lines: [
+    { id: "00031", original: "Zürich 12.5 then -3 and -3", numbers: ["12.5", "-3", "-3"] },
+    { id: "00033", original: "=Total is 7", numbers: ["7"] },
+  ],
+  gaps: [],
+};
+const numberHeaders = ["ID", "Original", "Value"];
+const correctRows = extraction.lines.flatMap(line => line.numbers.map(token => [line.id, line.original, Number(token)]));
+
+async function numberPreview(t, rows, source = extraction, snapshot = runs, sum_columns = []) {
+  const ui = await mount(t, command => command.action === "controls" ? snapshot : { ...results,
+    outputs: [{ ...outputs[0], text: JSON.stringify(source) },
+      { ...outputs[1], text: JSON.stringify({ headers: numberHeaders, rows, sum_columns }) }] });
+  await ui.click("View results");
+  const previews = [...ui.document.querySelectorAll("button")].filter(b => b.textContent === "Review Excel download");
+  await act(async () => previews[1].click());
+  return ui;
+}
+
+test("Excel holds a writer’s mismatched table for review and downloads exactly the chosen rebuild", async t => {
+  const wrong = correctRows.map(([id, , value]) => [id, String(value), value]);
+  const { click, button, document, calls, text } = await numberPreview(t, wrong);
+  const cells = () => [...document.querySelectorAll(".workbook-preview td")].map(td => td.textContent);
+  assert.match(text(), /First difference at row 1 in Original/);
+  assert.ok(button("Download Excel workbook").disabled);
+  assert.deepEqual(cells(), wrong.flat().map(String));
+  await click("Review rebuilt table");
+  assert.deepEqual(cells(), correctRows.flat().map(String));
+  await click("Show member table");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  let url;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () { url = this.href; };
+  await click("Download Excel workbook");
+  const bytes = new TextDecoder().decode(await (await fetch(url)).arrayBuffer());
+  assert.equal(bytes.split("Zürich 12.5 then -3 and -3").length - 1, 3);
+  assert.ok(bytes.includes("00031") && bytes.includes("=Total is 7") && !bytes.includes("<f>"));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+});
+
+test("Excel distinguishes agreement between members from a check of pasted evidence", async t => {
+  const { click, edit, button, document, calls, text } = await numberPreview(t, correctRows);
+  const input = '[aria-label="Check number table"] textarea';
+  assert.match(text(), /All rows match the reader’s extract/);
+  assert.ok(!button("Download Excel workbook").disabled);
+  await edit(input, "042\tBonus 4");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Check pasted messages");
+  assert.match(text(), /First difference at row 1 in ID/);
+  await click("Review rebuilt table");
+  assert.match(text(), /Showing rows rebuilt from the pasted messages/);
+  assert.equal(document.querySelector(".workbook-preview td").textContent, "042");
+  await edit(input, "bad input");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Check pasted messages");
+  assert.ok(button("Download Excel workbook").disabled && !button("Review rebuilt table"));
+  await click("Clear messages");
+  assert.match(text(), /All rows match the reader’s extract/);
+  assert.equal(document.querySelector(".workbook-preview td").textContent, "00031");
+  await edit(input, "00031\tZürich 12.5 then -3 and -3\n00033\t=Total is 7");
+  await click("Check pasted messages");
+  assert.match(text(), /All rows match the pasted messages/);
+  await click("Close preview");
+  assert.ok(!document.querySelector(input));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+});
+
+test("Excel ignores an unrelated step from the same run", async t => {
+  const flow = controls.workflows.briefing;
+  const steps = flow.steps.map(s => ({ ...s, receives_outputs_from: [] }));
+  const { text, button } = await numberPreview(t, correctRows, extraction,
+    { ...runs, workflows: { briefing: { ...flow, steps } } });
+  assert.match(text(), /Unchecked member table/);
+  assert.ok(!button("Download Excel workbook").disabled);
+});
+
+test("Excel refuses a partial reader message and accepts independent pasted evidence", async t => {
+  const { click, edit, button, text } = await numberPreview(t, correctRows, { ...extraction, gaps: ["unavailable"] });
+  assert.ok(button("Download Excel workbook").disabled);
+  assert.match(text(), /reader reported gaps/);
+  await edit('[aria-label="Check number table"] textarea', "00031\tZürich 12.5 then -3 and -3");
+  await click("Check pasted messages");
+  assert.match(text(), /Expected 3 rows and found 4/);
+  await click("Review rebuilt table");
+  assert.ok(!button("Download Excel workbook").disabled);
+});
+
+test("Excel compares the data rows, preserves the chosen rebuild across renders and recomputes totals", async t => {
+  const { click, edit, button, document } = await numberPreview(t, correctRows.slice(0, 1), extraction, runs, ["Value"]);
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  await edit('[aria-label="Recent workflow runs"] input[type="search"]', "abc");
+  assert.ok(!button("Download Excel workbook").disabled);
+  assert.equal(document.querySelector(".workbook-preview tr:last-child td:last-child").textContent, "13.5");
+});

@@ -7,7 +7,7 @@ const maximum = 512 * 1024;
 // Keep the JSON structure, key order and number spelling when checking a
 // parsed table. JSON.parse alone drops repeated keys and rounds long numbers.
 // Normalize only string escapes, whitespace and redundant fractional zeroes.
-function tokens(text) {
+export function tokens(text) {
   return text.replace(/"(?:[^"\\]|\\.)*"|\s+|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g, token => {
     if (token[0] === '"') return JSON.stringify(JSON.parse(token));
     if (!token.trim()) return "";

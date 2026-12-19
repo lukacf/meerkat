@@ -1164,6 +1164,20 @@ invent observations. In View results the operator chooses Review Excel
 download, checks the member output, then downloads the workbook. Prose
 exports as text lines. This does not grant a write to the team, update
 a cloud workbook or automatically publish files on scheduled runs.
+For a strict signed decimal per row from tab-separated message IDs and text,
+use the browser's number check if it fits the user's rules. For two steps,
+have the reader pass {"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
+directly to the writer. Preserve ID and the whole text after the first tab.
+Keep signs, zeroes and order in the number strings. Require the writer to
+return {"headers":["ID","Original","Value"],"rows":[["007","Sale -3 and -3",-3],["007","Sale -3 and -3",-3]]}
+for this example. Repeat the complete original text for each number.
+Do not substitute the matched digits for the message. This check uses ASCII
+digits with optional adjoining + or - and optional decimal fraction. Commas
+separate numbers. Dates count too. Omit messages without numbers. Report
+gaps instead of claiming completeness. In the Excel preview, the operator
+can paste the ID-tab-message lines and choose Check pasted messages, then
+Review rebuilt table if needed. Agreement between two members alone cannot
+establish that all messages were captured.
 When checking a public MCP report against line-oriented source data,
 have the reader pass the original lines to the writer. Use a Source column
 with one exact string per line, including duplicates and blanks. An optional

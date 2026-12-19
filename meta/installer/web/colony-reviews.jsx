@@ -212,13 +212,13 @@ function ScheduleList({ schedules, disabled, review }) {
   </li>)}</ul>;
 }
 
-function RunOutput({ output, disabled, onPrepareRead, history }) {
+function RunOutput({ output, disabled, onPrepareRead, history, inputs }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
       <p>Untrusted model output</p>
       <CopyableText text={output.text} label="Copy result" />
-      <WorkbookExport output={output} disabled={disabled} history={history} />
+      <WorkbookExport output={output} disabled={disabled} history={history} inputs={inputs} />
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
@@ -269,8 +269,12 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
-      {open && results.outputs.map(output => <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output} history={history}
-        disabled={disabled} onPrepareRead={onPrepareRead} />)}
+      {open && results.outputs.map(output => {
+        const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
+        const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
+        return <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
+          inputs={inputs} history={history} disabled={disabled} onPrepareRead={onPrepareRead} />;
+      })}
     </li>;
   }
   return <section className="portable-workflows" aria-label="Recent workflow runs">

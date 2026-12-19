@@ -76,6 +76,10 @@ export function hostedSource(services, hosted) {
     item.hosted.strategy === hosted.strategy);
 }
 
+export function publicResultLimit({ public_result_kib = 16 }) {
+  return `Result text limit · ${public_result_kib} KiB per read`;
+}
+
 function binding(draft, services, optional) {
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
   if (optional && !kind) return { kind: "skip" };
@@ -99,7 +103,8 @@ function binding(draft, services, optional) {
     if (!services.allow_public || !inspection || inspection.url !== url ||
       inspection.operation !== operation || !/^[a-f0-9]{64}$/.test(inspection.definition_sha256))
       throw new Error("Inspect the selected public operation again.");
-    return { ...fixed, url, definition_sha256: inspection.definition_sha256 };
+    return { ...fixed, url, definition_sha256: inspection.definition_sha256,
+      ...(draft.resultKib === 64 && { public_result_kib: 64 }) };
   }
   if (!account?.trim()) throw new Error("Enter the verified account subject ID.");
   if (kind === "oauth") return { ...fixed, url, account };
@@ -147,7 +152,7 @@ export function matchesOptionalReads({ addition, optional, authorized }) {
 }
 
 const savedFields = new Set(["member", "operation", "resource", "purpose", "tool", "operator_reviewed", "kind",
-  "origin", "max_age_seconds"]);
+  "origin", "max_age_seconds", "public_result_kib"]);
 
 function validSavedSource(row) {
   if (!row || typeof row !== "object" || Array.isArray(row) ||
@@ -157,6 +162,7 @@ function validSavedSource(row) {
       typeof row.operator_reviewed !== "boolean") return false;
   const remote = row.kind === "account" || row.kind === "public";
   if (Object.hasOwn(row, "origin") !== remote ||
+      (Object.hasOwn(row, "public_result_kib") && (row.kind !== "public" || ![16, 64].includes(row.public_result_kib))) ||
       Object.hasOwn(row, "max_age_seconds") !== (row.kind === "report")) return false;
   if (remote) {
     if (typeof row.origin !== "string") return false;
@@ -235,12 +241,24 @@ export function checkPreview(prepared, services, bindings) {
       (addition?.retry_sha256 && prepared.destination_sha256 !== addition.retry_sha256))
     throw new Error("The review does not match the current service update. Check the stopped colony again.");
   const groups = reviewGroups(review);
-  const expected = (services.optional ?? []).filter((_, i) => bindings[services.required.length + i].kind !== "skip");
-  function matches(scopes, rows) {
-    const pending = new Set(scopes.map(scopeKey));
-    return rows.every(row => pending.delete(scopeKey(row))) && !pending.size;
+  function matches(scopes, rows, optional) {
+    const pending = new Map();
+    scopes.forEach((scope, i) => {
+      const selected = bindings[optional ? services.required.length + i : i];
+      if (!optional || selected.kind !== "skip") pending.set(scopeKey(scope), selected);
+    });
+    return rows.every(row => {
+      const key = scopeKey(row);
+      const selected = pending.get(key);
+      if (!selected) return false;
+      pending.delete(key);
+      if (selected.kind !== "public") return !row.public_definition_sha256 && row.public_result_kib === undefined;
+      const { public_result_kib = 16 } = row;
+      return row.server && row.public_definition_sha256 === selected.definition_sha256 &&
+        public_result_kib === (selected.public_result_kib ?? 16);
+    }) && !pending.size;
   }
-  if (!matches(services.required, groups.required) || !matches(expected, groups.optional) ||
+  if (!matches(services.required, groups.required, false) || !matches(services.optional ?? [], groups.optional, true) ||
       review.snapshots?.some(row => typeof row.operator_reviewed !== "boolean" || !row.data?.text) ||
       [...(review.startup_http_reads ?? []), ...(review.http_reads ?? [])].some(row =>
         !row.server || !row.raw_operation || !(row.url || hostedSource(services, row.hosted))))

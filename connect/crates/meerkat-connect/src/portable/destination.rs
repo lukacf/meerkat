@@ -19,6 +19,7 @@ use crate::{
     },
     fixed_http_read::{FixedHttpRead, PublicReadArguments},
     hosted_read::{HostedReadError, HostedReadPin},
+    provisioning::http::PublicResultLimit,
 };
 use meerkat_auth_core::mcp_oauth::McpAuthMode;
 use meerkat_core::{
@@ -176,6 +177,12 @@ struct Route {
         skip_serializing_if = "Option::is_none"
     )]
     public_definition_sha256: Option<ContentDigest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    public_result_kib: Option<PublicResultLimit>,
     raw_operation: String,
     tool: String,
 }
@@ -203,7 +210,7 @@ impl Destination {
             .chain(&input.http_reads)
         {
             match (&row.account, &row.public_definition_sha256) {
-                (Some(_), None) => {}
+                (Some(_), None) if row.public_result_kib.is_none() => {}
                 (None, Some(_)) if allow_public_reads => {}
                 _ => return Err(DestinationError::Document),
             }

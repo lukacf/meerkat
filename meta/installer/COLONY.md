@@ -158,6 +158,13 @@ charges. You can also choose the operation and enter arguments yourself.
 Confirm that the read is limited to the intended resource before reviewing
 access.
 
+For a public read, **Result text limit per read** starts at 16 KiB. Choose
+64 KiB before approval if the member needs longer results. More text may
+increase model costs. The host tells the member when it returns only a
+prefix and how many bytes of text it received and returned. Calling the
+same fixed read again cannot request the next page. The service may have
+its own page limit, and the model's context limit still applies.
+
 Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name

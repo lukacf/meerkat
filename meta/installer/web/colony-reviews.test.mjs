@@ -48,7 +48,7 @@ test("incomplete host views and missing review details fail closed", () => {
   for (const altered of [{ summary: "" }, { review_id: null }, { details: {} }, { details: [] },
     { details: { ...review.details, operation: "revoke" } },
     { details: { ...review.details, read: { ...read, identity: "other" } } }]) {
-    assert.throws(() => checkedReview({ ...review, ...altered }, command), /complete review/);
+    assert.throws(() => checkedReview({ ...review, ...altered }, command, controls), /complete review/);
   }
 });
 
@@ -107,6 +107,42 @@ async function mount(t, respond, busy = false) {
   }
   return { calls, click, edit, button, render, document, text: () => document.body.textContent };
 }
+
+test("the service inventory and host grant review show the public read's result text limit", async t => {
+  const standard = { ...read, public_read: { definition_sha256: teamSha256 } };
+  const larger = { ...standard, tool: "expanded", public_read: { ...standard.public_read, public_result_kib: 64 } };
+  const snapshot = { ...controls, reads: [larger, standard] };
+  const { document, click, calls } = await mount(t, command => command.action === "controls" ? snapshot
+    : { ...review, details: { ...review.details, read: larger } });
+  const rows = [...document.querySelectorAll('[aria-label="Service access"] li')];
+  assert.match(rows[0].textContent, /Result text limit · 64 KiB per read/);
+  assert.match(rows[1].textContent, /Result text limit · 16 KiB per read/);
+  await click("Review 10-minute grant");
+  assert.match(document.querySelector('[aria-label="Host review"]').textContent, /Result text limit · 64 KiB per read/);
+  assert.deepEqual(calls.at(-1), { action: "review", operation: "grant", identity: read.identity, tool: larger.tool });
+  const withLimit = public_result_kib => checkedControls({ ...controls,
+    reads: [{ ...standard, public_read: { ...standard.public_read, public_result_kib } }] });
+  assert.ok(withLimit(16));
+  for (const invalid of [32, "64", null]) assert.throws(() => withLimit(invalid), /incomplete/);
+});
+
+test("grant reviews match the selected target, fixed arguments, public definition and result limit", () => {
+  const command = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
+  const selected = { ...read, public_arguments: { region: "east", count: 1 },
+    public_read: { definition_sha256: teamSha256 } };
+  const check = (changes, reads = [selected]) => checkedReview({
+    ...review, details: { ...review.details, read: { ...selected, ...changes } },
+  }, command, { ...controls, reads });
+  assert.ok(check({ public_arguments: { count: 1, region: "east" } }));
+  for (const changes of [
+    { target: { ...read.target, name: "other" } }, { public_arguments: { region: "east", count: 2 } },
+    { public_read: null }, { public_read: { definition_sha256: "f".repeat(64) } },
+    { public_read: { ...selected.public_read, public_result_kib: 64 } },
+    { gated: false }, { complete: false }, { active: [grant] },
+  ]) assert.throws(() => check(changes), /Nothing was confirmed/);
+  for (const reads of [[], [selected, selected], [{ ...selected, public_read: { ...selected.public_read, public_result_kib: 64 } }]])
+    assert.throws(() => check({}, reads), /Nothing was confirmed/);
+});
 
 test("an explicit confirmation consumes the host review once and refreshes grants", async t => {
   let finish;

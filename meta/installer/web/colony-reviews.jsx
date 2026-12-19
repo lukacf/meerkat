@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { publicResultLimit } from "./colony-services.mjs";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
   checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, runOnceReview } from "./colony-reviews.mjs";
 
@@ -24,6 +25,7 @@ function ReadAccess({ row, disabled, review }) {
     <strong>{identity}</strong> · {operation} on {resource}
     <p>Purpose · {purpose}</p>
     <p>Tool · <code>{tool}</code>{server && <> · Server <code>{server}</code></>}</p>
+    {row.public_read && <p>{publicResultLimit(row.public_read)}</p>}
     <details>
       <summary>Exact read scope</summary>
       <pre>{JSON.stringify({ target: row.target, public_arguments: row.public_arguments,
@@ -311,6 +313,7 @@ function Decision({ pending, disabled, decide }) {
         {" on "}{pending.details.read.resource} for {pending.details.read.purpose}</p>
       <p>Tool · <code>{pending.details.read.tool}</code>
         {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
+      {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
     </>}
     {pending.operation === "revoke" && <>
       <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>

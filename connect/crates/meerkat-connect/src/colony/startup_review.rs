@@ -18,7 +18,7 @@ use meerkat_connect::{
     hosted_read::HostedReadPin,
     portable::local::{awaiting_first_selection, pinned_additions, sole_destination_pin},
     provisioning::{
-        http::{PublicInspection, PublicInventory, PublicReadProfile},
+        http::{PublicInspection, PublicInventory, PublicReadProfile, PublicResultLimit},
         lead::citation,
         research::registry::{Registry, registry_after},
     },
@@ -106,6 +106,8 @@ pub(super) enum Binding {
         url: String,
         operation: Id,
         definition_sha256: ContentDigest,
+        #[serde(default)]
+        public_result_kib: PublicResultLimit,
         public_arguments: PublicReadArguments,
         confirm: String,
     },
@@ -718,6 +720,7 @@ impl Review {
                     url,
                     operation,
                     definition_sha256,
+                    public_result_kib,
                     public_arguments,
                     confirm,
                 } => {
@@ -731,6 +734,9 @@ impl Review {
                     inspection.check_arguments(&public_arguments)?;
                     route["url"] = json!(inspection.endpoint());
                     route["public_definition_sha256"] = json!(inspection.definition_digest());
+                    if public_result_kib != PublicResultLimit::default() {
+                        route["public_result_kib"] = json!(public_result_kib);
+                    }
                     (operation.to_string(), public_arguments, confirm)
                 }
                 Binding::Oauth {

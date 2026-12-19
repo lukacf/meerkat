@@ -168,6 +168,40 @@ async fn stale_files_and_uninspected_or_unconfirmed_inputs_never_start_setup() -
 }
 
 #[test]
+fn public_binding_limits_are_host_choices() {
+    let mut public = json!({"kind":"public","url":"https://example.org/mcp",
+        "operation":"search","public_arguments":{},"definition_sha256":ContentDigest::of_bytes(b"test"),
+        "confirm":"read"});
+    let parse = |value: &Value| serde_json::from_value::<Binding>(value.clone());
+    assert!(matches!(
+        parse(&public),
+        Ok(Binding::Public {
+            public_result_kib: PublicResultLimit::Standard,
+            ..
+        })
+    ));
+    public["public_result_kib"] = json!(64);
+    assert!(matches!(
+        parse(&public),
+        Ok(Binding::Public {
+            public_result_kib: PublicResultLimit::Expanded,
+            ..
+        })
+    ));
+    for invalid in [Value::Null, json!(0), json!(128), json!("64"), json!(64.5)] {
+        public["public_result_kib"] = invalid;
+        assert!(parse(&public).is_err());
+    }
+    assert!(
+        parse(
+            &json!({"kind":"oauth","url":"https://example.org/mcp","account":"person",
+        "operation":"search","public_arguments":{},"confirm":"read","public_result_kib":64})
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn reject_browser_scope_substitution_and_unknown_secret_fields() {
     for binding in [
         json!({"kind":"text","text":"one","member":"other"}),
@@ -663,6 +697,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
             "server": "connect-2", "tool": "actual_installed_tool",
             "url": "https://learn.microsoft.com/private/path", "raw_operation": "fetch",
             "public_definition_sha256": ContentDigest::of_bytes(b"test"),
+            "public_result_kib": 64,
             "public_arguments": {"query": "launch-notes"}
         }]
     }))?;
@@ -676,6 +711,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
     let public = saved.iter().find(|row| row["kind"] == "public").unwrap();
     assert_eq!(public["origin"], "https://learn.microsoft.com");
     assert_eq!(public["tool"], "actual_installed_tool");
+    assert_eq!(public["public_result_kib"], 64);
     assert_eq!(public["operator_reviewed"], true);
     for private in [
         "/private",

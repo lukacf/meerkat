@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
-  matchesInputs, prepareReads, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
+  matchesInputs, prepareReads, publicResultLimit, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
 } from "./colony-services.mjs";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
@@ -162,7 +162,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, servic
       <p>Untrusted provider description and input schema</p>
       <pre>{visibleJson(JSON.stringify({ description: inspection.description, audience: inspection.audience, input_schema: inspection.input_schema }, null, 2))}</pre>
       <p>Definition SHA-256 <code>{inspection.definition_sha256}</code></p>
-      <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [] })}>Choose again</Action>
+      <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [], resultKib: 16 })}>Choose again</Action>
     </>}
     {!services.interrupted && !services.addition?.retry_sha256 &&
       <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
@@ -218,6 +218,14 @@ function Source({ scope, services, draft, replace, optional, ...actions }) {
     </>}
     {(kind === "oauth" || kind === "hosted" || draft.inspection) && <>
       <Arguments rows={draft.args} change={args => change({ args })} />
+      {kind === "public" && <>
+        <Field label="Result text limit per read" value={draft.resultKib ?? 16}
+          onChange={value => change({ resultKib: Number(value) })}>
+          <option value="16">16 KiB (default)</option>
+          <option value="64">64 KiB</option>
+        </Field>
+        <p>The host truncates longer results. A larger limit can increase model costs.</p>
+      </>}
       <p><label><input type="checkbox" checked={!!draft.confirmed}
         onChange={event => change({ confirmed: event.target.checked })} />
         I verified that this operation is read-only and these arguments limit all results to <strong>{scope.resource}</strong>.
@@ -279,7 +287,10 @@ function ReviewedSources({ rows, services }) {
     {row.server && <>
       <p>{row.server} · {row.url ?? hostedSource(services, row.hosted).endpoint} · {row.raw_operation}</p>
       <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>
-      {row.public_definition_sha256 && <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>}
+      {row.public_definition_sha256 && <>
+        <p>{publicResultLimit(row)}</p>
+        <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>
+      </>}
       <p>Fixed public arguments</p><pre>{JSON.stringify(row.public_arguments, null, 2)}</pre>
     </>}
   </div>);
@@ -297,6 +308,7 @@ function SavedGroup({ title, rows, compact }) {
       <strong>{row.member}</strong> · {row.operation} on <strong>{row.resource}</strong> · Purpose {row.purpose}
       {row.kind && <small>{sourceKinds[row.kind]}
         {row.origin && <> · <code>{row.origin}</code></>}
+        {row.kind === "public" && <> · {publicResultLimit(row)}</>}
         {row.kind === "report" && <> · Maximum age {row.max_age_seconds} seconds</>}
         {" · "}Tool <code>{row.tool}</code>
       </small>}

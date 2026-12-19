@@ -23,6 +23,8 @@ function validGrants(active, ids = new Set()) {
 function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
+    (row.public_read == null || (object(row.public_read) &&
+      [undefined, 16, 64].includes(row.public_read.public_result_kib))) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids);
 }
@@ -151,15 +153,17 @@ function matchesSchedule(details, command) {
   }
 }
 
-function matchesRevocation(details, command, controls) {
+function matchesGrantChange(details, command, controls) {
   const read = details.read;
   const candidates = controls?.reads?.filter(row => row.identity === command.identity && row.tool === command.tool);
-  if (candidates?.length !== 1 || !read.complete || details.grant_id !== command.grant_id) return false;
+  if (candidates?.length !== 1 || !read.complete) return false;
   const [selected] = candidates;
   if (!readScope(selected) || !selected.complete || selected.active.length !== read.active.length) return false;
   const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target,
     row.public_arguments, row.public_read]);
   if (scope(selected) !== scope(read)) return false;
+  if (command.operation === "grant") return selected.gated && read.gated && read.active.length === 0;
+  if (details.grant_id !== command.grant_id) return false;
   const deadlines = new Map(selected.active.map(grant => [grant.grant_id, grant.expires_at_ms]));
   return deadlines.has(command.grant_id) &&
     read.active.every(grant => deadlines.get(grant.grant_id) === grant.expires_at_ms);
@@ -170,7 +174,7 @@ function matchesSelection(details, command, controls) {
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
       details.read.identity === command.identity && details.read.tool === command.tool &&
-      (command.operation !== "revoke" || matchesRevocation(details, command, controls));
+      (!["grant", "revoke"].includes(command.operation) || matchesGrantChange(details, command, controls));
   }
   if (command.action === "run_once" || command.action === "daily") {
     if (command.action === "daily" && !matchesSchedule(details, command)) return false;

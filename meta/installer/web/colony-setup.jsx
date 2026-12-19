@@ -86,7 +86,9 @@ function ModelAccess({ view, save, busy, onReview }) {
 
 function DeployReview({ plan, file, status, setup, busy, onDeploy }) {
   const [authorized, setAuthorized] = useState(false);
-  const hasServices = status.services.required.length > 0 || status.services.optional?.length > 0;
+  const { required, optional, saved_sources } = status.services;
+  const hasServices = required.length > 0 || optional?.length > 0 ||
+    (saved_sources !== undefined && (!Array.isArray(saved_sources) || saved_sources.length > 0));
   const ready = status.services.ready === true && (!hasServices || authorized);
   return <>
     <ForgeWelcomeOrientation colony phase={ready ? "deploy" : "services"} />

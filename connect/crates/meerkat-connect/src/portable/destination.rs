@@ -624,7 +624,9 @@ impl DestinationReads {
         self.http_read(row)
     }
 
-    fn http_read(&self, row: &ReadRequirement<'_>) -> Option<&HttpBinding> {
+    /// The exact account-backed binding for a declared startup or optional
+    /// read. Inventory does not imply a live grant or an active account.
+    pub fn http_read(&self, row: &ReadRequirement<'_>) -> Option<&HttpBinding> {
         if row.project != &self.project {
             return None;
         }

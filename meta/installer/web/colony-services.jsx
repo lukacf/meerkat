@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
-  matchesInputs, prepareReads, registryKeyword, reviewGroups, scopeKey, suggestedRows,
+  matchesInputs, prepareReads, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
 } from "./colony-services.mjs";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { ColonyFinder } from "./colony-finder.jsx";
@@ -259,6 +259,38 @@ function ReviewedSources({ rows, services }) {
   </div>);
 }
 
+const sourceKinds = {
+  excerpt: "Fixed excerpt", report: "Local JSON report", account: "Service with sign-in", public: "Public service",
+};
+
+function SavedGroup({ title, rows, compact }) {
+  if (!rows.length) return null;
+  return <details open={!compact}>
+    <summary>{title} ({rows.length})</summary>
+    <ul>{rows.map(row => <li key={scopeKey(row)}>
+      <strong>{row.member}</strong> · {row.operation} on <strong>{row.resource}</strong> · Purpose {row.purpose}
+      {row.kind && <small>{sourceKinds[row.kind]}
+        {row.origin && <> · <code>{row.origin}</code></>}
+        {row.kind === "report" && <> · Maximum age {row.max_age_seconds} seconds</>}
+        {" · "}Tool <code>{row.tool}</code>
+      </small>}
+    </li>)}</ul>
+  </details>;
+}
+
+function SavedSources({ summary }) {
+  const { required, optional, skipped } = summary;
+  const compact = required.length + optional.length + skipped.length > 6;
+  return <section className="portable-reads" aria-label="Saved service sources">
+    <h4>Saved sources</h4>
+    <SavedGroup title="Available at startup" rows={required} compact={compact} />
+    {optional.length > 0 && <p>Saving an optional source grants no access. Earlier grants may still be active.
+      Check access after deployment before granting a read.</p>}
+    <SavedGroup title="Optional sources" rows={optional} compact={compact} />
+    <SavedGroup title="Skipped optional reads" rows={skipped} compact={compact} />
+  </section>;
+}
+
 const phases = {
   authorized: "Signed in",
   reauth_required: "Sign in again",
@@ -304,14 +336,15 @@ function ServiceEditor({ services, request, busy, onReady }) {
   const [uncertain, setUncertain] = useState(false);
   const alert = useRef(null);
   const { authorized, destination_sha256, interrupted, additions_sha256 = [] } = services;
-  const valid = matchesOptionalReads(services);
+  const saved = savedSourceSummary(services);
+  const valid = saved !== null && matchesOptionalReads(services);
   const addition = valid && services.addition;
   const adding = !!(authorized && addition && (editing || addition.pending || addition.retry_sha256));
   const choices = adding ? { ...services, required: [], optional: addition.missing } : services;
   const { required, optional = [] } = choices;
   const skip = !required.length && !optional.some(row => drafts[scopeKey(row)]?.kind);
   const ready = valid && authorized === true && services.ready === true && !adding && !uncertain && !checking;
-  useEffect(() => { onReady(ready); }, [ready, onReady]);
+  useLayoutEffect(() => { onReady(ready); }, [ready, onReady]);
   useEffect(() => { if (error) alert.current?.focus(); }, [error]);
 
   async function run(command, accept) {
@@ -367,6 +400,8 @@ function ServiceEditor({ services, request, busy, onReady }) {
       }} />;
   }
 
+  if (saved === null) return <p role="alert">Forge could not verify the saved sources against this team’s reads.
+    Deployment is paused. Cancel setup and reopen the saved plan to check the host again.</p>;
   if (!valid) return <p role="alert">The proposed services don’t match this team’s optional reads.
     Cancel setup and reopen the current saved plan.</p>;
   return <section className="colony-services" aria-label="Service setup">
@@ -413,11 +448,11 @@ function ServiceEditor({ services, request, busy, onReady }) {
         <h3>Service setup</h3>
         {destination_sha256 && <p>Approved destination SHA-256 <code>{destination_sha256}</code></p>}
         {additions_sha256.map(hash => <p key={hash}>Approved update SHA-256 <code>{hash}</code></p>)}
-        {!destination_sha256 && !additions_sha256.length && <p>No optional sources configured.</p>}
-        {optional.length > 0 && (destination_sha256 || additions_sha256.length > 0) &&
+        {!saved && !destination_sha256 && !additions_sha256.length && <p>No optional sources configured.</p>}
+        {saved ? <SavedSources summary={saved} /> : optional.length > 0 && (destination_sha256 || additions_sha256.length > 0) &&
           <p>After deployment, sign in to optional services as needed and review a separate grant for each read.</p>}
         {addition?.missing.length > 0 && <>
-          <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>
+          {!saved && <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>}
           <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
         </>}
         {services.servers.length > 0 && <>

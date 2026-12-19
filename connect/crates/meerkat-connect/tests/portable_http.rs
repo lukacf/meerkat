@@ -92,8 +92,43 @@ fn public_routes_require_explicit_opt_in_and_unambiguous_pins() {
             None,
         )
     };
-    assert!(parse(&file).is_ok());
+    let legacy = parse(&file).unwrap();
+    let mut expanded = file.clone();
+    for (group, name) in [("startup_http_reads", HISTORY), ("http_reads", DECISION)] {
+        assert!(
+            legacy
+                .public_read(name)
+                .unwrap()
+                .get("public_result_kib")
+                .is_none()
+        );
+        let search = json!({"parameter":"query","phrases":["Launch schedule","Release notes"]});
+        expanded[group][0]["public_search"] = search.clone();
+        assert_eq!(
+            parse(&expanded).unwrap().public_read(name).unwrap()["public_search"],
+            search
+        );
+        expanded[group][0]["public_result_kib"] = json!(64);
+        assert_eq!(
+            parse(&expanded).unwrap().public_read(name).unwrap()["public_result_kib"],
+            64
+        );
+    }
     for (key, value) in [
+        ("public_search", Value::Null),
+        (
+            "public_search",
+            json!({"parameter":"channel","phrases":["launch"]}),
+        ),
+        (
+            "public_search",
+            json!({"parameter":"query","phrases":["A","A"]}),
+        ),
+        ("public_result_kib", Value::Null),
+        ("public_result_kib", json!("64")),
+        ("public_result_kib", json!(32)),
+        ("public_result_kib", json!(65)),
+        ("public_result_kib", json!(0)),
         ("account", json!("reader")),
         ("account", Value::Null),
         ("public_definition_sha256", Value::Null),
@@ -137,6 +172,15 @@ fn public_routes_require_explicit_opt_in_and_unambiguous_pins() {
         .remove("public_definition_sha256");
     row["account"] = json!("reader");
     assert!(parse(&mixed).is_ok());
+    let mut with_search = mixed.clone();
+    with_search["http_reads"][0]["public_search"] =
+        json!({"parameter":"query","phrases":["Release notes"]});
+    assert!(parse(&with_search).is_err());
+    for kib in [16, 64] {
+        let mut invalid = mixed.clone();
+        invalid["http_reads"][0]["public_result_kib"] = json!(kib);
+        assert!(parse(&invalid).is_err());
+    }
     mixed["http_reads"][0]["server"] = json!("history");
     assert!(matches!(
         parse(&mixed),

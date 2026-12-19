@@ -42,7 +42,12 @@ def generate(root, service, operation, description, argument, schema, effect, co
     shared = HERE.parents[2] / "examples/workbook"
     if service == "excel":
         script += (shared / "xlsx.mjs").read_bytes()
-    script += (HERE / f"{service}.mjs").read_bytes() + (shared / "stdio.mjs").read_bytes()
+    implementation = (HERE / f"{service}.mjs").read_bytes()
+    if service == "slack" and schema.get("enum") == ["launch"]:
+        # Destination arguments use stable IDs. Retain the exact historical
+        # archive for standalone exercises using the display name #launch.
+        implementation = implementation.replace(b'"#launch"', b'"launch"')
+    script += implementation + (shared / "stdio.mjs").read_bytes()
     manifest = {
         "manifest_version": "0.3",
         "name": service,
@@ -101,7 +106,7 @@ def generate(root, service, operation, description, argument, schema, effect, co
         (destination / f"{name}.json").write_bytes(encode(value))
 
 
-def main(root, numbers, *, history_only=False):
+def main(root, numbers, *, history_only=False, channel_id=False):
     if len(numbers) != (6 if history_only else 3) or any(abs(n) > 1_000_000 for n in numbers):
         raise ValueError("Unexpected fixture numbers")
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
@@ -109,6 +114,10 @@ def main(root, numbers, *, history_only=False):
     root = root.resolve()
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Expected a private test directory")
+    if channel_id:
+        generate(root, "slack", "channel_history", "Read three fixture messages from launch.",
+                 "channel", {"type": "string", "enum": ["launch"]}, "read", {}, messages=list(map(str, numbers)))
+        return
     if history_only:
         a, b, c, d, e, f = numbers
         generate(
@@ -135,5 +144,6 @@ def main(root, numbers, *, history_only=False):
 
 if __name__ == "__main__":
     history = sys.argv[2:3] == ["--history"]
-    args = sys.argv[3:] if history else sys.argv[2:]
-    main(Path(sys.argv[1]), [int(n) for n in args] or [12, 18, 24], history_only=history)
+    channel_id = sys.argv[2:3] == ["--channel-id"]
+    args = sys.argv[3:] if history or channel_id else sys.argv[2:]
+    main(Path(sys.argv[1]), [int(n) for n in args] or [12, 18, 24], history_only=history, channel_id=channel_id)

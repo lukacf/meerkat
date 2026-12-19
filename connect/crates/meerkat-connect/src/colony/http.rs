@@ -1,18 +1,62 @@
 //! Trusted destination configuration. The portable team and agent messages
 //! cannot supply routes, account names, server parameters or login callbacks.
+#[cfg(unix)]
+mod lookup;
+mod prompt;
+
+#[cfg(unix)]
+pub(super) use lookup::{inputs::fields as input_fields, lookup_account};
+
 use super::{DestinationReads, Id, Result};
 use meerkat::{
-    HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
-    McpOAuthLoopbackBegin, TokenStoreBackend,
+    HostAuthError, HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
+    McpOAuthClientSecret, McpOAuthError, McpOAuthLoopbackBegin, McpServerIdentity,
+    OidcUserInfoAccountStrategy, TokenStoreBackend,
 };
-use meerkat_connect::{hosted_read, portable::host::HostReads};
-use std::{path::Path, sync::Arc, time::Duration};
+use meerkat_auth_core::connector_oauth::ConnectorOAuthRefusal;
+use meerkat_connect::{
+    hosted_read,
+    portable::{destination::SlackSecretSource, host::HostReads},
+    provisioning::slack::{self, SlackApp, SlackError, SlackRegistration},
+};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+type SlackSlot = Arc<OnceLock<SlackRegistration<SlackSecretSource>>>;
+pub(super) const ACCOUNT_MISMATCH: &str = "Sign-in refused. The account did not match the saved setup. Sign in again with the approved account. For Slack, check the workspace too.";
+const SLACK_PROFILE: &str = "Could not verify the reviewed Slack app for this account.";
+
+fn slack_error(error: SlackError) -> &'static str {
+    match error {
+        SlackError::Secret => "Check the private Slack client file on the destination host.",
+        _ => SLACK_PROFILE,
+    }
+}
+
+#[cfg(unix)]
+fn slack_secret(path: &Path) -> Option<McpOAuthClientSecret> {
+    let mut bytes = super::report::private_bytes(path, 4096)?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    Some(McpOAuthClientSecret::new(String::from_utf8(bytes).ok()?))
+}
+
+#[cfg(not(unix))]
+fn slack_secret(_: &Path) -> Option<McpOAuthClientSecret> {
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AccountAction {
     Status,
     Login,
     Logout,
+    SetSlack,
+    ReloadSlack,
 }
 
 pub(super) fn candidates() -> Result<Vec<serde_json::Value>> {
@@ -29,19 +73,27 @@ pub(super) fn candidates() -> Result<Vec<serde_json::Value>> {
 /// resolver from this same owner. No login link travels over operator RPC.
 pub(super) struct Accounts<'a> {
     auth: HostAuthService,
+    slack: SlackSlot,
     sources: &'a DestinationReads,
     confinement: HostConfinement,
 }
 
 pub(super) struct Owner {
     auth: HostAuthService,
+    slack: SlackSlot,
     confinement: HostConfinement,
 }
 
 impl Owner {
     pub fn for_reads(self, sources: &DestinationReads) -> Accounts<'_> {
+        // The resolver is already attached. Publish only the registration
+        // from the final, validated destination to its account strategy.
+        if let Some(registration) = sources.slack_registration() {
+            self.slack.get_or_init(|| registration);
+        }
         Accounts {
             auth: self.auth,
+            slack: self.slack,
             confinement: self.confinement,
             sources,
         }
@@ -80,13 +132,25 @@ impl<'a> Accounts<'a> {
                 root: dir.join("mcp-accounts"),
             },
         };
+        let slack = Arc::new(OnceLock::new());
         let auth = HostAuthService::new(
             backend.open_with_refresh_authority()?,
             meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
         )
-        .with_mcp_realm(meerkat_core::mob_realm_id(project)?);
+        .with_mcp_realm(meerkat_core::mob_realm_id(project)?)
+        .with_mcp_account_strategy(SlackApp::deferred_account_strategy(
+            slack.clone(),
+            Arc::new(OidcUserInfoAccountStrategy::new()),
+        ));
         let resolver = Arc::new(auth.mcp_oauth_authority()?);
-        Ok((resolver, Owner { auth, confinement }))
+        Ok((
+            resolver,
+            Owner {
+                auth,
+                slack,
+                confinement,
+            },
+        ))
     }
 
     pub async fn command(&self, server: &Id, action: AccountAction) -> &'static str {
@@ -95,15 +159,215 @@ impl<'a> Accounts<'a> {
             .unwrap_or_else(|message| message)
     }
 
+    pub(super) async fn phase(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<HostMcpAuthPhase, &'static str> {
+        Ok(self.status(server).await?.phase)
+    }
+
+    fn target(&self, server: &Id) -> std::result::Result<&McpServerIdentity, &'static str> {
+        self.sources
+            .http_reads()
+            .get(server)
+            .map(|binding| binding.read.identity())
+            .ok_or("Unknown HTTP route.")
+    }
+
+    // Use the exact saved route used for sign-in. Never expose the account
+    // subject or a path that may identify a private tenant to the browser.
+    pub(super) fn origin(&self, server: &Id) -> Result<String> {
+        Ok(url::Url::parse(self.target(server)?.server_url())?
+            .origin()
+            .ascii_serialization())
+    }
+
+    // Both startup and optional reads use the same validated destination.
+    // This describes the configured limit, never login or grant status.
+    pub(super) fn slack_page(&self) -> Option<(&str, u64)> {
+        let server = self.slack.get()?.profile.setup().server;
+        let binding = self.sources.http_reads().get(&server)?;
+        let limit = binding
+            .read
+            .public_arguments()
+            .as_map()
+            .get("limit")?
+            .as_u64()?;
+        Some((binding.member.as_str(), limit))
+    }
+
+    pub(super) fn slack_prompt(&self, server: &Id) -> bool {
+        let Some(app) = self.slack.get() else {
+            return false;
+        };
+        matches!(app.settings, SlackSecretSource::BrowserPrompt)
+            && self.target(server).is_ok_and(|target| {
+                target.server_url() == slack::ENDPOINT
+                    && target.server_name() == app.profile.setup().server.as_str()
+                    && target.expected_account() == Some(app.profile.account())
+            })
+    }
+
+    pub(super) async fn can_set_slack(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<bool, &'static str> {
+        Ok(self.slack_prompt(server) && !self.slack_installed(self.target(server)?).await?)
+    }
+
+    pub(super) async fn can_reload_slack(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<bool, &'static str> {
+        let target = self.target(server)?;
+        if target.server_url() != slack::ENDPOINT {
+            return Ok(false);
+        }
+        self.slack_installed(target).await
+    }
+
+    async fn slack_installed(
+        &self,
+        target: &McpServerIdentity,
+    ) -> std::result::Result<bool, &'static str> {
+        let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+        app.profile
+            .installed(&self.auth, target)
+            .await
+            .map_err(slack_error)
+    }
+
+    pub(super) async fn status(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<meerkat::HostMcpAuthStatus, &'static str> {
+        let target = self.target(server)?;
+        let status = self
+            .auth
+            .mcp_status(target)
+            .await
+            .map_err(|_| "Account status unavailable.")?;
+        if target.server_url() == slack::ENDPOINT {
+            let installed = self.slack_installed(target).await?;
+            if !installed && status.phase == HostMcpAuthPhase::Authorized {
+                return Err(SLACK_PROFILE);
+            }
+        }
+        Ok(status)
+    }
+
+    async fn prepare_login(
+        &self,
+        target: &McpServerIdentity,
+    ) -> std::result::Result<(), &'static str> {
+        if target.server_url() == slack::ENDPOINT {
+            let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+            match &app.settings {
+                SlackSecretSource::File(path) => app
+                    .profile
+                    .install(&self.auth, target, || slack_secret(path))
+                    .await
+                    .map_err(slack_error)?,
+                SlackSecretSource::BrowserPrompt => {
+                    if !self.slack_installed(target).await? {
+                        return Err("Choose Set Slack secret before signing in.");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn prompt_slack(
+        &self,
+        server: &Id,
+        replacing: bool,
+        request: impl Future<Output = std::result::Result<McpOAuthClientSecret, &'static str>>,
+    ) -> std::result::Result<(), &'static str> {
+        let target = self.target(server)?;
+        let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+        if !self.slack_prompt(server) || self.slack_installed(target).await? != replacing {
+            return Err(SLACK_PROFILE);
+        }
+        // A prompt can outlive the reviewed state. A stale set must never
+        // become a replacement, nor can a reload create a missing client.
+        let secret = request.await?;
+        if self.slack_installed(target).await? != replacing {
+            return Err("The Slack client changed. Review the account again.");
+        }
+        if replacing {
+            app.profile
+                .replace_secret(&self.auth, target, || Some(secret))
+                .await
+        } else {
+            app.profile.install_new(&self.auth, target, secret).await
+        }
+        .map_err(slack_error)
+    }
+
+    // The browser can request a fresh check for one already approved
+    // startup source. Never begin login here or retain a readiness flag.
+    pub(super) async fn verify_inputs(&self, server: &Id) -> &'static str {
+        if !self.sources.startup_servers().contains(server)
+            || !matches!(self.phase(server).await, Ok(HostMcpAuthPhase::Authorized))
+        {
+            return "Check the required account and sign in before checking service inputs.";
+        }
+        let Ok(resolver) = self.auth.mcp_oauth_authority() else {
+            return "The host could not check this account. Check account status before retrying.";
+        };
+        match self
+            .sources
+            .verify_startup_server(
+                server,
+                Arc::new(resolver),
+                &meerkat_mcp::HttpEgressProfile::trusted_host(),
+            )
+            .await
+        {
+            Ok(()) => {
+                "The current tool list matches the approved operation and inputs. No tool ran. Deployment checks again."
+            }
+            Err(_) => {
+                "Could not confirm the approved operation and inputs. Check the service, account and current input requirements before deploying."
+            }
+        }
+    }
+
+    pub(super) fn optional_account(&self, server: &Id) -> bool {
+        self.sources.http_reads().contains_key(server)
+            && !self.sources.startup_servers().contains(server)
+    }
+
+    // Listing tools contacts the provider. Only execute after confirmation,
+    // with the same stored account and host policy as the selected read.
+    pub(super) async fn verify_optional_inputs(&self, server: &Id) -> &'static str {
+        if !self.optional_account(server)
+            || !matches!(self.phase(server).await, Ok(HostMcpAuthPhase::Authorized))
+        {
+            return "Check the optional account and sign in before checking service inputs.";
+        }
+        let Ok(resolver) = self.auth.mcp_oauth_authority() else {
+            return "The host could not check this account. Refresh before retrying.";
+        };
+        if self
+            .sources
+            .http_inputs_match(
+                server,
+                Arc::new(resolver),
+                &meerkat_mcp::HttpEgressProfile::trusted_host(),
+            )
+            .await
+        {
+            "The current tool list matches the approved operation and inputs. No tool ran. This check does not grant access or guarantee a later call."
+        } else {
+            "Could not confirm the approved operation and inputs. Check the service, account and input requirements. Member grants stay unchanged."
+        }
+    }
+
     pub async fn verify_startup(&self, guided: bool) -> Result<()> {
         for server in self.sources.startup_servers() {
-            let target = self.sources.http_reads()[server].read.identity();
-            let phase = self
-                .auth
-                .mcp_status(target)
-                .await
-                .map_err(|_| "Account status unavailable.")?
-                .phase;
+            let phase = self.phase(server).await?;
             if phase == HostMcpAuthPhase::Authorized {
                 continue;
             }
@@ -150,10 +414,37 @@ impl<'a> Accounts<'a> {
         action: AccountAction,
         open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
     ) -> std::result::Result<&'static str, &'static str> {
-        let Some(binding) = self.sources.http_reads().get(server) else {
-            return Err("Unknown HTTP route.");
-        };
-        let target = binding.read.identity();
+        let target = self.target(server)?;
+        if matches!(action, AccountAction::SetSlack | AccountAction::ReloadSlack) {
+            if target.server_url() != slack::ENDPOINT {
+                return Err("This account does not use a Slack app.");
+            }
+            let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+            let replacing = action == AccountAction::ReloadSlack;
+            match &app.settings {
+                SlackSecretSource::File(path) if replacing => app
+                    .profile
+                    .replace_secret(&self.auth, target, || slack_secret(path))
+                    .await
+                    .map_err(slack_error)?,
+                SlackSecretSource::File(_) => {
+                    return Err("This Slack app uses a private client file.");
+                }
+                SlackSecretSource::BrowserPrompt => {
+                    self.prompt_slack(
+                        server,
+                        replacing,
+                        prompt::request(&app.profile, replacing, &self.confinement),
+                    )
+                    .await?;
+                }
+            }
+            return Ok(if replacing {
+                "Reloaded the Slack client secret. Sign-in and member grants are unchanged."
+            } else {
+                "Slack client secret saved. Sign in separately. Member grants are unchanged."
+            });
+        }
         if action == AccountAction::Logout {
             return if self.auth.mcp_logout(target).await.is_ok() {
                 Ok("Signed out locally. Member grants and provider permissions are unchanged.")
@@ -161,27 +452,30 @@ impl<'a> Accounts<'a> {
                 Err("Sign-out unconfirmed. Check account status before retrying.")
             };
         }
-        let Ok(status) = self.auth.mcp_status(target).await else {
-            return Err("Account status unavailable.");
-        };
+        let status = self.status(server).await?;
         let signed_in = if self.sources.startup_servers().contains(server) {
             "Account authorized. Startup still checks the required operation."
         } else {
             "Account authorized. Check member grants separately with /reads."
         };
-        match status.phase {
-            HostMcpAuthPhase::Authorized => return Ok(signed_in),
-            HostMcpAuthPhase::AuthorizationRequired if action == AccountAction::Status => {
+        match (action, status.phase) {
+            (_, HostMcpAuthPhase::Authorized) => return Ok(signed_in),
+            (AccountAction::Login, _) => self.prepare_login(target).await?,
+            (_, HostMcpAuthPhase::AuthorizationRequired) => {
                 return Ok("Account sign-in required.");
             }
-            HostMcpAuthPhase::ReauthRequired if action == AccountAction::Status => {
+            (_, HostMcpAuthPhase::ReauthRequired) => {
                 return Ok("Account needs a new sign-in.");
             }
-            _ => (),
         }
         let pending = match self.auth.mcp_begin_loopback_login(target, None).await {
             Ok(McpOAuthLoopbackBegin::Started(pending)) => pending,
             Ok(McpOAuthLoopbackBegin::Joined(_)) => return Err("Sign-in already in progress."),
+            Err(HostAuthError::McpOAuth(McpOAuthError::Verification(
+                ConnectorOAuthRefusal::AccountMismatch,
+            ))) => {
+                return Err(ACCOUNT_MISMATCH);
+            }
             Err(_) => {
                 return Err(
                     "Could not start sign-in. Verify the destination and account settings.",
@@ -192,16 +486,19 @@ impl<'a> Accounts<'a> {
             let _ = pending.close().await;
             return Err("Could not confirm browser launch. Check account status before retrying.");
         }
-        if pending.complete(Duration::from_secs(180)).await.is_ok()
-            && self
-                .auth
-                .mcp_status(target)
-                .await
-                .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized)
-        {
-            Ok(signed_in)
-        } else {
-            Err("Sign-in unconfirmed. Check account status before retrying.")
+        match pending.complete(Duration::from_secs(180)).await {
+            Err(McpOAuthError::Verification(ConnectorOAuthRefusal::AccountMismatch)) => {
+                Err(ACCOUNT_MISMATCH)
+            }
+            Ok(_)
+                if self
+                    .status(server)
+                    .await
+                    .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized) =>
+            {
+                Ok(signed_in)
+            }
+            _ => Err("Sign-in unconfirmed. Check account status before retrying."),
         }
     }
 }
@@ -342,6 +639,261 @@ mod tests {
         );
     }
 
+    fn slack_destination(settings: Value) -> DestinationReads {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        let row = &mut doc["http_reads"][0];
+        row["url"] = json!(super::slack::ENDPOINT);
+        row["account"] = json!("T1:U1");
+        row["raw_operation"] = json!(super::slack::OPERATION);
+        row["public_arguments"] = json!({"channel_id":"C1","limit":10});
+        row["slack"] = settings;
+        catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn slack_prompt_is_separate_from_sign_in_and_rechecks_the_client_after_input() {
+        use super::McpOAuthClientSecret;
+        let sources = slack_destination(json!({
+            "app_id":"ATEST", "client_id":"123.456", "callback_port":3118, "browser_prompt":true
+        }));
+        let server = Id::new("launch-documents").unwrap();
+        let (_, owner) = http::Accounts::open(PROJECT, None, &Default::default()).unwrap();
+        let accounts = owner.for_reads(&sources);
+        let target = accounts.target(&server).unwrap();
+        assert!(accounts.slack_prompt(&server));
+        assert!(!accounts.slack_prompt(&Id::new("unknown").unwrap()));
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(true));
+        assert_eq!(accounts.can_reload_slack(&server).await, Ok(false));
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            "Account sign-in required."
+        );
+        assert_eq!(
+            accounts
+                .account(&server, AccountAction::Login, |_| panic!("no browser"))
+                .await,
+            Err("Choose Set Slack secret before signing in.")
+        );
+        assert!(
+            accounts
+                .try_command(&server, AccountAction::Logout)
+                .await
+                .is_ok()
+        );
+        assert!(
+            accounts
+                .prompt_slack(&server, true, async { panic!("no prompt") })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            accounts
+                .prompt_slack(&server, false, async { Err("cancelled") })
+                .await,
+            Err("cancelled")
+        );
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(true));
+
+        let before = accounts.status(&server).await.unwrap();
+        let input = || async { Ok(McpOAuthClientSecret::new("test-input")) };
+        accounts
+            .prompt_slack(&server, false, input())
+            .await
+            .unwrap();
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(false));
+        assert_eq!(accounts.can_reload_slack(&server).await, Ok(true));
+        assert!(
+            accounts
+                .prompt_slack(&server, false, async { panic!("no prompt") })
+                .await
+                .is_err()
+        );
+        accounts.prepare_login(target).await.unwrap();
+        accounts
+            .prompt_slack(&server, true, async {
+                Ok(McpOAuthClientSecret::new("fresh-input"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(accounts.status(&server).await.unwrap(), before);
+
+        // Simulate a concurrent profile change while the operator is deciding.
+        let removed = async {
+            accounts
+                .auth
+                .mcp_remove_client_profile(target)
+                .await
+                .unwrap();
+            input().await
+        };
+        assert!(accounts.prompt_slack(&server, true, removed).await.is_err());
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(true));
+        let installed = async {
+            accounts
+                .prompt_slack(&server, false, input())
+                .await
+                .unwrap();
+            input().await
+        };
+        assert!(
+            accounts
+                .prompt_slack(&server, false, installed)
+                .await
+                .is_err()
+        );
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slack_login_preparation_requires_private_input_once_and_checks_the_saved_client() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let secret = root.path().canonicalize().unwrap().join("private-client");
+        let destination = |client: &str| {
+            slack_destination(json!({
+                "app_id":"ATEST", "client_id":client, "callback_port":3118, "secret_file":secret
+            }))
+        };
+        let open = || {
+            http::Accounts::open(PROJECT, Some(root.path()), &Default::default())
+                .unwrap()
+                .1
+        };
+        let server = Id::new("launch-documents").unwrap();
+        let sources = destination("123.456");
+        let target = sources.http_reads()[&server].read.identity();
+        let owner = open();
+        assert!(owner.slack.get().is_none());
+        let accounts = owner.for_reads(&sources);
+        assert_eq!(accounts.origin(&server).unwrap(), "https://mcp.slack.com");
+        assert!(accounts.origin(&Id::new("absent").unwrap()).is_err());
+        assert!(!accounts.slack_prompt(&server));
+        assert_eq!(accounts.can_set_slack(&server).await, Ok(false));
+        assert!(
+            accounts
+                .try_command(&server, AccountAction::SetSlack)
+                .await
+                .is_err()
+        );
+        let required = "Account sign-in required.";
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            required
+        );
+        let error = accounts
+            .account(&server, AccountAction::Login, |_| panic!("no browser"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "Check the private Slack client file on the destination host."
+        );
+
+        let input = secret.with_extension("input");
+        fs::write(&input, "test-canary\n").unwrap();
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&input, &secret).unwrap();
+        assert!(accounts.prepare_login(target).await.is_err());
+        fs::remove_file(&secret).unwrap();
+        fs::rename(&input, &secret).unwrap();
+        for invalid in [vec![b'x'; 4097], vec![0xff], b"test-canary\n\n".to_vec()] {
+            fs::write(&secret, invalid).unwrap();
+            let message = accounts.prepare_login(target).await.unwrap_err();
+            assert!(!message.contains("test-canary"));
+            assert!(!message.contains("private-client"));
+        }
+        fs::write(&secret, "test-canary\n").unwrap();
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            required
+        );
+        let reload = AccountAction::ReloadSlack;
+        assert_eq!(accounts.can_reload_slack(&server).await, Ok(false));
+        assert!(accounts.try_command(&server, reload).await.is_err());
+        assert!(
+            accounts
+                .auth
+                .mcp_client_profile(target)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Stop before any network call. Installing a client grants no access.
+        accounts.prepare_login(target).await.unwrap();
+        fs::remove_file(&secret).unwrap();
+        drop(accounts);
+        let restored = open().for_reads(&sources);
+        // The saved client is usable without the file. Only a separately
+        // confirmed reload needs the corrected destination input.
+        assert_eq!(restored.can_reload_slack(&server).await, Ok(true));
+        restored.prepare_login(target).await.unwrap();
+        assert_eq!(restored.try_command(&server, reload).await, Err(error));
+        let before = restored.status(&server).await.unwrap();
+        assert_eq!(before.phase, super::HostMcpAuthPhase::AuthorizationRequired);
+        fs::write(&secret, "corrected-canary\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(restored.try_command(&server, reload).await, Err(error));
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let message = restored
+            .account(&server, reload, |_| panic!("no browser"))
+            .await
+            .unwrap();
+        assert!(message.starts_with("Reloaded the Slack client secret."));
+        assert!(!message.contains("corrected-canary"));
+        assert_eq!(restored.status(&server).await.unwrap(), before);
+        drop(restored);
+
+        let changed = destination("789.012");
+        let mismatch = open().for_reads(&changed);
+        assert_eq!(
+            mismatch.can_reload_slack(&server).await,
+            Err(super::SLACK_PROFILE)
+        );
+        assert_eq!(
+            mismatch.try_command(&server, reload).await,
+            Err(super::SLACK_PROFILE)
+        );
+        assert_eq!(mismatch.phase(&server).await, Err(super::SLACK_PROFILE));
+        assert_eq!(
+            mismatch.command(&server, AccountAction::Login).await,
+            super::SLACK_PROFILE
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_in_refuses_a_different_account_without_disclosing_either_subject() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        let row = &mut doc["http_reads"][0];
+        row["url"] = json!(peer.mcp_url());
+        row["account"] = json!("another-approved-subject");
+        row["raw_operation"] = json!("echo");
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let (_, owner) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+        let accounts = owner.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let refusal = accounts
+            .account(&server, AccountAction::Login, move |url| {
+                handle.block_on(follow_authorize_url(&url))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, super::ACCOUNT_MISMATCH);
+        assert!(!refusal.contains(SUBJECT));
+        assert!(!refusal.contains("another-approved-subject"));
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            "Account sign-in required."
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_explicit_sign_in_contacts_the_provider_and_reopen_uses_the_same_account() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
@@ -359,6 +911,21 @@ mod tests {
             owner.unwrap()
         };
         let first = open(Some(state.path()));
+        assert!(!first.slack_prompt(&server));
+        assert_eq!(first.can_set_slack(&server).await, Ok(false));
+        assert!(
+            first
+                .try_command(&server, AccountAction::SetSlack)
+                .await
+                .is_err()
+        );
+        assert_eq!(first.can_reload_slack(&server).await, Ok(false));
+        assert!(
+            first
+                .try_command(&server, AccountAction::ReloadSlack)
+                .await
+                .is_err()
+        );
         assert_eq!(
             first.command(&server, AccountAction::Status).await,
             "Account sign-in required."
@@ -382,6 +949,109 @@ mod tests {
             "Account sign-in required."
         );
         assert_eq!(paths, peer.request_paths());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_input_check_contacts_only_the_authorized_startup_server() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        let other = McpOAuthFixture::spawn().await.unwrap();
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        doc["http_reads"][0]["url"] = json!(other.mcp_url());
+        doc["http_reads"][0]["account"] = json!(SUBJECT);
+        doc["startup_http_reads"] = json!([{
+            "member":"researcher:main", "operation":"messages.history", "resource":"launch-channel",
+            "purpose":"weekly-summary", "tool":"launch_history", "server":"history",
+            "url":peer.mcp_url(), "account":SUBJECT, "raw_operation":"echo",
+            "public_arguments":{"channel":"launch"}
+        }]);
+        doc["snapshots"] = json!([]);
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let (_, account) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+        let account = account.unwrap();
+        let server = Id::new("history").unwrap();
+        for name in ["unknown", "launch-documents", "history"] {
+            assert!(
+                account
+                    .verify_inputs(&Id::new(name).unwrap())
+                    .await
+                    .starts_with("Check the required account")
+            );
+        }
+        assert!(peer.request_paths().is_empty());
+        let handle = tokio::runtime::Handle::current();
+        account
+            .account(&server, AccountAction::Login, move |url| {
+                handle.block_on(follow_authorize_url(&url))
+            })
+            .await
+            .unwrap();
+        let before = peer.request_paths();
+        assert!(
+            account
+                .verify_optional_inputs(&server)
+                .await
+                .starts_with("Check the optional account")
+        );
+        assert_eq!(before, peer.request_paths());
+        assert_eq!(
+            account.verify_inputs(&server).await,
+            "The current tool list matches the approved operation and inputs. No tool ran. Deployment checks again."
+        );
+        assert!(peer.request_paths().len() > before.len());
+        assert!(other.request_paths().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optional_input_check_needs_the_signed_in_route_and_uses_its_reviewed_operation() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        for (operation, matches) in [("echo", true), ("missing", false)] {
+            let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+            let row = &mut doc["http_reads"][0];
+            row["url"] = json!(peer.mcp_url());
+            row["account"] = json!(SUBJECT);
+            row["raw_operation"] = json!(operation);
+            let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+            let (_, account) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+            let account = account.unwrap();
+            let paths = peer.request_paths();
+            assert!(
+                account
+                    .verify_optional_inputs(&server)
+                    .await
+                    .starts_with("Check the optional account")
+            );
+            assert_eq!(peer.request_paths(), paths);
+            let handle = tokio::runtime::Handle::current();
+            account
+                .account(&server, AccountAction::Login, move |url| {
+                    handle.block_on(follow_authorize_url(&url))
+                })
+                .await
+                .unwrap();
+            let paths = peer.request_paths();
+            let before = account.status(&server).await.unwrap();
+            assert!(
+                account
+                    .verify_inputs(&server)
+                    .await
+                    .starts_with("Check the required account")
+            );
+            assert!(
+                account
+                    .verify_optional_inputs(&Id::new("other").unwrap())
+                    .await
+                    .starts_with("Check the optional account")
+            );
+            assert_eq!(peer.request_paths(), paths);
+            let reply = account.verify_optional_inputs(&server).await;
+            assert_eq!(reply.starts_with("The current tool list matches"), matches);
+            assert_eq!(reply.starts_with("Could not confirm"), !matches);
+            assert!(peer.request_paths().len() > paths.len());
+            assert_eq!(account.status(&server).await.unwrap(), before);
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -106,6 +106,14 @@ pub(super) fn verify(_: &Path, _: &ContentDigest) -> Result<PathBuf> {
 /// Recover only the files pinned in the existing selection. The runtime
 /// must recheck this same selection and all pins under its state claim.
 pub(super) async fn recover(options: &mut super::Options) -> Result<Option<super::TeamSelection>> {
+    Ok(recover_selection(options)
+        .await?
+        .filter(|_| !options.add_reads.is_empty()))
+}
+
+pub(super) async fn recover_selection(
+    options: &mut super::Options,
+) -> Result<Option<super::TeamSelection>> {
     let root = options
         .state_dir
         .as_deref()
@@ -127,7 +135,7 @@ pub(super) async fn recover(options: &mut super::Options) -> Result<Option<super
         return Ok(None);
     };
     if pins.is_empty() {
-        return Ok(None);
+        return Ok(Some(selection));
     }
     for pin in pins {
         let path = verify(root, &pin).map_err(|_| {

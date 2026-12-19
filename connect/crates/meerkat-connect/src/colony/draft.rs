@@ -587,7 +587,9 @@ fn review_row(row: &Value) -> Result<()> {
         "hosted",
         "raw_operation",
         "public_definition_sha256",
+        "public_result_kib",
         "public_arguments",
+        "public_search",
     ] {
         if let Some(value) = row.get(field) {
             eprintln!("  {field}   {value}");

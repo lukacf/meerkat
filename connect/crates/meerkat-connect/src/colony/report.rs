@@ -3,6 +3,8 @@
 //! No previous value is retained if the file or the clock becomes unavailable.
 
 #[cfg(unix)]
+use crate::unique_json;
+#[cfg(unix)]
 use meerkat_connect::embedded::SnapshotScope;
 #[cfg(unix)]
 use serde_json::Value;
@@ -45,14 +47,10 @@ impl ReportSource for Files {
 }
 
 #[cfg(unix)]
-#[path = "../../src/unique_json.rs"]
-mod unique_json;
-
-#[cfg(unix)]
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[cfg(unix)]
-fn private_bytes(path: &Path) -> Option<Vec<u8>> {
+pub(super) fn private_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use nix::{
         fcntl::{OFlag, open, openat},
         sys::stat::Mode,
@@ -84,7 +82,7 @@ fn private_bytes(path: &Path) -> Option<Vec<u8>> {
             && meta.nlink() == 1
             && meta.mode() & 0o7077 == 0
             && meta.mode() & 0o400 != 0
-            && (1..=MAX_BYTES).contains(&meta.len())
+            && (1..=max_bytes).contains(&meta.len())
     };
     let identity = |meta: &Metadata| (meta.dev(), meta.ino());
     let observed = path.symlink_metadata().ok()?;
@@ -97,7 +95,7 @@ fn private_bytes(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
     let current = path.symlink_metadata().ok()?;
     let current_dir = parent.symlink_metadata().ok()?;
     if !valid(&current)
@@ -150,7 +148,7 @@ fn read(scope: &SnapshotScope, path: &Path, max_age_seconds: u64) -> Option<Valu
     if !(1..=604_800).contains(&max_age_seconds) {
         return None;
     }
-    let bytes = private_bytes(path)?;
+    let bytes = private_bytes(path, MAX_BYTES)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     envelope(scope, &bytes, now, max_age_seconds)
 }

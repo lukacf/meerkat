@@ -3,7 +3,9 @@ use super::{Candidate, Result, Session, Terminal, offers, prepare, retained};
 use meerkat::{
     HostAuthService, McpOAuthClientSecret, McpServerIdentity, OidcUserInfoAccountStrategy,
 };
-pub(super) use meerkat_connect::provisioning::slack::{ENDPOINT, suggestion};
+pub(super) use meerkat_connect::provisioning::slack::{
+    ENDPOINT, requires_registration, suggestion,
+};
 use meerkat_connect::provisioning::{
     ContentDigest,
     slack::{OPERATION, SCOPE, SlackApp, SlackRegistration},

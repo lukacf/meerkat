@@ -1,8 +1,16 @@
 # Meerkat Connect
 
-Give your agents the tools they need. Meerkat Connect combines 100
-adopted OSS integrations with agent-led discovery and installation beyond the
-catalog. Describe a task, review the proposed access and let Connect guide setup.
+An agent can discover a tool during a task, propose it for review and
+continue with the approved operation in the same session. Use Connect on
+its own or link it into a host. Forge uses Connect when you design and
+operate a team.
+
+| What you want to do | Where to start |
+| --- | --- |
+| Give an agent a missing tool | [Connect agent](#give-a-running-agent-a-missing-tool) |
+| Describe a team and open it in Meta Console | [Forge](#try-a-team-on-this-branch) |
+| Add Connect to a Rust host | [Library and examples](crates/meerkat-connect/README.md) |
+| Use the original Connect 0.9.16 catalog and setup CLI | [Original release instructions](#original-connect-release) |
 
 ## Give a running agent a missing tool
 
@@ -18,6 +26,32 @@ host. You can [reuse reviewed installations](crates/meerkat-connect/examples/con
 in another session with fresh access requests. An embedding host needs neither Forge nor a Connect executable.
 
 ## Try a team on this branch
+
+The browser workflow targets 0.9.29. Follow the [source setup guide](../meta/installer/COLONY.md)
+or the [companion download guide](../meta/installer/release/colony/README.md)
+for a release with a matching `colony-v` download. Both guides point to the
+terminal walkthrough for 0.9.28.
+
+Try asking Forge for a researcher and an editor. Paste a project update
+and its link into a manual workflow. Give only the researcher an optional
+documentation read. The editor should write a brief from the researcher's
+findings and keep the link.
+
+1. Check **Optional requests for operator review** before saving the plan.
+   If the read is required at startup, choose **Ask Guide to make optional**
+   and review the revised plan.
+2. In **Connect services**, you can skip the read and use the pasted text
+   alone. To configure it now, choose **Help me find a service** and describe
+   the public service without credentials or private names. Verify the
+   publisher, operation and inputs before approving the source.
+3. Choose **Deploy**. For a configured optional service that needs an account,
+   sign in under **Service access**. Grant the read separately to the
+   researcher before a run that needs it. Scheduling never renews a grant.
+4. Use **Run a workflow once** to submit the update. **View results** shows
+   each member's output. Choose **Open in Meta Console** to talk to the team.
+   Closing Forge leaves the team running. Use **My deployments** to stop it.
+
+### Host and terminal options
 
 The [Rust library](crates/meerkat-connect/README.md) lets a host offer
 specific read tools and use Core for grants. A Forge team can travel as
@@ -63,6 +97,12 @@ This development path covers read-only teams. The published
 0.9.16 packages below use the original setup workflow.
 
 ## Install and use
+
+For the companion with `meerkat-connect agent`, Forge and the colony
+host, use the [download and verification instructions](../meta/installer/release/colony/README.md).
+The earlier `connect-v` packages below have their own setup and version requirements.
+
+### Original Connect release
 
 Connect 0.9.16 is released for Linux x86_64 with glibc 2.39: its two programs
 need glibc 2.39 symbols (read from the released binaries). Both answered

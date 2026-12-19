@@ -288,3 +288,33 @@ async def test_status_recovers_exact_delayed_delivery_failure_without_resend(evi
     status = await service.refresh_status()
     assert status['status'] == 'ready' and not status['busy']
     assert service.pending_interaction is None and 'saved evidence' in status['detail']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["linux", "mac"])
+async def test_browser_guide_uses_live_host_and_active_model(evidence, monkeypatch, target):
+    service, context, refs = evidence
+    monkeypatch.setattr("launchkit.deployment._local_host_target", lambda: target)
+    service.active_provider = "anthropic"
+    service.active_model = "claude-opus-5-5"
+    context["local_colony_browser"] = True
+    text = await service._message_content("My brief", {"local_colony_browser": True})
+    assert f"target to {target}" in text
+    assert "provider anthropic and model claude-opus-5-5" in text
+    assert "does not grant" in text and text.endswith("My brief")
+    context["current_user_message"]["attachments"] = refs[:1]
+    original = copy.deepcopy(context)
+    attached = await service._message_content("My brief", context)
+    assert attached[0]["text"].startswith(text)
+    assert context["current_user_message"] == original["current_user_message"]
+    for other in [None, {}, {"local_colony_terminal": True}, {"local_colony_browser": False}]:
+        assert await service._message_content("My brief", other) == "My brief"
+
+
+@pytest.mark.asyncio
+async def test_browser_guide_does_not_guess_missing_facts_or_copy_config(evidence, monkeypatch):
+    service, _, _ = evidence
+    monkeypatch.setattr("launchkit.deployment._local_host_target", lambda: None)
+    for value in [None, "gpt-wrong\nextra", "gpt-" + "x" * 100]:
+        service.active_model = value
+        assert await service._message_content("My brief", {"local_colony_browser": True}) == "My brief"

@@ -167,16 +167,22 @@ impl McpbInstallPlan {
     }
 
     pub fn check_node_version(&self, version: &str) -> Result<(), ValidationError> {
-        let actual = node_version(
-            version
-                .strip_prefix('v')
-                .ok_or_else(|| invalid("invalid Node version"))?,
-        )?;
-        if actual < self.minimum_node_version {
-            return Err(invalid("Node version is below selected requirement"));
-        }
-        Ok(())
+        check_mcpb_node_version(version, self.minimum_node_version)
     }
+}
+
+/// Check the host's Node version against the reviewed package requirement
+/// before either one-time tool discovery or a normal installed launch.
+pub fn check_mcpb_node_version(version: &str, minimum: [u32; 3]) -> Result<(), ValidationError> {
+    let actual = node_version(
+        version
+            .strip_prefix('v')
+            .ok_or_else(|| invalid("invalid Node version"))?,
+    )?;
+    if actual < minimum {
+        return Err(invalid("Node version is below selected requirement"));
+    }
+    Ok(())
 }
 
 const MAX_FIELDS: usize = 64;
@@ -498,6 +504,26 @@ fn invalid(message: &str) -> ValidationError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn node_requirement_checks_version_syntax_and_all_components() {
+        for version in ["v22.2.1", "v22.10.0", "v23.0.0"] {
+            check_mcpb_node_version(version, [22, 2, 1]).unwrap();
+        }
+        for version in [
+            "v22.2.0",
+            "v21.20.8",
+            "v22.02.2",
+            "22.3.1",
+            "v23.0",
+            "v23.0.0-beta",
+        ] {
+            assert!(
+                check_mcpb_node_version(version, [22, 2, 1]).is_err(),
+                "{version}"
+            );
+        }
+    }
 
     fn declaration() -> Value {
         json!({

@@ -29,6 +29,15 @@ impl Roster {
         self.0.contains_key(name)
     }
 
+    pub(crate) fn required_tools(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().flat_map(|(identity, member)| {
+            member
+                .required
+                .iter()
+                .map(move |name| (identity.as_str(), name.as_str()))
+        })
+    }
+
     pub(crate) fn reviewed(team: &PortableTeam, destination: &DestinationReads) -> Result<Self> {
         let mut members = BTreeMap::new();
         for member in &team.roster {

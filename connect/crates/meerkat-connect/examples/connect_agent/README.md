@@ -13,6 +13,55 @@ this from the workspace root.
   --no-default-features --features agent-cli --bin meerkat-connect
 ```
 
+## Choose a missing tool during a task
+
+After the agent proposes a tool or finds a registry entry, type `/setup`.
+Choose a number from the menu that opens. Press Enter to cancel. The menu
+combines available suggestions and registry entries, with fresh numbers
+for this prompt only. A listing or citation can be wrong. Check the publisher,
+operation and destination independently.
+
+- For the built-in Excel writer, select a trusted Node.js 22.2+ executable
+  when prompted and supply a private output directory.
+- For Slack channel history, review the app registration and the account
+  and channel scope. A registry listing alone cannot start a Slack sign-in.
+- For a hosted read without a known profile, select `public` or `account`
+  when prompted. Public drafts stay account-free. Check the exact inputs.
+- For a registry lead, look for **Agent recommends this server** and read
+  the reason. You can choose any listed server or cancel. Confirm the
+  hostname before inspection. Review the proposed operation separately.
+
+The setup choice grants no access. Where offered, append `and continue` to
+the named offer or acceptance to have the agent request the tool now.
+Use `/review` to check each access request. You can deny it or proceed
+through the separate installation, launch or connection prompts.
+
+On the last outstanding request, type the displayed `launch NAME and continue`
+or `connect NAME and continue` to resume the task once attachment succeeds.
+The plain command waits for your next message unless you started Connect
+with `--continue-after-approval`. With that flag use the plain command.
+Each continuation sends a model turn, can use available tools and may incur
+charges. A premature or mistyped suffix cancels that attachment. Installation
+or sign-in already completed during review can remain in place.
+
+## Choose Node.js during a task
+
+You can start with an empty catalog and discover the Excel writer without
+a runtime path. When you first choose local software through `/setup`,
+`/workbook`, `/offer`, `/prepare N` or `/install N`, enter the absolute path
+of a Node.js installation you trust. Verify the resolved path before typing
+`use node`. Press Enter to cancel. Never use a path from the model or a
+service. Keep paths out of chat.
+
+The choice lasts for this session, even if you cancel the package offer.
+It runs no software and grants no access. Connect checks the Node version
+only after you confirm launch. If that check fails, the request stays open.
+You can retry or deny it with `/review` and keep using other tools. To switch
+executables, start a new session.
+
+You can still set `--node` at startup. Supply it then for `--workbook-output`,
+`--recipe`, `--installed`, `--library` or `--keep-installed`.
+
 ## Check a real model
 
 For acceptance, use a real model provider with tool calling enabled.
@@ -52,6 +101,10 @@ sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL" --builtin-writer
 ```
+
+Add `--interactive-continuation` to exercise two simultaneous requests,
+an early refusal and a single continuation at the final launch. This mode
+requires the model to request both tools together and a fresh session.
 
 The simulated Slack messages contain six numbers including a duplicate
 and a negative correction. The model receives the task without the values,
@@ -133,7 +186,7 @@ match a single candidate. On a miss, Connect can suggest individual
 terms from the query that matched local metadata. A suggested term
 contains no candidate ID and grants no access.
 When no candidate matches, `find_connector` can also show what the host
-can set up. With `--node` this includes a built-in Excel writer. With
+can set up. This includes the built-in Excel writer. With
 `--slack-app` it includes the registered channel history operation.
 The agent can submit a proposal with the supplied public HTTPS citation
 and operation. The operator still chooses settings and reviews access.
@@ -392,6 +445,30 @@ and page size for every call during the ten-minute grant. It can read
 the latest page repeatedly. It cannot page back or follow threads.
 Do not use a single page as evidence of a complete channel export.
 
+### Review a server found on the web
+
+With `--exa-search` or `--web-search`, the agent can suggest a public MCP
+address from a publisher's documentation even when the directory has no
+entry and the operation names are unknown. This is for services that
+require no account. Use `/list` to see the citation, address and reason.
+Check them independently. Neither URL is opened when the suggestion arrives.
+
+Use `/setup` to select the suggestion. Check the destination before typing
+`inspect NAME at HOST` to fetch the tool list. Review the names before
+typing `choose NAME` to share them and the public suggestion with the model.
+Review the proposed operation, exact arguments and access separately.
+For Slack use the signed-in setup instead.
+
+To exercise this path with live Exa search and Microsoft Learn, run the
+following from the workspace root. The exercise checks the address against
+a fixed expectation, cancels at each inspection step, then approves one
+reviewed documentation query. It sends requests to the configured model.
+
+```sh
+python3 connect/crates/meerkat-connect/examples/connect_agent/live_public_read.py \
+  "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL" --web-server
+```
+
 ### Discover a hosted server
 
 Ask the agent to find a hosted MCP server for the service you need.
@@ -404,8 +481,9 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
   --registry-search --exa-search --continue-after-approval
 ```
 
-1. Look for **Registry lead** in the terminal or use `/list`. Check the
-   publisher and full HTTPS address independently. Confirm that it is a
+1. Look for **Agent recommends registry lead** in the terminal or use
+   `/list`. Read the reason alongside the server name, version and address.
+   Check the publisher and full HTTPS address independently. Confirm that it is a
    public service you trust and it needs no sign-in. Directory metadata
    cannot establish any of this. No listed server has been contacted yet.
 2. Enter `/explore N` with the registry lead number. Review the address
@@ -419,10 +497,22 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
    A registry lead is never an installation, a tool or a grant.
 
 The agent uses `find_connector` with `registry_search=true` and one short
-public keyword. The host sends up to eight such queries to the
-[MCP Registry](https://registry.modelcontextprotocol.io/docs) per session.
-It considers the first 20 results and shows a limited subset of active
-latest listings. Each must have a single Streamable HTTP remote with a
+public keyword. The host requests up to 20 results at a time from the
+[MCP Registry](https://registry.modelcontextprotocol.io/docs). Even if no
+server on this page qualifies, the agent can pass `registry.next_after`
+as `registry_after` with the same keyword and `registry_search=true` to
+request another page. Each request counts toward the session limit of
+eight, including failed requests. You can ask the agent to check another
+page before you choose a server from `/list`.
+
+The agent can use `recommend_registry_server` to explain which result
+best fits a public need. Connect checks the name, version and endpoint
+against the session's results and rejects an ambiguous match. The reason
+is the agent's judgment. You can still inspect other results, even when
+the agent recommends none. Recommendations leave the order unchanged
+and grant no access.
+
+Only active, latest listings qualify. Hosted leads must have a single Streamable HTTP remote with a
 plain HTTPS URL, no supplied headers and a hostname matching the reversed
 publisher namespace or a subdomain. For example, `com.microsoft` matches
 `learn.microsoft.com`. If the listing gives a simple website URL on
@@ -435,7 +525,7 @@ independently verified address, use `/explore` without a number.
 
 To check the complete path, run the following from the repository root.
 The exercise supplies no server address, registry identifier or operation
-to the model. It checks the listing against the expected name and URL,
+to the model. It checks the agent's recommendation against the expected name and URL,
 tries a confirmation without the hostname, cancels sharing once and
 verifies the final read against an independent definition digest. Add
 `--workbook --builtin-writer` to check the Excel step with Node 22.2+.
@@ -445,6 +535,10 @@ sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL" --registry
 ```
+
+Add `--guided` to the registry command above to exercise `/setup`, cancel
+and reopen the menu, and opt in to continuation at the final connection.
+Run that check without workbook options.
 
 ### Check a live departure board against a spreadsheet
 
@@ -459,10 +553,18 @@ python3 -B "$sample/live_departures.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-One request asks for the next four departures from Bern station in Excel.
+Add `--choose-node` to start without `--node`. This checks cancellation,
+relative path refusal, the named confirmation and reuse after canceling an
+offer. It then verifies the same live snapshot and spreadsheet.
+
+One request asks for the complete Bern departure board in Excel. The
+approved read specifies a limit of four. The service sometimes returns
+more departures. Every returned line must be present in the same order.
 The agent starts without either tool. It looks up a public transport service
-in the MCP Registry, chooses the operation from the inspected listing and
-requests access. Each reply must have request records for the chosen model
+in the MCP Registry and recommends a listing. The exercise stops before
+inspection unless the agent recommends the expected Swiss transport server
+and no other. The agent chooses an operation from the inspected listing
+and requests access. Each reply must have request records for the chosen model
 with positive input and output counts from one provider. The exercise
 rejects host-declared usage. It checks the expected directory entry, endpoint,
 citation, live definition and exact read before approving. The writer needs
@@ -474,12 +576,15 @@ For a public HTTP read, `--public-result-digests` prints a SHA-256 fingerprint
 of the exact UTF-8 text in the paired Core result. This requires a pinned
 account-free operation, successful settlement and one text block. Use this
 only for public data. Someone who can guess the content can check it against
-the digest. The exercise reconstructs the original board from the workbook,
-compares its fingerprint and checks each time and destination. It needs no
-second timetable request. The fingerprint checks fidelity to the returned
-text. It cannot establish whether the timetable itself is accurate.
-The model supplies the cells. Even a successful write can change a line
-or reorder departures with the same time. Either fails verification.
+the digest. The exercise selects [a checked copy](../workbook/README.md#require-a-faithful-copy-of-public-text)
+with `/verify` at the directory prompt. It confirms a different digest is
+refused before offering the writer with the original digest. The writer
+fills the Source and Heading cells from the approved public snapshot.
+It checks the file and the resulting source columns before saving.
+The exercise independently reconstructs the original board from the saved
+cells, compares its fingerprint and checks each time and destination.
+It needs no second timetable request. These checks establish fidelity to
+the returned text. Timetable accuracy still depends on the service.
 Run `python3 -B "$sample/check_report.py"` to check these cases offline.
 
 ### Use an actual public service
@@ -620,8 +725,8 @@ never switches a service to public access.
 ### Add a hosted read during the conversation
 
 For an account-backed HTTP service, start on a trusted desktop with a browser. This path
-works without Node or a recipe. Add `--node` at startup if the agent might
-also need local software, such as the workbook writer.
+works without Node or a recipe. If the task later needs local software,
+you can select Node during setup.
 
 ```sh
 ./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
@@ -690,6 +795,75 @@ registration and account identification. For a registered Slack client,
 use the [Slack route](#review-a-slack-channel). Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
 
+### Find a local bundle in the registry
+
+In standalone Connect, start the agent with `--registry-search`. Ask for a
+local MCP bundle for a named public service. Use `/list` to see **Package
+lead** entries separately from hosted servers. A server can have both.
+Connect accepts an unambiguous MCPB entry with a plain HTTPS archive URL,
+a SHA-256 and the stdio transport. It skips entries that supply arguments
+or environment settings. The archive can be on another domain. No archive
+is downloaded during search. The agent can recommend a package it found.
+Check its rationale in `/list` or `/setup`. A recommendation identifies one
+observed name, version and archive URL. If the same URL has conflicting
+digests, Connect withdraws that recommendation.
+
+Check the publisher, release, supported operations and runtime yourself.
+The directory cannot establish whether the package uses Node or needs
+an account.
+
+If the publisher omits the operation or schema, type `/setup` and choose
+the package. For a release you located separately, use `/package` and
+provide the verified HTTPS archive URL yourself. Both paths support a
+self-contained Node bundle that needs no account, settings or arguments.
+
+1. Supply the publisher's HTTPS documentation URL and a SHA-256 digest
+   verified independently of the registry and agent. Confirm the exact
+   hostname to inspect the download or a local mirror.
+2. Check the files, entry point, publisher, license and Node executable.
+   **Listing tools runs the package with your OS account's file and
+   network access.** Cancel unless you have independently reviewed and
+   trust that code. To proceed, confirm `launch NAME once to list tools`
+   with the displayed name.
+3. Connect closes the listing process. Review the operations and schemas.
+   Choose a number, cancel or type `agent`. The last option asks before
+   sharing the publisher ID, public citation and operation names with the
+   model. This costs a model turn and the information stays in the session.
+   Review the suggested operation and its actual schema. Confirm
+   `review NAME OPERATION` to continue. Connect checks the same archive
+   again before software review.
+4. Check the behavior of every allowed argument before classifying the
+   operation and reviewing installation. Use `/review` for the separate
+   access request. Listing alone installs nothing and grants no access.
+
+If the operation is documented, ask the agent to cite it.
+For a citation without a complete bundle, enter `/prepare` with the
+**suggestion** number. At the archive prompt enter `package N` with the
+**package lead** number. Check the displayed URL and provide the exact
+public schema or type `list` to look it up with a separately approved
+one-time launch. Supply an independently verified SHA-256 as described below.
+A mismatch stops review before Connect opens a mirror file or downloads
+anything. If different digests were listed for the same URL, investigate
+the release before continuing.
+
+To exercise this boundary with a live provider, add `--registry` to
+`live_citation.py`. It searches the public directory for a UK air quality
+bundle, deliberately selects it for an unrelated workbook citation, and
+checks that Connect rejects the mismatch. The example runs only the
+generated workbook package from its local mirror. It depends on the
+public registry still listing the example.
+
+To exercise both listing paths with a real provider, run the following
+from this example directory. Set `CONNECT_FIXTURE_NODE` to your trusted
+absolute Node path. Each run generates a local package with fresh test
+values, uses an offline mirror and checks that the model returns those
+values after the grant. Neither run contacts Slack.
+
+```sh
+python3 live_listing.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL"
+python3 live_listing.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL" --citation
+```
+
 ### Prepare a suggested release
 
 For a self-contained Node MCPB the agent can include a public archive URL,
@@ -697,14 +871,34 @@ the published SHA-256 and the exact input schema of one operation. A
 complete proposal has a **/prepare** action. You can review and use it in
 the current session without writing a recipe file.
 
+If the agent found the operation and cited its publisher but couldn't
+verify all three release details, select the suggestion in `/setup` and
+choose `bundle`. You can also use `/prepare N` directly. Supply the
+independently verified HTTPS archive URL and the path to a regular UTF-8
+JSON file containing that operation’s exact public MCP `inputSchema`
+(up to 16 KiB). Keep credentials and private data out of the schema.
+Do not guess the schema or infer it from example arguments. Cancel if
+you cannot verify it. Connect keeps the original suggestion unchanged.
+
+For an account-free package without settings or arguments, you may type
+`list` at the schema prompt instead of supplying a file. Follow the
+[one-time launch review](#find-a-local-bundle-in-the-registry) above.
+Connect requires an exact match for the cited operation. It never
+substitutes another operation. The file-based steps below avoid this
+extra launch.
+
+Rust hosts can use the same [software review API](../../PROVISIONING.md).
+
 1. Check the release URL and publisher independently. Review the code,
    its license, dependencies, permissions and maintenance status. Verify
-   that this exact archive needs no connected account. Type `/prepare N`
-   using the suggestion number. Enter a SHA-256 you verified independently.
+   that this exact archive needs no connected account. Start `/prepare N`
+   or use the setup menu above. Enter a SHA-256 you verified independently.
    Never use the model as the source of the pin.
 2. Entering that digest authorizes one inspection. With `--mirror DIR`,
    Connect opens `DIR/<archive-sha256>.mcpb` with no network fallback.
-   Otherwise it downloads the matching archive directly over HTTPS.
+   Otherwise the URL must return the archive directly over HTTPS with
+   status 200. Connect rejects redirects, query strings and fragments.
+   Use a verified mirror for release assets that redirect.
    Connect checks the archive and inspects the Node manifest without
    extracting or running code. The publisher and license in the bundle
    are claims. Enter the verified publisher ID and license yourself.
@@ -716,8 +910,8 @@ the current session without writing a recipe file.
    That check cannot prove what the code will do when executed.
 4. Type the displayed `accept NAME` to make the candidate discoverable.
    Enter alone cancels. On your last proposal, `accept NAME and continue`
-   sends a model turn asking the agent to find and request the newly
-   available tools. For example, accept Slack first, then type
+   sends the published tool name and candidate ID to the agent so it
+   can find the offer and request access. For example, accept Slack first, then type
    `accept excel and continue`. This can incur charges and use existing
    tools. You can also wait and send the next prompt yourself.
 5. Use `/review N` with the **candidate** number for each open request.
@@ -726,10 +920,24 @@ the current session without writing a recipe file.
    again at installation. The original proposal supplies no access.
    Use `--continue-after-approval` to resume the task after the last launch.
 
+To exercise this path with a live model and a local test writer, set
+`CONNECT_FIXTURE_NODE` to a trusted Node 22.2+ executable. From this example
+directory, run the following command with the path to your Connect binary.
+
+```sh
+python3 live_citation.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+The test supplies a fixture citation, checks cancellation and drives the
+software and access reviews for the generated local archive. It verifies
+the workbook against the original request. Add `--mismatch` to verify
+that a different live schema prevents attachment. Each run makes paid
+model calls. No public release is downloaded.
+
 ### Offer a reviewed package between turns
 
 If you have an independently reviewed recipe for a missing tool, use
-`/offer` in an agent started with `--node`. Supply the recipe path,
+`/offer`. Select Node if prompted, then supply the recipe path,
 its independent SHA-256 and the named confirmation. For example,
 `offer excel` adds an inactive candidate and waits. Use
 `offer excel and continue` to let the same agent discover the new offer
@@ -792,12 +1000,32 @@ the entry alone if you cannot confirm shutdown. Check the printed entry
 directory after a failed installation. A partial installation cannot be
 recovered by trusting a new digest from disk.
 
+## Request access again
+
+When an agent needs a tool after its grant expires, ask it to find the
+connector and request access again. Use `/review` to inspect the new request.
+For the same running server, enter `approve NAME`, then `renew NAME`. If
+offered, append `and continue` to the second command to resume the task.
+Core records a new grant. The original grant stays expired. The server
+keeps running through this review and no software is reinstalled.
+
+Enter `deny NAME` to clear a repeat request without changing earlier grants.
+If a grant still covers the tool, the connection changed, or Core cannot
+confirm expiry, Connect withholds approval. A revoked grant cannot be
+reopened this way. Check the saved account or installation before retrying.
+
+To exercise this with a real model and a temporary local Node reader, set
+`CONNECT_FIXTURE_NODE` to the absolute path of Node 22.2 or later and run
+`python3 -B live_reapproval.py PATH_TO_MEERKAT_CONNECT --config MODEL_CONFIG --model MODEL`
+from this folder. The exercise waits for a 30-second grant to expire and
+checks that two model-driven reads used a single server launch.
+
 ## Limits
 
 This is one disposable session with one trusted terminal. Use only software
 you trust to run as your OS user. It supports self-contained Node MCPBs
 without accounts and fixed HTTP reads with or without accounts. Each server publishes
-one operation. Settings are public and grants cannot be renewed in place.
+one operation. Settings are public.
 The agent uses an explicit model file and
 its operator role policy. It rejects configured MCP servers, review rules
 requiring a governed host and configured process confinement. Keep those

@@ -275,12 +275,17 @@ def test_cloud_preparation_is_in_operation_budget_and_finishes_cancellation_clea
     transport, calls, _ = fixture(tmp_path)
     records = inert_execute(monkeypatch)
     finished, seen = [], []
+    elapsed = 0
     original_verify = transport.verify
     original_keys, original_identity = transport.host_keys, transport.identity_file
 
     async def observe(callback, endpoint, name):
+        nonlocal elapsed
         seen.append(name)
         if name == stage:
+            # Expire the real transport timer here, after this callback owns
+            # cleanup. A short wall-clock budget can expire before entry on CI.
+            elapsed = 11
             try:
                 await asyncio.Future()
             finally:
@@ -303,9 +308,12 @@ def test_cloud_preparation_is_in_operation_budget_and_finishes_cancellation_clea
     transport.verify, transport.host_keys, transport.identity_file = verify, keys, identity
     error_type = SshTransportError if kind == "rpc" else BrowserAccessError
     async def run():
-        with pytest.raises(error_type) as failed:
-            # The outer bound is a harness guard, not the transport deadline.
-            await asyncio.wait_for(operation(transport, kind, .03), 1)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        with monkeypatch.context() as patch, pytest.raises(error_type) as failed:
+            patch.setattr(loop, "time", lambda: clock() + elapsed)
+            # Leave the harness guard outside the simulated clock advance.
+            await asyncio.wait_for(operation(transport, kind, 10), 20)
         assert failed.value.code == "timeout"
     asyncio.run(run())
     ordered = ["first_verify", "keys", "identity", "second_verify"]

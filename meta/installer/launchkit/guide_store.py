@@ -104,6 +104,21 @@ class GuideStore:
             row = db.execute("SELECT body FROM guided_setups WHERE id=?", (identity,)).fetchone()
         return json.loads(row["body"]) if row else None
 
+    @staticmethod
+    def _admission_state(db, identity: str):
+        """Read the saved Guide and latest operation under the caller's writer reservation."""
+        row = db.execute("SELECT body FROM guided_setups WHERE id=?", (identity,)).fetchone()
+        if row is None:
+            raise DraftConflict("This setup changed. Reload before building the application.")
+        state = json.loads(row[0])
+        state.pop("operation", None)
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_operations'").fetchone()
+        if table is not None:
+            operation = db.execute("SELECT body FROM guide_operations WHERE guide_id=?", (identity,)).fetchone()
+            if operation is not None:
+                state["operation"] = json.loads(operation[0])
+        return state
+
     @contextmanager
     def build_admission(self, identity: str):
         """Hold the saved guide and operation unchanged through publication.
@@ -120,16 +135,7 @@ class GuideStore:
             db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0,
                                  isolation_level=None)
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT body FROM guided_setups WHERE id=?", (identity,)).fetchone()
-            if row is None:
-                raise DraftConflict("This setup changed. Reload before building the application.")
-            state = json.loads(row[0])
-            state.pop("operation", None)
-            table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_operations'").fetchone()
-            if table is not None:
-                operation = db.execute("SELECT body FROM guide_operations WHERE guide_id=?", (identity,)).fetchone()
-                if operation is not None:
-                    state["operation"] = json.loads(operation[0])
+            state = self._admission_state(db, identity)
         except (sqlite3.Error, ValueError, TypeError, AttributeError):
             if db is not None:
                 db.close()

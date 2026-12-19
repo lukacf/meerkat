@@ -92,6 +92,8 @@ in the actual contract, native MobKit, and source-derived home-automation host a
 console application examples.
 Use those examples as precedents, not team templates. Propose a useful provisional
 architecture as soon as the job is concrete, and revise it as context changes.
+In guided setup, respect a request to ask a question before drafting. Use
+publish_guide_step with ask_first_quote from this message and no proposal.
 Missing implementation details can remain visible gaps while design progresses.
 Put known supported context names and peer relationships in the proposal now;
 native installation and unknown application admission/retention are separate gaps.
@@ -111,14 +113,12 @@ checks need a concrete question and
 should not hold up an otherwise useful draft. Specific API fields and auth setup
 come when needed to configure a known responsibility. A user asking about agent
 architecture should receive architecture help.
-For a guided turn with an edit_base_token, prefer publish_guide_edit to publish the
-complete Blueprint, brief and next question/message in one checked call. For the
-first purpose-specific draft, replace /blueprint and /brief with the complete
-documents; later use exact add/replace/remove JSON pointers for localized changes.
-It uses the immutable turn base: every retry must include all intended changes,
-never assume a previous staged edit became the base. Full propose_blueprint and
-publish_guide_step remain available for initial designs, broad custom composition
-or unchanged explicit final review.
+For a first guided design or broad rewrite, send the complete document
+through propose_blueprint. Check valid:true before publishing its brief
+and next question or message through publish_guide_step. For localized
+updates use publish_guide_edit with the current edit_base_token and an
+array of exact add/replace/remove edits. Each retry uses the immutable
+turn base and must include all intended changes.
 Keep authored instructions and brief summaries concise and role-specific while
 preserving expertise, context boundaries, consent and approval constraints,
 original evidence and actual routing. Do not restate all brief facts across every
@@ -710,6 +710,7 @@ class ArchitectService:
         self.provider_stop_failed = False
         self.provider_paused = False
         self.provider_settings = None
+        self.guide_model_choices = None
         self.saved_toolkit_review_provider = None
         self.start_lock = asyncio.Lock()
         self.message_lock = asyncio.Lock()
@@ -819,6 +820,24 @@ class ArchitectService:
             return {"error": str(error)}
 
     async def _message_content(self, message, context):
+        if context and context.get("local_colony_browser") is True:
+            # Only after start() do we know the actual Guide model. Retried
+            # native commands replay their saved request without rebuilding it.
+            from .blueprint import MODEL
+            from .deployment import _local_host_target
+            target = _local_host_target()
+            facts = []
+            if target:
+                facts.append(f"For a colony on this computer set target to {target}.")
+            model = self.active_model
+            if (self.active_provider in DEFAULT_MODELS and isinstance(model, str)
+                    and len(model) <= 100 and re.fullmatch(MODEL, model)):
+                facts.append(f"The running Guide uses provider {self.active_provider} and model {model}. "
+                             "Use those IDs only for roles the person wants to match the Guide. "
+                             "Keep any explicit per-member selections. "
+                             "This does not grant the team provider access.")
+            if facts:
+                message = "Local Forge host. " + " ".join(facts) + "\n\n" + message
         refs = (context or {}).get("current_user_message", {}).get("attachments", [])
         if not refs:
             return message
@@ -867,6 +886,30 @@ class ArchitectService:
         self.context = data
         return data
 
+    def guide_models_for(self, provider, host_route, saved=None):
+        """Resolve the Guide model before composing or displaying this setup.
+
+        A launcher route always owns its binding. For an ordinary browser
+        restore the current native spec owns the model after first startup.
+        A locally saved choice is only used to create a new team.
+        """
+        if host_route is not None:
+            return host_route["model"], host_route["model"]
+        from .provider_settings import GuideModelUnavailable, GuideProviderSettings, ProviderSettingsUnavailable
+        profiles = (saved or {}).get("profile_models") or {}
+        if profiles:
+            if any(profiles[name] != profiles["architect"] for name in ("connectors", "reviewer")):
+                raise ProviderSettingsUnavailable("The saved Guide uses different models. Preserve its native setup.")
+            return profiles["architect"], profiles["visualizer"]
+        configured = os.getenv("MOBKIT_ARCHITECT_MODEL")
+        if configured is None and isinstance(self.provider_settings, GuideProviderSettings):
+            configured = self.provider_settings.guide_model(provider)
+            if (configured and self.guide_model_choices is not None
+                    and configured not in self.guide_model_choices.get(provider, ())):
+                raise GuideModelUnavailable("The selected Guide model is unavailable on this host. Check Guide settings.")
+        model = configured if configured is not None else SETUP_MODELS[provider]
+        return model, os.getenv("MOBKIT_VISUALIZER_MODEL", model)
+
     def status(self):
         from .owned_console import guide_browser_console_url
         capability = planner_capability()
@@ -887,7 +930,8 @@ class ArchitectService:
                     "topology": self.startup_callback_progress["topology"],
                     "build_profiles": dict(self.startup_callback_progress["build_profiles"])},
                 "provider": self.active_provider or capability["provider"],
-                "model": self.active_model or os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS.get(capability["provider"])),
+                "model": self.active_model or (None if self.guide_model_choices is not None else
+                    os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS.get(capability["provider"]))),
                 "reasoning": "low" if (self.active_provider or capability["provider"]) == "openai" else None,
                 "profile_models": self.active_profile_models}
 
@@ -1150,7 +1194,8 @@ class ArchitectService:
             checks = [{"label": "Selected runtime source support", "status": "not-evaluated",
                 "scope": "unselected_runtime_preview",
                 "detail": "Blueprint authoring is valid. This preview has no selected runtime and cannot establish package support. Read the current guided_setup.package_availability source-authoring requirements; the host rechecks the exact saved candidate and selected artifacts before Build."}]
-        if self.guide_context and self.guide_context.get("local_colony_terminal") is True:
+        if self.guide_context and any(self.guide_context.get(mode) is True for mode in
+                                      ("local_colony_terminal", "local_colony_browser")):
             from .local_team import preview_check
             checks = [*checks, preview_check(candidate)]
         return candidate.model_dump(mode="json"), {"valid": True, "checks": checks,
@@ -1296,8 +1341,11 @@ class ArchitectService:
             from .planner import ENV_KEYS
             settings_root = setup_settings_root(self.root)
             lent = settings_root != setup_runtime_root(self.root)
+            from .bootstrap import selected_guide_runtime
+            selection = selected_guide_runtime()
+            read_models = not lent and (selection is None or selection.model_configuration is None)
             try:
-                saved_settings = canonical_setup_settings(settings_root)
+                saved_settings = canonical_setup_settings(settings_root, include_models=read_models)
             except ProviderSettingsUnavailable as error:
                 if not lent:
                     raise ArchitectUnavailable(str(error)) from None
@@ -1321,10 +1369,10 @@ class ArchitectService:
                 raise ArchitectUnavailable('The saved setup provider differs from this selected model host. Preserve its native state.')
             if model_configuration is None and not os.getenv(ENV_KEYS[provider]):
                 raise ArchitectUnavailable('Connect the provider used by this saved setup team before starting it.')
-            model = (model_configuration["model"] if model_configuration is not None
-                     else os.getenv("MOBKIT_ARCHITECT_MODEL", SETUP_MODELS[provider]))
-            visualizer_model = (model if model_configuration is not None
-                                else os.getenv("MOBKIT_VISUALIZER_MODEL", model))
+            try:
+                model, visualizer_model = self.guide_models_for(provider, model_configuration, saved_settings)
+            except ProviderSettingsUnavailable as error:
+                raise ArchitectUnavailable(str(error)) from None
             from .schema import check_model_provider
             check_model_provider(provider, model)
             check_model_provider(provider, visualizer_model)
@@ -1439,8 +1487,8 @@ class ArchitectService:
                                 input_schema=_schema({"peer": {"type": "string", "enum": ["connectors", "reviewer"]},
                                     "question": {"type": "string", "minLength": 1, "maxLength": 6000}}, ["peer", "question"]))
                             draft.register_tool("propose_blueprint", service.propose, description="Validate and publish a complete blueprint in one call. Optional authoring member_sequences/peer_edge_groups expand into its actual members and manual edges before the same checks; inspect_blueprint exposes their schema. Sequence templates use {n}, bounded decimal {n:03d}, and {name} in instructions. Select endpoints deliberately; no inferred names, grants or mesh. Only the expanded Blueprint is saved. Returns compiler checks and advisory design findings. No preceding validate_blueprint call is needed for the same draft.", input_schema=blueprint_tool_schema(summary=True))
-                            draft.register_tool("publish_guide_step", service.publish_guide_step, description="Full publication path on guided turns; publish_guide_edit is the localized alternative. Publish the evidence-linked brief and useful next question, an evolving refinement, or final review. After a valid fresh propose_blueprint, publication_mode:refinement with question:null saves an initial or updated draft without final review or plan acceptance. Use it when no real follow-up decision is needed; unfinished application work need not cause an artificial question. Default publication_mode:advance retains normal discovery/final-review semantics. Before publishing choices, check whether two answers can coexist: compatible domains, interfaces or work triggers need multiple:true; single-choice answers must be mutually exclusive, or explicitly ask for one primary preference. Read guided_setup for evidence IDs, current_question/current_status and saved_plan_available. Only in action:chat, with an existing saved plan, no submitted manual blueprint and no fresh proposal, question:null plus design_changed:false is allowed when the full brief stays exactly unchanged; it saves operational guidance without final review or readiness changes. Changed scope needs a fresh proposal plus an actual useful question or explicit refinement publication. Inspect valid:true before ending.", input_schema=_schema({"publication_mode": {"type": "string", "enum": ["advance", "refinement"]}, "question": {"type": ["object", "null"]}, "message": {"type": "string"}, "brief": {"type": "object"}, "design_changed": {"type": "boolean"}, "summary": {"type": "string", "description": "Short user-facing summary of the proposal or what changed. Do not include directions to rendering or implementation workers."}, "visualization_feedback": {"type": ["string", "null"], "maxLength": 1000, "description": "Freeform preferences for Forge proposal animation, outside application scope. Omitted or null preserves existing preferences; an empty string clears them."}, "warnings": {"type": "array", "items": {"type": "string"}}}, ["question", "message", "brief"]))
-                            draft.register_tool("publish_guide_edit", service.publish_guide_edit, description="On the current grounded guided turn, apply exact JSON-pointer add/replace/remove edits to /blueprint or /brief and publish the next question/message in one checked call. For the first concrete job, replace /blueprint with the complete purpose-specific draft and /brief with its evidence-linked understanding; the initial compiler base is scaffolding, not a proposed design. No preceding propose_blueprint or publish_guide_step is needed for a valid atomic publication. Use the current edit_base_token. Every call uses the original turn base, so retries include all intended edits. The host validates the full compiler, connection/tool provenance and user evidence before staging. Full custom authoring remains available; this is not a saved guide commit or deployment.", input_schema=guided_edit_schema())
+                            draft.register_tool("publish_guide_step", service.publish_guide_step, description="Full publication path on guided turns; publish_guide_edit is the localized alternative. When the person explicitly asks to be interviewed before a first proposal, send their exact request in ask_first_quote with a question and no draft. Publish the evidence-linked brief and useful next question, an evolving refinement, or final review. After a valid fresh propose_blueprint, publication_mode:refinement with question:null saves an initial or updated draft without final review or plan acceptance. Use it when no real follow-up decision is needed; unfinished application work need not cause an artificial question. Default publication_mode:advance retains normal discovery/final-review semantics. Before publishing choices, check whether two answers can coexist: compatible domains, interfaces or work triggers need multiple:true; single-choice answers must be mutually exclusive, or explicitly ask for one primary preference. Read guided_setup for evidence IDs, current_question/current_status and saved_plan_available. Only in action:chat, with an existing saved plan, no submitted manual blueprint and no fresh proposal, question:null plus design_changed:false is allowed when the full brief stays exactly unchanged; it saves operational guidance without final review or readiness changes. Changed scope needs a fresh proposal plus an actual useful question or explicit refinement publication. Inspect valid:true before ending.", input_schema=_schema({"publication_mode": {"type": "string", "enum": ["advance", "refinement"]}, "ask_first_quote": {"type": ["string", "null"], "minLength": 1, "maxLength": 600}, "question": {"type": ["object", "null"]}, "message": {"type": "string"}, "brief": {"type": "object"}, "design_changed": {"type": "boolean"}, "summary": {"type": "string", "description": "Short user-facing summary of the proposal or what changed. Do not include directions to rendering or implementation workers."}, "visualization_feedback": {"type": ["string", "null"], "maxLength": 1000, "description": "Freeform preferences for Forge proposal animation, outside application scope. Omitted or null preserves existing preferences; an empty string clears them."}, "warnings": {"type": "array", "items": {"type": "string"}}}, ["question", "message", "brief"]))
+                            draft.register_tool("publish_guide_edit", service.publish_guide_edit, description="On the current grounded guided turn, apply exact JSON-pointer add/replace/remove edits to /blueprint or /brief and publish the next question/message in one checked call. Set base_token to guided_setup.edit_base_token from inspect_blueprint. Include message and question at the top level. Use a JSON array for edits. Prefer propose_blueprint followed by publish_guide_step for a full first draft. Every call uses the original turn base, so retries include all intended edits. The host validates the full compiler, connection/tool provenance and user evidence before staging. Full custom authoring remains available; this is not a saved guide commit or deployment.", input_schema=guided_edit_schema())
                         if profile is not None:
                             service.startup_callback_progress["build_profiles"][profile] = "returned"
                 mob_definition = "\n".join(mob)

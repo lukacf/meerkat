@@ -56,6 +56,41 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     available = True
     await answer(studio, draft, "Players can finish a round on a phone.")
     assert LOCAL_COLONY_GUIDANCE in captured[-1]
+    terminal_prompt = captured[-1]
+    assert "The producer can propose a build in chat." in terminal_prompt
+    assert "private_replay.source_html" in terminal_prompt and "Ask before including this option" in terminal_prompt
+    assert "Players choose freely" in terminal_prompt and "balanced A/B comparison" in terminal_prompt
+    commands = ("/background", "/report during startup setup", "/playtest NUMBER RUN_ID STEP",
+                "/compare NUMBER RUN_A RUN_B STEP", "/publish NUMBER RUN_ID STEP")
+    assert all(command in terminal_prompt for command in commands)
+    studio.local_colony_browser = lambda: True
+    await answer(studio, await studio.create(), IDEA)
+    assert LOCAL_COLONY_GUIDANCE in captured[-1]
+    assert "Open in Meta Console" in " ".join(captured[-1].split())
+    assert "Connect services" in captured[-1]
+    browser_prompt = " ".join(captured[-1].split())
+    assert "Local Node MCPB package" in browser_prompt
+    assert "cannot satisfy a required startup read or a write" in browser_prompt
+    assert "Never supply a trusted digest" in browser_prompt
+    assert "operator's file and network access" in browser_prompt
+    slack = browser_prompt.split("Keep the Slack setup steps", 1)[1].split("For other services", 1)[0]
+    assert "/client/T…/C…" in slack and "Use a Slack channel link" in slack
+    assert slack.index("Review service access") < slack.index("Approve service setup")
+    assert slack.index("Review additional services") < slack.index("Apply additional services")
+    optional = slack.split('For an OPTIONAL read, "Deploy" first.', 1)[1]
+    assert optional.index("Review Slack secret setup") < optional.index("Set Slack secret") < optional.index("Review sign-in")
+    assert "private_revision.source_html" in browser_prompt and "private_revision.feedback" in browser_prompt
+    assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
+    assert "Show service access" in browser_prompt and "Show service access" not in terminal_prompt
+    assert "Missing a service?" in browser_prompt
+    assert "Find a public server or package before stopping" in browser_prompt
+    assert "replace any outdated schedules separately" in browser_prompt
+    assert "Find a public server or package before stopping" not in terminal_prompt
+    assert "missing_sources" in captured[-1]
+    assert "Set needed_read to the host's exact request line alone" in captured[-1]
+    assert r"JSON escape \n" in captured[-1]
+    assert all(command not in captured[-1] for command in commands)
+    assert "browser cannot approve chat-only builds" in captured[-1]
 
 
 def compiler_output(tmp_path):
@@ -251,3 +286,77 @@ def test_trial_restores_original_root_and_limits_binding_to_matching_models(tmp_
         else:
             assert "auth_binding" not in row
     assert "auth_binding" not in mob_toml(spec)
+
+
+@pytest.mark.parametrize("option", ["--terminal", "--install-shortcut"])
+async def test_explicit_launch_mode_is_colony_only(option):
+    calls = []
+    result = await cli(["serve", "--colony", option], executor=lambda *args: calls.append(args))
+    assert result.code == 0 and calls[0][1][-1] == option
+    for options in (["serve", option], ["serve", "--colony", option, "--install-shortcut", "--inherit-provider-env"]):
+        refused = await cli(options, executor=lambda *args: pytest.fail("unexpected launch"))
+        assert refused.code == 2
+
+
+@pytest.mark.parametrize("switches", [["--terminal"], ["--find-reads", "research-model"]])
+def test_terminal_modes_require_a_tty_before_build(monkeypatch, switches):
+    monkeypatch.setattr(sys, "argv", ["source_colony", *switches])
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(source, "prepare", lambda *a, **kw: pytest.fail("unexpected build"))
+    with pytest.raises(SystemExit) as error:
+        source.main()
+    assert error.value.code == 2
+
+
+def test_source_shortcut_reuses_only_verified_build_and_reopens_existing_browser(tmp_path, monkeypatch):
+    from launchkit import colony_browser_session
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(source.os, "environ", {})
+    monkeypatch.setattr(source.os, "umask", lambda mask: None)
+    monkeypatch.setattr(sys, "stdin", None)
+    git = tmp_path / "Shell tools/git"
+    monkeypatch.setattr(source.shutil, "which", lambda name: str(git) if name == "git" else None)
+    checks = []
+    monkeypatch.setattr(source, "checkout", lambda selected=None: checks.append(selected) or "a" * 40)
+    monkeypatch.setenv("META_FORGE_HOME", str(tmp_path / "forge"))
+    outputs = source.artifacts(map(json.dumps, compiler_output(tmp_path)))
+    monkeypatch.setattr(source, "build", lambda: outputs)
+    monkeypatch.setattr(source.bootstrap, "configure_selected_guide_runtime", lambda guide: guide.recheck())
+    monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", lambda home: pytest.fail("unexpected reopen"))
+    commands = []
+    monkeypatch.setattr(source, "install_shortcut", lambda args, command, home: commands.append(command))
+    monkeypatch.setattr(sys, "argv", ["source_colony", "--install-shortcut"])
+    source.main()
+    (command,) = commands
+    assert command[5:7] == ["--installed-git", str(git)]
+    monkeypatch.setenv("PATH", "")
+    assert command[:5] == [sys.executable, "-B", "-I", "-m", "launchkit.source_colony"]
+    monkeypatch.setattr(source, "build", lambda: pytest.fail("shortcut must not rebuild"))
+    monkeypatch.setattr(sys, "argv", command[4:])
+    monkeypatch.setenv("RKAT_OPENAI_API_KEY", "withheld")
+    monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", lambda home: False)
+    launches = []
+
+    async def serve(pin, config, port, **options):
+        pin.verify(executable=True)
+        assert "RKAT_OPENAI_API_KEY" not in source.os.environ
+        launches.append((pin, options["browser_mode"]))
+
+    monkeypatch.setattr(local_team, "serve", serve)
+    source.main()
+    (pin, browser), = launches
+    assert checks == [None, None, git]
+    assert browser and pin.path.parent == tmp_path / "forge/colony-tools"
+    monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", lambda home: home == tmp_path / "forge")
+    source.main()
+    assert len(launches) == 1
+    monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", lambda home: False)
+    pin.path.chmod(0o700)
+    pin.path.write_bytes(b"changed")
+    with pytest.raises(SystemExit):
+        source.main()
+    monkeypatch.setattr(source, "checkout", lambda: "b" * 40)
+    with pytest.raises(ValueError, match="checkout changed"):
+        source.prepare(installed_build=command[-4:])
+    assert len(launches) == 1

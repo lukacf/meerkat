@@ -99,11 +99,7 @@ fn manual(
         return Ok(Binding::Live(http_route(input, source, row, None)?));
     }
     let text = ask(input, "One line of local text this member may read")?;
-    Ok(Binding::Local(json!({
-        "member": member, "operation": operation, "resource": resource, "purpose": purpose,
-        "operator_reviewed": false, "tool": tool, "data": {"text": text},
-        "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
-    })))
+    Ok(Binding::Local(StartupDraft::excerpt(scope, &tool, &text)))
 }
 
 pub(in super::super) fn found(
@@ -150,6 +146,11 @@ impl Names {
         }
     }
     pub(in super::super) fn assign(&mut self, route: &mut Value, resource: &str, number: usize) {
+        let (tool, server) = self.allocate(resource, number);
+        route["server"] = json!(server);
+        route["tool"] = json!(tool);
+    }
+    pub(in super::super) fn allocate(&mut self, resource: &str, number: usize) -> (String, String) {
         let base: String = resource
             .bytes()
             .map(|b| {
@@ -161,8 +162,15 @@ impl Names {
             })
             .take(64)
             .collect();
-        route["server"] = json!(unique(&mut self.servers, &format!("connect-{number}")));
-        route["tool"] = json!(unique(&mut self.tools, &base));
+        // Reuse the embedded host’s reserved-name policy even for a
+        // resource whose punctuation normalizes to a host command.
+        if !meerkat_connect::embedded::valid_tool_name(&base) {
+            self.tools.insert(base.clone());
+        }
+        (
+            unique(&mut self.tools, &base),
+            unique(&mut self.servers, &format!("connect-{number}")),
+        )
     }
 }
 
@@ -178,6 +186,18 @@ fn unique(names: &mut BTreeSet<String>, base: &str) -> String {
 }
 
 impl<'a> StartupDraft<'a> {
+    pub(in super::super) fn excerpt(scope: ReadRequirement<'_>, tool: &str, text: &str) -> Value {
+        let member = scope.member;
+        let operation = &scope.access.operation;
+        let resource = &scope.access.resource;
+        let purpose = scope.purpose;
+        json!({
+            "member": member, "operation": operation, "resource": resource, "purpose": purpose,
+            "operator_reviewed": scope.operator_reviewed, "tool": tool, "data": {"text": text},
+            "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
+        })
+    }
+
     #[cfg(test)]
     pub(in super::super) fn collect(
         team: &'a PortableTeam,
@@ -299,7 +319,17 @@ impl<'a> StartupDraft<'a> {
                 Binding::Report(data) => reports.push(data),
             }
         }
-        let mut file = json!({"project": self.project});
+        Self::encode(self.project, &snapshots, &reports, &routes, &[])
+    }
+
+    pub(in super::super) fn encode(
+        project: &str,
+        snapshots: &[impl serde::Serialize],
+        reports: &[impl serde::Serialize],
+        routes: &[Value],
+        optional_routes: &[Value],
+    ) -> Result<Vec<u8>> {
+        let mut file = json!({"project": project});
         if !reports.is_empty() {
             file["startup_reports"] = json!(reports);
         }
@@ -308,6 +338,9 @@ impl<'a> StartupDraft<'a> {
         }
         if !routes.is_empty() {
             file["startup_http_reads"] = json!(routes);
+        }
+        if !optional_routes.is_empty() {
+            file["http_reads"] = json!(optional_routes);
         }
         document_bytes(&file)
     }

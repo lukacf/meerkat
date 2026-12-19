@@ -114,7 +114,8 @@ impl HttpRoutes {
         Ok(())
     }
 
-    fn owns(&self, router: &McpRouterAdapter, route: &Arc<HttpOffer>) -> bool {
+    /// Check the exact registration before reviewing a new request.
+    pub fn owns(&self, router: &McpRouterAdapter, route: &Arc<HttpOffer>) -> bool {
         std::ptr::eq(router, self.router())
             && self
                 .policy
@@ -132,6 +133,18 @@ impl HttpRoutes {
         decision: &StoredDecision,
         route: &Arc<HttpOffer>,
     ) -> Result<(), AttachError> {
+        self.attach_tracked(session, decision, route)
+            .await
+            .map(|_| ())
+    }
+
+    /// As for [Self::attach], retaining an observation for later access reviews.
+    pub async fn attach_tracked(
+        &self,
+        session: LiveSession<'_, impl Fn() -> Option<meerkat_core::ToolCatalogView>>,
+        decision: &StoredDecision,
+        route: &Arc<HttpOffer>,
+    ) -> Result<live::Attachment, AttachError> {
         if !self.owns(session.router, route) {
             return Err(AttachError::Registration);
         }

@@ -13,19 +13,81 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
-BUILTIN_ARCHIVE = "b8b8ce3a95569844e072919f92bb352ed11b8ca9d773807ea4f2719cafd32a33"
+# Reviewed independently of the operator's runtime and destination.
+WRITER_PINS = json.loads(Path(__file__).with_name("writer-pins.json").read_bytes())
+BUILTIN_ARCHIVE = WRITER_PINS["plain"]
+CHECKED_ARCHIVE = WRITER_PINS["checked"]
+DIRECTORY = b"Private directory for a new report.xlsx > "
+RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
+CONFIRM_NODE = b"Type use node > "
+
+
+def choose_runtime(send, node, output):
+    """Choose a trusted local runtime without publishing a tool or making a model turn."""
+    from agent_terminal import CONNECT
+
+    def step(line, expected=CONNECT):
+        screen = send(line, (CONNECT, RUNTIME, CONFIRM_NODE, DIRECTORY, b"Setup number or cancel > "))
+        if not screen.endswith(expected.decode()):
+            raise AssertionError(f"Expected {expected!r} during runtime review")
+        selected = re.search(r"^Node selected for this session\.\r?$", screen, re.M)
+        if bool(selected) != (expected == DIRECTORY):
+            raise AssertionError("Unexpected Node selection outcome")
+        if output.exists() or re.search(r"^(Candidate 2 |Offer published\.|Open access request\.|"
+                                        r"Grant request |Connector |Agent reply |Model usage )", screen, re.M):
+            raise AssertionError("Runtime selection affected the task or granted access")
+        return screen
+
+    def begin():
+        menu = step("/setup", b"Setup number or cancel > ")
+        # Use only a current host-issued number for the built-in writer.
+        choice = re.search(r'^Setup ([1-9][0-9]*)   Built-in Excel writer · "(?i:meerkat)" via "save_workbook" for ',
+                           menu, re.M)
+        if not choice:
+            raise AssertionError("No built-in Excel setup choice")
+        step(choice[1], RUNTIME)
+
+    def review():
+        begin()
+        confirmation = step(str(node), CONFIRM_NODE)
+        displayed = json.dumps(str(node), ensure_ascii=False)
+        if not re.search(r"^Use " + re.escape(displayed) + r" for local packages in this session\.", confirmation, re.M):
+            raise AssertionError("Unexpected Node path presented for confirmation")
+
+    if not str(node).isprintable():
+        raise ValueError("Choose a printable Node executable path")
+    # The terminal runs in the temporary root. Even a relative path to
+    # the actual trusted executable must be refused before confirmation.
+    for rejected in ("cancel", os.path.relpath(node, output.parents[2])):
+        begin()
+        if not re.search(r"^Setup stopped\.", step(rejected), re.M):
+            raise AssertionError("Expected Node selection to stop")
+        step("/list")
+    review()
+    if not re.search(r'^Setup stopped\. "Cancelled"', step("use nod"), re.M):
+        raise AssertionError("Expected cancellation after mistyped approval")
+    step("/list")
+    review()
+    step("use node", DIRECTORY)
+    print("Checked Node selection, cancellation and refusal before the workbook offer.", flush=True)
 
 
 class Report:
-    def __init__(self, root, args, *, builtin=False):
+    def __init__(self, root, args, *, builtin=False, choose_node=False):
         node = os.environ.get("CONNECT_FIXTURE_NODE") or shutil.which("node")
         if not node:
             raise SystemExit("Set CONNECT_FIXTURE_NODE to a trusted Node 22.2+ executable")
         folder = root / "writer"
-        args.extend(["--node", Path(node).resolve(strict=True)])
+        node = Path(node).resolve(strict=True)
+        if choose_node and not builtin:
+            raise ValueError("Runtime selection requires the built-in Excel writer")
+        self.pending_node = node if choose_node else None
+        if not choose_node:
+            args.extend(["--node", node])
         self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
         self.output = folder / "output/report.xlsx"
         self.builtin = builtin
+        self.source = None
         if builtin:
             self.output.parent.mkdir(parents=True, mode=0o700)
             self.archive = BUILTIN_ARCHIVE
@@ -45,10 +107,35 @@ class Report:
                 ". Put one number per row and include a final row summing Views. "
                 "Use the writer's built-in totals.")
 
+    def require_source(self, digest):
+        if not self.builtin or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("Expected a public text receipt for the built-in writer")
+        self.source = digest
+        self.archive = CHECKED_ARCHIVE
+
     def offer(self, send, *, wrong_pin=False):
         if self.builtin:
-            send("/workbook", b"Private directory for a new report.xlsx > ")
+            if self.pending_node is not None:
+                choose_runtime(send, self.pending_node, self.output)
+                self.pending_node = None
+            else:
+                # An existing --node or previous selection lasts through offer cancellation.
+                prompt = send("/workbook", (DIRECTORY, RUNTIME))
+                if not prompt.endswith(DIRECTORY.decode()):
+                    raise AssertionError("Unexpected second runtime review")
+            if self.source:
+                confirmation = "verify " + self.source
+                send("/verify", f"Type {confirmation} > ".encode())
+                if wrong_pin:
+                    other = "0" * 64 if self.source != "0" * 64 else "1" * 64
+                    if "Cancelled" not in send("verify " + other) or self.output.exists():
+                        raise AssertionError("Accepted a different public text digest")
+                    return
+                send(confirmation, DIRECTORY)
             review = send(str(self.output.parent), b"Type offer excel > ")
+            if self.source and (f'"source_sha256": "{self.source}"' not in review or
+                                '"source_file": "' not in review):
+                raise AssertionError("Missing the selected public source pin")
             if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
                 raise AssertionError("Unexpected built-in writer or output")
             return
@@ -67,7 +154,7 @@ class Report:
         verify(self.output, self.numbers, reply)
 
     def install_and_write(self, send, *, single_request):
-        if not self.builtin:
+        if not self.builtin or self.source:
             self.offer(send, wrong_pin=True)
         self.offer(send)
         send("cancel")
@@ -158,8 +245,13 @@ def verify_departures(cells, digest):
     heading = cells.get("D2")
     if not isinstance(heading, str) or not re.fullmatch(r"Departures from Bern, [^\n]+:", heading):
         raise AssertionError("Missing the original Bern board heading")
+    # The live service can return more departures than its requested limit.
+    # The paired Core digest fixes the complete ordered result independently.
+    count = sum(key.startswith("C") and key != "C1" for key in cells)
+    if not 4 <= count <= 1000:
+        raise AssertionError("Expected at least four departures within the workbook limit")
     original = [heading]
-    for row in range(2, 6):
+    for row in range(2, count + 2):
         source = cells.get(f"C{row}")
         if not isinstance(source, str):
             raise AssertionError("Missing a source line")
@@ -170,17 +262,19 @@ def verify_departures(cells, digest):
                          f"C{row}": source, f"D{row}": heading})
         original.append(source)
     if cells != expected:
-        raise AssertionError("Workbook differs from the four printed departures")
+        columns = sorted({key[0] for key in cells.keys() | expected.keys()
+                          if cells.get(key) != expected.get(key)})
+        raise AssertionError(f"Workbook differs from the printed departures in columns {columns}")
 
     def matches(lines):
         return hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest
 
     if not matches(original):
-        # These four rows are fixed by the reviewed read. Diagnose a reorder
-        # without logging service data or accepting an alternative digest.
-        if any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
+        # Bound this diagnostic to 24 permutations, regardless of response size.
+        if count == 4 and any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
             raise AssertionError("Workbook changed the order of the four departures")
         raise AssertionError("Workbook did not preserve the Core result byte for byte")
+    return count
 
 
 def verify(path, numbers, reply):

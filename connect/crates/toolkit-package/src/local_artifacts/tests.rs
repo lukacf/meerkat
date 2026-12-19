@@ -323,6 +323,10 @@ impl Fixture {
             .filter(|entry| entry.file_name().to_string_lossy().eq("prepared"))
             .count()
     }
+    fn inspection_root(&self) -> cap_std::fs::Dir {
+        std::fs::set_permissions(self.root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        cap_std::fs::Dir::open_ambient_dir(self.root.path(), cap_std::ambient_authority()).unwrap()
+    }
 }
 // Read-only trees deliberately survive handle drops. Test teardown owns its
 // temporary root, so it may restore permissions before TempDir removes it.
@@ -598,7 +602,59 @@ fn selected_pin_and_all_dependency_bytes_are_required() {
     ));
 }
 
+#[test]
+fn inspection_zip_seals_the_pinned_tree_without_publishing_an_installation() {
+    let fixture = Fixture::new();
+    let raw = archive(
+        &[("nested/server", b"one"), ("data", b"two")],
+        zip::CompressionMethod::Deflated,
+    );
+    let pin = ContentDigest::of_bytes(&raw);
+    let limits = PreparationLimits::default();
+    materialize_inspection_zip(fixture.inspection_root(), &raw, &pin, &limits).unwrap();
+    let root = &fixture.preparer.root;
+    let tree = open_directory(root, "tree").unwrap();
+    for (path, expected) in [("nested/server", b"one"), ("data", b"two")] {
+        let mut file = open_relative(&tree, path).unwrap();
+        check_regular(&file, Some(EXECUTABLE_MODE)).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), expected);
+    }
+    assert_eq!(std::fs::read_dir(fixture.root.path()).unwrap().count(), 1);
+    assert!(materialize_inspection_zip(fixture.inspection_root(), &raw, &pin, &limits).is_err());
+}
+
+#[test]
+fn inspection_zip_checks_the_pin_and_private_root_before_writing() {
+    let fixture = Fixture::new();
+    let raw = archive(&[("server", b"ok")], zip::CompressionMethod::Stored);
+    let limits = PreparationLimits::default();
+    let wrong = ContentDigest::of_bytes(b"different");
+    assert!(matches!(
+        materialize_inspection_zip(fixture.inspection_root(), &raw, &wrong, &limits),
+        Err(PreparationError::DigestMismatch)
+    ));
+    let root = fixture.inspection_root();
+    std::fs::set_permissions(fixture.root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        materialize_inspection_zip(root, &raw, &ContentDigest::of_bytes(&raw), &limits).is_err()
+    );
+    assert!(!fixture.root.path().join("tree").exists());
+}
+
 fn rejects_zip(bytes: &[u8], entrypoint: &str) {
+    let inspection = Fixture::new();
+    assert!(
+        materialize_inspection_zip(
+            inspection.inspection_root(),
+            bytes,
+            &ContentDigest::of_bytes(bytes),
+            &PreparationLimits::default(),
+        )
+        .is_err()
+    );
+    assert!(!inspection.root.path().join("escape").exists());
     let fixture = Fixture::new();
     assert!(
         fixture

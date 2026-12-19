@@ -5,6 +5,13 @@ new game. **Improve** asks the producer to revise the most visited game
 from a fresh analytics report. A playtester reviews the proposed source
 in both workflows. Each delivery needs separate operator approval.
 
+In Forge, you can also revise a privately saved **Daily prototype**.
+Under **Private builds**, choose **Revise build** beside its completed
+run. Review the feedback and full HTML before choosing **Run revision
+once**. Both members receive the source. Use a normal **Improve** run
+for analytics-driven changes. That workflow always takes its source from
+a fresh report and ignores source supplied in the inputs.
+
 The studio runs privately. Let people choose games on one supervised
 computer or use aggregate counts from your own analytics. The example
 keeps no player identities and makes no public or automatic deliveries.

@@ -32,18 +32,13 @@ class StudioGuide:
     async def message(self, prompt, blueprint, *, guide_context):
         assert "A daily goal alone never enables scheduling" in prompt
         assert 'may request build.publish with effect "write" and review "operator"' in prompt
-        assert "The producer can propose a build in chat." in prompt
         assert "depends directly on the producer" in prompt
         assert "\nPlease review build.publish on RESOURCE for PURPOSE (MEMBER).\n" in prompt
-        assert "/publish NUMBER RUN_ID STEP" in prompt and "separate operator confirmation" in prompt
+        assert "separate operator confirmation" in prompt
         assert 'Playtest [{"tap":"Start"},{"expect":"Ready"}]' in prompt
-        assert "/playtest NUMBER RUN_ID STEP" in prompt
         assert "No team member runs code." in prompt
-        assert "/compare NUMBER RUN_A RUN_B STEP" in prompt
-        assert "private_replay.source_html" in prompt and "Ask before including this option" in prompt
-        assert "/report during startup setup" in prompt
+        assert "changing private JSON report" in prompt
         assert "analytics.read on" in prompt and "arcade-usage for game-improvement" in prompt
-        assert "Players choose freely" in prompt and "balanced A/B comparison" in prompt
         assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]

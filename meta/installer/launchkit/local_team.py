@@ -27,7 +27,7 @@ MAX_TEAM_BYTES = 1 << 20
 
 def check_size(content: bytes):
     if len(content) > MAX_TEAM_BYTES:
-        raise UnsupportedTeam("This team exceeds the terminal review limit. Use the file handoff.")
+        raise UnsupportedTeam("This team exceeds the local review limit. Use the file handoff.")
 
 
 def preview_check(plan) -> dict:
@@ -41,7 +41,7 @@ def preview_check(plan) -> dict:
         return {"label": label, "status": "unavailable",
                 "detail": "Check the member requirements for the local handoff."}
     return {"label": label, "status": "available",
-            "detail": "The team fits terminal review. Model settings and service reads still need destination checks."}
+            "detail": "The team fits local review. Model settings and service reads still need destination checks."}
 
 
 @dataclass(frozen=True)
@@ -145,26 +145,31 @@ class Terminal:
                 self._selection = Future()
 
 
+def selected_team(state, identity: str, version: int, digest: str, daily: DailyDraft | None = None) -> SelectedTeam:
+    """Validate the exact accepted revision while the Guide store holds admission."""
+    if (state.get("id") != identity or state.get("version") != version
+            or state.get("status") != "ready" or state.get("proposal") is not None
+            or (state.get("operation") or {}).get("status") == "running"):
+        raise DraftConflict("Apply your design and review the current team again.")
+    content = export_team(state["blueprint"])
+    try:
+        check_size(content)
+    except UnsupportedTeam as error:
+        raise DraftConflict(str(error)) from None
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise DraftConflict("This review no longer matches the saved team.")
+    project = state["blueprint"]["project"]["slug"]
+    if daily and not any(flow["id"] == daily.flow for flow in state["blueprint"].get("flows", [])):
+        raise DraftConflict("Choose a workflow from the current team.")
+    return SelectedTeam(identity, version, project, digest, content, daily)
+
+
 def _select(store, terminal: Terminal, identity: str, version: int, digest: str, daily: DailyDraft | None):
     # Never start a process under the saved Guide's writer reservation.
     reserved = None
     try:
         with store.build_admission(identity) as state:
-            if (state.get("id") != identity or state.get("version") != version
-                    or state.get("status") != "ready" or state.get("proposal") is not None
-                    or (state.get("operation") or {}).get("status") == "running"):
-                raise DraftConflict("Apply your design and review the current team again.")
-            content = export_team(state["blueprint"])
-            try:
-                check_size(content)
-            except UnsupportedTeam as error:
-                raise DraftConflict(str(error)) from None
-            if hashlib.sha256(content).hexdigest() != digest:
-                raise DraftConflict("This review no longer matches the saved team.")
-            project = state["blueprint"]["project"]["slug"]
-            if daily and not any(flow["id"] == daily.flow for flow in state["blueprint"].get("flows", [])):
-                raise DraftConflict("Choose a workflow from the current team.")
-            team = SelectedTeam(identity, version, project, digest, content, daily)
+            team = selected_team(state, identity, version, digest, daily)
             terminal.offer(team)
             reserved = team
     except BaseException:
@@ -296,17 +301,60 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
 
 async def serve(operator: Path | ExactFile, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
                 playtest_runner: Path | None = None, find_reads: str | None = None, web_search: bool = False,
-                exa_search: bool = False, *, colony_env: dict[str, str] | None = None):
+                exa_search: bool = False, *, colony_env: dict[str, str] | None = None,
+                browser_mode: bool = False):
     # Importing the server restores Guide settings into the process. The
     # colony keeps the operator's original, separately selected credentials.
     colony_env = dict(os.environ if colony_env is None else colony_env)
     import uvicorn
     from .server import STUDIO_ROOT, app
 
-    terminal = Terminal(Finder.selected(find_reads, web_search, exa_search))
-    app.state.local_team_terminal = terminal
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
+    if browser_mode:
+        if any((read_catalog, playtest_runner, find_reads, web_search, exa_search)):
+            raise ValueError("These setup options require the terminal operator.")
+        from .browser_colony import BrowserColony
+        from .colony_browser_session import ColonyBrowserSession
+        from .colony_client import ColonyClient, ColonyError
+        from .server import architect
+
+        client = ColonyClient(STUDIO_ROOT, operator, config, colony_env=colony_env)
+        try:
+            models = await client.guide_models()
+        except ColonyError:
+            # Older hosts can still manage deployments. Never substitute a
+            # different model for a saved selection we cannot check.
+            models = {}
+        session = ColonyBrowserSession(port, STUDIO_ROOT)
+        host = BrowserColony(client)
+        architect.guide_model_choices = models
+        app.state.colony_browser = session
+        app.state.browser_colony = host
+
+        def browser_opened(task):
+            # Failure to open the browser must not leave an inaccessible server.
+            if not task.cancelled() and task.exception() is not None:
+                http.should_exit = True
+
+        opening = asyncio.create_task(session.open_when_ready(http))
+        opening.add_done_callback(browser_opened)
+        try:
+            await http.serve()
+            if opening.done():
+                await opening
+        finally:
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            session.close()
+            del app.state.colony_browser
+            del app.state.browser_colony
+            architect.guide_model_choices = None
+            await host.close()
+        return
+
+    terminal = Terminal(Finder.selected(find_reads, web_search, exa_search))
+    app.state.local_team_terminal = terminal
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
     worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner,
                                          colony_env=colony_env))

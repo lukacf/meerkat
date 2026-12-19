@@ -218,3 +218,31 @@ test('response-body admission retains exact current responses and refuses stale 
         }
       });
 });
+
+test('colony confirmations allow the host to check the instance and finish sign-in without replay', async t => {
+  const { colonyFetch } = await import('./colony-session.mjs');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  globalThis.window = {
+    location: { protocol: 'http:', hostname: '127.0.0.1' },
+    sessionStorage: { getItem: () => 'x'.repeat(43) },
+  };
+  t.after(() => { delete globalThis.window; });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    requests.push(options);
+    return new Promise(() => {});
+  });
+  for (const [action, deadline] of [['confirm', 345000], ['cancel', 240000]]) {
+    const body = { action: 'control', instance: 'instance', command: { action, review_id: 'review' } };
+    const pending = colonyFetch('example', { body });
+    const expired = assert.rejects(pending, error => error.code === 'read_timeout');
+    await new Promise(resolve => setImmediate(resolve));
+    const { signal } = requests.at(-1);
+    t.mock.timers.tick(deadline - 1);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    await expired;
+    assert.equal(signal.aborted, true);
+  }
+  assert.deepEqual(requests.map(({ body }) => JSON.parse(body).command.action), ['confirm', 'cancel']);
+});

@@ -59,7 +59,7 @@ with a private test home. This builds the host and the Guide gateway
 from the same checkout. You can skip the manual build above.
 
 ```sh
-./meta/installer/meta-forge serve --colony --home "$HOME/.forge-colony-test"
+./meta/installer/meta-forge serve --colony --terminal --home "$HOME/.forge-colony-test"
 ```
 
 Use a fresh directory for a new test. To select the team's local model
@@ -1372,6 +1372,7 @@ unreachable. Copy the file outside the repository and review these fields.
 | `hosted` | For a bundled route, choose the exact identity, strategy and library digest from `hosted-reads`. Supply exactly one of `hosted` and `url`. |
 | `account` | For OAuth, use the provider's stable subject ID. Keep passwords and tokens out of this file. |
 | `public_definition_sha256` | For a public HTTPS read, use the definition digest from inspection and omit `account`. Only direct URLs support this mode. |
+| `public_result_kib` | Optional for an account-free public read only. Use the number `16` (default) or `64` for the maximum UTF-8 text returned per call. Larger results may increase model costs. |
 | `raw_operation` | Review the actual server operation. It must be read-only and restrict the result to the declared resource for the reviewed arguments. |
 | `public_arguments` | Pin all arguments, or omit for `{}`. Treat the arguments as visible to the member and its model. Never include secrets, private data or account details. |
 
@@ -1395,8 +1396,8 @@ A startup route authorizes this exact read throughout the deployment,
 without a later grant. It belongs in the base file only. Before starting
 Meta, the host lists tools and checks the OAuth account or the pinned
 public definition and arguments. This makes no tool call. For public
-reads, the host exposes a tool with no arguments to the member and
-rechecks the pin and fixed arguments on each connection.
+reads, the member normally calls a tool with no arguments. The host
+rechecks the pin and the complete argument object on each connection.
 The ready message confirms roster readiness. Account access and service
 availability can change after the check. Treat an unavailable read as
 missing input. Use `http_reads` for access that needs a separate grant.
@@ -1408,10 +1409,33 @@ can be Toolkit identifiers, booleans or integers from 0 through
 Reordering keys is fine. Changing issue 42 to 43, sending `"42"` as a
 string or adding a field fails.
 
+For a public search, the destination can add one `public_search` field
+alongside `public_arguments` on the route. For example, use the following
+fields if the inspected operation accepts a string named `query`.
+
+```json
+{
+  "public_arguments": {},
+  "public_search": {
+    "parameter": "query",
+    "phrases": ["Azure Functions hosting", "Azure Functions containers"]
+  }
+}
+```
+
+The member calls the local tool with one `choice` from the list. The host
+uses the corresponding approved phrase as `query` and includes the fixed
+arguments. The parameter counts toward the 16 keys and cannot also appear
+in the fixed arguments. List one to eight distinct public phrases, each
+up to 120 characters. Begin each word with an ASCII letter or digit. Use
+only ASCII letters, digits, dots, underscores, plus signs and hyphens in
+a word. Separate words with one space. All choices are visible to the
+model. Keep private data out of them.
+
 OAuth services must support Core's browser login and account verification.
 Public inspection requires a standalone host without governance or
 confinement. Confirm independently that the operation is read-only and
-the fixed arguments limit its scope. Connect cannot verify what a server
+each approved argument combination limits its scope. Connect cannot verify what a server
 does behind an operation name.
 
 With `team` and `pin` from the first example, check the entire

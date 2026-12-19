@@ -206,6 +206,41 @@ pub fn inspect_zip_selection(
     })
 }
 
+/// Materialize a pinned ZIP snapshot in `root/tree` for temporary inspection.
+/// The caller supplies an empty, private 0700 directory, keeps exclusive
+/// custody through use, and owns cleanup, including any partial tree on error.
+/// Sealed directories have mode 0500. This creates no installation receipt
+/// and conveys no permission to launch the software.
+pub fn materialize_inspection_zip(
+    root: cap_std::fs::Dir,
+    raw: &[u8],
+    expected: &ContentDigest,
+    limits: &PreparationLimits,
+) -> Result<()> {
+    limits.validate()?;
+    if raw.len() as u64 > limits.maximum_raw_bytes {
+        return Err(PreparationError::Limit("raw ZIP"));
+    }
+    if &ContentDigest::of_bytes(raw) != expected {
+        return Err(PreparationError::DigestMismatch);
+    }
+    // cap-std can supply an O_PATH handle. Reopen it for enumeration.
+    let root = open_directory(&root.into_std_file(), ".")?;
+    check_directory(&root, 0o700)?;
+    check_names(&root, &[])?;
+    let tree = create_directory(&root, "tree")?;
+    let (inventory, _) = zip32::scan_zip(
+        &mut io::Cursor::new(raw),
+        Some(&tree),
+        limits,
+        &mut BTreeMap::new(),
+        0,
+        0,
+    )?;
+    seal_tree(&tree, &inventory)?;
+    verify_tree(&tree, &inventory, limits)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EvidenceBody {

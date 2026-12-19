@@ -35,6 +35,7 @@ case "$1:${2:-}" in
   -m:venv) mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; exit 0 ;;
   -m:pip) if [ "$3" = install ] && [ "${FAIL_STEP:-}" = pip ]; then exit 17; fi; exit 0 ;;
   -m:uvicorn) exit 0 ;;
+  -B:-P) if [ "${CAPTURE_CLI:-}" = yes ]; then exit 0; fi ;;
 esac
 exec "$REAL_PYTHON" -S -B "$@"
 """)
@@ -143,3 +144,10 @@ def test_checkout_upgrade_and_failed_repreparation_invalidate_setup(checkout):
     result, calls = run(*launch)
     assert result.returncode == 0, result.stderr
     assert calls.count("npm --prefix web run build --silent") == 3
+
+
+def test_no_arguments_in_a_checkout_open_the_colony_browser(checkout):
+    _, _, run = checkout
+    result, calls = run("meta-forge", CAPTURE_CLI="yes")
+    assert result.returncode == 0, result.stderr
+    assert "-B -P -m launchkit.cli serve --colony" in calls

@@ -97,7 +97,11 @@ A bookmark of the local address does not grant access to colony controls.
    update and an editor check it against a calendar before drafting a
    briefing.” Set up the Guide provider in the browser when prompted.
 2. **Refine** the design. Check the members, instructions and workflows.
-   Choose **Use this plan** when ready.
+   Check which reads are required at startup. To let a team start
+   without one, choose **Ask Guide to make optional** beside that read.
+   This sends the revised design to the Guide for review. Check that the
+   read now appears under **Optional requests for operator review** before
+   choosing **Use this plan**.
 3. **Connect services**. Set up the team's model access and choose
    **Review team and services**. For each requested source, check who
    receives what data. Verify the endpoint, operation and arguments.
@@ -160,6 +164,16 @@ publisher before choosing it. Sending a research request grants no access.
 extra pages share eight attempts across all reads in this setup. If a
 lookup fails, you can still choose a previous result or enter a verified
 address.
+
+For a service that needs an account, choose **MCP service with sign-in**
+and **Find a service with sign-in**. If you already picked an address in
+the public search, choose **Use this address with sign-in** before selecting
+an operation. Only the address carries over. Check the publisher and your
+host’s sign-in support independently. A registry listing cannot confirm either.
+Enter the verified account subject ID and the exact read operation from the
+provider. Review the arguments and access before approval. Sign-in happens
+separately, after approval for startup reads or after deployment for optional
+reads. Never put passwords or tokens in this form.
 
 For an account-free public server, choose **Public MCP service or registry**.
 Check the address and confirm the hostname to list its tools. If you need

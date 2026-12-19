@@ -57,18 +57,31 @@ export function CapabilityRequirements({ plan, packageReason, editor }) {
   );
 }
 
-function MemberReads({ plan }) {
+export function MemberReads({ plan, proposal = false, onDefer, disabled }) {
   const members = Object.entries(plan.requirements || {});
+  if (!members.some(([, requirements]) => requirementGroups.some(([group]) =>
+    requirements[group]?.some(row => row.effect === "read")))) return null;
   return <section className="portable-reads" aria-label="Requested reads">
+    {proposal && <p>Check when each member gets access. Ask the Guide to change the plan if the timing is wrong.</p>}
     {requirementGroups.map(([group, title]) => {
       const rows = members.flatMap(([member, requirements]) =>
         (requirements[group] || []).filter(row => row.effect === "read").map(row => (
           <li key={JSON.stringify([member, row.operation, row.resource])}>
             <strong>{member}</strong> {group === "needs" ? "needs to read" : "may ask to read"} <strong>{row.resource}</strong>
             <small>{row.operation} · {row.purpose}</small>
+            {onDefer && group === "needs" && row.role === "service_connector" &&
+              <button type="button" className="setup-action" disabled={disabled}
+                aria-label={`Ask Guide to make ${row.operation} on ${row.resource} optional for ${member}`}
+                onClick={() => onDefer(member, row)}>Ask Guide to make optional</button>}
           </li>
         )));
-      return rows.length > 0 && <div key={group}><h3>{title}</h3><ul>{rows}</ul></div>;
+      return rows.length > 0 && <div key={group}>
+        <h3>{title}</h3>
+        {proposal && <p>{group === "needs"
+          ? "Once approved, these reads are available from startup without a separate grant."
+          : "You can skip these reads. Each configured read needs a separate grant after deployment."}</p>}
+        <ul>{rows}</ul>
+      </div>;
     })}
   </section>;
 }

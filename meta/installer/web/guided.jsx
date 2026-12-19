@@ -22,8 +22,8 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
-import { canReviewPortableTeam, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
-import { PortableTeamReview } from "./capability-requirements.jsx";
+import { canReviewPortableTeam, changeReadRequirement, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
+import { MemberReads, PortableTeamReview } from "./capability-requirements.jsx";
 import { guideModel } from "./colony-session.mjs";
 import { QuitButton, QuitDialog } from "./quit-forge.jsx";
 import { BrowserColonySetup, LocalColonyReview } from "./colony-setup.jsx";
@@ -774,7 +774,7 @@ export function GuidedSetup({
     sendingToken = useRef(null),
     packagePreparing = useRef(false),
     terminalOwner = useRef(null),
-    countPreparing = useRef(null);
+    editPreparing = useRef(null);
   const chatScroll = useRef(null),
     conversationRef = useRef(null),
     questionRef = useRef(null),
@@ -1717,19 +1717,30 @@ export function GuidedSetup({
       options.expectedGuide?.id ? { expectedGuide: options.expectedGuide } : {});
     return true;
   }
-  async function changeCount(classId, count) {
+  function changeCount(classId, count) {
+    return editProposal(base => resizeClass(base, classId, count));
+  }
+  function deferRead(member, row) {
+    if (!browserColony || blocked || state !== latestState.current || timeline.authenticationRequired) return;
+    // Resolve the original row by reference in the displayed plan. Never
+    // carry the selection across a change of guide, version or proposal.
+    return editProposal(base => changeReadRequirement(base, { member, group: "needs", row },
+      { member, group: "may_request", operation: row.operation, resource: row.resource, purpose: row.purpose }),
+      { exact: true });
+  }
+  async function editProposal(change, { exact = false } = {}) {
     const guide = latestState.current, flags = latestLifecycle.current?.flags;
     const plan = latestManualNote.current?.blueprint || guide?.proposal || guide?.blueprint;
-    if (!plan || countPreparing.current || processing.current || packagePreparing.current || loadGate.current.pending() ||
+    if (!plan || editPreparing.current || processing.current || packagePreparing.current || loadGate.current.pending() ||
         !flags?.active || flags?.designBusy || flags?.packageBusy || latestManualNote.current ||
         guide?.operation?.status === "running" || latestInput.current.key !== inputKey(guide)) return;
     const pending = { navigationToken: loadGate.current.token(), guide: { id: guide?.id, version: guide?.version },
       inputs: canonicalJson({ plan, brief: guide?.brief }), manual: canonicalJson(latestManualNote.current), base: clone(plan) };
-    countPreparing.current = pending;
+    editPreparing.current = pending;
     const current = () => {
       const selected = latestState.current, lifecycle = latestLifecycle.current?.flags;
       const selectedPlan = latestManualNote.current?.blueprint || selected?.proposal || selected?.blueprint;
-      return countPreparing.current === pending && loadGate.current.current(pending.navigationToken) && !loadGate.current.pending() &&
+      return editPreparing.current === pending && loadGate.current.current(pending.navigationToken) && !loadGate.current.pending() &&
         selected?.id === pending.guide.id && selected?.version === pending.guide.version &&
         latestInput.current.key === inputKey(selected) && !!selectedPlan &&
         pending.inputs === canonicalJson({ plan: selectedPlan, brief: selected?.brief }) &&
@@ -1738,18 +1749,18 @@ export function GuidedSetup({
     };
     setPackageBusy(true);
     try {
-      const checked = await request("/api/blueprint/import", {
-        method: "POST",
-        body: resizeClass(pending.base, classId, count),
-      });
+      const candidate = change(plan);
+      const checked = await request("/api/blueprint/import", { method: "POST", body: candidate });
       if (!current()) return;
+      if (exact && canonicalJson(checked.blueprint) !== canonicalJson(candidate))
+        throw new Error("The checked proposal changed other settings. Ask the Guide to review this read.");
       const feedback = manualFeedback(pending.base, checked.blueprint);
       if (feedback) queueManual(feedback, { expectedGuide: pending.guide, isCurrent: current });
     } catch (e) {
       if (current()) setError(e.message);
     } finally {
-      if (countPreparing.current === pending) {
-        countPreparing.current = null;
+      if (editPreparing.current === pending) {
+        editPreparing.current = null;
         setPackageBusy(false);
       }
     }
@@ -2953,6 +2964,8 @@ export function GuidedSetup({
                           : "Linux"}
                     </span>
                   </div>
+                  {browserColony && <MemberReads plan={plan} proposal onDefer={deferRead}
+                    disabled={blocked || timeline.authenticationRequired} />}
                   <p className="setup-review-expectation">
                     {browserColony
                       ? "Save this design to review the team and connect services. You decide when to deploy."

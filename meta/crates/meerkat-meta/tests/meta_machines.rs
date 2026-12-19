@@ -11,6 +11,10 @@ mod attempt;
 mod batch;
 #[path = "../src/runtime/delivery/machine.rs"]
 mod calls;
+#[path = "../src/identity_first/held_bootstrap/setup.rs"]
+mod held;
+#[path = "meta_machines/held_cases.rs"]
+mod held_cases;
 #[path = "../src/runtime/gating/notice.rs"]
 mod notice;
 #[path = "meta_machines/owners.rs"]
@@ -259,6 +263,7 @@ fn current_machine_artifacts() {
         send,
         batch::AnnouncementBatchMachineState::schema(),
         transaction::TopologyTransactionMachineState::schema(),
+        held::HeldSetupMachineState::schema(),
         lifecycle_schema(),
     ]
     .iter()

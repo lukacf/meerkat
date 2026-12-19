@@ -919,13 +919,7 @@ fn held_setup_prelude(
                 observer(phase);
             }
         };
-        if terminal.is_aborted() {
-            return Err(
-                crate::identity_first::IdentityRuntimeError::HeldBootstrapRefused(
-                    terminal.abort_refusal(),
-                ),
-            );
-        }
+        terminal.check_pending()?;
         report(UnifiedRuntimeBootstrapPhase::RegisterPersistedOwners);
         report(UnifiedRuntimeBootstrapPhase::Activate);
         pending.activate().await.map_err(|error| {

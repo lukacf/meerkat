@@ -41,6 +41,11 @@ const BRIDGES: &[Bridge] = &[
         consumers: &[("apply", 1)],
     },
     Bridge {
+        path: "identity_first/held_bootstrap.rs",
+        machines: &["HeldSetupMachine"],
+        consumers: &[("advance", 1)],
+    },
+    Bridge {
         path: "identity_first/runtime/lifecycle_projection.rs",
         machines: &["LifecycleAttemptMachine"],
         consumers: &[("step", 1)],

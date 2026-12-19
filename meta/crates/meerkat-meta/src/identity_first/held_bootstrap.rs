@@ -124,9 +124,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex};
 
+use futures::FutureExt as _;
 use meerkat_core::ToolSurfaceSelection;
 use meerkat_mob::{ControllerRouteObservation, HeldSpawnDeadline};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -134,6 +135,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use super::orchestrator::RestoreFlowResult;
 use super::runtime::IdentityRuntimeError;
 use super::types::AgentIdentity;
+
+mod setup;
+use setup::{HeldSetupMachineAuthority, HeldSetupMachineMutator, SetupEffect, SetupInput};
 
 /// A fresh roster member held before its publication: its identity, the
 /// exact tool surface selection its construction was finished with, and the
@@ -173,6 +177,8 @@ pub enum HeldBootstrapRefusal {
     DeadlineElapsed,
     /// The host refused to complete its application.
     HostRefused(String),
+    /// The invocation ended without an answer from the host.
+    HostInterrupted,
     /// The caller of the held bootstrap went away before it settled.
     CallerAbandoned,
 }
@@ -203,6 +209,7 @@ impl std::fmt::Display for HeldBootstrapRefusal {
                 f.write_str("the setup deadline passed before the pass recorded an activation")
             }
             Self::HostRefused(reason) => write!(f, "the host refused its application: {reason}"),
+            Self::HostInterrupted => f.write_str("the host callback ended without an answer"),
             Self::CallerAbandoned => {
                 f.write_str("the caller of the held bootstrap went away before it settled")
             }
@@ -210,41 +217,13 @@ impl std::fmt::Display for HeldBootstrapRefusal {
     }
 }
 
-/// Raised when the caller of a held bootstrap goes away. It covers
-/// abandonment before the pass's terminal decision: it is then the pass's
-/// `Abort`, so the bootstrap's owned task aborts every held member, joins
-/// the host's still running callback and cleans up, instead of waiting on a
-/// caller that will never complete. Once `Activate` has been recorded,
-/// abandonment changes nothing and nothing is rolled back retroactively; the
-/// published members stay published.
-#[derive(Clone)]
-pub(crate) struct HeldAbandonment(watch::Sender<bool>);
-
-impl HeldAbandonment {
-    pub(crate) fn new() -> Self {
-        Self(watch::Sender::new(false))
-    }
-
-    pub(crate) fn abandon(&self) {
-        self.0.send_replace(true);
-    }
-
-    /// Resolves once the caller is gone.
-    pub(crate) async fn abandoned(&self) {
-        let mut abandoned = self.0.subscribe();
-        let _ = abandoned.wait_for(|abandoned| *abandoned).await;
-    }
-}
-
-/// Held by the caller of a tracked held bootstrap: dropping it before the
-/// bootstrap's start returns abandons it. The caller's loss is recorded as
-/// the setup's terminal `Abort` (unless a decision is already recorded), so
-/// no later setup step starts once the one already entered settles.
-pub(crate) struct AbandonOnDrop(Option<(HeldAbandonment, Arc<HeldTerminal>)>);
+/// The tracked operation keeps the setup owner. Losing the caller
+/// supplies one observation to it, including during the prelude.
+pub(crate) struct AbandonOnDrop(Option<Arc<HeldTerminal>>);
 
 impl AbandonOnDrop {
-    pub(crate) fn new(abandonment: HeldAbandonment, terminal: Arc<HeldTerminal>) -> Self {
-        Self(Some((abandonment, terminal)))
+    pub(crate) fn new(terminal: Arc<HeldTerminal>) -> Self {
+        Self(Some(terminal))
     }
 
     pub(crate) fn settled(mut self) {
@@ -254,9 +233,8 @@ impl AbandonOnDrop {
 
 impl Drop for AbandonOnDrop {
     fn drop(&mut self) {
-        if let Some((abandonment, terminal)) = self.0.take() {
+        if let Some(terminal) = self.0.take() {
             terminal.abandon();
-            abandonment.abandon();
         }
     }
 }
@@ -284,96 +262,64 @@ pub(crate) async fn deadline_reached(deadline: HeldSpawnDeadline) {
     .await;
 }
 
-/// One held setup's terminal decision, shared by its pass, its members, the
-/// host's [`HeldCompletion`] and the public start. The first decision
-/// recorded is final, so an `Abort` never later becomes an `Activate`.
-/// Deadline first, by the clock: no `Activate` is recorded at or after the
-/// deadline, and a deadline that passes undecided is recorded as an `Abort`
-/// by whichever observer sees it first.
+/// One held setup. Polling, loss of a caller, the roster and the
+/// completion future enter the same transition relation. The watch only
+/// distributes a receipt. It cannot grant an invocation or change an end.
 pub(crate) struct HeldTerminal {
     deadline: HeldSpawnDeadline,
-    decision: watch::Sender<Option<HeldDecision>>,
-    /// Whether the caller's loss recorded the terminal `Abort`.
-    abandoned: AtomicBool,
+    owner: Mutex<HeldSetupMachineAuthority>,
+    published: watch::Sender<Option<Receipt>>,
+}
+
+#[derive(Clone)]
+enum Receipt {
+    Activated,
+    Refused(Arc<HeldBootstrapRefusal>),
+}
+
+impl Receipt {
+    fn refusal(&self) -> Option<IdentityRuntimeError> {
+        match self {
+            Self::Activated => None,
+            Self::Refused(reason) => Some(IdentityRuntimeError::HeldBootstrapRefused(
+                (**reason).clone(),
+            )),
+        }
+    }
+}
+
+enum Evidence<'a> {
+    Poll {
+        abandoned: bool,
+    },
+    Census {
+        expected: usize,
+        arrived: usize,
+        missing: Option<&'a AgentIdentity>,
+        ended: bool,
+    },
+    StartHost,
+    Answer(&'a Result<(), String>),
+    HostLost,
+}
+
+enum Instruction {
+    Wait,
+    Prepare,
+    Ask,
+    End(Receipt),
+}
+
+fn protocol_error() -> IdentityRuntimeError {
+    IdentityRuntimeError::Internal("held setup received inconsistent transition evidence".into())
 }
 
 impl HeldTerminal {
     pub(crate) fn new(deadline: HeldSpawnDeadline) -> Self {
         Self {
             deadline,
-            decision: watch::Sender::new(None),
-            abandoned: AtomicBool::new(false),
-        }
-    }
-
-    /// The setup's caller went away: record `Abort` unless a decision is
-    /// already recorded, deadline first (a deadline that passed undecided is
-    /// that `Abort`'s cause, not the caller's loss). Every observer of the
-    /// terminal then sees it, so no later setup step starts.
-    pub(crate) fn abandon(&self) {
-        if self.current().is_some() {
-            return;
-        }
-        self.decision.send_if_modified(|decision| {
-            if decision.is_some() {
-                return false;
-            }
-            self.abandoned.store(true, Ordering::Release);
-            *decision = Some(HeldDecision::Abort);
-            true
-        });
-    }
-
-    /// Why an `Abort` recorded before the pass's own answer ended the setup:
-    /// the caller's loss when that recorded it, the deadline otherwise.
-    pub(crate) fn abort_refusal(&self) -> HeldBootstrapRefusal {
-        if self.abandoned.load(Ordering::Acquire) {
-            HeldBootstrapRefusal::CallerAbandoned
-        } else {
-            HeldBootstrapRefusal::DeadlineElapsed
-        }
-    }
-
-    /// Record `Abort` for `refusal` unless a decision is already recorded,
-    /// and return the refusal naming the terminal decision's actual cause:
-    /// an `Abort` recorded earlier (its deadline, or its caller's loss) keeps
-    /// its own cause instead of being relabelled by this later observation.
-    pub(crate) fn abort_with(&self, refusal: HeldBootstrapRefusal) -> HeldBootstrapRefusal {
-        let mut recorded = false;
-        self.decision.send_if_modified(|decision| {
-            if decision.is_some() {
-                return false;
-            }
-            *decision = Some(HeldDecision::Abort);
-            recorded = true;
-            true
-        });
-        if recorded {
-            refusal
-        } else {
-            self.abort_refusal()
-        }
-    }
-
-    /// The host's completion answered: `Ok` records `Activate` (one at or
-    /// after the deadline is an `Abort`), anything else `Abort`. A refusal
-    /// names the terminal decision's actual cause, and the callback's own
-    /// settlement is kept apart.
-    pub(crate) fn settle_answer(
-        &self,
-        answered: Result<(), String>,
-    ) -> Result<(), (HeldBootstrapRefusal, HeldCompletionOutcome)> {
-        match answered {
-            Ok(()) => match self.decide(HeldDecision::Activate) {
-                HeldDecision::Activate => Ok(()),
-                HeldDecision::Abort => {
-                    Err((self.abort_refusal(), HeldCompletionOutcome::Completed))
-                }
-            },
-            Err(reason) => Err((
-                self.abort_with(HeldBootstrapRefusal::HostRefused(reason.clone())),
-                HeldCompletionOutcome::Refused(reason),
-            )),
+            owner: Mutex::new(HeldSetupMachineAuthority::new()),
+            published: watch::Sender::new(None),
         }
     }
 
@@ -381,61 +327,180 @@ impl HeldTerminal {
         self.deadline
     }
 
-    /// Record `requested` unless a decision is already recorded, and return
-    /// the terminal decision. An `Activate` requested at or after the
-    /// deadline is recorded as an `Abort`.
-    pub(crate) fn decide(&self, requested: HeldDecision) -> HeldDecision {
-        let mut terminal = requested;
-        self.decision.send_if_modified(|decision| {
-            if let Some(existing) = *decision {
-                terminal = existing;
-                return false;
+    // Sample the clock and publish the effect under one short lock. No
+    // observer takes the watch lock into this method or across an await.
+    fn advance(&self, evidence: Evidence<'_>) -> Result<Instruction, IdentityRuntimeError> {
+        let mut owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = HeldSpawnDeadline::now() >= self.deadline;
+        let input = match evidence {
+            Evidence::Poll { abandoned } => SetupInput::Poll { expired, abandoned },
+            Evidence::Census {
+                expected,
+                arrived,
+                missing,
+                ended,
+            } => SetupInput::Census {
+                expired,
+                expected: expected as u64,
+                arrived: arrived as u64,
+                missing: missing.is_some(),
+                ended,
+            },
+            Evidence::StartHost => SetupInput::StartHost { expired },
+            Evidence::HostLost => SetupInput::HostLost { expired },
+            Evidence::Answer(answer) => SetupInput::Answer {
+                expired,
+                accepted: answer.is_ok(),
+            },
+        };
+        let effects = owner
+            .apply(input)
+            .map_err(|_| protocol_error())?
+            .into_effects();
+        let [effect] = <[_; 1]>::try_from(effects).map_err(|_| protocol_error())?;
+        let refused = |cause| Receipt::Refused(Arc::new(cause));
+        let receipt = match effect {
+            SetupEffect::Wait => return Ok(Instruction::Wait),
+            SetupEffect::PrepareInventory => return Ok(Instruction::Prepare),
+            SetupEffect::AskHost => return Ok(Instruction::Ask),
+            SetupEffect::Activate => Receipt::Activated,
+            SetupEffect::Deadline => refused(HeldBootstrapRefusal::DeadlineElapsed),
+            SetupEffect::CallerGone => refused(HeldBootstrapRefusal::CallerAbandoned),
+            SetupEffect::IncompletePass => refused(HeldBootstrapRefusal::PassEnded),
+            SetupEffect::MissingMember => {
+                let Evidence::Census {
+                    missing: Some(identity),
+                    ..
+                } = evidence
+                else {
+                    return Err(protocol_error());
+                };
+                refused(HeldBootstrapRefusal::NotHeld {
+                    identity: identity.clone(),
+                })
             }
-            if requested == HeldDecision::Activate && HeldSpawnDeadline::now() >= self.deadline {
-                terminal = HeldDecision::Abort;
+            SetupEffect::HostInterrupted => refused(HeldBootstrapRefusal::HostInterrupted),
+            SetupEffect::HostRefused => {
+                let Evidence::Answer(Err(reason)) = evidence else {
+                    return Err(protocol_error());
+                };
+                refused(HeldBootstrapRefusal::HostRefused(reason.clone()))
             }
-            *decision = Some(terminal);
-            true
-        });
-        terminal
+            // A late return closes the original obligation. It must not
+            // replace the cause published to the members and the caller.
+            SetupEffect::Elected | SetupEffect::Joined => {
+                return self
+                    .published
+                    .borrow()
+                    .clone()
+                    .map(Instruction::End)
+                    .ok_or_else(protocol_error);
+            }
+        };
+        self.published.send_replace(Some(receipt.clone()));
+        Ok(Instruction::End(receipt))
     }
 
-    /// Whether the terminal decision is `Abort` (a deadline that has passed
-    /// undecided is recorded as one now).
-    pub(crate) fn is_aborted(&self) -> bool {
-        self.current() == Some(HeldDecision::Abort)
-    }
-
-    /// The terminal decision, if any. A deadline that has passed undecided
-    /// is recorded as an `Abort` now.
-    pub(crate) fn current(&self) -> Option<HeldDecision> {
-        if let Some(decision) = *self.decision.borrow() {
-            return Some(decision);
+    fn abandon(&self) {
+        if let Err(error) = self.advance(Evidence::Poll { abandoned: true }) {
+            tracing::error!(%error, "held setup could not record caller loss");
         }
-        (HeldSpawnDeadline::now() >= self.deadline).then(|| self.decide(HeldDecision::Abort))
     }
 
-    /// Wait for the terminal decision, deadline first: a deadline reached
-    /// undecided is recorded as an `Abort`.
-    pub(crate) async fn wait(&self) -> HeldDecision {
-        let mut decision = self.decision.subscribe();
-        tokio::select! {
-            biased;
-            () = deadline_reached(self.deadline) => self.decide(HeldDecision::Abort),
-            decided = decision.wait_for(Option::is_some) => match decided {
-                Ok(decided) => (*decided).unwrap_or(HeldDecision::Abort),
-                Err(_) => self.decide(HeldDecision::Abort),
+    fn current(&self) -> Result<Option<Receipt>, IdentityRuntimeError> {
+        // A terminal receipt is immutable. Most held members read it once
+        // after the broadcast without reacquiring the setup lock.
+        if let Some(receipt) = self.published.borrow().clone() {
+            return Ok(Some(receipt));
+        }
+        match self.advance(Evidence::Poll { abandoned: false })? {
+            Instruction::Wait => Ok(None),
+            Instruction::End(receipt) => Ok(Some(receipt)),
+            _ => Err(protocol_error()),
+        }
+    }
+
+    pub(crate) fn check_pending(&self) -> Result<(), IdentityRuntimeError> {
+        match self.current()? {
+            None => Ok(()),
+            Some(receipt) => Err(receipt.refusal().unwrap_or_else(protocol_error)),
+        }
+    }
+
+    async fn wait(&self) -> Result<Receipt, IdentityRuntimeError> {
+        let mut observer = self.published.subscribe();
+        loop {
+            if let Some(receipt) = self.current()? {
+                return Ok(receipt);
+            }
+            tokio::select! {
+                () = deadline_reached(self.deadline) => {}
+                result = observer.changed() => result.map_err(|_| protocol_error())?,
+            }
+        }
+    }
+
+    pub(crate) async fn aborted(&self) -> IdentityRuntimeError {
+        match self.wait().await {
+            Err(error) => error,
+            Ok(receipt) => match receipt.refusal() {
+                Some(error) => error,
+                None => std::future::pending().await,
             },
         }
     }
 
-    /// Resolves once the terminal decision is `Abort`; never after an
-    /// accepted `Activate`.
-    pub(crate) async fn aborted(&self) {
-        if self.wait().await == HeldDecision::Abort {
-            return;
+    fn start_host(&self) -> Result<HostCall<'_>, IdentityRuntimeError> {
+        match self.advance(Evidence::StartHost)? {
+            Instruction::Ask => Ok(HostCall(Some(self))),
+            Instruction::End(receipt) => Err(receipt.refusal().unwrap_or_else(protocol_error)),
+            _ => Err(protocol_error()),
         }
-        std::future::pending::<()>().await;
+    }
+}
+
+/// One invocation issued by AskHost. Only the machine decides what a
+/// return or loss means, including after an earlier abort.
+#[must_use]
+struct HostCall<'a>(Option<&'a HeldTerminal>);
+
+impl HostCall<'_> {
+    fn finish(
+        mut self,
+        result: std::thread::Result<Result<(), String>>,
+    ) -> Result<(), IdentityRuntimeError> {
+        let terminal = self.0.take().ok_or_else(protocol_error)?;
+        let evidence = match &result {
+            Ok(answer) => Evidence::Answer(answer),
+            Err(_) => Evidence::HostLost,
+        };
+        match terminal.advance(evidence)? {
+            Instruction::End(Receipt::Activated) => Ok(()),
+            Instruction::End(Receipt::Refused(refusal)) => {
+                Err(IdentityRuntimeError::HeldBootstrapAborted {
+                    refusal: (*refusal).clone(),
+                    completion: match result {
+                        Ok(Ok(())) => HeldCompletionOutcome::Completed,
+                        Ok(Err(reason)) => HeldCompletionOutcome::Refused(reason),
+                        Err(_) => HeldCompletionOutcome::Interrupted,
+                    },
+                })
+            }
+            _ => Err(protocol_error()),
+        }
+    }
+}
+
+impl Drop for HostCall<'_> {
+    fn drop(&mut self) {
+        if let Some(terminal) = self.0.take()
+            && let Err(error) = terminal.advance(Evidence::HostLost)
+        {
+            tracing::error!(%error, "held setup could not record invocation loss");
+        }
     }
 }
 
@@ -492,12 +557,15 @@ pub enum HeldCompletionOutcome {
     Completed,
     /// The callback refused with this reason.
     Refused(String),
+    /// The callback was invoked but ended without returning a result.
+    Interrupted,
 }
 
 impl std::fmt::Display for HeldCompletionOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotAsked => f.write_str("the host was not asked to complete"),
+            Self::Interrupted => f.write_str("the host callback was interrupted"),
             Self::Completed => f.write_str(
                 "the host's completion settled Ok (callback settlement only, not activation)",
             ),
@@ -649,7 +717,7 @@ impl HeldCreatePass {
     pub(crate) async fn take_construction_slot(&self, identity: &AgentIdentity) -> bool {
         let permit = tokio::select! {
             biased;
-            () = self.terminal.aborted() => return false,
+            _ = self.terminal.aborted() => return false,
             permit = Arc::clone(&self.construction_slots).acquire_owned() => permit,
         };
         if let Ok(permit) = permit {
@@ -668,9 +736,11 @@ impl HeldCreatePass {
     ) {
         let slot = {
             let mut state = self.state();
-            state
-                .held
-                .insert(identity.clone(), (surface, controller_route));
+            if self.covers(identity) {
+                state
+                    .held
+                    .insert(identity.clone(), (surface, controller_route));
+            }
             state.slots.remove(identity)
         };
         drop(slot);
@@ -694,77 +764,79 @@ impl HeldCreatePass {
         self.bump();
     }
 
-    /// Wait until every roster identity is held, then return the held
-    /// members in roster order. Refused as soon as a roster identity settles
-    /// without being held, when the roster pass ends first, or when the
-    /// setup deadline passes. The deadline comes first, by the clock: it is
-    /// checked before the held members are reported, also when every one is
-    /// already held, and it records the pass's terminal `Abort`.
-    pub(crate) async fn wait_held(&self) -> Result<Vec<HeldIdentityMember>, HeldBootstrapRefusal> {
+    /// Offer raw roster evidence. The owner alone asks us to copy the
+    /// inventory. In the common waiting case this touches only the
+    /// settled identities, not every member for every arrival.
+    pub(crate) async fn wait_held(&self) -> Result<Vec<HeldIdentityMember>, IdentityRuntimeError> {
         let mut changed = self.changed.subscribe();
         loop {
-            if HeldSpawnDeadline::now() >= self.deadline() {
-                return Err(self
-                    .terminal
-                    .abort_with(HeldBootstrapRefusal::DeadlineElapsed));
-            }
             {
                 let state = self.state();
-                if let Some(identity) = self.roster.iter().find(|identity| {
-                    state.settled.contains(*identity) && !state.held.contains_key(*identity)
-                }) {
-                    return Err(HeldBootstrapRefusal::NotHeld {
-                        identity: identity.clone(),
-                    });
-                }
-                if self
-                    .roster
-                    .iter()
-                    .all(|identity| state.held.contains_key(identity))
-                {
-                    return Ok(state
-                        .held
-                        .iter()
-                        .map(
-                            |(identity, (surface, controller_route))| HeldIdentityMember {
+                let missing = state.settled.iter().find(|identity| {
+                    self.roster.contains(*identity) && !state.held.contains_key(*identity)
+                });
+                match self.terminal.advance(Evidence::Census {
+                    expected: self.roster.len(),
+                    arrived: state.held.len(),
+                    missing,
+                    ended: state.ended,
+                })? {
+                    Instruction::Wait => {}
+                    Instruction::Prepare => {
+                        return Ok(state
+                            .held
+                            .iter()
+                            .map(|(identity, (surface, route))| HeldIdentityMember {
                                 identity: identity.clone(),
                                 finished_surface: surface.clone(),
-                                controller_route: controller_route.clone(),
-                            },
-                        )
-                        .collect());
-                }
-                if state.ended {
-                    return Err(HeldBootstrapRefusal::PassEnded);
+                                controller_route: route.clone(),
+                            })
+                            .collect());
+                    }
+                    Instruction::End(receipt) => {
+                        return Err(receipt.refusal().unwrap_or_else(protocol_error));
+                    }
+                    Instruction::Ask => return Err(protocol_error()),
                 }
             }
             tokio::select! {
-                biased;
-                () = deadline_reached(self.deadline()) => {}
-                observed = changed.changed() => {
-                    if observed.is_err() {
-                        return Err(HeldBootstrapRefusal::PassEnded);
-                    }
-                }
+                error = self.terminal.aborted() => return Err(error),
+                observed = changed.changed() => observed.map_err(|_| protocol_error())?,
             }
         }
     }
 
-    /// Test helper: decide every held member at once, and return the pass's
-    /// terminal decision (the first one recorded wins, and an `Activate` at
-    /// or after the deadline is an `Abort`). The roster pass itself records
-    /// its decision on the terminal ([`HeldTerminal::settle_answer`],
-    /// [`HeldTerminal::abort_with`]).
-    #[cfg(test)]
-    pub(crate) fn decide(&self, decision: HeldDecision) -> HeldDecision {
-        self.terminal.decide(decision)
+    /// The callback is started only by AskHost. Even if the caller goes
+    /// away or the deadline passes, feed its actual answer to the same
+    /// machine before releasing the tracked producer.
+    pub(crate) async fn complete<F, Fut>(&self, complete: F) -> Result<(), IdentityRuntimeError>
+    where
+        F: FnOnce(Vec<HeldIdentityMember>, HeldCompletion) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let members = self.wait_held().await?;
+        let call = self.terminal.start_host()?;
+        // Contain only the host invocation, including construction of its
+        // future. An unwind must still join the roster and clear this pass.
+        let completion = HeldCompletion::new(self.terminal());
+        let mut completion = std::pin::pin!(
+            std::panic::AssertUnwindSafe(async move { complete(members, completion).await })
+                .catch_unwind()
+        );
+        let answer = tokio::select! {
+            biased;
+            _ = self.terminal.aborted() => completion.await,
+            answered = &mut completion => answered,
+        };
+        call.finish(answer)
     }
 
-    /// The pass's terminal decision for a held member, the same one every
-    /// member, the producer and the host observe; `Abort` once the setup
-    /// deadline passes undecided.
-    pub(crate) async fn wait_decision(&self) -> HeldDecision {
-        self.terminal.wait().await
+    /// Core still decides each member's own activation.
+    pub(crate) async fn wait_decision(&self) -> Result<HeldDecision, IdentityRuntimeError> {
+        Ok(match self.terminal.wait().await? {
+            Receipt::Activated => HeldDecision::Activate,
+            Receipt::Refused(_) => HeldDecision::Abort,
+        })
     }
 }
 
@@ -1208,8 +1280,12 @@ mod tests {
         );
         let held = pass.wait_held().await.expect("both held");
         assert_eq!(held.len(), 2);
-        assert_eq!(pass.decide(HeldDecision::Activate), HeldDecision::Activate);
-        assert_eq!(pass.wait_decision().await, HeldDecision::Activate);
+        pass.terminal()
+            .start_host()
+            .unwrap()
+            .finish(Ok(Ok(())))
+            .unwrap();
+        assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Activate);
     }
 
     /// Each member's controller route observation leaves the pass exactly as
@@ -1280,12 +1356,14 @@ mod tests {
             ControllerRouteObservation::Unsupported,
         );
         tokio::time::sleep_until(deadline + std::time::Duration::from_millis(50)).await;
-        assert_eq!(
-            pass.wait_held().await.map(|held| held.len()),
-            Err(HeldBootstrapRefusal::DeadlineElapsed)
-        );
-        assert_eq!(pass.decide(HeldDecision::Activate), HeldDecision::Abort);
-        assert_eq!(pass.wait_decision().await, HeldDecision::Abort);
+        assert!(matches!(
+            pass.wait_held().await,
+            Err(IdentityRuntimeError::HeldBootstrapRefused(
+                HeldBootstrapRefusal::DeadlineElapsed
+            ))
+        ));
+        assert!(pass.terminal().start_host().is_err());
+        assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
     }
 
     /// One terminal decision: the first one recorded is final for every
@@ -1294,9 +1372,9 @@ mod tests {
     async fn the_first_terminal_decision_is_final() {
         let pass = pass_until(in_a_minute(), [identity("a")], 1);
         let completion = HeldCompletion::new(pass.terminal());
-        assert_eq!(pass.decide(HeldDecision::Abort), HeldDecision::Abort);
-        assert_eq!(pass.decide(HeldDecision::Activate), HeldDecision::Abort);
-        assert_eq!(pass.wait_decision().await, HeldDecision::Abort);
+        pass.terminal().abandon();
+        assert!(pass.terminal().start_host().is_err());
+        assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
         tokio::time::timeout(std::time::Duration::from_secs(1), completion.aborted())
             .await
             .expect("the host observes the same Abort");
@@ -1314,7 +1392,12 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
         let late = pass_until(deadline, [identity("a")], 1);
         tokio::time::sleep_until(deadline).await;
-        assert_eq!(late.decide(HeldDecision::Activate), HeldDecision::Abort);
+        assert!(matches!(
+            late.wait_held().await,
+            Err(IdentityRuntimeError::HeldBootstrapRefused(
+                HeldBootstrapRefusal::DeadlineElapsed
+            ))
+        ));
 
         let accepted = pass_until(
             tokio::time::Instant::now() + std::time::Duration::from_millis(50),
@@ -1322,12 +1405,20 @@ mod tests {
             1,
         );
         let completion = HeldCompletion::new(accepted.terminal());
+        accepted.arrive(
+            &identity("a"),
+            surface(),
+            ControllerRouteObservation::Unsupported,
+        );
+        accepted
+            .complete(|_, _| async { Ok(()) })
+            .await
+            .expect("activated");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(
-            accepted.decide(HeldDecision::Activate),
+            accepted.wait_decision().await.unwrap(),
             HeldDecision::Activate
         );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(accepted.wait_decision().await, HeldDecision::Activate);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), completion.aborted())
                 .await
@@ -1358,7 +1449,7 @@ mod tests {
             .expect("the slot wait is bounded by the deadline"),
             "no slot is taken once the deadline passed"
         );
-        assert_eq!(pass.wait_decision().await, HeldDecision::Abort);
+        assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
         tokio::time::timeout(std::time::Duration::from_secs(1), completion.aborted())
             .await
             .expect("the deadline is the terminal Abort");
@@ -1376,36 +1467,158 @@ mod tests {
         let pass = pass_until(deadline, [identity("a")], 1);
         pass.terminal().abandon();
         tokio::time::sleep_until(deadline + std::time::Duration::from_millis(50)).await;
-        assert_eq!(
-            pass.wait_held().await.map(|held| held.len()),
-            Err(HeldBootstrapRefusal::CallerAbandoned)
-        );
+        assert!(matches!(
+            pass.wait_held().await,
+            Err(IdentityRuntimeError::HeldBootstrapRefused(
+                HeldBootstrapRefusal::CallerAbandoned
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unwinding_in_construction_and_during_poll_both_close_the_host_call() {
+        for during_construction in [true, false] {
+            let pass = pass_until(in_a_minute(), [], 1);
+            let result = pass
+                .complete(|_, _| {
+                    assert!(!during_construction, "interrupted during invocation");
+                    async {
+                        tokio::task::yield_now().await;
+                        panic!("interrupted after suspension")
+                    }
+                })
+                .await;
+            assert!(matches!(
+                result,
+                Err(IdentityRuntimeError::HeldBootstrapAborted {
+                    refusal: HeldBootstrapRefusal::HostInterrupted,
+                    completion: HeldCompletionOutcome::Interrupted,
+                })
+            ));
+            assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
+            assert!(!pass.terminal.owner.lock().unwrap().state().callback_owed);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_invocation_reports_loss_once_even_when_the_caller_already_left() {
+        for abandoned in [true, false] {
+            let pass = pass_until(in_a_minute(), [], 1);
+            let mut producer = Box::pin(pass.complete(|_, _| std::future::pending()));
+            assert!(futures::poll!(&mut producer).is_pending());
+            let cause = if abandoned {
+                pass.terminal.abandon();
+                HeldBootstrapRefusal::CallerAbandoned
+            } else {
+                HeldBootstrapRefusal::HostInterrupted
+            };
+            assert!(pass.terminal.owner.lock().unwrap().state().callback_owed);
+            drop(producer);
+            assert!(!pass.terminal.owner.lock().unwrap().state().callback_owed);
+            assert!(matches!(pass.terminal.aborted().await,
+                IdentityRuntimeError::HeldBootstrapRefused(reason) if reason == cause));
+        }
     }
 
     /// A host `Ok` that loses `Activate` to an `Abort` the caller's loss
     /// recorded first keeps that cause, with the callback's settlement
-    /// recorded apart as `Completed`; one that loses it to the deadline
+    /// recorded apart as `Completed`. One that loses it to the deadline
     /// names the deadline.
     #[tokio::test]
     async fn a_late_host_ok_keeps_the_recorded_abort_cause() {
-        let abandoned = HeldTerminal::new(in_a_minute());
-        abandoned.abandon();
-        assert_eq!(
-            abandoned.settle_answer(Ok(())),
-            Err((
-                HeldBootstrapRefusal::CallerAbandoned,
-                HeldCompletionOutcome::Completed
-            ))
-        );
+        let abandoned = pass_until(in_a_minute(), [], 1);
+        let terminal = abandoned.terminal();
+        let aborted = abandoned
+            .complete(|_, completion| async move {
+                terminal.abandon();
+                completion.aborted().await;
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            aborted,
+            Err(IdentityRuntimeError::HeldBootstrapAborted {
+                refusal: HeldBootstrapRefusal::CallerAbandoned,
+                completion: HeldCompletionOutcome::Completed
+            })
+        ));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
-        let expired = HeldTerminal::new(deadline);
-        tokio::time::sleep_until(deadline).await;
-        assert_eq!(
-            expired.settle_answer(Ok(())),
-            Err((
-                HeldBootstrapRefusal::DeadlineElapsed,
-                HeldCompletionOutcome::Completed
+        let expired = pass_until(deadline, [], 1);
+        let late = expired
+            .complete(|_, completion| async move {
+                completion.aborted().await;
+                Ok(())
+            })
+            .await;
+        assert!(matches!(
+            late,
+            Err(IdentityRuntimeError::HeldBootstrapAborted {
+                refusal: HeldBootstrapRefusal::DeadlineElapsed,
+                completion: HeldCompletionOutcome::Completed
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_abort_and_the_return_are_distinct_and_both_preserve_their_evidence() {
+        let pass = pass_until(in_a_minute(), [], 1);
+        let (entered, started) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let mut producer = std::pin::pin!(pass.complete(|_, completion| async move {
+            entered.send(()).unwrap();
+            completion.aborted().await;
+            proceed.await.unwrap();
+            Err("host finished cleanup".into())
+        }));
+        assert!(futures::poll!(&mut producer).is_pending());
+        started.await.unwrap();
+        drop(AbandonOnDrop::new(pass.terminal()));
+        assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
+        assert!(futures::poll!(&mut producer).is_pending());
+        release.send(()).unwrap();
+        assert!(
+            matches!(producer.await, Err(IdentityRuntimeError::HeldBootstrapAborted {
+            refusal: HeldBootstrapRefusal::CallerAbandoned,
+            completion: HeldCompletionOutcome::Refused(detail),
+        }) if detail == "host finished cleanup")
+        );
+        assert!(matches!(
+            pass.terminal().check_pending(),
+            Err(IdentityRuntimeError::HeldBootstrapRefused(
+                HeldBootstrapRefusal::CallerAbandoned
             ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn roster_and_host_refusals_do_not_turn_into_deadlines_on_reobservation() {
+        let pass = pass_until(in_a_minute(), [identity("a")], 1);
+        pass.arrive(
+            &identity("outside"),
+            surface(),
+            ControllerRouteObservation::Unsupported,
+        );
+        pass.settle(&identity("a"));
+        let err = pass.complete(|_, _| std::future::pending()).await;
+        for result in [err, pass.terminal().check_pending()] {
+            assert!(
+                matches!(result, Err(IdentityRuntimeError::HeldBootstrapRefused(
+                HeldBootstrapRefusal::NotHeld { identity: id })) if id == identity("a"))
+            );
+        }
+        let pass = pass_until(in_a_minute(), [], 1);
+        let err = pass
+            .complete(|_, _| async { Err("busy".to_string()) })
+            .await;
+        assert!(
+            matches!(err, Err(IdentityRuntimeError::HeldBootstrapAborted {
+            refusal: HeldBootstrapRefusal::HostRefused(detail), ..
+        }) if detail == "busy")
+        );
+        pass.terminal().abandon();
+        assert!(
+            matches!(pass.terminal().check_pending(), Err(IdentityRuntimeError::HeldBootstrapRefused(
+            HeldBootstrapRefusal::HostRefused(detail))) if detail == "busy")
         );
     }
 }

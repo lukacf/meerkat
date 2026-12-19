@@ -43,9 +43,11 @@ def guided_edit_schema():
     definitions = question.pop("$defs", {})
     fields = GuidePublication.model_json_schema()["properties"]
     properties = {key: fields[key] for key in ("publication_mode", "message", "summary", "visualization_feedback", "warnings")}
-    properties.update(base_token={"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    properties.update(base_token={"type": "string", "pattern": "^[a-f0-9]{64}$",
+        "description": "Copy guided_setup.edit_base_token from inspect_blueprint for the current turn into base_token."},
         question={"anyOf": [question, {"type": "null"}]},
-        edits={"type": "array", "maxItems": MAX_GUIDED_EDITS, "items": {"oneOf": [
+        edits={"type": "array", "description": "Send operation objects directly in this array. Do not stringify edits.",
+               "maxItems": MAX_GUIDED_EDITS, "items": {"oneOf": [
             {"type": "object", "properties": {"op": {"enum": ["add", "replace"]},
                 "path": {"type": "string", "minLength": 1}, "value": {}},
              "required": ["op", "path", "value"], "additionalProperties": False},
@@ -94,7 +96,10 @@ def _index(part, length, *, add=False):
 
 def apply_guided_edits(document, edits):
     """Apply ordered add/replace/remove on a copy; never infer missing parents."""
-    if not isinstance(edits, list) or len(edits) > MAX_GUIDED_EDITS:
+    if not isinstance(edits, list):
+        raise ValueError("Send edits as a JSON array of operation objects. For a complete draft, "
+                         "use propose_blueprint followed by publish_guide_step.")
+    if len(edits) > MAX_GUIDED_EDITS:
         raise ValueError(f"Use at most {MAX_GUIDED_EDITS} guided edit operations.")
     _bounded_json(edits)
     candidate = copy.deepcopy(document)

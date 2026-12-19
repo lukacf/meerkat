@@ -108,16 +108,20 @@ up. After a successful build, the slot distinguishes an already idle
 session from one that still needs a reset. The session machine performs
 the reset and the slot never stores the session phase.
 
-The slot profile uses two distinct claim IDs at a bound of ten steps.
-The runtime test also drives the generated owner from its initial state
-over all session and registration phases, two claim IDs and generations
-zero through two. This includes failed transfers, cleanup retries and
-feedback from another claimant.
+The runtime checks production and catalog schema equality. It explores the
+generated owner to a fixed point over all session and registration phases,
+two claim IDs and generations zero through two. The tests cover failed
+transfers, cleanup retries, a borrowed slot and stale feedback.
 
-The runtime checks production and catalog schema equality and explores
-the generated transitions to a fixed point with two claimants and two
-successive attachment changes. The model covers stale feedback,
-cancellation, return of the borrowed slot and the end of rollback.
+The `remaining` group of `make machine-verify-exclusivity` checks the slot
+at a bound of ten steps. The test requires a successor for every transition.
+It then removes both claim IDs and checks that the coverage test fails even
+though the invariants still hold. To run it alone with TLC on the path,
+
+```sh
+MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run -p xtask \
+  --features machine-authority --lib actor_materialization_tlc_controls --no-tests=fail
+```
 
 `SessionPersistenceVersionAuthority` owns admission of released session
 envelope and metadata schema versions. Its catalog DSL lives at

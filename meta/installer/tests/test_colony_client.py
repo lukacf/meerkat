@@ -132,6 +132,8 @@ asyncio.run(launch())
 ])
 async def test_control_worker_budget_preserves_host_overrides(tmp_path, settings, workers):
     pin = operator(tmp_path, """
+# Read the request before replying so a fast child cannot close the pipe first.
+assert json.load(sys.stdin) == {"command": {"action": "status"}}
 reply({k: v for k, v in os.environ.items() if k.endswith("_WORKER_THREADS")})
 """)
     env = {"HOME": str(tmp_path), **settings}

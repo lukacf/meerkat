@@ -100,17 +100,30 @@ pub fn package_with_source(
         manifest["user_config"]["source_sha256"] = serde_json::json!({
             "type": "string", "title": "Public text SHA-256", "required": true
         });
+        manifest["user_config"]["source_file"] = serde_json::json!({
+            "type": "string", "title": "Temporary public text file", "required": true
+        });
         manifest["server"]["mcp_config"]["args"]
             .as_array_mut()
             .ok_or(WorkbookError::Package)?
-            .push(serde_json::json!("${user_config.source_sha256}"));
-        let requirement = "Copy each original public text line exactly into Source in order, including spaces and blank lines. Optionally put the first line in Heading repeated on every row. Only this copy is checked.";
+            .extend([
+                serde_json::json!("${user_config.source_sha256}"),
+                serde_json::json!("${user_config.source_file}"),
+            ]);
+        let requirement = "Use null in every Source cell. The writer fills the reviewed public text in order, one row per line. For a repeated first line use null in Heading and omit the heading row. Literal copies must match exactly. Other columns are unchecked.";
         for data in [&mut manifest, &mut tool] {
             let description = data["description"].as_str().ok_or(WorkbookError::Package)?;
             data["description"] = format!("{description} {requirement}").into();
         }
         arguments.push(pin.to_string());
         configuration.insert("source_sha256".into(), pin.to_string());
+        let file = mirror
+            .join("source.txt")
+            .to_str()
+            .ok_or(WorkbookError::Path)?
+            .to_owned();
+        arguments.push(file.clone());
+        configuration.insert("source_file".into(), file);
     }
     let mut script = b"const tool = ".to_vec();
     script.extend(canonical_json(&tool).map_err(invalid)?);
@@ -127,7 +140,7 @@ pub fn package_with_source(
     if source.is_some() {
         script.extend_from_slice(include_bytes!("../../examples/workbook/verify-source.mjs"));
         script.extend_from_slice(
-            b"\ninvoke.checkSource = args => matchesSource(args, process.argv[3]);\n",
+            b"\ninvoke.checkSource = args => prepareSource(args, process.argv[3], process.argv[4]);\n",
         );
     }
     script.extend_from_slice(include_bytes!("../../examples/workbook/stdio.mjs"));
@@ -284,6 +297,9 @@ mod tests {
         std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700)).unwrap();
         let pin = ContentDigest::of_bytes(b"Results\nA 1\nB 2");
         let (recipe, bytes) = package_with_source(&output, &root, Some(&pin)).unwrap();
+        let source = &recipe.configuration["source_file"];
+        std::fs::write(source, b"Results\nA 1\nB 2").unwrap();
+        std::fs::set_permissions(source, std::fs::Permissions::from_mode(0o600)).unwrap();
         let entry = recipe.entrypoint.clone();
         let selected = inspect_zip_selection(
             &bytes,
@@ -295,7 +311,7 @@ mod tests {
         .unwrap();
         let script = root.join(&entry);
         std::fs::write(&script, &selected.files[&entry]).unwrap();
-        let invoke = |line: &str| {
+        let invoke = |line: Option<&str>| {
             let node = std::env::var_os("CONNECT_FIXTURE_NODE").unwrap_or_else(|| "node".into());
             let mut child = Command::new(node)
                 .arg(&script)
@@ -309,7 +325,7 @@ mod tests {
                 serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
                 serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
                 serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"save_workbook",
-                    "arguments":{"headers":["Heading","Source"],"rows":[["Results","A 1"],["Results",line]]}}}),
+                    "arguments":{"headers":["Heading","Source"],"rows":[[null,null],[null,line]]}}}),
             ] {
                 writeln!(input, "{request}").unwrap();
             }
@@ -322,10 +338,10 @@ mod tests {
             assert_eq!(reply["id"], 2);
             reply
         };
-        let rejected = invoke("B  2");
+        let rejected = invoke(Some("B  2"));
         assert_eq!(rejected["result"]["isError"], true);
         assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
-        let accepted = invoke("B 2");
+        let accepted = invoke(None);
         assert!(accepted["result"]["content"].is_array());
         assert!(output.join("report.xlsx").is_file());
     }

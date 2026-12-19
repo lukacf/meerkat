@@ -44,10 +44,12 @@ keeps the same destination and needs a new grant in each session.
 ## Require a faithful copy of public text
 
 For public data only, start the agent with `--public-result-digests` and
-omit `--workbook-output`. Ask for each original line in a `Source` column.
+omit both `--workbook-output` and `--keep-installed`. Ask for each original
+line in a `Source` column.
 If the first line is a heading, you can ask for it in a separate `Heading`
-column repeated on every row. Keep blank lines, including a final empty
-line after a trailing LF, as empty strings. This format requires LF line
+column repeated on every row. Ask the agent to pass JSON `null` in those
+cells. The writer fills them from the approved text. Keep a row for each
+blank line, including a final empty line after a trailing LF. This format requires LF line
 endings, at most 1,000 lines of up to 4,096 UTF-16 units each and a
 complete table of at most 512 KiB as JSON.
 
@@ -55,9 +57,14 @@ After a successful pinned, account-free HTTP read, use `/workbook` before
 another model turn. At the directory prompt, enter `/verify`. Check the
 tool name and SHA-256 against the public result you want. Only the last
 successful single text result from a pinned public read in that turn can
-be selected. If it does not fit, Connect still reports its digest. Confirm the exact
-digest, then choose your directory. Anyone who can see the settings or
-process arguments can use the digest to test guesses about the content.
+be selected. If it does not fit, Connect still reports its digest.
+
+Confirm the exact digest, then choose your directory. This stages the
+public text in a private session file alongside the temporary package.
+Cancellation or normal shutdown removes the file. An interrupted host
+can leave temporary files behind. Public settings and process arguments
+include the file path and digest. Anyone who can see the digest can test
+guesses about the content.
 
 The checked writer rejects a different copy before creating a file. The
 agent can correct the rows and retry from the same snapshot. Check any

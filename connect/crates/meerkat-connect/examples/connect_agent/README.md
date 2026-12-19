@@ -537,7 +537,8 @@ only for public data. Someone who can guess the content can check it against
 the digest. The exercise selects [a checked copy](../workbook/README.md#require-a-faithful-copy-of-public-text)
 with `/verify` at the directory prompt. It confirms a different digest is
 refused before offering the writer with the original digest. The writer
-rejects changed lines and reordered departures before creating any file.
+fills the Source and Heading cells from the approved public snapshot.
+It checks the file and the resulting source columns before saving.
 The exercise independently reconstructs the original board from the saved
 cells, compares its fingerprint and checks each time and destination.
 It needs no second timetable request. These checks establish fidelity to

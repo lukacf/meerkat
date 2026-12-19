@@ -13,8 +13,8 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
-BUILTIN_ARCHIVE = "e2b9b467420fab65a5dd3aabae8a0a78fe703a2c4faa01446764fb91b5156746"
-CHECKED_ARCHIVE = "2c6045e43b65b6b5fb08fc709d5f320db33d8578c47a1481ff258c5b592d9f29"
+BUILTIN_ARCHIVE = "a04c9b93e819ab6bb1c27504301d84846b8efd6462121e384e4fd9177e6bf408"
+CHECKED_ARCHIVE = "13c6d0ead1706cee2bd9befbc7acd7ba03436941592213aa4ea2dc9b30802644"
 DIRECTORY = b"Private directory for a new report.xlsx > "
 RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
 CONFIRM_NODE = b"Type use node > "
@@ -131,7 +131,8 @@ class Report:
                     return
                 send(confirmation, DIRECTORY)
             review = send(str(self.output.parent), b"Type offer excel > ")
-            if self.source and f'"source_sha256": "{self.source}"' not in review:
+            if self.source and (f'"source_sha256": "{self.source}"' not in review or
+                                '"source_file": "' not in review):
                 raise AssertionError("Missing the selected public source pin")
             if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
                 raise AssertionError("Unexpected built-in writer or output")
@@ -254,7 +255,9 @@ def verify_departures(cells, digest):
                          f"C{row}": source, f"D{row}": heading})
         original.append(source)
     if cells != expected:
-        raise AssertionError("Workbook differs from the four printed departures")
+        columns = sorted({key[0] for key in cells.keys() | expected.keys()
+                          if cells.get(key) != expected.get(key)})
+        raise AssertionError(f"Workbook differs from the four printed departures in columns {columns}")
 
     def matches(lines):
         return hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest

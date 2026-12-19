@@ -24,8 +24,9 @@ TASK = (
     "repeat the exact original board heading including the date and punctuation. "
     "Use the live board once and keep that snapshot for the workbook. "
     "Keep the original row order even for tied times and repeated services. "
-    "Before the single write, compare each source line and heading with the "
-    "tool result, including spacing, accents, punctuation and all suffixes."
+    "Use the writer's automatic copy with null in each Source and Heading cell. "
+    "For Destination copy the full place name between ' to ' and the carrier, "
+    "excluding the carrier in parentheses. Keep the accents."
 )
 
 

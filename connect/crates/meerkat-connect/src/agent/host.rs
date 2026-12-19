@@ -156,7 +156,13 @@ struct Session<'a> {
     catalog: Arc<RwLock<Catalog>>,
     candidates: Vec<Candidate>,
     writer: LocalSetup,
-    public_source: Option<(String, ContentDigest)>,
+    public_source: Option<PublicSource>,
+}
+
+struct PublicSource {
+    tool: String,
+    digest: ContentDigest,
+    text: String,
 }
 
 // Hash the exact UTF-8 text delivered through Core. No reformatting,
@@ -475,20 +481,25 @@ impl<'a> Session<'a> {
         self.select_node(terminal).await?;
         let candidate = if command == "/workbook" {
             let prompt = "Private directory for a new report.xlsx";
-            if let Some((name, digest)) = &self.public_source {
+            if let Some(PublicSource {
+                tool: name, digest, ..
+            }) = &self.public_source
+            {
                 eprintln!(
-                    "Enter /verify to require an exact copy of {name:?} text SHA-256 {digest} in Source and optional Heading. Other columns remain unchecked. The digest is visible in public settings and process arguments."
+                    "Enter /verify to let the writer copy {name:?} text SHA-256 {digest} into Source and optional Heading. Confirmation stages public text in a private session file. Other columns remain unchecked. The file path and digest are visible in public settings and process arguments."
                 );
             }
             let mut directory = terminal.ask(prompt).await?;
             let source = if directory == "/verify" {
-                let (_, digest) = self
+                let snapshot = self
                     .public_source
                     .as_ref()
                     .ok_or("No eligible public text in the last turn")?;
-                terminal.confirm(&format!("verify {digest}")).await?;
+                terminal
+                    .confirm(&format!("verify {}", snapshot.digest))
+                    .await?;
                 directory = terminal.ask(prompt).await?;
-                Some(digest)
+                Some(snapshot.text.as_str())
             } else {
                 None
             };
@@ -844,7 +855,7 @@ impl<'a> Session<'a> {
         &self,
         messages: &[meerkat_core::Message],
         attached: &[String],
-    ) -> Option<(String, ContentDigest)> {
+    ) -> Option<PublicSource> {
         use meerkat_core::Message;
         let mut source = None;
         let mut calls = std::collections::BTreeMap::new();
@@ -881,8 +892,17 @@ impl<'a> Session<'a> {
                                 && let Some((digest, text)) = text_digest(result)
                             {
                                 eprintln!("Public result {name:?} text SHA-256 {digest}");
-                                source = if fits_source_column(text) {
-                                    Some((name.to_string(), digest))
+                                source = if self.options.keep_installed.is_some() {
+                                    eprintln!(
+                                        "Checked copy unavailable with --keep-installed. The public source file lasts only for this session."
+                                    );
+                                    None
+                                } else if fits_source_column(text) {
+                                    Some(PublicSource {
+                                        tool: name.to_string(),
+                                        digest,
+                                        text: text.to_owned(),
+                                    })
                                 } else {
                                     eprintln!(
                                         "Checked copy unavailable. Source needs LF lines of up to 4096 UTF-16 units, at most 1000 rows and a table under 512 KiB without unsupported control characters."

@@ -2,6 +2,13 @@
 //! ModuleProcess owns physical cleanup. This owner can advance after a failed
 //! attempt only once its process was reaped or handed to retained cleanup.
 //! A ready line is evidence for trying the swap, never a published replacement.
+//! A new call must observe the same module's retained children before the
+//! first attempt. Returning to the caller cannot discharge that obligation.
+
+#![allow(
+    clippy::assign_op_pattern,
+    reason = "The DSL emits complete assignments for generated counters"
+)]
 
 use meerkat_machine_dsl::machine;
 
@@ -16,16 +23,17 @@ machine! {
             report_limit: u64,
             restart_ready: bool,
         }
-        init(Idle) {
+        init(Inspecting) {
             attempt = 0, budget = 0, report_limit = 1, restart_ready = false,
         }
-        terminal [Installed, Refused]
+        terminal [Installed, Refused, Blocked]
         phase StartPhase {
-            Idle, Calling, StoppingAttempt, Backoff, CheckingPrior,
+            Inspecting, Idle, Blocked, Calling, StoppingAttempt, Backoff, CheckingPrior,
             ReleasingPrior, Discarding, Publishing, Installed, Refused,
         }
 
         input StartInput {
+            Inspect { retained: bool },
             Probe,
             Once,
             OnFailure { retries: u64, report_limit: u64 },
@@ -44,6 +52,8 @@ machine! {
         }
         // Zero or more reporting effects followed by one executor instruction.
         effect StartEffect {
+            ReadPolicy,
+            CleanupBlocked,
             Starting,
             Healthy,
             Failed,
@@ -61,6 +71,8 @@ machine! {
             Reject,
         }
 
+        disposition ReadPolicy => local seam OwnerRealizationPlusFeedback,
+        disposition CleanupBlocked => local seam SurfaceResultAlignment,
         disposition Starting => local seam SurfaceResultAlignment,
         disposition Healthy => local seam SurfaceResultAlignment,
         disposition Failed => local seam SurfaceResultAlignment,
@@ -81,7 +93,9 @@ machine! {
             attempt <= budget && attempt < report_limit
         }
         invariant every_attempt_has_a_number {
-            (self.start_phase == Phase::Idle) == (self.attempt == 0)
+            (self.start_phase == Phase::Inspecting
+                || self.start_phase == Phase::Idle
+                || self.start_phase == Phase::Blocked) == (self.attempt == 0)
         }
         invariant only_a_successful_restart_awaits_stop {
             self.start_phase != Phase::StoppingAttempt || self.restart_ready
@@ -93,6 +107,18 @@ machine! {
             self.attempt <= self.report_limit
         }
 
+        transition CheckCleanup {
+            on input Inspect { retained }
+            guard { self.start_phase == Phase::Inspecting && !retained }
+            to Idle
+            emit ReadPolicy
+        }
+        transition RefuseRetainedChild {
+            on input Inspect { retained }
+            guard { self.start_phase == Phase::Inspecting && retained }
+            to Blocked
+            emit CleanupBlocked
+        }
         transition Probe {
             on input Probe
             guard { self.start_phase == Phase::Idle }

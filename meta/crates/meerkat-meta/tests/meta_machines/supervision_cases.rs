@@ -44,9 +44,50 @@ fn step(owner: &mut Owner, input: I) -> Vec<E> {
     owner.apply(input).unwrap().into_effects()
 }
 
+fn admitted() -> Owner {
+    let mut owner = Owner::new();
+    assert_eq!(
+        step(&mut owner, I::Inspect { retained: false }),
+        [E::ReadPolicy]
+    );
+    owner
+}
+
+#[test]
+fn even_a_fresh_request_must_observe_cleanup_before_its_first_attempt() {
+    let mut owner = Owner::new();
+    for mode in [
+        I::Probe,
+        I::Once,
+        I::OnFailure {
+            retries: 1,
+            report_limit: 2,
+        },
+        I::Always {
+            retries: 1,
+            report_limit: 2,
+        },
+    ] {
+        assert!(owner.apply(mode).is_err());
+    }
+    assert_eq!(
+        step(&mut owner, I::Inspect { retained: true }),
+        [E::CleanupBlocked]
+    );
+    assert_eq!(owner.state().start_phase, Phase::Blocked);
+    assert_eq!(owner.state().attempt, 0);
+    assert!(owner.apply(I::Inspect { retained: false }).is_err());
+    assert!(owner.apply(I::Once).is_err());
+    assert!(owner.apply(I::Ready).is_err());
+    assert!(owner.apply(I::Published).is_err());
+    let mut next = admitted();
+    assert!(next.apply(I::Inspect { retained: false }).is_err());
+    assert_eq!(step(&mut next, I::Once), [E::Starting, E::Spawn]);
+}
+
 #[test]
 fn the_attempt_budget_is_shared_across_success_failure_and_backoff() {
-    let mut owner = Owner::new();
+    let mut owner = admitted();
     assert_eq!(
         step(
             &mut owner,
@@ -88,7 +129,7 @@ fn only_real_retirement_can_release_a_replacement() {
             report_limit: 3,
         },
     ] {
-        let mut owner = Owner::new();
+        let mut owner = admitted();
         step(&mut owner, mode);
         assert_eq!(step(&mut owner, I::Ready), [E::CheckPrior]);
         assert_eq!(step(&mut owner, I::Prior { present: true }), [E::EndPrior]);
@@ -105,7 +146,7 @@ fn only_real_retirement_can_release_a_replacement() {
 
 #[test]
 fn a_ready_line_cannot_be_reused_after_an_unconfirmed_stop() {
-    let mut owner = Owner::new();
+    let mut owner = admitted();
     step(
         &mut owner,
         I::Always {
@@ -124,7 +165,7 @@ fn a_ready_line_cannot_be_reused_after_an_unconfirmed_stop() {
     assert_eq!(step(&mut owner, I::DiscardSettled), [E::Stopped, E::Reject]);
     assert_eq!(owner.state().start_phase, Phase::Refused);
 
-    let mut retry = Owner::new();
+    let mut retry = admitted();
     step(
         &mut retry,
         I::OnFailure {
@@ -152,12 +193,24 @@ fn every_installation_path_uses_one_consumer() {
     assert_eq!(supervisor.matches("ModuleHealthTransition {").count(), 1);
     assert_eq!(supervisor.matches("module_uses_mcp(").count(), 1);
     assert_eq!(supervisor.matches("self.loaded.insert(").count(), 1);
+    assert_eq!(
+        supervisor
+            .matches("self.retained.unconfirmed_child(")
+            .count(),
+        1
+    );
+    assert_eq!(
+        supervisor
+            .matches("Effect::ReadPolicy => start_request(")
+            .count(),
+        1
+    );
     assert!(!startup.contains("loaded_modules.insert("));
 }
 
 #[test]
 fn the_next_attempt_must_be_representable_in_the_report() {
-    let mut owner = Owner::new();
+    let mut owner = admitted();
     assert!(
         owner
             .apply(I::Always {
@@ -189,7 +242,14 @@ fn every_installation_instruction_requires_a_result() {
                 == meerkat_machine_schema::SeamClassification::OwnerRealizationPlusFeedback,
             !matches!(
                 name,
-                "Starting" | "Healthy" | "Failed" | "Restarting" | "Stopped" | "Accept" | "Reject"
+                "Starting"
+                    | "Healthy"
+                    | "Failed"
+                    | "Restarting"
+                    | "Stopped"
+                    | "Accept"
+                    | "Reject"
+                    | "CleanupBlocked"
             ),
             "{name}",
         );

@@ -694,12 +694,16 @@ pub struct LifecycleEvent {
     pub stage: LifecycleStage,
 }
 
+/// Historical report for one installation attempt. Process owners report
+/// physical cleanup separately through [MetaRuntimeHandle::module_cleanup_observation].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModuleHealthState {
     Starting,
     Healthy,
     Failed,
     Restarting,
+    /// The installation ended without publishing its candidate. The
+    /// incumbent may still be serving and cleanup can still be outstanding.
     Stopped,
 }
 

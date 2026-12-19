@@ -722,3 +722,80 @@ fn a_start_with_cleanup_outstanding_cannot_consume_the_retry_budget() {
     }
     assert_eq!(runtime.shutdown().orphan_processes, 0);
 }
+
+#[test]
+fn new_starts_cannot_outrun_the_same_modules_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let starts = dir.path().join("starts");
+    let script = r#"if [ ! -f '__STARTS__' ]; then
+        echo $$ >> '__STARTS__'
+        printf '%s\n' 'invalid'
+    else
+        echo $$ >> '__STARTS__'
+        printf '%s\n' '{"event_id":"recovered","source":"module","timestamp_ms":1,"event":{"kind":"module","module":"retry","event_type":"ready","payload":{}}}'
+    fi
+    exec sleep 30"#.replace("__STARTS__", &starts.display().to_string());
+    let mut config = single_mutation_module_config("retry", &script);
+    config.modules.push(shell_module(
+        "independent",
+        r#"printf '%s\n' '{"event_id":"other","source":"module","timestamp_ms":2,"event":{"kind":"module","module":"independent","event_type":"ready","payload":{}}}'; exec sleep 30"#,
+        RestartPolicy::Never,
+    ));
+    let timeout = Duration::from_secs(2);
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        timeout,
+        RuntimeOptions {
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(runtime.spawn_member("retry", timeout).is_err());
+    let pending = runtime.module_cleanup_observation().outstanding;
+    assert_eq!(pending.len(), 1);
+    let child = pending[0].process_id;
+    let history = runtime.supervisor_report().clone();
+    let refused = |error| {
+        assert!(matches!(
+            error,
+            RuntimeMutationError::Runtime(RuntimeBoundaryError::Process(
+                ProcessBoundaryError::CleanupUnconfirmed { pid, .. }
+            )) if pid == child
+        ))
+    };
+    refused(runtime.spawn_member("retry", timeout).unwrap_err());
+    refused(
+        runtime
+            .reconcile_modules(vec!["retry".into()], timeout)
+            .unwrap_err(),
+    );
+    assert_eq!(runtime.module_cleanup_observation().outstanding, pending);
+    assert_eq!(*runtime.supervisor_report(), history);
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    assert!(runtime.loaded_modules().is_empty());
+
+    runtime.spawn_member("independent", timeout).unwrap();
+    assert_eq!(runtime.loaded_modules(), vec!["independent"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cleanup = runtime.progress_module_cleanup();
+        if cleanup.phase == ModuleCleanupPhase::Settled {
+            assert_eq!(cleanup.reaped.len(), 1);
+            assert_eq!(cleanup.reaped[0].process_id, child);
+            break;
+        }
+        assert!(Instant::now() < deadline, "retained child did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        runtime
+            .reconcile_modules(vec!["retry".into()], timeout)
+            .unwrap(),
+        1
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+    assert_eq!(runtime.loaded_modules(), vec!["independent", "retry"]);
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+}

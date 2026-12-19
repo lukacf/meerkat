@@ -290,6 +290,15 @@ impl RetainedModuleCleanup {
         }
     }
 
+    /// Direct observation of cleanup custody. Only a confirmed reap
+    /// releases the process. A start must leave that receipt for progress().
+    pub(super) fn unconfirmed_child(&self, module_id: &str) -> Option<u32> {
+        self.processes
+            .iter()
+            .find(|process| process.module_id == module_id)
+            .map(|process| process.child.id())
+    }
+
     pub(super) fn observation(
         &self,
         reaped: Vec<ModuleCleanupReapedProcess>,

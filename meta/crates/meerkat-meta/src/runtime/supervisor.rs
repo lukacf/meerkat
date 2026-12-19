@@ -350,11 +350,27 @@ impl ModuleSlots<'_> {
     ) -> Result<EventEnvelope<UnifiedEvent>, RuntimeBoundaryError> {
         let mut owner = StartOwner::new();
         let mut previous = None;
-        let mut input = start_request(module, pre_spawn, options);
         let id = &module.id;
+        // The exclusive borrow covers both the custody read and installation.
+        // Never reconstruct cleanup from a previous attempt's health report.
+        let prior = self.retained.unconfirmed_child(id);
+        let mut input = Input::Inspect {
+            retained: prior.is_some(),
+        };
         let force = options.supervisor_test_force_terminate_failure;
         loop {
             input = match self.command(&mut owner, id, &mut previous, input)? {
+                Effect::ReadPolicy => start_request(module, pre_spawn, options),
+                Effect::CleanupBlocked => {
+                    return Err(RuntimeBoundaryError::Process(
+                        ProcessBoundaryError::CleanupUnconfirmed {
+                            pid: prior.ok_or_else(protocol_error)?,
+                            source: format!(
+                                "a prior start of module {id} still owns this child. Call progress_module_cleanup before retrying"
+                            ),
+                        },
+                    ));
+                }
                 Effect::Spawn => {
                     match spawn_module_capture_first_event(module, pre_spawn, timeout, force) {
                         Ok((event, child)) => evidence.observe(Ok(Candidate {

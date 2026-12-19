@@ -245,8 +245,12 @@ the MCP server under **Agents**. Check **OAuth & Permissions** again if you
 change the port. Slack's user scope can cover other public channels, while
 Connect binds this read to the selected channel.
 
-Enter the app and client IDs, workspace and member IDs together (for example
-`T123:U456`), a public channel ID and a message limit from 1 to 100. The
+Enter the app and client IDs. Enter the workspace ID (for example `T123`)
+and your member ID (`U456` or `W456`) in separate fields. In your profile
+in that Slack workspace, choose **More → Copy member ID**. Check the combined
+account (`T123:U456`) in the review before approving it.
+
+Choose a public channel ID and a message limit from 1 to 100. The
 destination supports one Slack read. It requests a single page and can miss
 older messages or replies in threads. Review what the member and its model
 will see, including the channel ID and any messages returned.

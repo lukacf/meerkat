@@ -7,6 +7,7 @@
 //! Parsing does not open a store, start a provider or grant any access.
 
 mod catalog;
+mod inputs;
 mod public;
 #[cfg(feature = "colony-host")]
 mod slack;
@@ -44,7 +45,7 @@ use toolkit_package::ContentDigest;
 /// Errors omit private record contents, destinations and account details.
 #[derive(Debug, thiserror::Error)]
 pub enum DestinationError {
-    #[error("required HTTP server {0} did not confirm its reviewed operation")]
+    #[error("required HTTP server {0} did not confirm its reviewed operation and inputs")]
     StartupUnavailable(Id),
     #[error(
         "live reports need a host source, a canonical absolute path and a maximum age of 1 to 604800 seconds"
@@ -682,6 +683,7 @@ impl DestinationReads {
 
     /// After the account owner confirms sign-in and before publishing a
     /// host, ask Core to initialize and enumerate the required servers.
+    /// Check that each reviewed call still fits one model-visible operation.
     /// This contacts those servers, never invokes a tool or starts login.
     /// Use the same resolver and HTTP egress policy as the runtime.
     /// A successful check cannot guarantee availability on a later call.
@@ -691,29 +693,44 @@ impl DestinationReads {
         egress: &HttpEgressProfile,
     ) -> Result<(), DestinationError> {
         for server in self.startup_servers() {
-            let unavailable = || DestinationError::StartupUnavailable(server.clone());
-            let config = self.routes[server].read.server();
-            // FixedHttpRead is HTTP only and has one reviewed operation.
-            let operation = config.tool_names.keys().next().ok_or_else(unavailable)?;
-            let (connection, tools) = McpConnection::connect_and_enumerate_with_profiles(
-                config,
-                McpAuthMode::Stored,
-                Some(resolver.clone()),
-                None,
-                &McpStdioLaunchProfile::trusted_host(),
-                egress,
-            )
-            .await
-            .map_err(|_| unavailable())?;
-            connection.close().await.map_err(|_| unavailable())?;
-            if tools
-                .iter()
-                .filter(|tool| tool.name.as_str() == operation.as_str())
-                .count()
-                != 1
-            {
-                return Err(unavailable());
-            }
+            self.verify_startup_server(server, resolver.clone(), egress)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Inspect one required read with the same account and policy as
+    /// startup. This never contacts optional or unrelated servers.
+    pub async fn verify_startup_server(
+        &self,
+        server: &Id,
+        resolver: Arc<dyn McpAuthResolver>,
+        egress: &HttpEgressProfile,
+    ) -> Result<(), DestinationError> {
+        let unavailable = || DestinationError::StartupUnavailable(server.clone());
+        if !self.startup_servers().contains(server) {
+            return Err(unavailable());
+        }
+        let config = self.routes[server].read.server();
+        // FixedHttpRead is HTTP only and has one reviewed operation.
+        let operation = config.tool_names.keys().next().ok_or_else(unavailable)?;
+        let (connection, tools) = McpConnection::connect_and_enumerate_with_profiles(
+            config,
+            McpAuthMode::Stored,
+            Some(resolver),
+            None,
+            &McpStdioLaunchProfile::trusted_host(),
+            egress,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        connection.close().await.map_err(|_| unavailable())?;
+        if !inputs::startup_operation(
+            &tools,
+            operation,
+            self.routes[server].read.public_arguments(),
+        ) {
+            return Err(unavailable());
         }
         Ok(())
     }

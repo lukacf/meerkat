@@ -87,6 +87,26 @@ async def test_plan_and_setup_only_show_current_review_and_native_result(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_service_input_check_only_relays_the_current_saved_server_selection(api):
+    review = (await api.post("plan")).json()
+    command = {"action": "account", "command": "verify_inputs",
+               "server": "connect-1", "confirm": "check connect-1"}
+    for extra in ({"url": "https://other.example"}, {"public_arguments": {}}, {"grant": True}):
+        response = await api.post("setup", review_id=review["review_id"], command={**command, **extra})
+        assert response.status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    result = {"message": "The current tool list matches the approved operation and inputs."}
+    api.plan.setup.return_value = {"result": result}
+    response = await api.post("setup", review_id=review["review_id"], command=command)
+    assert response.json() == {**review, "result": result}
+    api.plan.setup.assert_awaited_once_with(command)
+    assert (await api.get()).json() == review
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_extend_read_only_relays_a_scope_to_the_current_setup(api):
     review = (await api.post("plan")).json()
     review_id = review["review_id"]

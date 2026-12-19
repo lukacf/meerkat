@@ -357,6 +357,26 @@ async fn account_access_is_bound_to_the_exact_authorized_startup_server() -> Res
                 .is_err()
         );
     }
+    let command: Action = serde_json::from_value(json!({
+        "action":"account","server":"connect-1","command":"verify_inputs","confirm":"check connect-1"
+    }))?;
+    assert!(
+        review
+            .act(&team, bytes, &config, root, command)
+            .await
+            .is_err()
+    );
+    let State::Authorized { accounts, .. } = &mut review.state else {
+        panic!("expected saved account")
+    };
+    let server = Id::new("connect-1")?;
+    let account = accounts.get_mut(&server).unwrap();
+    let phase = account.phase.replace(HostMcpAuthPhase::Authorized);
+    assert!(account.confirms(&server, &Command::VerifyInputs, "check connect-1"));
+    for wrong in ["connect-1", "check connect-2", "check connect-1 "] {
+        assert!(!account.confirms(&server, &Command::VerifyInputs, wrong));
+    }
+    account.phase = phase;
     let status = Action::Account {
         server: Id::new("connect-1")?,
         command: Command::Status,

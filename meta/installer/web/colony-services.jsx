@@ -222,9 +222,9 @@ function SlackChannelLink({ draft, change }) {
   const [link, setLink] = useState(null);
   if (link === null) return <Action onClick={() => setLink("")}>Use a Slack channel link</Action>;
   const ids = slackChannelIds(link);
-  const fillWorkspace = ids?.workspace && !draft.account;
+  const fillWorkspace = ids?.workspace && !draft.workspace;
   const conflict = ids && ((draft.channel && draft.channel !== ids.channel) ||
-    (ids.workspace && draft.account && !draft.account.startsWith(ids.workspace + ":")));
+    (ids.workspace && draft.workspace && ids.workspace !== draft.workspace));
   return <>
     <p>Paste the address of a public channel open in Slack. Forge checks it in this browser only.
       A channel link alone cannot verify access or visibility.</p>
@@ -243,7 +243,7 @@ function SlackChannelLink({ draft, change }) {
       {conflict ? <p role="alert">This link differs from your entries. Check the workspace and channel
         and clear any conflicting field before copying.</p> :
         <Action onClick={() => {
-          change({ channel: ids.channel, ...(fillWorkspace && { account: ids.workspace + ":" }) });
+          change({ channel: ids.channel, ...(fillWorkspace && { workspace: ids.workspace }) });
           setLink(null);
         }}>{fillWorkspace ? "Fill channel and workspace IDs" : "Fill channel ID"}</Action>}
     </>}
@@ -298,10 +298,12 @@ function SlackRead({ draft, change, optional, scope }) {
     <Field label="Slack app ID" value={draft.app_id} placeholder="A123" onChange={app_id => change({ app_id })} />
     <Field label="Slack client ID" value={draft.client_id} placeholder="123.456" onChange={client_id => change({ client_id })} />
     <SlackChannelLink draft={draft} change={change} />
-    <p>In your Slack profile, choose <strong>More → Copy member ID</strong>.
-      Enter it after the workspace ID, as in <code>T123:U456</code> or <code>T123:W456</code>.</p>
-    <Field label="Workspace ID and user ID" value={draft.account} placeholder="T123:U456"
-      onChange={account => change({ account })} />
+    <Field label="Slack workspace ID" value={draft.workspace} placeholder="T123"
+      autoCapitalize="none" autoCorrect="off" onChange={workspace => change({ workspace })} />
+    <p>Open your profile in that workspace. Choose <strong>More → Copy member ID</strong>
+      and paste the ID starting with U or W below.</p>
+    <Field label="Your Slack member ID" value={draft.memberId} placeholder="U456"
+      autoCapitalize="none" autoCorrect="off" onChange={memberId => change({ memberId })} />
     <Field label="Slack client secret setup" value={draft.browser_prompt ? "browser" : "file"}
       onChange={value => change({ browser_prompt: value === "browser" ? true : undefined, secret_file: undefined })}>
       <option value="browser">Protected browser window</option>
@@ -579,6 +581,22 @@ function slackSecretStep(scope) {
   return "unknown";
 }
 
+function ServiceInputCheck({ server, origin, run }) {
+  const [confirm, setConfirm] = useState("");
+  const phrase = `check ${server}`;
+  return <>
+    <p>For this optional check, the host contacts <code>{origin}</code> with your account to list tools
+      and check the saved inputs. It won’t run a tool, grant access or start the colony.
+      The host checks again when you deploy.</p>
+    <Field label={`Type ${phrase} to check service inputs`} value={confirm} onChange={setConfirm}
+      autoCapitalize="none" autoCorrect="off" />
+    <Action disabled={confirm !== phrase} onClick={() => {
+      setConfirm("");
+      run({ action: "account", server, command: "verify_inputs", confirm });
+    }}>Check service inputs</Action>
+  </>;
+}
+
 function Account({ server, services, run, step }) {
   const [confirm, setConfirm] = useState("");
   const phase = services.accounts[server];
@@ -611,6 +629,8 @@ function Account({ server, services, run, step }) {
       {canSignIn && phase !== "authorized" && <Action primary disabled={confirm !== server} onClick={() => send("login")}>Sign in</Action>}
       {canSignOut && <Action disabled={confirm !== server} onClick={() => send("logout")}>Sign out</Action>}
     </div>
+    {phase === "authorized" && canSignIn && scope?.origin &&
+      <ServiceInputCheck key={scope.origin} server={server} origin={scope.origin} run={run} />}
   </section>;
 }
 
@@ -748,10 +768,12 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
         setEditing(false);
       }
       if (command.action === "account") {
-        setUncertain(false);
+        if (command.command !== "verify_inputs") setUncertain(false);
         setNotice(result?.message ?? "");
       }
     } catch (failure) {
+      // The host clears the previous account phase before checking. A lost
+      // reply leaves the displayed phase stale until we check the account.
       if (command.action === "account") setUncertain(true);
       if (command.action === "authorize") setPrepared(null);
       setError(failure.message || "The host could not confirm this action. Check the setup again.");

@@ -252,8 +252,12 @@ the MCP server under **Agents**. Check **OAuth & Permissions** again if you
 change the port. Slack's user scope can cover other public channels, while
 Connect binds this read to the selected channel.
 
-Enter the app and client IDs, workspace and member IDs together (for example
-`T123:U456`), a public channel ID and a message limit from 1 to 100. The
+Enter the app and client IDs. Enter the workspace ID (for example `T123`)
+and your member ID (`U456` or `W456`) in separate fields. In your profile
+in that Slack workspace, choose **More → Copy member ID**. Check the combined
+account (`T123:U456`) in the review before approving it.
+
+Choose a public channel ID and a message limit from 1 to 100. The
 destination supports one Slack read. It requests a single page and can miss
 older messages or replies in threads. Review what the member and its model
 will see, including the channel ID and any messages returned.
@@ -315,6 +319,24 @@ approval for startup reads or after deployment for optional reads. The
 provider must confirm the same subject for that login. Optional reads
 also require a separate member grant. Never put passwords or tokens in this
 form.
+
+After signing in to a required service, you can check its inputs before
+deployment. In the account controls, verify the provider, type the
+confirmation shown and choose **Check service inputs**. The host contacts
+that service to list tools. It does not run the tool, grant access or start
+the team. The result applies to this check only.
+
+For a required service with sign-in, the host checks the tool list before
+starting the team. The service must still offer the operation to the model
+and accept the approved inputs according to its schema. No tool runs during
+this check. If the check fails, confirm the account and compare the saved
+inputs with the publisher’s current definition. The host cannot change a
+saved approval to fit a new definition.
+
+The host checks input schemas up to 64 KiB and follows local JSON pointers
+only. It stops after 32 levels or 8,192 values including repeated references.
+Schemas with external references, nested resource identifiers, anchors or
+recursive references need a simpler definition from the publisher.
 
 For an account-free public server, choose **Public MCP service or registry**.
 Check the address and confirm the hostname to list its tools. If you need

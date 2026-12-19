@@ -125,6 +125,21 @@ asyncio.run(launch())
             await asyncio.sleep(.01)
 
 
+@pytest.mark.parametrize(("settings", "workers"), [
+    ({}, {"RKAT_WORKER_THREADS": "2"}),
+    ({"RKAT_WORKER_THREADS": "3"}, {"RKAT_WORKER_THREADS": "3"}),
+    ({"TOKIO_WORKER_THREADS": "1"}, {"TOKIO_WORKER_THREADS": "1"}),
+])
+async def test_control_worker_budget_preserves_host_overrides(tmp_path, settings, workers):
+    pin = operator(tmp_path, """
+reply({k: v for k, v in os.environ.items() if k.endswith("_WORKER_THREADS")})
+""")
+    env = {"HOME": str(tmp_path), **settings}
+    native = client.ColonyClient(tmp_path, pin, None, colony_env=env)
+    assert await native.control(TEAM.digest, {"action": "status"}) == workers
+    assert env == {"HOME": str(tmp_path), **settings}
+
+
 async def test_control_binds_only_status_without_instance_and_rechecks_executable(tmp_path):
     native = make_client(tmp_path, """
 assert action == "browser-control" and set(args) == {"--state-dir","--approved-sha256"}
@@ -303,7 +318,7 @@ else:
     received = []
     monkeypatch.setattr(client, "_detach", lambda args, env, data: received.append(env))
     await plan.deploy(LAUNCH)
-    assert received == [{"HOME": str(tmp_path), "OPENAI_API_KEY": "destination-only"}]
+    assert received == [{"HOME": str(tmp_path), "RKAT_WORKER_THREADS": "2", "OPENAI_API_KEY": "destination-only"}]
     assert await native.remove_provider(TEAM, "openai") == empty
     assert not saved.exists()
     assert os.environ["OPENAI_API_KEY"] == "guide-only"

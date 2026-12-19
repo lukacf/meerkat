@@ -129,6 +129,11 @@ class ColonyClient:
         self._operator = operator
         self._config = config
         self._env = dict(colony_env)
+        # Every browser status/stop request starts a short-lived native process.
+        # Keep the previous two-worker footprint even on large hosts, leaving
+        # stack sizing and validation of explicit settings to Core.
+        if "TOKIO_WORKER_THREADS" not in self._env:
+            self._env.setdefault("RKAT_WORKER_THREADS", "2")
 
     def _destination(self, digest: str) -> list:
         home = Path(self._env.get("HOME", ""))

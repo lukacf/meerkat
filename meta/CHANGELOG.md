@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Reopen a manually blocked item at its current revision with
+  `MobHandle.workgraph_unblock` in Python or `MobHandle.workgraphUnblock`
+  in TypeScript. Dependencies and timing restrictions still apply.
+- Python hosts on POSIX can use
+  `PersistentTransport(..., start_new_session=True)` to handle Ctrl+C
+  themselves and shut down the gateway over its existing connection.
+
 ### Fixed
 
 - Recover a blocked WorkGraph item in the Console with **Unblock**, through

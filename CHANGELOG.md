@@ -35,6 +35,14 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- Connect agents can request tools for operator review. A running agent can
+  receive its first tool without recreating the team.
+- Forge teams can run outside the authoring application. The source
+  installer can resume interrupted setup. Prebuilt companion downloads
+  have a separate publication process.
+
 ### Fixed
 
 - Workers can lift a manual WorkGraph hold with `workgraph_unblock` at the

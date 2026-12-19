@@ -78,14 +78,25 @@ fn name() -> HostRunnableName {
     HostRunnableName::parse("portable.reviewed_flow").expect("static runnable name")
 }
 
-pub(super) fn binding(inputs: &reload::Inputs<'_>) -> String {
+pub(super) fn bindings(inputs: &reload::Inputs<'_>) -> (String, Vec<String>) {
     let digest = ContentDigest::of_bytes;
-    let files = json!({
-        "team": digest(inputs.team),
-        "destination": inputs.destination.map(digest),
-        "additions": inputs.additions.iter().map(|b| digest(b)).collect::<Vec<_>>()
-    });
-    digest(files.to_string().as_bytes()).to_string()
+    let team = digest(inputs.team);
+    let destination = inputs.destination.map(digest);
+    let additions: Vec<_> = inputs.additions.iter().map(|b| digest(b)).collect();
+    // An append preserves the reviewed team, destination, and ordered prefix.
+    // Keep the original wire format for existing Core calendar entries.
+    let binding = |n| {
+        let files = json!({
+            "team": team,
+            "destination": destination,
+            "additions": &additions[..n],
+        });
+        digest(files.to_string().as_bytes()).to_string()
+    };
+    (
+        binding(additions.len()),
+        (0..additions.len()).map(binding).collect(),
+    )
 }
 
 fn payload(review: &Review, request: &Value) -> Option<Value> {

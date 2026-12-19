@@ -4,7 +4,8 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedReview, checkedRunResults, dailyReview } from "./colony-reviews.mjs";
+import { accessOperations, checkedBuildReview, checkedControls, checkedReview, checkedRunResults, dailyReview,
+  replacementDraft } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -173,7 +174,7 @@ test("an explicit confirmation consumes the host review once and refreshes grant
 
 const dailyForm = '[aria-label="Daily schedules"]';
 const dailyFormat = dailyForm + " label:nth-child(2) select";
-function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = params_json) {
+function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = params_json, deployment = "digest") {
   const workflow = controls.workflows[flow];
   const [hour, minute] = time.split(":").map(Number);
   const any = { kind: "any" };
@@ -182,10 +183,10 @@ function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = pa
   const role_targets = { analyst: ["analyst:main"], editor: ["editor:main"] };
   const spec_json = JSON.stringify({ name: flow, trigger, target: { target_kind: "host_runnable",
     runnable: "portable.reviewed_flow", params: {
-    deployment: "digest", definition: workflow.definition_digest, request: { flow_id: flow, role_targets, params: null },
+    deployment, definition: workflow.definition_digest, request: { flow_id: flow, role_targets, params: null },
   } } }).replace('"params":null', '"params":' + effective);
   return { review_id: "daily", summary: "Daily run", details: {
-    ...workflow, deployment: "digest", operation: "daily", flow, time, timezone, params_json,
+    ...workflow, deployment, operation: "daily", flow, time, timezone, params_json,
     effective_params_json: effective, spec: JSON.parse(spec_json), spec_json,
   } };
 }
@@ -321,6 +322,213 @@ test("daily schedule and removal use host reviews and show the saved calendar", 
   assert.deepEqual(calls.slice(4), [{ action: "unschedule", id: schedule.id },
     { action: "cancel", review_id: "unschedule" }, { action: "controls" }]);
   assert.ok(button("Review removal"));
+});
+
+const staleSchedule = { id: "previous", revision: 2, phase: "active", current: false,
+  flow: "briefing", time: "07:45", timezone: "Etc/UTC" };
+const staleControls = { ...controls, schedules: [staleSchedule] };
+const { steps: priorSteps, definition_digest: priorDigest } = controls.workflows.briefing;
+const priorInputs = '{"id":18446744073709551615,"text":"<b>Forecast</b>"}';
+const replacement = { definition_digest: priorDigest, steps: priorSteps, params_json: priorInputs };
+const removal = { review_id: "remove", summary: "Stop future runs.",
+  details: { ...staleSchedule, deployment: "digest", replacement } };
+const prepareReplacement = "Remove and prepare replacement";
+const reassigned = { ...controls, workflows: { briefing: { ...controls.workflows.briefing,
+  steps: [{ ...priorSteps[0], member: "other:main" }, priorSteps[1]] } } };
+
+test("only an exact stale calendar selection and matching recipients can supply replacement inputs", () => {
+  assert.equal(replacementDraft(removal.details, staleControls).params_json, priorInputs);
+  const command = { action: "unschedule", id: staleSchedule.id };
+  for (const patch of [{ current: true }, { revision: 3 }, { phase: "paused" }, { flow: "other" },
+    { time: "10:00" }, { timezone: "UTC" }, { replacement: undefined }, { replacement: null },
+    ...[{ definition_digest: "different" }, { steps: [priorSteps[0]] }, { steps: reassigned.workflows.briefing.steps },
+      { steps: [priorSteps[0], { ...priorSteps[1], receives_outputs_from: [] }] },
+      ...[null, {}, "[]", "{", '{"text":"' + "é".repeat(8192) + '"}'].map(params_json => ({ params_json }))]
+      .map(change => ({ replacement: { ...replacement, ...change } }))]) {
+    const offer = { ...removal, details: { ...removal.details, ...patch } };
+    assert.equal(replacementDraft(offer.details, staleControls), null);
+    assert.equal(checkedReview(offer, command, staleControls), offer);
+  }
+  for (const row of [{ current: true }, { phase: "paused" }, { revision: 9007199254740992 }, { revision: undefined },
+    { time: "25:00" }, { timezone: "Europe//Oslo" }]) {
+    assert.equal(replacementDraft({ ...removal.details, ...row },
+      { ...controls, schedules: [{ ...staleSchedule, ...row }] }), null);
+  }
+});
+
+test("a confirmed stale removal prefills only the daily form and requires a fresh review and decision", async t => {
+  const workflows = { other: controls.workflows.briefing, ...controls.workflows };
+  let schedules = [staleSchedule];
+  const { calls, document, click, button, edit, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, workflows, schedules };
+    if (command.action === "unschedule") return removal;
+    if (command.action === "daily") return dailyOffer(command);
+    if (command.action === "confirm") {
+      schedules = command.review_id === "remove" ? [] : [{ ...staleSchedule, id: "new", current: true }];
+      return { message: "Confirmed." };
+    }
+  });
+  const copies = mockClipboard(t);
+  await click("Review removal");
+  assert.ok(button("Remove schedule") && button(prepareReplacement));
+  assert.equal(document.querySelector('[aria-label="Host review"] pre').textContent, priorInputs);
+  assert.ok(!document.querySelector("b"));
+  await click("Copy inputs");
+  assert.deepEqual(copies, [priorInputs]);
+  await click(prepareReplacement);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "unschedule", id: staleSchedule.id },
+    { action: "confirm", review_id: removal.review_id }, { action: "controls" }]);
+  assert.equal(document.activeElement.textContent, "Replacement for briefing");
+  assert.equal(document.querySelector(dailyForm + " select").value, staleSchedule.flow);
+  assert.equal(document.querySelector(dailyFormat).value, "json");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, priorInputs);
+  assert.equal(document.querySelector('input[type="time"]').value, staleSchedule.time);
+  assert.equal(document.querySelector(dailyForm + " label:last-child select").value, staleSchedule.timezone);
+  assert.equal(document.querySelector('[aria-label="Run a workflow once"] textarea').value, "");
+  assert.ok(!button("Schedule daily run"));
+  await edit('input[type="time"]', "10:30");
+  await click("Review daily schedule");
+  assert.deepEqual(calls[4], { action: "daily", flow: "briefing", time: "10:30", timezone: staleSchedule.timezone,
+    params_json: priorInputs });
+  assert.ok(text().includes(priorInputs));
+  await click("Schedule daily run");
+  assert.deepEqual(calls.slice(5), [{ action: "confirm", review_id: "daily" }, { action: "controls" }]);
+  schedules = [];
+  await click("Refresh");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, "");
+  assert.ok(!button("Discard replacement"));
+});
+
+test("cancel, ordinary removal and missing replacement data never populate a new schedule", async t => {
+  let snapshot = staleControls;
+  let offer = removal;
+  const { calls, click, button, document } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "unschedule") return offer;
+    if (command.action === "confirm") snapshot = controls;
+    return { message: "Done." };
+  });
+  await click("Review removal");
+  await click("Cancel");
+  assert.ok(!button("Discard replacement") && !button("Review daily schedule"));
+  await click("Review removal");
+  await click("Remove schedule");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, "");
+  snapshot = staleControls;
+  offer = { ...removal, details: { ...removal.details, replacement: null } };
+  await click("Refresh");
+  await click("Review removal");
+  assert.ok(button("Remove schedule") && !button(prepareReplacement));
+  assert.deepEqual(calls.map(row => row.action),
+    ["controls", "unschedule", "cancel", "controls", "unschedule", "confirm", "controls", "controls", "unschedule"]);
+});
+
+test("lost receipts and conflicting refreshed controls never seed a replacement", async t => {
+  let snapshot = staleControls, after;
+  const { click, button, document, calls } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "unschedule") return removal;
+    snapshot = after ?? controls;
+    if (!after) throw new Error("Lost receipt");
+    return { message: "Removed." };
+  });
+  for (after of [null, staleControls, reassigned, { ...controls, schedules: [{ ...staleSchedule, id: "new" }] },
+    { ...controls, workflows: { briefing: { ...controls.workflows.briefing, definition_digest: "changed" } } }]) {
+    snapshot = staleControls;
+    await click("Refresh");
+    await click("Review removal");
+    await click(prepareReplacement);
+    if (!after) await click("Refresh");
+    assert.ok(!button("Discard replacement"));
+    assert.ok(!document.querySelector(dailyForm + " textarea")?.value);
+  }
+  assert.ok(!calls.some(command => command.action === "daily"));
+});
+
+test("a failed refresh hides confirmed replacement inputs until a matching calendar returns", async t => {
+  let removed = false, offline = true;
+  const { click, button, document, calls } = await mount(t, command => {
+    if (command.action === "controls") {
+      if (!removed) return staleControls;
+      if (offline) throw new Error("Refresh failed.");
+      return controls;
+    }
+    if (command.action === "unschedule") return removal;
+    removed = true;
+    return { message: "Removed." };
+  });
+  await click("Review removal");
+  await click(prepareReplacement);
+  assert.ok(!button("Discard replacement") && !button("Review daily schedule"));
+  offline = false;
+  await click("Refresh");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, priorInputs);
+  assert.deepEqual(calls.map(command => command.action), ["controls", "unschedule", "confirm", "controls", "controls"]);
+});
+
+test("cancelled daily reviews and unrelated confirmations retain the latest replacement edits", async t => {
+  const second = { ...staleSchedule, id: "second", flow: "other" };
+  const workflows = { ...controls.workflows, other: controls.workflows.briefing };
+  let schedules = [staleSchedule, second];
+  const { click, button, edit, calls, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, schedules, workflows };
+    if (command.action === "unschedule") return command.id === second.id
+      ? { ...removal, details: { ...removal.details, ...second } } : removal;
+    if (command.action === "daily") return dailyOffer(command);
+    if (command.action === "review") return review;
+    if (command.action === "confirm" && command.review_id === removal.review_id) schedules = [second];
+    return { message: "Done." };
+  });
+  await click("Review removal");
+  await click(prepareReplacement);
+  const edited = '{"id":18446744073709551614}';
+  await edit(dailyForm + " textarea", edited);
+  await edit('input[type="time"]', "17:30");
+  await edit(dailyForm + " label:last-child select", "UTC");
+  await click("Review daily schedule");
+  const expected = { action: "daily", flow: "briefing", time: "17:30", timezone: "UTC", params_json: edited };
+  assert.deepEqual(calls.at(-1), expected);
+  await click("Cancel");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, edited);
+  await click("Review removal");
+  assert.ok(button("Remove schedule") && !button(prepareReplacement));
+  assert.match(text(), /Finish or discard the draft for briefing/);
+  await click("Cancel");
+  await click("Review 10-minute grant");
+  await click("Grant access");
+  await click("Refresh");
+  await click("Review daily schedule");
+  assert.deepEqual(calls.at(-1), expected);
+  assert.equal(calls.filter(command => command.action === "confirm" && command.review_id === "daily").length, 0);
+});
+
+test("replacement inputs expire on discard, changed deployment or changed instance", async t => {
+  let snapshot = staleControls, mismatch = false;
+  const { click, button, render, document } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "unschedule") return removal;
+    if (command.action === "daily") return dailyOffer(command, command.params_json, mismatch ? "changed" : "digest");
+    snapshot = controls;
+    return { message: "Done." };
+  });
+  for (const action of ["discard", "instance"]) {
+    snapshot = staleControls;
+    await click("Refresh");
+    await click("Review removal");
+    await click(prepareReplacement);
+    assert.equal(document.querySelector(dailyForm + " textarea").value, priorInputs);
+    if (action === "instance") await render("other");
+    else await click("Discard replacement");
+    assert.equal(document.querySelector(dailyForm + " textarea").value, "");
+  }
+  snapshot = staleControls;
+  await click("Refresh");
+  await click("Review removal");
+  await click(prepareReplacement);
+  mismatch = true;
+  await click("Review daily schedule");
+  assert.ok(!button("Schedule daily run") && !button("Discard replacement"));
+  assert.equal(document.querySelector(dailyForm + " textarea").value, "");
 });
 
 test("an uncertain decision never retries or reuses the previous review", async t => {
@@ -796,6 +1004,18 @@ test("results must match every completed step and producer of the selected run, 
   assert.deepEqual(checkedRunResults({ ...results, outputs: [second, first] }, run).outputs, outputs);
 });
 
+function mockClipboard(t) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const copies = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true,
+    value: { clipboard: { writeText: async value => copies.push(value) } } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else delete globalThis.navigator;
+  });
+  return copies;
+}
+
 test("only explicit results requests reveal inert copyable text, cleared on hide, refresh and review", async t => {
   const { calls, document, click, text, button } = await mount(t, command => {
     if (command.action === "controls") return { ...runs, runs: [{ ...run, outputs }] };
@@ -809,14 +1029,7 @@ test("only explicit results requests reveal inert copyable text, cleared on hide
   assert.ok(text().includes(html) && text().includes(feedback));
   assert.ok(!document.querySelector("script,iframe,a,b"));
   assert.equal(document.querySelector('[aria-label="Recent workflow runs"] pre').textContent, html);
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  const copies = [];
-  Object.defineProperty(globalThis, "navigator", { configurable: true,
-    value: { clipboard: { writeText: async value => copies.push(value) } } });
-  t.after(() => {
-    if (previous) Object.defineProperty(globalThis, "navigator", previous);
-    else delete globalThis.navigator;
-  });
+  const copies = mockClipboard(t);
   assert.deepEqual(copies, []);
   await click("Copy result");
   assert.deepEqual(copies, [html]);

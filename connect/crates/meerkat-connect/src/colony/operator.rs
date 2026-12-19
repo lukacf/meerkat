@@ -124,6 +124,8 @@ struct Client<F>(F);
 #[derive(Default)]
 pub(super) struct Workflows {
     pub(super) binding: String,
+    // Only for recovering inputs as a draft. Never accept a prior binding for execution.
+    pub(super) earlier_bindings: Vec<String>,
     pub(super) project: String,
     pub(super) reviewed: BTreeMap<String, ReviewedWorkflow>,
 }
@@ -132,6 +134,7 @@ impl Workflows {
     pub(super) fn from_team(team: &PortableTeam) -> super::Result<Self> {
         Ok(Self {
             binding: String::new(),
+            earlier_bindings: Vec::new(),
             project: team.definition.id.as_str().to_owned(),
             reviewed: team.workflows()?,
         })

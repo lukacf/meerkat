@@ -102,6 +102,17 @@ inputs and the host’s values. Quote long IDs as strings to preserve them.
 Choose **Schedule daily run** to confirm. Every run uses the same inputs.
 Keep secrets out of them. Runs can overlap and incur model charges.
 
+Adding a service changes the reviewed deployment. An old schedule can no
+longer start the workflow. Under **Daily schedules**, choose **Review
+removal**. When the host can match the earlier team, workflow and recipients,
+you can copy the saved JSON inputs before removing the schedule. Choose
+**Remove and prepare replacement** to remove the old schedule and fill in
+the daily form with its time, time zone and inputs. This draft lives only
+in this tab. Check the inputs and who will receive them, then choose
+**Review daily schedule** and **Schedule daily run**. Until you save,
+there is no new schedule. This does not renew access grants or run missed
+occurrences.
+
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows
 up to 12 recent runs that match the reviewed team and workflow, including

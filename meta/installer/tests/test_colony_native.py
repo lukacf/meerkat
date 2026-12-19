@@ -341,7 +341,7 @@ async def _replace_stale_schedule(client, digest, instance, controls, previous, 
 async def _extend_stopped(client, team, plan, original, remember_child, schedule, details):
     scope = EXTRA_READ
     extend = {"action": "extend_read", **scope}
-    excerpt = {"kind": "text", "text": "Blockers cleared on Wednesday."}
+    excerpt = {"kind": "text", "text": "Day\tUpdate\nWednesday\tBlockers cleared\n"}
     prepare = {"action": "prepare", "bindings": [excerpt]}
     saved = plan.services["saved_sources"]
     base = plan.services["destination_sha256"]
@@ -399,7 +399,7 @@ async def _extend_stopped(client, team, plan, original, remember_child, schedule
         extra = {**scope, "kind": "excerpt", "tool": extension["tool"], "operator_reviewed": True}
         assert len(services["saved_sources"]) == len(saved) + 1
         assert all(row in services["saved_sources"] for row in [*saved, extra])
-        assert excerpt["text"] not in json.dumps(services)
+        assert "Blockers cleared" not in json.dumps(services)
 
     async def launch(current, previous):
         check_saved(current.services)
@@ -476,8 +476,9 @@ async def _exercise(home, binary, config, *, extend=False):
             await _expect_rejection(plan.deploy(str(uuid4()), before_launch=refuse_unreviewed_launch))
         assert not children
 
+        launch = "Launch on Friday.\n\nChannel\tAnnouncement\n001\tTeam briefing\n"
         prepare = {"action": "prepare", "bindings": [
-            {"kind": "text", "text": "Launch on Friday."},
+            {"kind": "text", "text": launch},
             {"kind": "text", "text": "Calendar reviewed on Thursday."},
         ]}
         first = (await plan.setup(prepare))["result"]
@@ -487,7 +488,7 @@ async def _exercise(home, binary, config, *, extend=False):
         await _expect_rejection(plan.setup(approve))
         assert not plan.services["ready"]
         current = (await plan.setup(prepare))["result"]
-        assert current["review"]["snapshots"][0]["data"] == {"text": "Launch on Friday."}
+        assert current["review"]["snapshots"][0]["data"] == {"text": launch}
         assert current["destination_sha256"] == first["destination_sha256"]
         await plan.setup({**approve, "review_id": current["review_id"]})
         assert plan.services["ready"]

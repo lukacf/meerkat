@@ -97,7 +97,7 @@ test("a private preview can be edited, requires typed approval, and never enable
   assert.doesNotMatch(document.body.textContent, /Public MCP|Local JSON|maps.example/);
   assert.deepEqual(calls, []);
   await edit("Source", "text");
-  await edit("One-line excerpt", "Path closed");
+  await edit("Fixed excerpt", "Path closed");
   await click("Review service access", preview);
   assert.deepEqual(calls, [{ action: "prepare", bindings: [{ kind: "text", text: "Path closed" }] }]);
   assert.match(document.body.textContent, /Path closed/);
@@ -121,6 +121,49 @@ test("a private preview can be edited, requires typed approval, and never enable
   assert.equal(ready.at(-1), true);
   assert.doesNotMatch(document.body.textContent, /Path closed/);
   assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+for (const optional of [false, true]) {
+  test(`${optional ? "optional" : "startup"} fixed excerpts preserve pasted lines and columns through review and editing`, async t => {
+    const { edit, click, calls, button, document } = await mount(t,
+      optional ? { ...services, required: [], optional: [scope] } : services);
+    const text = "\n  Alex: Path closed\nSam: Use the east trail\n\n" + "Trail\tDistance\tUnit\nEast\t3\tkm\n".repeat(160) + "\t  ";
+    const review = value => ({ ...preview, review: { project: "trails", snapshots: [
+      { ...preview.review.snapshots[0], operator_reviewed: optional, data: { text: value } },
+    ] } });
+    await edit("Source", "text");
+    assert.ok(!document.querySelector("textarea").hasAttribute("maxlength"));
+    await edit("Fixed excerpt", text.replaceAll("\n", "\r\n"));
+    assert.equal(document.querySelector("textarea").value, text);
+    assert.deepEqual(calls, []);
+    for (const altered of [text.replaceAll("\n", ""), text.replaceAll("\t", " "), text.trim()]) {
+      await click("Review service access", review(altered));
+      assert.match(document.body.textContent, /does not match the selected reads/);
+      assert.ok(!button("Approve service setup"));
+    }
+    await click("Review service access", review(text));
+    assert.deepEqual(calls, Array(4).fill({ action: "prepare", bindings: [{ kind: "text", text }] }));
+    assert.equal(document.querySelector('[aria-label="Service access review"] pre').textContent, text);
+    assert.ok(button("Approve service setup").disabled);
+    await click("Edit sources");
+    assert.equal(document.querySelector("textarea").value, text);
+  });
+}
+
+test("fixed excerpts reject whitespace alone and control characters except line feeds and tabs", async t => {
+  const { edit, click, calls, document } = await mount(t);
+  await edit("Source", "text");
+  for (const text of [" \t\n\u00a0", "abc\u0000def", "abc\u0085def"]) {
+    await edit("Fixed excerpt", text);
+    await click("Review service access");
+    assert.match(document.querySelector('[role="alert"]').textContent, /whitespace|control characters/);
+  }
+  assert.deepEqual(calls, []);
+  for (let code = 0; code <= 159; code++) {
+    if (code === 9 || code === 10 || (code >= 32 && code < 127)) continue;
+    const text = "one" + String.fromCharCode(code) + "two";
+    assert.throws(() => prepareReads(services, [{ kind: "text", text }]), /control characters/);
+  }
 });
 
 test("registry selection never sends an inspection or grants a read implicitly", async t => {
@@ -360,7 +403,7 @@ test("an interrupted selection cannot skip re-entry or promote an optional sourc
   assert.ok(!button("Continue without optional sources"));
   assert.ok(button("Review service access").disabled);
   await edit("Source", "text");
-  await edit("One-line excerpt", "Path closed");
+  await edit("Fixed excerpt", "Path closed");
   await click("Review service access", preview);
   assert.match(document.body.textContent, /does not match the selected reads/);
   assert.ok(!button("Approve service setup"));
@@ -377,7 +420,7 @@ test("optional service selections preserve skipped slots and require a later gra
   const optional = { ...scope, resource: "routes", tool: "routes", server: "connect-3" };
   const { edit, click, document, calls, button, ready } = await mount(t, { ...services, optional: [extra, optional] });
   await edit("Source", "text");
-  await edit("One-line excerpt", "Path closed");
+  await edit("Fixed excerpt", "Path closed");
   await edit("Source", "oauth", 2);
   await edit("HTTPS MCP endpoint", endpoint);
   await edit("Read-only operation on the server", operation);
@@ -469,7 +512,7 @@ test("stopped updates select only missing optional reads and bind approval to th
   assert.ok(button("Review additional services").disabled);
   assert.doesNotMatch(document.body.textContent, /Required services|trail-map|Local JSON report/);
   await edit("Source", "text");
-  await edit("One-line excerpt", "Alternative route");
+  await edit("Fixed excerpt", "Alternative route");
   await click("Review additional services", update);
   await render(pending);
   assert.deepEqual(calls, [{ action: "prepare", bindings: [{ kind: "text", text: "Alternative route" }, { kind: "skip" }] }]);
@@ -516,7 +559,7 @@ test("interrupted additions require exact re-entry and refuse a different revisi
   assert.match(document.body.textContent, /service update was interrupted/);
   assert.ok(!button("Discard service update"));
   await edit("Source", "text");
-  await edit("One-line excerpt", "Alternative route");
+  await edit("Fixed excerpt", "Alternative route");
   for (const bad of [{ epoch: "9" }, { epoch: null }, { destination_sha256: "e".repeat(64) }, { review: preview.review }]) {
     await click("Review additional services", { ...update, ...bad });
     assert.ok(!button("Apply additional services"));
@@ -723,7 +766,7 @@ test("a stopped team without services can add one local read, then review its so
   assert.ok(button("Review additional services").disabled);
   assert.doesNotMatch(document.body.textContent, /Leave unconfigured|Local JSON report/);
   await edit("Source", "text");
-  await edit("One-line excerpt", "Read this");
+  await edit("Fixed excerpt", "Read this");
   await click("Review additional services", proposal);
   await render({ ...extending, addition: { ...extending.addition, pending: true } });
   assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "text", text: "Read this" }] });
@@ -758,7 +801,7 @@ test("a local update isolates Finder and drafts from declared optional reads at 
   assert.ok(!button(copySearch));
   assert.equal([...document.querySelectorAll("label > span")].filter(node => node.textContent === "Source").length, 1);
   await edit("Source", "text");
-  await edit("One-line excerpt", "Read this");
+  await edit("Fixed excerpt", "Read this");
   await click("Review additional services", proposal);
   assert.equal(calls[0].bindings.length, 1);
   await render({ ...editing, addition: { ...editing.addition, extension: { ...extension, purpose: "new" } } });
@@ -777,7 +820,7 @@ test("local retries require the same digest and exact scope and source, with no 
   assert.match(document.body.textContent, /update was interrupted/);
   assert.ok(!button("Discard service update") && !button("Add a read") && !button("Help me find a service"));
   await edit("Source", "text");
-  await edit("One-line excerpt", "Read this");
+  await edit("Fixed excerpt", "Read this");
   const { review } = proposal;
   for (const change of [{ epoch: "99" }, { destination_sha256: "1".repeat(64) }, { review: review.source },
     { review: { ...review, local_read_v1: { ...localRead, purpose: "other" } } },
@@ -912,7 +955,7 @@ test("Finder is optional, starts empty and discloses only operator-selected publ
   assert.ok(!button("Help me find a service"));
   await render(finderServices);
   await edit("Source", "text");
-  await edit("One-line excerpt", "private briefing");
+  await edit("Fixed excerpt", "private briefing");
   await click("Help me find a service");
   const form = document.querySelector('[aria-label="Connect Finder"]');
   assert.ok([...form.querySelectorAll("input, select")].every(input => !input.value));
@@ -1019,7 +1062,7 @@ test("a Finder keyword opens just the selected read’s registry review and keep
   const ui = await mount(t, { ...finderServices, optional: [optional] });
   const { click, edit, calls, button, document } = ui;
   await edit("Source", "text");
-  await edit("One-line excerpt", "private");
+  await edit("Fixed excerpt", "private");
   await openFinder(ui, "keywords");
   await click("Review Finder request", finderReview("keywords"));
   await click("Send to model", { keywords: ["trains", "times", "unsafe keyword"] });
@@ -1031,7 +1074,7 @@ test("a Finder keyword opens just the selected read’s registry review and keep
   await edit("Team read", scopeKey(optional));
   await click(review);
   const [first, second] = document.querySelectorAll('[aria-label="writer:main · trail-map"]');
-  assert.equal(first.querySelector("input").value, "private");
+  assert.equal(first.querySelector("textarea").value, "private");
   assert.equal(second.querySelector("select").value, "public");
   assert.ok(second.querySelector("details").open);
   assert.equal(document.activeElement === second.querySelector("details input"), true);
@@ -1064,7 +1107,7 @@ test("a Finder keyword opens just the selected read’s registry review and keep
   await edit("Source", "", 1);
   await click(review);
   assert.equal(second.querySelector("details input").value, "trains");
-  assert.equal(first.querySelector("input").value, "private");
+  assert.equal(first.querySelector("textarea").value, "private");
 });
 
 const suggestion = { provider: "Maps", source: "https://docs.example/maps", operation, rationale: "Public maps",
@@ -1806,7 +1849,7 @@ test("a stopped addition shows the new tool only after the host confirms the sav
   await click("Add optional services");
   assert.ok(!saved());
   await edit("Source", "text");
-  await edit("One-line excerpt", "Alternative route");
+  await edit("Fixed excerpt", "Alternative route");
   await click("Review additional services", update);
   await render({ ...pending, saved_sources: [savedExcerpt] });
   assert.ok(!saved());

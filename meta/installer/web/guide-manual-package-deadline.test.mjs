@@ -228,7 +228,7 @@ async function manualExportRecovery(kind, scenario = null) {
           case 'setup':
             if (body.command.action === 'prepare') return Response.json({ ...review, result: {
               destination_sha256: destination, review_id: 'sources', review: { project: 'workshop-a',
-                snapshots: [{ ...scope, operator_reviewed: false, data: { text: 'One fixed excerpt' } }] },
+                snapshots: [{ ...scope, operator_reviewed: false, data: { text: 'Region\tUnits\n001\t12\n029\t18\n' } }] },
             } });
             return Response.json({ ...review, services: { ...review.services, ready: true, authorized: true,
               destination_sha256: destination }, result: {} });
@@ -306,7 +306,7 @@ async function manualExportRecovery(kind, scenario = null) {
   const click = node => act(async () => { node.click(); await settle(); });
   const setField = (node, value) => act(async () => {
     const select = node.tagName === 'SELECT';
-    const proto = select ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype;
+    const proto = Object.getPrototypeOf(node);
     Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value);
     node.dispatchEvent(new dom.window.Event(select ? 'change' : 'input', { bubbles: true }));
     await settle();
@@ -372,10 +372,10 @@ async function manualExportRecovery(kind, scenario = null) {
       if (!plainColony) {
         assert.equal(named('Deploy').disabled, true, 'Required services block startup');
         await setField(modal.querySelector('.colony-services select'), 'text');
-        await setField(modal.querySelector('.colony-services input'), 'One fixed excerpt');
+        await setField(modal.querySelector('.colony-services textarea'), 'Region\tUnits\n001\t12\n029\t18\n');
         await click(named('Review service access'));
         assert.deepEqual(commands.at(-1), { ...selection, action: 'setup', review_id: 'review-1',
-          command: { action: 'prepare', bindings: [{ kind: 'text', text: 'One fixed excerpt' }] } });
+          command: { action: 'prepare', bindings: [{ kind: 'text', text: 'Region\tUnits\n001\t12\n029\t18\n' }] } });
         assert.equal(named('Deploy').disabled, true, 'Preparing sources does not grant access');
         await setField(modal.querySelector('.colony-services input'), 'workshop-a');
         await click(named('Approve service setup'));

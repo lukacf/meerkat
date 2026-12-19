@@ -128,6 +128,15 @@ failed and which members were skipped. For a completed run, **View results**
 shows the members’ responses as plain text. Review any code before using it.
 This action does not approve a file or run the code.
 
+### Use a fixed excerpt
+
+For a one-time report from copied messages or spreadsheet rows, choose
+**Fixed excerpt**. Paste the text and check the preview before approval.
+Forge keeps line breaks, blank rows and tabs. The browser converts line
+endings to LF. Keep secrets out of the excerpt. The destination saves the
+approved text, and the member and its model can read it when given access.
+Running the workflow again uses the same text.
+
 ### Download a workflow result in Excel
 
 Under **View results**, choose **Review Excel download** for a completed

@@ -24,6 +24,42 @@ fn authorize(preview: &Value) -> Action {
 }
 
 #[tokio::test]
+async fn pasted_rows_and_columns_are_part_of_the_approved_excerpt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("state");
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, &root).await?;
+    let rows = "  Region\tUnits\n001\t12\n\n029\t18\n";
+    let source = |text: &str| Action::Prepare {
+        bindings: vec![Binding::Text { text: text.into() }, Binding::Skip {}],
+    };
+    let flat = review
+        .act(&team, TEAM, &config, &root, source(&rows.replace('\n', "")))
+        .await?;
+    let preview = review
+        .act(&team, TEAM, &config, &root, source(rows))
+        .await?;
+    assert_ne!(flat["destination_sha256"], preview["destination_sha256"]);
+    assert_eq!(preview["review"]["snapshots"][0]["data"]["text"], rows);
+    review
+        .act(&team, TEAM, &config, &root, authorize(&preview))
+        .await?;
+    let saved: Value = serde_json::from_slice(&fs::read(root.join("startup.json"))?)?;
+    assert_eq!(saved["snapshots"][0]["data"]["text"], rows);
+    let restored = Review::open(&team, TEAM, &config, &root).await?;
+    assert!(restored.ready());
+    assert_eq!(restored.destination_sha256(), review.destination_sha256());
+    assert!(
+        !restored
+            .view(&team, &config)?
+            .to_string()
+            .contains("Region")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn authorization_is_single_use_and_only_exact_bytes_recover() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("state");
@@ -138,7 +174,10 @@ async fn stale_files_and_uninspected_or_unconfirmed_inputs_never_start_setup() -
         json!({"action":"skip"}),
         json!({"action":"prepare","bindings":[]}),
         json!({"action":"prepare","bindings":[{"kind":"skip"},{"kind":"text","text":"not required"}]}),
-        json!({"action":"prepare","bindings":[{"kind":"text","text":"first\nsecond"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"text","text":" \n\t "},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"text","text":"first\rsecond"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"text","text":"first\u{0}second"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"report","path":"/private\nfile","max_age_seconds":60},{"kind":"skip"}]}),
         json!({"action":"prepare","bindings":[{"kind":"public","url":"https://example.org/mcp",
             "operation":"read","definition_sha256":ContentDigest::of_bytes(b"unchecked"),
             "public_arguments":{}, "confirm":"read"},{"kind":"skip"}]}),

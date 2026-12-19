@@ -198,6 +198,21 @@ pub struct ScheduleStoreActionTime {
     pub next_action_at_utc: Option<DateTime<Utc>>,
 }
 
+impl ScheduleStoreActionTime {
+    /// Combine the earliest occurrence and refill in one store observation.
+    /// An idle result requires both indexes to be empty.
+    pub fn from_heads(
+        store_now_utc: DateTime<Utc>,
+        occurrence: Option<DateTime<Utc>>,
+        refill: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            store_now_utc,
+            next_action_at_utc: occurrence.into_iter().chain(refill).min(),
+        }
+    }
+}
+
 /// How a schedule host learns that durable work created outside this process
 /// may be available.
 ///
@@ -818,6 +833,9 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, ScheduleStoreError>;
 
+    /// Sample the clock and both active index heads together. A move
+    /// between the occurrence and refill indexes must never look idle.
+    /// Use [`ScheduleStoreActionTime::from_heads`] on that observation.
     async fn next_action_time_utc(&self) -> Result<ScheduleStoreActionTime, ScheduleStoreError>;
 
     /// Read one bounded page from the durable refill-work projection.
@@ -1695,8 +1713,8 @@ impl ScheduleStore for MemoryScheduleStore {
     }
 
     async fn next_action_time_utc(&self) -> Result<ScheduleStoreActionTime, ScheduleStoreError> {
-        let store_now_utc = Utc::now();
         let state = self.inner.read().await;
+        let store_now_utc = Utc::now();
         let next_occurrence_action_at_utc = state
             .occurrences
             .values()
@@ -1709,16 +1727,11 @@ impl ScheduleStore for MemoryScheduleStore {
             .filter_map(Occurrence::next_action_at_utc)
             .min();
         let next_refill_at_utc = state.refill_queue.first().map(|(deadline, _)| *deadline);
-        let next_action_at_utc = match (next_occurrence_action_at_utc, next_refill_at_utc) {
-            (Some(occurrence), Some(refill)) => Some(occurrence.min(refill)),
-            (Some(occurrence), None) => Some(occurrence),
-            (None, Some(refill)) => Some(refill),
-            (None, None) => None,
-        };
-        Ok(ScheduleStoreActionTime {
+        Ok(ScheduleStoreActionTime::from_heads(
             store_now_utc,
-            next_action_at_utc,
-        })
+            next_occurrence_action_at_utc,
+            next_refill_at_utc,
+        ))
     }
 
     async fn read_due_refill_candidates(
@@ -2523,6 +2536,25 @@ fn reject_standalone_supersession_write(
         ));
     }
     Ok(())
+}
+
+#[test]
+fn the_clock_observation_needs_both_heads_before_it_can_report_idle() {
+    let now = DateTime::UNIX_EPOCH;
+    let past = now - Duration::seconds(1);
+    let future = now + Duration::seconds(1);
+    for (occurrence, refill, next) in [
+        (None, None, None),
+        (Some(past), None, Some(past)),
+        (None, Some(future), Some(future)),
+        (Some(future), Some(past), Some(past)),
+        (Some(past), Some(future), Some(past)),
+        (Some(now), Some(now), Some(now)),
+    ] {
+        let read = ScheduleStoreActionTime::from_heads(now, occurrence, refill);
+        assert_eq!(read.store_now_utc, now);
+        assert_eq!(read.next_action_at_utc, next);
+    }
 }
 
 #[cfg(test)]

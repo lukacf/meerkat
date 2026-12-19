@@ -1095,6 +1095,12 @@ The in-memory and SQLite stores derive these choices from the occurrence
 lifecycle. A wakeup asks the driver to check what is due. Only the lifecycle
 machine can grant a claim or decide how to handle a missed delivery.
 
+The store reads the next occurrence and the next refill together. If a
+refill replaces its deadline with a planned occurrence, the driver sees the
+deadline or the occurrence. An invalid timestamp makes that wake time
+unavailable. The host reports the failed read and retries. A batch scan
+can still process independent schedules and report the damaged row.
+
 The store orders each schedule’s history by due time in milliseconds,
 then revision and occurrence ordinal. It applies the page limit after
 checking the exact time bounds. The agent tool uses that same order for

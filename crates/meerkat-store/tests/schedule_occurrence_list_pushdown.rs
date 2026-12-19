@@ -338,6 +338,48 @@ async fn an_inconsistent_index_cannot_make_a_page_look_empty() {
 }
 
 #[tokio::test]
+async fn every_position_field_must_agree_even_when_the_selected_row_still_matches() {
+    for assignment in [
+        "occurrence_id = '00000000-0000-4000-8000-000000000001'",
+        "schedule_id = (SELECT schedule_id FROM schedule_schedules WHERE schedule_id <> schedule_occurrences.schedule_id LIMIT 1)",
+        "phase = 'claimed'",
+        "due_at_ms = due_at_ms - 1",
+        "lease_expires_at_ms = 1",
+        "schedule_revision = schedule_revision + 1",
+        "occurrence_ordinal = occurrence_ordinal + 1",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule.sqlite3");
+        let store = SqliteScheduleStore::open(&path).unwrap();
+        let schedule = commit_schedule(&store, "actual").await;
+        commit_schedule(&store, "other").await;
+        commit_occurrence(&store, &schedule, 0, Utc::now()).await;
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(&format!("UPDATE schedule_occurrences SET {assignment}"), [])
+            .unwrap();
+        let filter = OccurrenceFilter {
+            include_terminal: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let error = store.list_occurrences(filter).await.unwrap_err();
+        assert!(
+            error.to_string().contains("occurrence index disagrees"),
+            "{assignment}: {error}"
+        );
+        let selected: String = conn
+            .query_row(
+                "SELECT occurrence_id FROM schedule_occurrences",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let id = meerkat_schedule::OccurrenceId::parse(&selected).unwrap();
+        assert!(store.get_occurrence(&id).await.is_err(), "{assignment}");
+    }
+}
+
+#[tokio::test]
 async fn live_page_limits_apply_to_exact_matches_even_between_milliseconds() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = SqliteScheduleStore::open(dir.path().join("schedule.sqlite3")).expect("open store");

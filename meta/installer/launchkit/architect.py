@@ -819,6 +819,24 @@ class ArchitectService:
             return {"error": str(error)}
 
     async def _message_content(self, message, context):
+        if context and context.get("local_colony_browser") is True:
+            # Only after start() do we know the actual Guide model. Retried
+            # native commands replay their saved request without rebuilding it.
+            from .blueprint import MODEL
+            from .deployment import _local_host_target
+            target = _local_host_target()
+            facts = []
+            if target:
+                facts.append(f"For a colony on this computer set target to {target}.")
+            model = self.active_model
+            if (self.active_provider in DEFAULT_MODELS and isinstance(model, str)
+                    and len(model) <= 100 and re.fullmatch(MODEL, model)):
+                facts.append(f"The running Guide uses provider {self.active_provider} and model {model}. "
+                             "Use those IDs only for roles the person wants to match the Guide. "
+                             "Keep any explicit per-member selections. "
+                             "This does not grant the team provider access.")
+            if facts:
+                message = "Local Forge host. " + " ".join(facts) + "\n\n" + message
         refs = (context or {}).get("current_user_message", {}).get("attachments", [])
         if not refs:
             return message

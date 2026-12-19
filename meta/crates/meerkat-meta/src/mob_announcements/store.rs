@@ -1002,7 +1002,21 @@ pub trait AnnouncementStore: Send + Sync {
         Ok(())
     }
 
-    /// Every role child, in template and member order.
+    /// Every role child and the current state of the subscription it
+    /// installed, from one read in template and member order. A store
+    /// with children must resolve the link at the store boundary.
+    async fn role_child_registrations(&self) -> Result<Vec<RoleChildRegistration>> {
+        if self.role_children().await?.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(AnnouncementStoreError::Storage(
+                "this announcement store cannot read role children with their registrations".into(),
+            ))
+        }
+    }
+
+    /// The role links alone, in template and member order. Use this to
+    /// look up the member named by a proposal, regardless of occupancy.
     async fn role_children(&self) -> Result<Vec<RoleChild>> {
         Ok(Vec::new())
     }
@@ -1240,13 +1254,16 @@ pub enum SubscriptionVerbOutcome {
     Template(TemplateChangeOutcome),
 }
 
-/// A role template with its children, each with its subscription's state
-/// now. A proposal has no subscription until this template installs it.
-/// A row occupying the id independently still gives `None` here.
+/// One link and its installed subscription state. A proposal has no
+/// subscription until its template installs it. An independent row
+/// occupying the proposed id still gives `None` here.
+pub type RoleChildRegistration = (RoleChild, Option<SubscriptionState>);
+
+/// A role template with its children and their registrations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateChildren {
     pub template: RoleTemplate,
-    pub children: Vec<(RoleChild, Option<SubscriptionState>)>,
+    pub children: Vec<RoleChildRegistration>,
 }
 
 /// What the owner found for one member that has a template's role now.

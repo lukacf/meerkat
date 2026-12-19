@@ -4914,13 +4914,17 @@ impl AnnouncementStore for FaultyStore {
         self.inner.remove_declaration_mark(kind, id, now_ms).await
     }
 
-    /// Held here when the test holds it.
     async fn role_children(&self) -> Result<Vec<super::store::RoleChild>> {
+        self.inner.role_children().await
+    }
+
+    /// Hold the actual bulk read that declarations use.
+    async fn role_child_registrations(&self) -> Result<Vec<super::store::RoleChildRegistration>> {
         let held = self.held_children.lock().unwrap().take();
         if let Some(held) = held {
             held.wait().await;
         }
-        self.inner.role_children().await
+        self.inner.role_child_registrations().await
     }
 
     /// The SQLite store's cursor when the test runs health passes on this

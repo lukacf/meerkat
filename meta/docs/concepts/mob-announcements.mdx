@@ -289,7 +289,15 @@ The subscription checkpoint records its issuer at creation. Reusing the
 ID after retention creates a new checkpoint with its own issuer. Older
 stores use their recorded role link and member, including any refusal
 that identified an independent occupant. The public subscription response
-keeps its existing shape.
+keeps its existing shape. If a pending request gets a new refusal, the
+store first preserves the original installation.
+
+The declaration view reads role links and their installed states together.
+Custom Rust stores that keep role children must implement
+`AnnouncementStore::role_child_registrations` with that same guarantee.
+Stores without children keep the empty default. Pausing and resuming a
+subscription keep the selector indexed, so matching announcements are
+still captured during a pause.
 
 Declaration reconciliation distinguishes a cancelled subscription from a
 subscription that ended when its member or mobs left. A missing end reason

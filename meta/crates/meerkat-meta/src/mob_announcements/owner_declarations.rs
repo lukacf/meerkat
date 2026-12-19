@@ -1846,10 +1846,12 @@ impl AnnouncementService {
         hidden: Option<HiddenMember<'_>>,
     ) -> Result<DeclarationsView, AnnouncementError> {
         self.under_gate(move || async move {
-            let mut view = self.declared_view_held().await?;
+            let mut children = BTreeMap::new();
+            let mut view = self
+                .declared_view_held(hidden.is_some().then_some(&mut children))
+                .await?;
             if let Some(hidden) = hidden {
                 let declared = self.declared_members().await?;
-                let children = self.role_child_members().await?;
                 let mut shown = Vec::with_capacity(view.records.len());
                 for mut record in view.records {
                     let of_hidden_member = match record.kind {
@@ -1889,7 +1891,10 @@ impl AnnouncementService {
 
     /// [`Self::declared_view`] for a caller that holds the declarations
     /// gate, inside [`Self::gated`].
-    async fn declared_view_held(&self) -> Result<DeclarationsView, AnnouncementError> {
+    async fn declared_view_held(
+        &self,
+        mut child_members: Option<&mut BTreeMap<String, Member>>,
+    ) -> Result<DeclarationsView, AnnouncementError> {
         let own = self.declaring_mob()?;
         let applied = self
             .stored("applied_declarations", |store| async move {
@@ -1958,37 +1963,40 @@ impl AnnouncementService {
             }
             records.push(record);
         }
-        for template in templates {
-            let id = SubscriptionId::new(template)?;
-            let Some(found) = self
-                .stored("role_template_children", move |store| async move {
-                    store.role_template_children(&id).await
-                })
-                .await?
-            else {
+        // One bounded store call obtains the state and the member for
+        // each link together. A proposal can name an occupied id.
+        let children = self
+            .stored("role_child_registrations", |store| async move {
+                store.role_child_registrations().await
+            })
+            .await?;
+        for (child, state) in children {
+            if !templates.contains(child.template_id.as_str()) {
                 continue;
-            };
-            for (child, state) in found.children {
-                let status = match child.status {
-                    RoleChildStatus::Applied => DeclarationStatus::Applied,
-                    RoleChildStatus::Pending => DeclarationStatus::Pending,
-                    RoleChildStatus::Left => DeclarationStatus::Left,
-                    RoleChildStatus::Suppressed => DeclarationStatus::Suppressed,
-                };
-                let delivery = if status == DeclarationStatus::Applied {
-                    delivery(state)
-                } else {
-                    None
-                };
-                records.push(DeclarationRecordView {
-                    kind: DeclarationRecordKind::RoleChild,
-                    id: child.subscription_id.to_string(),
-                    status,
-                    refusal: child.refusal,
-                    collection: None,
-                    delivery,
-                });
             }
+            let id = child.subscription_id.to_string();
+            if let Some(members) = child_members.as_deref_mut() {
+                members.insert(id.clone(), child.member);
+            }
+            let status = match child.status {
+                RoleChildStatus::Applied => DeclarationStatus::Applied,
+                RoleChildStatus::Pending => DeclarationStatus::Pending,
+                RoleChildStatus::Left => DeclarationStatus::Left,
+                RoleChildStatus::Suppressed => DeclarationStatus::Suppressed,
+            };
+            let delivery = if status == DeclarationStatus::Applied {
+                delivery(state)
+            } else {
+                None
+            };
+            records.push(DeclarationRecordView {
+                kind: DeclarationRecordKind::RoleChild,
+                id,
+                status,
+                refusal: child.refusal,
+                collection: None,
+                delivery,
+            });
         }
         Ok(DeclarationsView {
             revision,

@@ -50,8 +50,8 @@ use super::sources::{
 };
 use super::store::{
     AnnouncementStore, AppliedDeclarations, DeclarationMark, MobRelease, RoleChild,
-    RoleChildStatus, RoleExpansion, RoleExpansions, RoleMember, SubmissionCheck,
-    TemplateChangeOutcome, TemplateChildren,
+    RoleChildRegistration, RoleChildStatus, RoleExpansion, RoleExpansions, RoleMember,
+    SubmissionCheck, TemplateChangeOutcome, TemplateChildren,
 };
 use super::types::{
     AfterCommit, AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Announcer,
@@ -527,26 +527,34 @@ fn load_member_record<T: DeserializeOwned>(
     record.as_deref().map(decode).transpose()
 }
 
-/// Write a subscription with its topic and mob index rows. Only a live
-/// subscription is indexed: a terminal one captures nothing and names no
-/// mob that retention must keep.
-fn write_subscription(db: &Connection, stored: &MemberRecord) -> Result<()> {
+/// The checkpoint also carries the immutable installation receipt.
+fn write_member_checkpoint(db: &Connection, stored: &MemberRecord) -> Result<()> {
     let subscription = &stored.subscription;
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO member_subscriptions (id, member, state, updated_at_ms, record)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET member = excluded.member,
            state = excluded.state, updated_at_ms = excluded.updated_at_ms,
            record = excluded.record",
-        params![
-            subscription.id.as_str(),
-            subscription.member.key(),
-            subscription.state.as_str(),
-            int(subscription.updated_at_ms)?,
-            encode(stored)?,
-        ],
     )
+    .map_err(storage)?
+    .execute(params![
+        subscription.id.as_str(),
+        subscription.member.key(),
+        subscription.state.as_str(),
+        int(subscription.updated_at_ms)?,
+        encode(stored)?,
+    ])
     .map_err(storage)?;
+    Ok(())
+}
+
+/// Write a subscription with its topic and mob index rows. Only a live
+/// subscription is indexed: a terminal one captures nothing and names no
+/// mob that retention must keep.
+fn write_subscription(db: &Connection, stored: &MemberRecord) -> Result<()> {
+    let subscription = &stored.subscription;
+    write_member_checkpoint(db, stored)?;
     for table in ["member_subscription_topics", "member_subscription_mobs"] {
         db.execute(
             &format!("DELETE FROM {table} WHERE subscription_id = ?1"),
@@ -1427,10 +1435,17 @@ fn change_subscription_in(
     let subscription = &mut stored.subscription;
     let plan = Registration::Member(Some(subscription)).change(expected_revision, change)?;
     if *plan.effect() != RegistrationEffect::Unchanged {
+        let retained = subscription.state.is_live();
         subscription.state = plan.subscription_state()?;
         subscription.revision = plan.revision();
         subscription.updated_at_ms = now_ms;
-        write_subscription(db, &stored)?;
+        // This edit cannot change the selector. Rebuild its topic and
+        // mob rows only when the issued phase changes index membership.
+        if retained == subscription.state.is_live() {
+            write_member_checkpoint(db, &stored)?;
+        } else {
+            write_subscription(db, &stored)?;
+        }
         match *plan.effect() {
             RegistrationEffect::Paused { cascade: false } => {}
             RegistrationEffect::Renewed { cascade: false } => {
@@ -6763,6 +6778,10 @@ impl AnnouncementStore for SqliteAnnouncementStore {
             .await
     }
 
+    async fn role_child_registrations(&self) -> Result<Vec<RoleChildRegistration>> {
+        self.run(|db| role_child_registrations_in(db, None)).await
+    }
+
     async fn role_children(&self) -> Result<Vec<RoleChild>> {
         self.run(all_role_children).await
     }
@@ -8206,12 +8225,20 @@ fn role_children_of(db: &Connection, template: &SubscriptionId) -> Result<RoleRe
     Ok(children)
 }
 
-fn template_children(db: &Connection, template: RoleTemplate) -> Result<TemplateChildren> {
+fn role_child_registrations_in(
+    db: &Connection,
+    template: Option<&SubscriptionId>,
+) -> Result<Vec<RoleChildRegistration>> {
     let mut children = Vec::new();
-    visit_role_children(db, Some(&template.id), |child, bound| {
+    visit_role_children(db, template, |child, bound| {
         children.push((child, bound.as_ref().map(MemberRecord::state)));
         Ok(())
     })?;
+    Ok(children)
+}
+
+fn template_children(db: &Connection, template: RoleTemplate) -> Result<TemplateChildren> {
+    let mut children = role_child_registrations_in(db, Some(&template.id))?;
     children.sort_unstable_by(|a, b| a.0.member.cmp(&b.0.member));
     Ok(TemplateChildren { template, children })
 }
@@ -8484,7 +8511,7 @@ fn freeze_older_installation(db: &Connection, child: &RoleChild) -> Result<()> {
         Some(link) => legacy_role_binding(&link),
         None => Ok(registration::LegacyBinding::Independent),
     })?;
-    write_subscription(db, &member)
+    write_member_checkpoint(db, &member)
 }
 
 /// Record what making or admitting `child` came to: applied, or pending

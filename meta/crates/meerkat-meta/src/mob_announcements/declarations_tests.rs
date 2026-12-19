@@ -2180,9 +2180,9 @@ async fn an_apply_behind_a_read_wedged_on_a_store_call_waits_at_most_the_bound()
     );
     assert!(
         refused.code == -32000
-            && refused
-                .message
-                .contains("an earlier call of AnnouncementStore::role_children is still running"),
+            && refused.message.contains(
+                "an earlier call of AnnouncementStore::role_child_registrations is still running"
+            ),
         "the apply's read of its result meets the call still running there: {refused:?}"
     );
     let read = within("the read ends", reading).await.unwrap().unwrap_err();
@@ -3426,6 +3426,11 @@ async fn leave_independent_subscription_alone(holder: &str, pruned: bool) {
     assert_eq!(snapshot.children[0].0.member, member("agent:b"));
     assert_eq!(snapshot.children[0].1, None);
     assert_eq!(
+        harness.store.role_child_registrations().await.unwrap(),
+        snapshot.children,
+        "the bulk and single-template projections agree on the installation"
+    );
+    assert_eq!(
         snapshot.children[0].0.status.as_str(),
         if pruned { "suppressed" } else { "pending" }
     );
@@ -3604,4 +3609,42 @@ async fn role_issuance_survives_member_edits_and_reopening_an_older_store() {
             Err(AnnouncementStoreError::Storage(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn changing_delivery_state_keeps_the_existing_selector_index_until_retirement() {
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    try_subscribe(service, "mail", "agent:b", &["deploy.a", "deploy.b"])
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(harness_db(&harness)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE selector_removals (subscription_id TEXT);
+         CREATE TRIGGER watch_topics AFTER DELETE ON member_subscription_topics
+           BEGIN INSERT INTO selector_removals VALUES (old.subscription_id); END;
+         CREATE TRIGGER watch_mobs AFTER DELETE ON member_subscription_mobs
+           BEGIN INSERT INTO selector_removals VALUES (old.subscription_id); END;",
+    )
+    .unwrap();
+    let counts = || -> (u64, u64, u64) {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM member_subscription_topics WHERE subscription_id = 'mail'),
+                    (SELECT count(*) FROM member_subscription_mobs WHERE subscription_id = 'mail'),
+                    (SELECT count(*) FROM selector_removals WHERE subscription_id = 'mail')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(counts(), (2, 1, 0));
+    operator_changes(service, "pause", "mail").await;
+    assert_eq!(counts(), (2, 1, 0));
+    host_announces(service, "held", &["deploy.b"]).await;
+    assert!(owed(&harness).await.is_empty(), "held until resume");
+    operator_changes(service, "resume", "mail").await;
+    assert_eq!(owed(&harness).await.get("agent:b"), Some(&1));
+    assert_eq!(counts(), (2, 1, 0));
+    operator_changes(service, "cancel", "mail").await;
+    assert_eq!(counts(), (0, 0, 3));
 }

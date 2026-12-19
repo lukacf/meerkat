@@ -34,6 +34,8 @@ _ACTIONS = {
 _COMMANDS = {
     "setup": {
         "finder_preview": {"model", "mode", "need"},
+        "finder_select": {"url", "model", "need"},
+        "finder_draft": {"url", "operation", "definition_sha256", "model", "need"},
         "finder_query": {"review_id", "confirm"},
         "registry": {"keyword", "confirm"},
         "discover": {"url", "confirm"},
@@ -86,6 +88,8 @@ def _command(action, command, origin):
     for key in fields:
         if not isinstance(command[key], list if key == "bindings" else str):
             raise ValueError
+    if name == "finder_draft" and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
+        raise ValueError
     if name == "run_status" and not _uuid(command["run_id"]):
         raise ValueError
     if name == "console":

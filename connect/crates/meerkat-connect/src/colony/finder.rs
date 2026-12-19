@@ -123,6 +123,53 @@ impl Finder<'_> {
         .await
     }
 
+    /// The server supplied the list. The model may recommend a name but
+    /// cannot inspect it, choose an endpoint or request additional tools.
+    #[cfg(unix)]
+    pub(super) async fn suggest_listed(
+        &self,
+        need: &str,
+        inventory: &PublicInventory,
+    ) -> Result<ReadLead> {
+        if self.settings.search != Search::Off {
+            return Err("Listing assistance requires search to be off.".into());
+        }
+        let lead = Box::pin(agent::suggest(
+            self.config,
+            self.settings,
+            need,
+            Some(inventory),
+        ))
+        .await?;
+        if !inventory.operations().contains(&lead.operation) {
+            return Err("The suggested operation was not listed.".into());
+        }
+        Ok(lead)
+    }
+
+    /// Draft from one inspected definition in a fresh tool-free session.
+    /// Terminal and browser both check the answer before offering it.
+    pub(super) async fn draft_checked(
+        &self,
+        need: &str,
+        operation: &str,
+        inspection: &PublicInspection,
+    ) -> Result<meerkat_connect::fixed_http_read::PublicReadArguments> {
+        let args = Box::pin(agent::draft(
+            self.config,
+            self.settings,
+            operation,
+            inspection.input_schema(),
+            need,
+        ))
+        .await?;
+        inspection.check_arguments(&args)?;
+        if args.is_empty() {
+            return Err("No selectors drafted. Enter {} manually for an unfiltered read.".into());
+        }
+        Ok(args)
+    }
+
     pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Answer> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
@@ -142,21 +189,9 @@ impl Finder<'_> {
                     .inspection
                     .as_ref()
                     .ok_or("Missing inspected definition")?;
-                let args = Box::pin(agent::draft(
-                    self.config,
-                    self.settings,
-                    &found.lead.operation,
-                    inspection.input_schema(),
-                    &request.need,
-                ))
-                .await?;
-                inspection.check_arguments(&args)?;
-                if args.is_empty() {
-                    return Err(
-                        "No selectors drafted. Enter {} manually for an unfiltered read.".into(),
-                    );
-                }
-                found.lead.public_arguments = args;
+                found.lead.public_arguments =
+                    Box::pin(self.draft_checked(&request.need, &found.lead.operation, inspection))
+                        .await?;
                 return Ok(Answer::Read(found));
             }
         };

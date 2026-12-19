@@ -31,11 +31,17 @@ export function suggestedRows(values) {
 
 // Catch straightforward mismatches before offering a draft. Only the host
 // evaluates the full JSON Schema, including references and constraints.
-export function matchesInputs(schema, values) {
+export function matchesInputs(schema, values, { hostChecked = false } = {}) {
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
   if (Array.isArray(schema.required) && schema.required.some(key => !Object.hasOwn(values, key))) return false;
   return Object.entries(values).every(([key, value]) => {
-    if (!Object.hasOwn(schema.properties ?? {}, key)) return schema.additionalProperties !== false;
+    if (!Object.hasOwn(schema.properties ?? {}, key)) {
+      // Only an inspected draft has passed the host's full schema check.
+      // Let the host evaluate server-supplied patterns, including keys
+      // allowed by patternProperties when additionalProperties is false.
+      return schema.additionalProperties !== false ||
+        (hostChecked && Object.keys(schema.patternProperties ?? {}).length > 0);
+    }
     const property = schema.properties[key];
     if (typeof property === "boolean") return property;
     if (!property || typeof property !== "object") return false;

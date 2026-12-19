@@ -126,7 +126,7 @@ pub use session_store::{
 pub use supervisor::{run_discovered_module_once, run_module_boundary_once};
 
 use event_transport::{insert_event_sorted, merge_unified_events};
-use supervisor::supervise_module_start;
+use supervisor::ModuleSlots;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizationError {

@@ -514,6 +514,25 @@ fn phase_d_respawn_terminate_failure_keeps_existing_child_tracked_and_aborts_swa
         other => panic!("unexpected error shape: {other:?}"),
     };
     assert!(message.contains("failed to terminate existing child before respawn"));
+    let history: Vec<_> = runtime
+        .supervisor_report()
+        .transitions
+        .iter()
+        .filter(|step| step.module_id == "respawn-probe")
+        .map(|step| (step.to.clone(), step.attempt))
+        .collect();
+    assert_eq!(
+        history,
+        [
+            (ModuleHealthState::Starting, 0),
+            (ModuleHealthState::Healthy, 1),
+            (ModuleHealthState::Starting, 0),
+            (ModuleHealthState::Failed, 1),
+            (ModuleHealthState::Stopped, 1),
+        ],
+        "a refused replacement cannot append a second healthy installation"
+    );
+    assert_eq!(runtime.loaded_modules(), vec!["respawn-probe".to_string()]);
 
     // Attempt 2 started; the refused swap keeps the original child running
     // and terminates and reaps the replacement.
@@ -625,4 +644,81 @@ fn phase_d_boundary_timeout_cleanup_terminate_failure_is_propagated() {
     // kills and reaps the module (see tests/module_startup_cleanup.rs).
     thread::sleep(Duration::from_millis(120));
     runtime.shutdown();
+}
+
+#[test]
+fn an_unconfirmed_restart_can_neither_publish_its_old_ready_line_nor_spawn_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = respawn_probe_script(&attempts);
+    let mut config = single_mutation_module_config("respawn-probe", &script);
+    config.modules[0].restart_policy = RestartPolicy::Always;
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        Duration::from_secs(2),
+        RuntimeOptions {
+            always_restart_budget: 2,
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    let result = runtime.spawn_member("respawn-probe", Duration::from_secs(2));
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "1");
+    assert!(runtime.loaded_modules().is_empty());
+    assert!(
+        !runtime
+            .merged_events()
+            .iter()
+            .any(|e| e.event_id == "evt-respawn-1")
+    );
+    assert_eq!(
+        runtime.supervisor_report().transitions.last().unwrap().to,
+        ModuleHealthState::Stopped
+    );
+    assert!(!running_or_unreaped(respawn_probe_pid(&attempts, 1)));
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+}
+
+#[test]
+fn a_start_with_cleanup_outstanding_cannot_consume_the_retry_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = format!(
+        "echo $$ >> '{}'; printf '%s\n' 'invalid'; exec sleep 30",
+        attempts.display()
+    );
+    let mut config = single_mutation_module_config("pending", &script);
+    config.modules[0].restart_policy = RestartPolicy::OnFailure;
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        Duration::from_secs(2),
+        RuntimeOptions {
+            on_failure_retry_budget: 2,
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .spawn_member("pending", Duration::from_secs(2))
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&attempts).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(runtime.module_cleanup_observation().outstanding.len(), 1);
+    assert!(runtime.loaded_modules().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.progress_module_cleanup().phase != ModuleCleanupPhase::Settled
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
 }

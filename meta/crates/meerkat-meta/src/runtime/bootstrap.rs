@@ -140,33 +140,16 @@ pub fn start_meta_runtime_with_options(
             .iter()
             .find(|data| data.module_id == *module_id);
 
-        let mut start_result = supervise_module_start(module, pre_spawn, timeout, &options);
-        supervisor_transitions.append(&mut start_result.transitions);
-        for process in start_result.retained.drain(..) {
-            retained_cleanup.retain(process);
+        let start = ModuleSlots {
+            loaded: &mut loaded_modules,
+            live: &mut live_children,
+            retained: &mut retained_cleanup,
+            transitions: &mut supervisor_transitions,
         }
-        if let Some(error) = start_result.terminal_error.as_ref() {
-            let timestamp_ms = current_time_ms();
-            module_events.push(EventEnvelope {
-                event_id: format!("evt-supervisor-warning-{}-{timestamp_ms}", module.id),
-                source: "module".to_string(),
-                timestamp_ms,
-                event: UnifiedEvent::Module(ModuleEvent {
-                    module: module.id.clone(),
-                    event_type: "supervisor.warning".to_string(),
-                    payload: serde_json::json!({
-                        "error": format!("{error:?}")
-                    }),
-                }),
-            });
-        }
-        if let Some(event) = start_result.event {
-            loaded_modules.insert(module_id.clone());
-            if let Some(child) = start_result.child {
-                live_children.insert(module_id.clone(), child);
-            }
-            module_events.push(event);
-        }
+        .supervise_module_start(module, pre_spawn, timeout, &options);
+        // A failed installation contributes its warning, so discovery
+        // can continue across independent modules without losing evidence.
+        module_events.push(start.unwrap_or_else(|refused| refused.warning));
     }
 
     lifecycle_events.push(LifecycleEvent {

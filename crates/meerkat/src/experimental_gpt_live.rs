@@ -14229,6 +14229,7 @@ mod tests {
         .await;
     }
 
+    #[cfg(feature = "test-realtime-fixtures")]
     async fn run_public_broker_seed_end_to_end_with(
         seed_case: PublicSeedCase,
         late_tail: bool,

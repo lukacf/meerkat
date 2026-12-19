@@ -1638,7 +1638,10 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
         let mut claim = claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(claim.reserve(claim_id));
+        let binding = claim
+            .bind(Some(claim_id), false, false)
+            .expect("the slot accepts preparation on the unattached session");
+        assert_eq!(binding.claim_id(), Some(claim_id));
     }
     let mutation_guard = machine
         .lock_current_durability_ready_session_mutation_gate(&session_id)

@@ -10,6 +10,8 @@ use meerkat_core::Config;
 use std::io::BufRead;
 
 mod agent;
+#[cfg(unix)]
+pub(super) use agent::Discovery;
 pub(super) use agent::check_host;
 
 #[derive(Clone, Copy)]

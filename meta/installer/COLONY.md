@@ -122,6 +122,12 @@ you would send. You can ask for keywords first, then decide whether to
 search the public registry. Check the suggested service against its
 publisher before choosing it. Sending a research request grants no access.
 
+When you ask for a connector without specifying an operation or its
+inputs, **Suggest a service without web search** and **Research with web
+search** can return a service name, suggested documentation and registry
+keywords. The documentation is an unverified citation. Forge never opens
+it or uses it as the server address.
+
 Select the **Team read** that needs the service. **Review search** copies
 a keyword into that read’s search form. Check it before choosing **Search
 public registry**. Choose **Load more** to send the same keyword for
@@ -193,7 +199,8 @@ untrusted text.
 3. To use a suggested search, choose **Help me find a service**. Check for
    private details before choosing **Copy to public request**. Edit the
    text, choose a model and method, and review what will be sent before
-   you confirm. You can also supply a source yourself.
+   you confirm. A service suggestion can help you search the registry
+   without sharing the task’s inputs. You can also supply a source yourself.
 4. Review and approve the additional service, deploy again and review
    the member’s grant separately. Replace schedules for the previous
    team revision. Check prior results before starting a new run.

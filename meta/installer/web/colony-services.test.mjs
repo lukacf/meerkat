@@ -748,6 +748,61 @@ const suggestion = { provider: "Maps", source: "https://docs.example/maps", oper
 const fill = "I verified the endpoint and operation · Fill arguments";
 const link = "Link suggestion to read";
 
+const connector = { provider: "Rail <b>Times</b>", source: "https://docs.example/train",
+  rationale: "Lists <a>departures</a>", keywords: ["rail", "trains", "timetable"] };
+
+for (const [mode, send] of [["suggest", "Send to model"], ["web", "Send and allow web search"]]) {
+  test(`Finder ${mode} shows a service-only suggestion and copies just the chosen keyword for review`, async t => {
+    const ui = await mount(t, finderServices);
+    const { click, document, calls, button, ready } = ui;
+    await openFinder(ui, mode);
+    await click("Review Finder request", finderReview(mode));
+    assert.match(document.body.textContent, /may suggest a service and registry keywords/);
+    const keywords = mode === "web" ? ["trains"] : connector.keywords;
+    await click(send, { connector: { ...connector, keywords } });
+    const finder = document.querySelector('[aria-label="Connect Finder"]');
+    assert.match(finder.textContent, /Unverified suggestion.*service only/);
+    for (const text of [connector.provider, connector.rationale, connector.source]) assert.ok(finder.textContent.includes(text));
+    assert.ok(!finder.querySelector("a, b, pre") && !button(link));
+    assert.doesNotMatch(finder.textContent, /Suggested operation|Suggested public arguments/);
+    const read = document.querySelector('[aria-label="writer:main · trail-map"]');
+    assert.equal(read.querySelector("select").value, "");
+    for (const term of keywords) assert.ok(button(`Review search for “${term}”`));
+    await click("Review search for “trains”");
+    assert.deepEqual([...read.querySelectorAll("input")].map(input => input.value), ["trains", ""]);
+    assert.ok(!read.textContent.includes(connector.source) && !button("Remove suggestion"));
+    assert.deepEqual(calls.map(call => call.action), ["finder_preview", "finder_query"]);
+    await click("Search public registry for “trains”", { listings: [] });
+    assert.deepEqual(calls.slice(2), [{ action: "registry", keyword: "trains", confirm: "search" }]);
+    assert.deepEqual(ready, [false]);
+  });
+}
+
+test("Finder rejects malformed or mixed service suggestions and limits them to suggest and web", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, document, button } = ui;
+  await openFinder(ui, "suggest");
+  const malformed = [{ operation }, { public_arguments: {} }, { extra: null }, { provider: "" }, { rationale: "hidden\u200b" },
+    { source: "http://docs.example" }, { source: "https://docs.example/?private" },
+    ...[null, "rail", [], ["rail", "rail"], ["Rail"], ["two words"], ["rail", 1], ["aa", "bb", "cc", "dd"]]
+      .map(keywords => ({ keywords }))];
+  for (const response of [{ connector: null }, { connector, lead: suggestion }, { connector, extra: true },
+    ...malformed.map(change => ({ connector: { ...connector, ...change } }))]) {
+    await click("Review Finder request", finderReview("suggest"));
+    await click("Send to model", response);
+    assert.match(document.body.textContent, /No usable suggestion/);
+    assert.doesNotMatch(document.body.textContent, /Unverified suggestion|Review search for/);
+    assert.ok(!button(link));
+  }
+  for (const [mode, send] of [["keywords", "Send to model"], ["exa", "Send to Exa and model"]]) {
+    await edit("Research method", mode);
+    await click("Review Finder request", finderReview(mode));
+    await click(send, { connector });
+    assert.match(document.body.textContent, /No usable suggestion/);
+    assert.ok(!button("Review search for “rail”"));
+  }
+});
+
 async function inspectPublic(ui, selected, input_schema) {
   await ui.edit("Type inspect maps.example to allow this connection", "inspect maps.example");
   await ui.click("List tools at maps.example", { url: endpoint, operations: [operation, "GET_MAP"] });
@@ -911,6 +966,11 @@ test("Finder cannot link malformed arguments or offer registry handoff without p
   await click("Send to model", { keywords: ["maps"] });
   await render({ ...finderServices, allow_public: false });
   assert.ok(!button("Review search for “maps”"));
+  await edit("Research method", "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  await click("Send to model", { connector });
+  assert.match(ui.document.body.textContent, /Public registry search is unavailable/);
+  assert.ok(!button("Review search for “trains”") && !button(link));
 });
 
 test("removing a no-argument lead restores an untouched optional read and keeps a manual source", async t => {
@@ -1030,6 +1090,9 @@ test("Finder rejects changed listings, unlisted operations and mismatched schema
     assert.match(document.body.textContent, /different Finder request/);
   }
   await click("Review Finder request", { finder: selectionReview });
+  await click("Send to model", { connector, lead: suggestion });
+  assert.ok(!button("Copy operation name"));
+  await click("Review Finder request", { finder: selectionReview });
   await click("Send to model", { lead: { ...suggestion, operation: "GET_MAP" } });
   assert.ok(!button("Copy operation name") && button("Review tool definition").disabled);
   await edit("Operation reported by the server", operation);
@@ -1042,6 +1105,9 @@ test("Finder rejects changed listings, unlisted operations and mismatched schema
     assert.ok(!button("Send to model"));
     assert.match(document.body.textContent, /different Finder request/);
   }
+  await click("Review Finder request", { finder: argumentsReview });
+  await click("Send to model", { connector, public_arguments: publicArguments });
+  assert.ok(!button("Fill public arguments"));
   for (const public_arguments of [null, [], {}, { id: ["nested"] }, { id: "bad value" }, { id: 1 },
     { count: 1 }, { ...publicArguments, extra: false }]) {
     await click("Review Finder request", { finder: argumentsReview });

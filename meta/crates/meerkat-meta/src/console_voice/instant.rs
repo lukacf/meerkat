@@ -286,7 +286,8 @@ pub(crate) async fn webhook(
     StatusCode::NO_CONTENT
 }
 
-#[cfg(all(test, any(not(feature = "unit-split"), feature = "unit-part-1")))]
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use super::*;
 

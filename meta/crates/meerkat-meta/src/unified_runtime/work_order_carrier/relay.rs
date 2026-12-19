@@ -3,6 +3,11 @@
 //! the feedback it needs, and the observation the pass may publish.
 //! No decision survives a pass. Recovery reads the same two orders again.
 
+#![allow(
+    clippy::assign_op_pattern,
+    reason = "The DSL emits complete assignments for generated counters"
+)]
+
 use meerkat_machine_dsl::machine;
 
 machine! {
@@ -17,6 +22,7 @@ machine! {
             found: bool,
             recall_tried: bool,
             recall_refused: bool,
+            recall_facts_unavailable: bool,
             receiver_ended: bool,
             successor: bool,
             remaining_handovers: u64,
@@ -29,6 +35,7 @@ machine! {
             found = false,
             recall_tried = false,
             recall_refused = false,
+            recall_facts_unavailable = false,
             receiver_ended = false,
             successor = false,
             remaining_handovers = 0,
@@ -47,7 +54,7 @@ machine! {
             Missing,
             Offered,
             Written,
-            Refused,
+            Refused { facts_unavailable: bool },
             Seats { receiving_ended: bool, sending_ended: bool },
             Accepted,
             Closed { handed_on: bool },
@@ -73,7 +80,7 @@ machine! {
             ReadSeats,
             WithdrawSeat { receiving: bool },
             DeclineSeat { receiving: bool },
-            Backlog { offer: bool, carried: bool, chain_exhausted: bool },
+            Backlog { offer: bool, carried: bool, chain_exhausted: bool, await_roster: bool },
             Accept,
             Decline,
             Honor,
@@ -111,6 +118,9 @@ machine! {
         disposition ReadHolder => local seam OwnerRealizationPlusFeedback,
         disposition SeverHolder => local seam OwnerRealizationPlusFeedback,
 
+        invariant only_a_refused_recall_can_retain_a_missing_observation {
+            !self.recall_facts_unavailable || self.recall_refused
+        }
         invariant recall_requires_a_paired_offer {
             !self.recall_tried || (self.sending_offer && self.found && self.recall)
         }
@@ -204,10 +214,11 @@ machine! {
             emit Refresh
         }
         transition RecallRefused {
-            on input Refused
+            on input Refused { facts_unavailable }
             guard { self.lifecycle_phase == Phase::Recalling }
             update {
                 self.recall_refused = true;
+                self.recall_facts_unavailable = facts_unavailable;
             }
             to Reading
             emit Refresh
@@ -243,7 +254,7 @@ machine! {
             on input Seats { receiving_ended, sending_ended }
             guard { self.lifecycle_phase == Phase::CheckingSeats && !receiving_ended && !sending_ended && self.recall_refused }
             to Settled
-            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false }
+            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false, await_roster: self.recall_facts_unavailable }
         }
 
         // An accept must be brought back before any subsequent close.
@@ -313,7 +324,7 @@ machine! {
             guard { self.lifecycle_phase == Phase::Reading && !self.sending_offer && handed_on }
             guard { self.remaining_handovers == 0 }
             to Settled
-            emit Backlog { offer: false, carried: false, chain_exhausted: true }
+            emit Backlog { offer: false, carried: false, chain_exhausted: true, await_roster: false }
         }
         transition ClosedWork {
             on input Closed { handed_on }
@@ -389,16 +400,16 @@ machine! {
             emit Complete { carried: self.sending_offer && self.found }
         }
         transition RefusedWrite {
-            on input Refused
+            on input Refused { facts_unavailable }
             guard { (self.lifecycle_phase == Phase::Writing || self.lifecycle_phase == Phase::Severing || self.lifecycle_phase == Phase::Withdrawing) }
             to Settled
-            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false }
+            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false, await_roster: facts_unavailable }
         }
         transition CouldNotProceed {
             on input Blocked
             guard { self.lifecycle_phase != Phase::Start && self.lifecycle_phase != Phase::Settled }
             to Settled
-            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false }
+            emit Backlog { offer: self.sending_offer && !self.found, carried: self.sending_offer && self.found, chain_exhausted: false, await_roster: false }
         }
     }
 }

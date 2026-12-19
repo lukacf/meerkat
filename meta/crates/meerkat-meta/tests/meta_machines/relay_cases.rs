@@ -27,6 +27,7 @@ fn no_receiving_half_and_no_reply_never_attest_a_delivery() {
             &mut relay,
             I::Blocked,
             E::Backlog {
+                await_roster: false,
                 chain_exhausted: false,
                 offer: true,
                 carried: false,
@@ -50,7 +51,13 @@ fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
     step(&mut relay, I::Present, E::Inspect);
     step(&mut relay, I::Offered, E::TakeBack);
     assert!(relay.apply(I::Withdrawn).is_err());
-    step(&mut relay, I::Refused, E::Refresh);
+    step(
+        &mut relay,
+        I::Refused {
+            facts_unavailable: true,
+        },
+        E::Refresh,
+    );
     step(&mut relay, I::Accepted, E::Accept);
     step(&mut relay, I::Written, E::Complete { carried: true });
     assert!(relay.apply(I::Written).is_err());
@@ -58,7 +65,13 @@ fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
     let mut replay = offer(true, false);
     step(&mut replay, I::Present, E::Inspect);
     step(&mut replay, I::Offered, E::TakeBack);
-    step(&mut replay, I::Refused, E::Refresh);
+    step(
+        &mut replay,
+        I::Refused {
+            facts_unavailable: false,
+        },
+        E::Refresh,
+    );
     step(&mut replay, I::Offered, E::ReadSeats);
     step(
         &mut replay,
@@ -67,6 +80,7 @@ fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
             sending_ended: false,
         },
         E::Backlog {
+            await_roster: false,
             chain_exhausted: false,
             offer: false,
             carried: true,
@@ -96,6 +110,7 @@ fn a_seat_withdrawal_must_commit_before_the_decline_and_replay_observes_it() {
         &mut after,
         I::Blocked,
         E::Backlog {
+            await_roster: false,
             chain_exhausted: false,
             offer: false,
             carried: true,
@@ -128,6 +143,7 @@ fn a_chain_is_followed_only_after_acceptance_and_reported_from_its_end() {
                 &mut relay,
                 I::Blocked,
                 E::Backlog {
+                    await_roster: false,
                     chain_exhausted: false,
                     offer: false,
                     carried: false,
@@ -156,8 +172,11 @@ fn holder_feedback_is_specific_to_the_paired_half() {
     );
     step(
         &mut relay,
-        I::Refused,
+        I::Refused {
+            facts_unavailable: false,
+        },
         E::Backlog {
+            await_roster: false,
             chain_exhausted: false,
             offer: false,
             carried: false,
@@ -246,6 +265,7 @@ fn the_accepted_half_owns_the_budget_of_the_whole_handover_chain() {
             &mut relay,
             I::Closed { handed_on: true },
             E::Backlog {
+                await_roster: false,
                 offer: false,
                 carried: false,
                 chain_exhausted: true,
@@ -265,6 +285,76 @@ fn only_a_completed_pass_or_a_backlog_may_end_the_relay() {
                 == meerkat_machine_schema::SeamClassification::OwnerRealizationPlusFeedback,
             !matches!(name, "Complete" | "Backlog"),
             "{name}",
+        );
+    }
+}
+
+#[test]
+fn a_roster_wake_belongs_to_the_outstanding_write_only() {
+    for facts_unavailable in [true, false] {
+        let mut publish = offer(false, false);
+        step(&mut publish, I::Missing, E::Publish);
+        step(
+            &mut publish,
+            I::Refused { facts_unavailable },
+            E::Backlog {
+                offer: true,
+                carried: false,
+                chain_exhausted: false,
+                await_roster: facts_unavailable,
+            },
+        );
+
+        let refused_recall = || {
+            let mut recall = offer(true, false);
+            step(&mut recall, I::Present, E::Inspect);
+            step(&mut recall, I::Offered, E::TakeBack);
+            step(&mut recall, I::Refused { facts_unavailable }, E::Refresh);
+            recall
+        };
+        let mut outstanding = refused_recall();
+        step(&mut outstanding, I::Offered, E::ReadSeats);
+        step(
+            &mut outstanding,
+            I::Seats {
+                receiving_ended: false,
+                sending_ended: false,
+            },
+            E::Backlog {
+                offer: false,
+                carried: true,
+                chain_exhausted: false,
+                await_roster: facts_unavailable,
+            },
+        );
+
+        // An intervening acceptance supersedes the recall. Its refusal
+        // alone can ask for another pass, even with the opposite answer.
+        let mut changed = refused_recall();
+        step(&mut changed, I::Accepted, E::Accept);
+        step(
+            &mut changed,
+            I::Refused {
+                facts_unavailable: !facts_unavailable,
+            },
+            E::Backlog {
+                offer: false,
+                carried: true,
+                chain_exhausted: false,
+                await_roster: !facts_unavailable,
+            },
+        );
+
+        let mut unreadable = refused_recall();
+        step(
+            &mut unreadable,
+            I::Blocked,
+            E::Backlog {
+                offer: false,
+                carried: true,
+                chain_exhausted: false,
+                await_roster: false,
+            },
         );
     }
 }

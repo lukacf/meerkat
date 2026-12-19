@@ -412,10 +412,15 @@ impl RowPassed {
             .iter()
             .filter_map(|(id, half)| Some((id, half.left.as_ref()?)))
     }
+}
 
-    fn awaits_roster(&self) -> bool {
-        self.outstanding().any(|(_, left)| told_to_ask_again(left))
-    }
+/// The wake instruction is consumed by this pass alone. Only its
+/// observation can be retained for later readers.
+#[derive(Default)]
+struct RelayResult<T> {
+    observation: T,
+    await_roster: bool,
+    failure: Option<String>,
 }
 
 /// A reader can examine a whole page from the same observation without
@@ -456,11 +461,6 @@ fn followed_from_now(mob: &MobHandle) -> MobMachineStateChanges {
     let mut changes = mob.machine_state_changes();
     let _ = futures::FutureExt::now_or_never(tokio::task::unconstrained(changes.changed()));
     changes
-}
-
-/// Whether `left` is something Core told the carrier to ask again for.
-fn told_to_ask_again(left: &NotCarried) -> bool {
-    left.cause == NotCarriedCause::Refused(meerkat::WorkOrderRefusal::AuthorityNotKnown)
 }
 
 /// The receiving side of one sending half, as a pass reads it: the
@@ -1069,14 +1069,18 @@ impl WorkOrderHost {
             // before it saw. A row whose orders could not be listed keeps
             // what was kept: nothing was read of it.
             match self.carry_row(row).await {
-                Ok((passed, failure)) => {
+                Ok(RelayResult {
+                    observation,
+                    await_roster,
+                    failure,
+                }) => {
                     // A pass of the row that was not told to ask again
                     // gives the row its wake by the rosters back.
-                    if !passed.awaits_roster() {
+                    if !await_roster {
                         self.rows_whose_roster_wake_is_used()
                             .remove(&(row.pair.clone(), row.generation));
                     }
-                    self.keep_what_the_pass_saw(row, passed);
+                    self.keep_what_the_pass_saw(row, observation);
                     if let Some(detail) = failure {
                         tracing::warn!(
                             pair = row.pair,
@@ -1245,7 +1249,7 @@ impl WorkOrderHost {
     /// One pass of the row `row`: what it saw (what it left not carried,
     /// and the offers it saw carried), and the first failure of a half, if
     /// one failed.
-    async fn carry_row(&self, row: &CarriedRow) -> Result<(RowPassed, Option<String>), String> {
+    async fn carry_row(&self, row: &CarriedRow) -> Result<RelayResult<RowPassed>, String> {
         let offering = MobId::from(row.offerer_mob.as_str());
         let accepting = MobId::from(row.acceptor_mob.as_str());
         // Both mobs loaded, or the row waits: the carrier loads no mob.
@@ -1258,7 +1262,7 @@ impl WorkOrderHost {
             // is said.
             if self.mob_is_gone(&offering).await || self.mob_is_gone(&accepting).await {
                 self.sever_the_halves_of(row).await?;
-                return Ok((RowPassed::default(), None));
+                return Ok(RelayResult::default());
             }
             return self
                 .seen_while_a_mob_is_not_loaded(row, &offering, &accepting)
@@ -1285,7 +1289,7 @@ impl WorkOrderHost {
             (offering, followed_from_now(&sending.mob)),
             (accepting, followed_from_now(&receiving.mob)),
         ];
-        let (passed, first_failure) = self
+        let result = self
             .pass_over_orders(
                 row,
                 &exchange,
@@ -1299,7 +1303,7 @@ impl WorkOrderHost {
 
         // Subscription began before this read, so a change during the pass
         // is already visible to the waiter.
-        if passed.awaits_roster() {
+        if result.await_roster {
             for (mob, mut changes) in published {
                 self.carry_after_the_next_change_of(&mob, async move {
                     changes.changed().await.is_ok()
@@ -1307,7 +1311,7 @@ impl WorkOrderHost {
             }
             self.carry_once_the_rosters_are_free(row, [&sending, &receiving]);
         }
-        Ok((passed, first_failure))
+        Ok(result)
     }
 
     /// Reconstruct the same relay from the stored graphs. The absence
@@ -1319,12 +1323,12 @@ impl WorkOrderHost {
         row: &CarriedRow,
         offering: &MobId,
         accepting: &MobId,
-    ) -> Result<(RowPassed, Option<String>), String> {
+    ) -> Result<RelayResult<RowPassed>, String> {
         let (Some(sent_in), Some(received_in)) = (
             self.graph_for_a_read(offering).map_err(text)?,
             self.graph_for_a_read(accepting).map_err(text)?,
         ) else {
-            return Ok((RowPassed::default(), None));
+            return Ok(RelayResult::default());
         };
         let exchange = WorkExchangeId::new(row.pair.as_str()).map_err(text)?;
         let acceptor = WorkCounterpartPartyRef::new(row.acceptor.as_str()).map_err(text)?;
@@ -1354,25 +1358,29 @@ impl WorkOrderHost {
         exchange: &WorkExchangeId,
         inbox: &WorkGraphService,
         route: Route<'_>,
-    ) -> Result<(RowPassed, Option<String>), String> {
+    ) -> Result<RelayResult<RowPassed>, String> {
         let sending = orders(inbox, &open_halves(exchange)).await?;
-        let mut passed = RowPassed::default();
-        passed.halves.reserve(sending.len());
-        let mut first_failure = None;
+        let mut result = RelayResult::<RowPassed>::default();
+        result.observation.halves.reserve(sending.len());
         for sent in sending {
-            let (half, failed) = self.carry_half(row, exchange, inbox, route, &sent).await?;
+            let RelayResult {
+                observation: half,
+                await_roster,
+                failure,
+            } = self.carry_half(row, exchange, inbox, route, &sent).await?;
+            result.await_roster |= await_roster;
             if (half.left.is_some() || half.offer_carried)
-                && passed.halves.insert(sent.id, half).is_some()
+                && result.observation.halves.insert(sent.id, half).is_some()
             {
                 return Err("the pass observed the same sending half twice".to_owned());
             }
-            if first_failure.is_none() {
-                first_failure = failed;
+            if result.failure.is_none() {
+                result.failure = failure;
             }
         }
         // A sparse receipt must not keep the capacity of the full open set.
-        passed.halves.shrink_to_fit();
-        Ok((passed, first_failure))
+        result.observation.halves.shrink_to_fit();
+        Ok(result)
     }
 
     /// Which mob of a row is why a pass wrote nothing under it: for an
@@ -1460,7 +1468,7 @@ impl WorkOrderHost {
         inbox: &WorkGraphService,
         route: Route<'_>,
         sent: &WorkOrderRead,
-    ) -> Result<(HalfPassed, Option<String>), String> {
+    ) -> Result<RelayResult<HalfPassed>, String> {
         let start = sending_observation(sent)?;
         let mut owner = OrderRelayMachineAuthority::new();
         let mut effect = relay_command(&mut owner, start)?;
@@ -1478,18 +1486,20 @@ impl WorkOrderHost {
         loop {
             let feedback = match effect {
                 RelayEffect::Complete { carried } => {
-                    return Ok((
-                        HalfPassed {
+                    return Ok(RelayResult {
+                        observation: HalfPassed {
                             left: None,
                             offer_carried: carried,
                         },
-                        None,
-                    ));
+                        await_roster: false,
+                        failure: None,
+                    });
                 }
                 RelayEffect::Backlog {
                     offer,
                     carried,
                     chain_exhausted,
+                    await_roster,
                 } => {
                     if chain_exhausted {
                         failure = Some(format!(
@@ -1516,13 +1526,14 @@ impl WorkOrderHost {
                             io.refusal.ok_or("work order backlog has no cause")?,
                         ),
                     };
-                    return Ok((
-                        HalfPassed {
+                    return Ok(RelayResult {
+                        observation: HalfPassed {
                             left: Some(NotCarried { direction, cause }),
                             offer_carried: carried,
                         },
+                        await_roster,
                         failure,
-                    ));
+                    });
                 }
                 instruction => io.perform(instruction).await,
             };
@@ -1751,10 +1762,14 @@ impl RelayIo<'_> {
                     return Ok(RelayInput::Blocked);
                 };
                 self.refusal = self.write(write, sending, receiving).await?;
-                Ok(if self.refusal.is_some() {
-                    RelayInput::Refused
-                } else {
-                    RelayInput::Written
+                Ok(match &self.refusal {
+                    Some(reason) => RelayInput::Refused {
+                        facts_unavailable: matches!(
+                            reason,
+                            meerkat::WorkOrderRefusal::AuthorityNotKnown
+                        ),
+                    },
+                    None => RelayInput::Written,
                 })
             }
         }

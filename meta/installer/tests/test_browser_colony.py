@@ -413,6 +413,37 @@ async def test_authenticated_server_routes_bound_review_to_console(api, authenti
     assert response.json() == handoff and response.headers["cache-control"] == "no-store"
 
 
+async def test_model_edit_retires_only_obsolete_review_of_this_guide(api, authenticated):
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    identity = api.state["id"]
+    settings = {"host_configured": False, "providers": []}
+    api.client.providers = AsyncMock(return_value=settings)
+    api.client.save_provider = AsyncMock(return_value=settings)
+    stale = (await api.post("plan")).json()
+    api.store.save(api.state, 1)  # new Guide revision, identical exported bytes
+    current = {**api.selection, "version": 2}
+    edit = {**current, "provider": "openai", "api_key": "private"}
+    assert (await http.get(url, params=current)).status_code == 200
+    assert (await http.post(url, json={**edit, "version": 1})).status_code == 409
+    assert (await http.post(url, json={**edit, "sha256": "0" * 64})).status_code == 409
+    api.plan.close.assert_not_called()
+    api.client.save_provider.assert_not_called()
+
+    assert (await http.post(url, json=edit)).json() == {**current, **settings}
+    api.plan.close.assert_awaited_once()
+    assert identity not in api.app.state.browser._reviews
+    api.client.save_provider.assert_awaited_once()
+    assert (await api.post("deploy", version=2, review_id=stale["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    assert (await api.http.post(other["id"], json={**api.selection, "action": "plan"})).status_code == 200
+    assert (await http.post(url, json=edit)).status_code == 409
+    api.plan.close.assert_awaited_once()
+    api.client.save_provider.assert_awaited_once()
+
+
 async def test_private_destination_provider_route(api, authenticated):
     http, endpoint = authenticated
     url = endpoint + "/providers"

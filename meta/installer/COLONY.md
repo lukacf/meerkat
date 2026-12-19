@@ -149,8 +149,9 @@ another copy.
 
 After a stop or reboot, choose **Manage colony** → **Review restart**.
 Check model access and choose **Review team and services**. If you closed
-the tab during that review, choose **Resume setup review** to pick up where
-you left off. Only **Deploy** starts the colony.
+the tab during that review, choose **Resume setup review**. The host keeps
+approved choices. You may need to re-enter unsaved inputs. Only **Deploy**
+starts the colony.
 
 If the saved setup has changed, choose **Open latest setup** to review
 the new plan. Deploying a changed team can create a separate colony with

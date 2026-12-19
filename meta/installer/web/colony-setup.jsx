@@ -205,7 +205,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       // A lost response is not a refusal. Only another observation can
       // restore controls. Never replay startup, stop or operator approval.
       setStatus(null);
-      setError(providerEdit && failure.status !== 403 ? "The host could not confirm the provider change. Check the saved settings again."
+      setError(providerEdit && failure.status !== 403 ? "The host could not confirm the provider change. Check the saved settings and close any open startup review for this team before trying again."
         : failure.status >= 400 && failure.status < 500 ? failure.message
         : "Forge could not confirm the host’s response. Check the colony status before trying again.");
     }

@@ -313,6 +313,13 @@ class BrowserColony:
             if "provider" not in data:
                 settings = await self._client.providers(team)
             else:
+                # The verified Guide can advance without changing the exported
+                # team. Its old revision can no longer cancel its own review.
+                prior = self._reviews.get(identity)
+                if prior and prior.team.version < version and prior.team.digest == digest:
+                    if not prior.plan.closed:
+                        await prior.plan.close()
+                    self._reviews.pop(identity)
                 if any(review.team.digest == digest and not review.plan.closed for review in self._reviews.values()):
                     raise DraftConflict("Close the startup review before changing provider settings.")
                 history = await asyncio.to_thread(_launches, store, identity)

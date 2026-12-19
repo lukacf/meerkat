@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit } from "./colony-services.mjs";
-import { PublicSearchDetails } from "./colony-services-fields.jsx";
+import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
   checkedPublicReads, checkedReview, checkedRunResults, checkedRunStatus, dailyReview, publicationOptions,
   replacementAvailable, replacementDraft, runOnceReview } from "./colony-reviews.mjs";
@@ -210,23 +210,6 @@ function ScheduleList({ schedules, disabled, review }) {
     <button type="button" className="setup-action" disabled={disabled}
       onClick={() => review({ action: "unschedule", id: row.id })}>Review removal</button>
   </li>)}</ul>;
-}
-
-function CopyableText({ text, label }) {
-  const [notice, setNotice] = useState("");
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      setNotice("Copied.");
-    } catch {
-      setNotice("Select the text above to copy it manually.");
-    }
-  }
-  return <>
-    <pre tabIndex={0}>{text}</pre>
-    <button type="button" className="setup-action" onClick={copy}>{label}</button>
-    {notice && <p role="status">{notice}</p>}
-  </>;
 }
 
 function RunOutput({ output, disabled, onPrepareRead }) {

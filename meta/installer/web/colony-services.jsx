@@ -3,16 +3,16 @@ import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
   matchesInputs, prepareReads, publicResultLimit, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
 } from "./colony-services.mjs";
-import { Action, Field } from "./colony-services-fields.jsx";
+import { Action, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
 
-function Arguments({ rows = [], change }) {
+function Arguments({ rows = [], searching, change }) {
   const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
   return <>
     <h4>Fixed public arguments</h4>
     <p>Members and models can see these values. Keep secrets, account details and private data out.
-      Leave this empty only if the operation needs no arguments.</p>
+      Leave this empty if the operation needs no fixed arguments.</p>
     {rows.map(({ name, type, value }, index) => <div key={index} className="portable-daily-fields">
       <Field label="Name" value={name} maxLength={64} onChange={name => edit(index, { name })} />
       <Field label="Type" value={type} onChange={type => edit(index, { type, value: "" })}>
@@ -27,9 +27,32 @@ function Arguments({ rows = [], change }) {
       </Field>
       <Action aria-label={`Remove argument ${index + 1}`} onClick={() => change(rows.filter((_, i) => i !== index))}>Remove</Action>
     </div>)}
-    {rows.length < 16 && <Action onClick={() => change([...rows, { name: "", type: "identifier", value: "" }])}>
+    {rows.length < (searching ? 15 : 16) && <Action onClick={() => change([...rows, { name: "", type: "identifier", value: "" }])}>
       Add argument
     </Action>}
+  </>;
+}
+
+function PublicSearch({ search, change, full }) {
+  if (full) return <p>Remove a fixed argument to make room for public search phrases.</p>;
+  if (!search) return <Action onClick={() => change({ parameter: "", phrases: [""] })}>
+    Add public search phrases
+  </Action>;
+  return <>
+    <h4>Public search phrases</h4>
+    <p>The agent can choose one approved phrase per read. The public service receives only one of these
+      exact phrases as the search parameter, along with any fixed arguments. Never enter confidential data.</p>
+    <Field label="Search parameter name" value={search.parameter} autoCapitalize="none" autoCorrect="off"
+      onChange={parameter => change({ ...search, parameter })} />
+    <p>Enter 1 to 8 distinct phrases, up to 120 characters each. Separate words with single spaces.
+      Start each word with A–Z, a–z or 0–9. You can also use periods, underscores, plus signs and dashes within words.</p>
+    <label className="field">
+      <span>Exact phrases, one per line</span>
+      <textarea autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+        rows={4} value={search.phrases.join("\n")}
+        onChange={event => change({ ...search, phrases: event.target.value.split("\n") })} />
+    </label>
+    <Action onClick={() => change(undefined)}>Remove public search phrases</Action>
   </>;
 }
 
@@ -105,7 +128,7 @@ function LinkedSuggestion({ draft, change }) {
       : !rows?.length ? <p>No arguments were suggested. Check whether this operation needs any.</p>
       : !matchesInputs(inspection.input_schema, lead.public_arguments)
         ? <p>Check the inspected inputs and enter the arguments manually.</p>
-      : draft.args?.length || draft.confirmed ? <p>Review the arguments below. Your entries will be kept.</p>
+      : draft.args?.length || draft.publicSearch || draft.confirmed ? <p>Review the arguments below. Your entries will be kept.</p>
       : <>
         <p>Verify that <code>{url}</code> belongs to this provider and <code>{operation}</code> accepts these public arguments.
           The host checks the schema during service review.</p>
@@ -163,9 +186,10 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, servic
       <p>Untrusted provider description and input schema</p>
       <pre>{visibleJson(JSON.stringify({ description: inspection.description, audience: inspection.audience, input_schema: inspection.input_schema }, null, 2))}</pre>
       <p>Definition SHA-256 <code>{inspection.definition_sha256}</code></p>
-      <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [], resultKib: 16 })}>Choose again</Action>
+      <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [],
+        publicSearch: undefined, resultKib: 16 })}>Choose again</Action>
     </>}
-    {!services.interrupted && !services.addition?.retry_sha256 &&
+    {!draft.publicSearch && !services.interrupted && !services.addition?.retry_sha256 &&
       <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
@@ -218,8 +242,10 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
       <Field label="Verified account subject ID" value={draft.account} onChange={account => change({ account })} />
     </>}
     {(kind === "oauth" || kind === "hosted" || draft.inspection) && <>
-      <Arguments rows={draft.args} change={args => change({ args })} />
+      <Arguments rows={draft.args} searching={!!draft.publicSearch} change={args => change({ args })} />
       {kind === "public" && <>
+        <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
+          change={publicSearch => change({ publicSearch })} />
         <Field label="Result text limit per read" value={draft.resultKib ?? 16}
           onChange={value => change({ resultKib: Number(value) })}>
           <option value="16">16 KiB (default)</option>
@@ -301,6 +327,7 @@ function ReviewedSources({ rows, services }) {
         <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>
       </>}
       <p>Fixed public arguments</p><pre>{JSON.stringify(row.public_arguments, null, 2)}</pre>
+      <PublicSearchDetails read={row} />
     </>}
   </div>);
 }
@@ -318,6 +345,7 @@ function SavedGroup({ title, rows, compact }) {
       {row.kind && <small>{sourceKinds[row.kind]}
         {row.origin && <> · <code>{row.origin}</code></>}
         {row.kind === "public" && <> · {publicResultLimit(row)}</>}
+        {row.public_search_count && <> · {row.public_search_count} approved search {row.public_search_count === 1 ? "phrase" : "phrases"}</>}
         {row.kind === "report" && <> · Maximum age {row.max_age_seconds} seconds</>}
         {" · "}Tool <code>{row.tool}</code>
       </small>}

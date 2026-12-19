@@ -1396,8 +1396,8 @@ A startup route authorizes this exact read throughout the deployment,
 without a later grant. It belongs in the base file only. Before starting
 Meta, the host lists tools and checks the OAuth account or the pinned
 public definition and arguments. This makes no tool call. For public
-reads, the host exposes a tool with no arguments to the member and
-rechecks the pin and fixed arguments on each connection.
+reads, the member normally calls a tool with no arguments. The host
+rechecks the pin and the complete argument object on each connection.
 The ready message confirms roster readiness. Account access and service
 availability can change after the check. Treat an unavailable read as
 missing input. Use `http_reads` for access that needs a separate grant.
@@ -1409,10 +1409,33 @@ can be Toolkit identifiers, booleans or integers from 0 through
 Reordering keys is fine. Changing issue 42 to 43, sending `"42"` as a
 string or adding a field fails.
 
+For a public search, the destination can add one `public_search` field
+alongside `public_arguments` on the route. For example, use the following
+fields if the inspected operation accepts a string named `query`.
+
+```json
+{
+  "public_arguments": {},
+  "public_search": {
+    "parameter": "query",
+    "phrases": ["Azure Functions hosting", "Azure Functions containers"]
+  }
+}
+```
+
+The member calls the local tool with one `choice` from the list. The host
+uses the corresponding approved phrase as `query` and includes the fixed
+arguments. The parameter counts toward the 16 keys and cannot also appear
+in the fixed arguments. List one to eight distinct public phrases, each
+up to 120 characters. Begin each word with an ASCII letter or digit. Use
+only ASCII letters, digits, dots, underscores, plus signs and hyphens in
+a word. Separate words with one space. All choices are visible to the
+model. Keep private data out of them.
+
 OAuth services must support Core's browser login and account verification.
 Public inspection requires a standalone host without governance or
 confinement. Confirm independently that the operation is read-only and
-the fixed arguments limit its scope. Connect cannot verify what a server
+each approved argument combination limits its scope. Connect cannot verify what a server
 does behind an operation name.
 
 With `team` and `pin` from the first example, check the entire

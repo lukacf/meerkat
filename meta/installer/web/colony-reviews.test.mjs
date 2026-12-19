@@ -127,6 +127,33 @@ test("the service inventory and host grant review show the public read's result 
   for (const invalid of [32, "64", null]) assert.throws(() => withLimit(invalid), /incomplete/);
 });
 
+for (const operation of ["grant", "revoke"]) {
+  test(`${operation} review shows the exact approved search choices and rejects a changed list`, async t => {
+    const public_search = { parameter: "query", phrases: ["Azure Functions hosting", "Azure Functions containers"] };
+    const public_read = { url: "https://service.example/mcp", public_arguments: { limit: 3 }, public_search };
+    const current = { ...read, public_read, active: operation === "grant" ? [] : [grant] };
+    const snapshot = { ...controls, reads: [current] };
+    const offer = { ...review, details: { ...review.details, operation, read: current,
+      ...(operation === "revoke" && { grant_id: grant.grant_id }) } };
+    const { document, click, calls } = await mount(t, command => command.action === "controls" ? snapshot : offer);
+    await click(operation === "grant" ? "Review 10-minute grant" : "Review revocation");
+    for (const section of ["Service access", "Host review"]) {
+      const view = document.querySelector(`[aria-label="${section}"]`);
+      assert.match(view.textContent, /Only these phrases can be sent as query to https:\/\/service.example\/mcp/);
+      assert.deepEqual([...view.querySelectorAll("ol li")].map(node => node.textContent), public_search.phrases);
+    }
+    const changed = { ...current, public_read: { ...public_read,
+      public_search: { ...public_search, phrases: public_search.phrases.toReversed() } } };
+    assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, read: changed } },
+      calls.at(-1), snapshot), /Nothing was confirmed/);
+    for (const patch of [{ server: "account" }, { public_search: "untrusted hint" },
+      { public_read: { ...public_read, public_search: null } },
+      { public_read: { ...public_read, public_arguments: { query: "fixed" } } },
+      { public_read: { ...public_read, public_search: { ...public_search, phrases: ["bad  input"] } } }])
+      assert.throws(() => checkedControls({ ...controls, reads: [{ ...current, ...patch }] }), /incomplete/);
+  });
+}
+
 test("grant reviews match the selected target, fixed arguments, public definition and result limit", () => {
   const command = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
   const selected = { ...read, public_arguments: { region: "east", count: 1 },
@@ -1165,6 +1192,24 @@ test("one-time run binds every input, step, recipient and dependency to this wor
     assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, command, controls),
       /Nothing was confirmed/);
   }
+});
+
+test("optional read reminders follow workflow membership and refreshed host grants without blocking a run", async t => {
+  const other = { ...read, identity: "unrelated:main", tool: "other" };
+  let reads = [read, other];
+  const { document, button, click, calls } = await mount(t, () => ({ ...runs, reads }));
+  const notice = () => document.querySelector(onceForm).textContent;
+  assert.match(notice(), /no active direct grant for analyst:main · calendar/);
+  assert.doesNotMatch(notice(), /unrelated/);
+  assert.match(document.body.textContent, /Scheduling does not renew service grants/);
+  assert.equal(button("Review one-time run").disabled, false);
+  reads = [{ ...read, active: [grant] }, other];
+  await click("Refresh");
+  assert.doesNotMatch(notice(), /no active direct grant|unrelated/);
+  reads = [{ ...read, complete: false }];
+  await click("Refresh");
+  assert.doesNotMatch(notice(), /no active direct grant/);
+  assert.ok(calls.every(call => call.action === "controls"));
 });
 
 test("a scheduled workflow can run once with plain text and refreshes progress after one explicit confirmation", async t => {

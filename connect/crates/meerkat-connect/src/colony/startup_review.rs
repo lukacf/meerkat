@@ -18,7 +18,9 @@ use meerkat_connect::{
     hosted_read::HostedReadPin,
     portable::local::{awaiting_first_selection, pinned_additions, sole_destination_pin},
     provisioning::{
-        http::{PublicInspection, PublicInventory, PublicReadProfile, PublicResultLimit},
+        http::{
+            PublicInspection, PublicInventory, PublicReadProfile, PublicResultLimit, PublicSearch,
+        },
         lead::citation,
         research::registry::{Registry, registry_after},
     },
@@ -115,6 +117,8 @@ pub(super) enum Binding {
         #[serde(default)]
         public_result_kib: PublicResultLimit,
         public_arguments: PublicReadArguments,
+        #[serde(default, deserialize_with = "selected_search")]
+        public_search: Option<PublicSearch>,
         confirm: String,
     },
     Oauth {
@@ -131,6 +135,13 @@ pub(super) enum Binding {
         public_arguments: PublicReadArguments,
         confirm: String,
     },
+}
+
+// Omission retains the fixed read. Explicit null is never a search approval.
+fn selected_search<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<PublicSearch>, D::Error> {
+    PublicSearch::deserialize(input).map(Some)
 }
 
 struct Proposal {
@@ -782,6 +793,7 @@ impl Review {
                     definition_sha256,
                     public_result_kib,
                     public_arguments,
+                    public_search,
                     confirm,
                 } => {
                     let inspection = self
@@ -791,7 +803,10 @@ impl Review {
                             allow_public(config) && i.definition_digest() == &definition_sha256
                         })
                         .ok_or("Inspect this exact public read again before approval.")?;
-                    inspection.check_arguments(&public_arguments)?;
+                    inspection.check_search(&public_arguments, public_search.as_ref())?;
+                    if let Some(search) = public_search {
+                        route["public_search"] = json!(search);
+                    }
                     route["url"] = json!(inspection.endpoint());
                     route["public_definition_sha256"] = json!(inspection.definition_digest());
                     if public_result_kib != PublicResultLimit::default() {
@@ -833,7 +848,7 @@ impl Review {
             };
             if confirm != "read" {
                 return Err(
-                    "Confirm that each operation and its fixed arguments are read-only and scoped."
+                    "Confirm that each operation is read-only and scoped to the reviewed arguments and search phrases."
                         .into(),
                 );
             }

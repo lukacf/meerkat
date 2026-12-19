@@ -184,6 +184,24 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
         await _expect_rejection(setup("authorize", review_id=expanded["review_id"],
                                       destination_sha256=legacy["destination_sha256"],
                                       confirm=expanded["review"]["project"]))
+        # Only operator-selected public phrases can vary. Each complete
+        # selection has to fit the inspected operation before approval.
+        phrases = ["Azure Functions Flex Consumption", "Azure Functions Premium plan"]
+        search = {"parameter": "query", "phrases": phrases}
+        binding = {**public, "public_arguments": {}, "public_search": search}
+        await _expect_rejection(setup("prepare", bindings=[
+            {**public, "public_search": search}, {"kind": "skip"}]))
+        choices = await setup("prepare", bindings=[binding, {"kind": "skip"}])
+        chosen_row, = choices["review"]["startup_http_reads"]
+        assert chosen_row == {**default_row, "public_arguments": {}, "public_search": search}
+        changed = {**search, "phrases": [phrases[0], "Azure Functions scaling"]}
+        revised = await setup("prepare", bindings=[
+            {**binding, "public_search": changed}, {"kind": "skip"}])
+        assert len({legacy["destination_sha256"], choices["destination_sha256"],
+                    revised["destination_sha256"]}) == 3
+        await _expect_rejection(setup("authorize", review_id=revised["review_id"],
+                                      destination_sha256=choices["destination_sha256"],
+                                      confirm=revised["review"]["project"]))
         assert not plan.services["authorized"] and not plan.services["ready"]
         assert plan.services["registry_remaining"] == 8
     finally:

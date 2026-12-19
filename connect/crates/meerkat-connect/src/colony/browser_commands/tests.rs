@@ -133,6 +133,71 @@ fn direct_grant(row: &Read, id: &str) -> Value {
 }
 
 #[test]
+fn reloaded_public_search_is_visible_in_review_and_keeps_the_tool_grant() -> crate::Result<()> {
+    let scope = json!({"member":"researcher:main","operation":"documents.read",
+        "resource":"learn-docs","purpose":"fact-check"});
+    let public = json!({
+        "server":"connect-2","url":"https://example.org/mcp","raw_operation":"search",
+        "public_definition_sha256":crate::ContentDigest::of_bytes(b"test"),
+        "public_arguments":{"locale":"en"},"public_result_kib":64,
+        "public_search":{"parameter":"query","phrases":["Azure Functions hosting","Azure Functions containers"]}
+    });
+    let mut route = scope.clone();
+    route
+        .as_object_mut()
+        .unwrap()
+        .extend(public.as_object().unwrap().clone());
+    route["tool"] = json!("learn_docs");
+    let mut addition = json!({"local_read_v1":scope,
+        "source":{"project":"launch-brief","http_reads":[route]}});
+    let bytes = crate::draft::document_bytes(&addition)?;
+    let digest = crate::ContentDigest::of_bytes(&bytes);
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    crate::managed::save(root, &bytes, &digest)?;
+    let path = crate::managed::verify(root, &digest)?;
+    let (team, records) = crate::local_catalog(
+        "launch-brief",
+        include_bytes!("../../../tests/fixtures/portable/team.json"),
+        Some(include_bytes!(
+            "../../../examples/portable_team/launch-brief.history.json"
+        )),
+        &[std::fs::read(&path)?],
+    )?;
+    let prepared = team.prepare_meta(Some(
+        records.host_reads(None)?.allow_unconfigured_optional(),
+    ))?;
+    let row = &prepared.optional_reads[0];
+    assert_eq!(row.name.as_str(), "learn_docs");
+    assert!(row.mcp_server.is_none());
+    assert_eq!(
+        operator::report_with_destination(row, &records)["public_read"],
+        public
+    );
+    let mut review = Review::default();
+    review.public_reads.insert(
+        row.name.to_string(),
+        records.public_read(row.name.as_str()).unwrap(),
+    );
+    let grants = json!({"gate":{"next_build":{"gated":{"tools":["learn_docs"]}}},"grants":[]});
+    let view = read_view(&review, row, &grants);
+    let operation = Operation::Grant {};
+    check_grants(&operation, &view)?;
+    assert_eq!(
+        access_details(&operation, view)["read"]["public_read"],
+        public
+    );
+    let request = operator::grant_request(row);
+    assert_eq!(request["target"], json!(row.target()));
+    assert!(!request.to_string().contains("Azure Functions"));
+
+    addition["source"]["http_reads"][0]["public_search"]["phrases"][1] = json!("Other search");
+    std::fs::write(path, crate::draft::document_bytes(&addition)?)?;
+    assert!(crate::managed::verify(root, &digest).is_err());
+    Ok(())
+}
+
+#[test]
 fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
     let mut review = Review {
         available: vec![read("research:main"), read("editor:main")],

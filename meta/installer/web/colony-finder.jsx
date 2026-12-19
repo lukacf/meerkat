@@ -127,7 +127,7 @@ function Suggestion({ keywords: terms, lead, connector, services, drafts, transf
   const blocked = draft.kind && draft.kind !== "public" ? "Clear the existing source first or choose another read."
     : keywords && (draft.profile || draft.url || draft.registry?.keyword) ? "Clear the existing source or search term first."
     : lead && draft.finderLead ? "A suggestion is already linked. Remove it below before linking another."
-    : lead && (draft.args?.length || draft.confirmed) ? "This read already has arguments or confirmation. Review it below."
+    : lead && (draft.args?.length || draft.publicSearch || draft.confirmed) ? "This read already has arguments or confirmation. Review it below."
     : "";
   const canTransfer = target && !blocked;
   return <div>

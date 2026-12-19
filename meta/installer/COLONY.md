@@ -175,6 +175,28 @@ charges. You can also choose the operation and enter arguments yourself.
 Confirm that the read is limited to the intended resource before reviewing
 access.
 
+For a public search with more than one useful query, choose **Add public
+search phrases**. Enter the parameter name from the inspected definition,
+such as `query`, and one exact public phrase per line. For example, a
+researcher comparing hosting plans could use these two searches.
+
+```text
+Azure Functions Flex Consumption
+Azure Functions Premium plan
+```
+
+The member can choose one phrase per call and repeat the search with
+another approved phrase. The host sends it under the named parameter
+alongside any fixed arguments. Leave that parameter out of the fixed
+arguments. Check the whole list before you approve it. Every phrase is
+visible to the model and may be sent to the service. Keep private
+information out of the list.
+
+Use one to eight distinct phrases of up to 120 characters each. Start each
+word with an ASCII letter or digit. You can also use dots, underscores,
+plus signs and hyphens within a word. Separate words with single spaces.
+For optional reads, the member still needs a separate access grant.
+
 For a public read, **Result text limit per read** starts at 16 KiB. Choose
 64 KiB before approval if the member needs longer results. More text may
 increase model costs. The host tells the member when it returns only a

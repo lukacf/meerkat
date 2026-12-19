@@ -1,4 +1,5 @@
 import { canonicalJson } from "./state.mjs";
+import { endpointHost, publicSearchError } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -20,11 +21,19 @@ function validGrants(active, ids = new Set()) {
   return true;
 }
 
+function validPublicRead({ public_read: read, server }) {
+  if (read == null) return true;
+  if (!object(read) || ![undefined, 16, 64].includes(read.public_result_kib)) return false;
+  if (!Object.hasOwn(read, "public_search")) return true;
+  // Account-free tools run locally. An account-backed MCP grant has a server.
+  return server === null && !Object.hasOwn(read, "account") && !Object.hasOwn(read, "hosted") &&
+    endpointHost(read.url) && !publicSearchError(read.public_search, read.public_arguments);
+}
+
 function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
-    (row.public_read == null || (object(row.public_read) &&
-      [undefined, 16, 64].includes(row.public_read.public_result_kib))) &&
+    !Object.hasOwn(row, "public_search") && validPublicRead(row) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids);
 }

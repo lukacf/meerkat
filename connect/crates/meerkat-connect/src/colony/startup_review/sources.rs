@@ -26,6 +26,8 @@ enum Source {
         origin: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         public_result_kib: Option<super::PublicResultLimit>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_search_count: Option<usize>,
     },
     Account {
         origin: String,
@@ -53,6 +55,15 @@ pub(super) fn inventory(
                 Source::Report { max_age_seconds }
             } else if let Some(public) = records.public_read(name) {
                 Source::Public {
+                    public_search_count: public
+                        .get("public_search")
+                        .map(|search| {
+                            search["phrases"]
+                                .as_array()
+                                .map(Vec::len)
+                                .ok_or("Missing approved search phrases.")
+                        })
+                        .transpose()?,
                     public_result_kib: public
                         .get("public_result_kib")
                         .cloned()

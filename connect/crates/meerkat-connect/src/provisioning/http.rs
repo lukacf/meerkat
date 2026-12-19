@@ -226,6 +226,10 @@ impl HttpOffer {
 
 mod profile;
 pub use profile::PublicReadProfile;
+#[cfg(feature = "meta-host")]
+mod search;
+#[cfg(feature = "meta-host")]
+pub use search::PublicSearch;
 mod public;
 pub use public::{PublicInspection, PublicInventory, PublicResultLimit};
 

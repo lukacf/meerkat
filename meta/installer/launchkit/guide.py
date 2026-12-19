@@ -1080,7 +1080,20 @@ For an eligible plan, explain Use this plan, then Connect services.
 Guide settings are separate from the team's model settings. The operator
 can select a fixed excerpt, a supported local JSON report or a specific
 service read. Ask them to review exact sources and access before Deploy.
+When a public search needs several queries, use one logical read. During
+Connect services the operator can choose Add public search phrases for an
+inspected account-free operation. Each call can select one of up to eight
+exact phrases. Keep the phrases out of the Blueprint. Explain that the
+model can see them and the service receives the selection. If approved
+choices cannot answer a question, report the gap. Do not promise arbitrary
+queries, editing an approved source in place or adding a second grant to
+expand the phrase list.
 Deployment starts a local background host. Closing Forge leaves it running.
+When you explain a workflow using an optional service, always include this
+step between Deploy and Run once. Under Service access choose Review
+10-minute grant for the correct member and tool, inspect the scope and
+choose Grant access. Deploy alone leaves that read off. Scheduling does
+not renew a grant. A different phrase list needs a newly reviewed source.
 From My deployments the operator can manage that colony, review service
 requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message

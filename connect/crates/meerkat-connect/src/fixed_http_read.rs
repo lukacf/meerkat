@@ -29,6 +29,16 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 pub struct PublicReadArguments(BTreeMap<String, Value>);
 
 impl PublicReadArguments {
+    pub(crate) const MAX_FIELDS: usize = 16;
+
+    pub(crate) fn valid_name(key: &str) -> bool {
+        key.len() <= 64
+            && key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -51,12 +61,8 @@ impl<'de> Deserialize<'de> for PublicReadArguments {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut arguments = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if arguments.len() >= 16
-                        || key.len() > 64
-                        || !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                        || !key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    if arguments.len() >= PublicReadArguments::MAX_FIELDS
+                        || !PublicReadArguments::valid_name(&key)
                         || arguments.contains_key(&key)
                     {
                         return Err(M::Error::custom("invalid or duplicate argument name"));

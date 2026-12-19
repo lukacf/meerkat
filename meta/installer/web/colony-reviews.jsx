@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { publicResultLimit } from "./colony-services.mjs";
+import { PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
   checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, replacementAvailable,
   replacementDraft, runOnceReview } from "./colony-reviews.mjs";
@@ -27,6 +28,7 @@ function ReadAccess({ row, disabled, review }) {
     <p>Purpose · {purpose}</p>
     <p>Tool · <code>{tool}</code>{server && <> · Server <code>{server}</code></>}</p>
     {row.public_read && <p>{publicResultLimit(row.public_read)}</p>}
+    <PublicSearchDetails read={row.public_read} />
     <details>
       <summary>Exact read scope</summary>
       <pre>{JSON.stringify({ target: row.target, public_arguments: row.public_arguments,
@@ -87,7 +89,19 @@ function WorkflowRecipients({ steps }) {
   </>;
 }
 
-function WorkflowForm({ workflows, flows, disabled, review, daily = false, replacement, setReplacement }) {
+function WorkflowAccessNotice({ steps, reads, daily }) {
+  if (!reads) return <p>Refresh to check optional service access for this workflow.</p>;
+  const members = new Set(steps.map(step => step.member));
+  const relevant = reads.filter(row => members.has(row.identity));
+  if (!relevant.length) return null;
+  if (daily) return <p>Scheduling does not renew service grants. Check access for each member before the run.</p>;
+  const inactive = relevant.filter(row => accessOperations(row).includes("grant"));
+  if (!inactive.length) return null;
+  return <p>The host reports no active direct grant for {inactive.map(row =>
+    row.identity + " · " + row.tool).join(", ")}. If this run needs one, choose <strong>Review 10-minute grant</strong> under Service access first.</p>;
+}
+
+function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, replacement, setReplacement }) {
   const [zones] = useState(() => daily ? [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     "UTC", ...(replacement ? [replacement.timezone] : []), ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
   const [manual, setManual] = useState({ flow: flows[0], format: "text", drafts: {}, timezone: zones[0], time: "" });
@@ -135,6 +149,7 @@ function WorkflowForm({ workflows, flows, disabled, review, daily = false, repla
     </label>
     <p>Keep secrets out of these inputs.{format === "json" && " Use unique keys and up to 16 KiB."}</p>
     <WorkflowRecipients steps={workflows[flow].steps} />
+    <WorkflowAccessNotice steps={workflows[flow].steps} reads={reads} daily={daily} />
     {daily && <p>Each day the colony uses the same inputs. Runs can overlap and incur model costs.
       The colony must be running at the scheduled time.</p>}
     <button type="button" className="setup-action" disabled={disabled || !command}
@@ -365,6 +380,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       <p>Tool · <code>{pending.details.read.tool}</code>
         {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
       {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
+      <PublicSearchDetails read={pending.details.read.public_read} />
     </>}
     {pending.operation === "revoke" && <>
       <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>
@@ -554,7 +570,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         <h3>Run a workflow once</h3>
         <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
         <WorkflowForm key={workflowKey(workflows)} flows={workflows}
-          workflows={controls.workflows} disabled={editingDisabled} review={perform} />
+          workflows={controls.workflows} reads={controls.reads} disabled={editingDisabled} review={perform} />
       </section>}
       <RecentRuns controls={controls} disabled={editingDisabled} perform={perform} onPrepareRead={onPrepareRead}
         found={found} clear={() => { setFound(null); setResults(null); }}
@@ -582,7 +598,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         {flows.length
           ? <WorkflowForm daily key={replacement?.id ?? workflowKey(flows)} replacement={replacement}
             setReplacement={setReplacement}
-            workflows={controls.workflows} flows={flows} disabled={editingDisabled} review={perform} />
+            workflows={controls.workflows} reads={controls.reads} flows={flows} disabled={editingDisabled} review={perform} />
           : <p>{workflows.length
             ? "Remove an existing schedule before changing its time."
             : "This colony has no workflows to schedule."}</p>}

@@ -19,7 +19,7 @@ use crate::{
     },
     fixed_http_read::{FixedHttpRead, PublicReadArguments},
     hosted_read::{HostedReadError, HostedReadPin},
-    provisioning::http::PublicResultLimit,
+    provisioning::http::{PublicResultLimit, PublicSearch},
 };
 use meerkat_auth_core::mcp_oauth::McpAuthMode;
 use meerkat_core::{
@@ -183,6 +183,12 @@ struct Route {
         skip_serializing_if = "Option::is_none"
     )]
     public_result_kib: Option<PublicResultLimit>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    public_search: Option<PublicSearch>,
     raw_operation: String,
     tool: String,
 }
@@ -275,8 +281,14 @@ impl Destination {
             .chain(&input.http_reads)
         {
             match (&row.account, &row.public_definition_sha256) {
-                (Some(_), None) if row.public_result_kib.is_none() => {}
-                (None, Some(_)) if allow_public_reads => {}
+                (Some(_), None)
+                    if row.public_result_kib.is_none() && row.public_search.is_none() => {}
+                (None, Some(_))
+                    if allow_public_reads
+                        && row
+                            .public_search
+                            .as_ref()
+                            .is_none_or(|search| search.fits(&row.public_arguments)) => {}
                 _ => return Err(DestinationError::Document),
             }
         }
@@ -392,9 +404,10 @@ impl DestinationReads {
     }
 
     /// As [Self::parse_with_reports], also allowing host-reviewed public HTTPS
-    /// operations with a pinned definition instead of an account. These are
-    /// zero-argument tools subject to `permits` and, for optional reads, a
-    /// session tool grant. Call [Self::verify_startup_public] before starting
+    /// operations with a pinned definition and no account. A public tool
+    /// takes no arguments by default. A search requires one approved choice.
+    /// Both enforce `permits` and, for optional reads, a session tool grant.
+    /// Call [Self::verify_startup_public] before starting
     /// or resuming the team. Parsing itself makes no network requests.
     pub fn parse_with_public_reads<'a>(
         team: &PortableTeam,

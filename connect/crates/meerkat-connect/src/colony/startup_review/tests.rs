@@ -141,6 +141,9 @@ async fn stale_files_and_uninspected_or_unconfirmed_inputs_never_start_setup() -
         json!({"action":"prepare","bindings":[{"kind":"public","url":"https://example.org/mcp",
             "operation":"read","definition_sha256":ContentDigest::of_bytes(b"unchecked"),
             "public_arguments":{}, "confirm":"read"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"text","text":"evidence"},{"kind":"public",
+            "url":"https://example.org/mcp","operation":"search","public_search":search(),
+            "definition_sha256":ContentDigest::of_bytes(b"unchecked"),"public_arguments":{},"confirm":"read"}]}),
         json!({"action":"prepare","bindings":[{"kind":"oauth","url":"https://example.org/mcp",
             "operation":"read","account":"subject","public_arguments":{}, "confirm":"no"},{"kind":"skip"}]}),
         json!({"action":"account","server":"connect-1","command":"login","confirm":"connect-1"}),
@@ -177,6 +180,7 @@ fn public_binding_limits_are_host_choices() {
         parse(&public),
         Ok(Binding::Public {
             public_result_kib: PublicResultLimit::Standard,
+            public_search: None,
             ..
         })
     ));
@@ -199,6 +203,47 @@ fn public_binding_limits_are_host_choices() {
         )
         .is_err()
     );
+}
+
+fn search() -> Value {
+    json!({"parameter":"query","phrases":["Azure Functions hosting","Azure Functions containers"]})
+}
+
+#[test]
+fn search_is_an_explicit_public_binding_only() -> Result<()> {
+    let mut public = json!({"kind":"public","url":"https://example.org/mcp",
+        "operation":"search","definition_sha256":ContentDigest::of_bytes(b"test"),
+        "public_arguments":{"locale":"en"},"public_search":search(),"confirm":"read"});
+    let Binding::Public {
+        public_search,
+        public_arguments,
+        ..
+    } = serde_json::from_value(public.clone())?
+    else {
+        panic!("expected a public read")
+    };
+    assert_eq!(json!(public_search), search());
+    assert_eq!(json!(public_arguments), json!({"locale":"en"}));
+    for invalid in [
+        Value::Null,
+        json!("query"),
+        json!({"parameter":"query","phrases":[]}),
+    ] {
+        public["public_search"] = invalid;
+        assert!(serde_json::from_value::<Binding>(public.clone()).is_err());
+    }
+    for binding in [
+        json!({"kind":"oauth","url":"https://example.org/mcp","account":"subject",
+            "operation":"search","public_arguments":{},"confirm":"read"}),
+        json!({"kind":"hosted","hosted":meerkat_connect::hosted_read::candidates()?[0],
+            "account":"subject","operation":"search","public_arguments":{},"confirm":"read"}),
+    ] {
+        serde_json::from_value::<Binding>(binding.clone())?;
+        let mut invalid = binding;
+        invalid["public_search"] = search();
+        assert!(serde_json::from_value::<Binding>(invalid).is_err());
+    }
+    Ok(())
 }
 
 #[test]
@@ -712,6 +757,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
     assert_eq!(public["origin"], "https://learn.microsoft.com");
     assert_eq!(public["tool"], "actual_installed_tool");
     assert_eq!(public["public_result_kib"], 64);
+    assert!(public.get("public_search_count").is_none());
     assert_eq!(public["operator_reviewed"], true);
     for private in [
         "/private",
@@ -722,6 +768,25 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
     ] {
         assert!(!rows.to_string().contains(private));
     }
+
+    let mut document: Value = serde_json::from_slice(&destination)?;
+    let read = &mut document["http_reads"][0];
+    read["raw_operation"] = json!("search");
+    read["public_arguments"] = json!({"locale":"en"});
+    read["public_search"] = search();
+    let records = crate::catalog(&team, Some(&serde_json::to_vec(&document)?))?;
+    let mut expected = rows;
+    let saved = expected
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["kind"] == "public")
+        .unwrap();
+    saved["public_search_count"] = json!(2);
+    assert_eq!(
+        serde_json::to_value(sources::inventory(&team, &records)?)?,
+        expected
+    );
     Ok(())
 }
 

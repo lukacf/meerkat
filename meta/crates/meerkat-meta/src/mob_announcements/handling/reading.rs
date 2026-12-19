@@ -4,24 +4,23 @@
 
 use meerkat_core::lifecycle::InputId;
 use meerkat_runtime::{
-    CompletionOutcome, InputAbandonReason as Reason, InputLifecycleState as Phase,
-    InputTerminalOutcome as End, RuntimeDriverError,
+    CompletionClass, InputAbandonReason as Reason, InputLifecycleState as Phase,
+    InputTerminalOutcome as End, terminal_status::InputTerminalReceiptObservation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::machine::HandlingInput as Input;
 
-/// The completion tag on the existing peer protocol. Project directly from
-/// Core's typed outcome, without materializing a result or callback body.
-/// Retain the distinct batch callback tag on the wire.
+/// The tags on the peer protocol. Core intentionally gives one pending
+/// class to either callback shape. Older peers can send both spellings.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Tag {
     Completed,
     CompletedWithoutResult,
+    #[serde(alias = "callback_batch_pending")]
     CallbackPending,
-    CallbackBatchPending,
     Cancelled,
     Abandoned,
     AbandonedWithError,
@@ -30,30 +29,31 @@ enum Tag {
     OutcomeUnknown,
 }
 
-impl From<&CompletionOutcome> for Tag {
-    fn from(outcome: &CompletionOutcome) -> Self {
-        use CompletionOutcome as C;
-        match outcome {
-            C::Completed(_) => Self::Completed,
-            C::CompletedWithoutResult => Self::CompletedWithoutResult,
-            C::CallbackPending { .. } => Self::CallbackPending,
-            C::CallbackBatchPending { .. } => Self::CallbackBatchPending,
-            C::Cancelled => Self::Cancelled,
-            C::Abandoned { .. } => Self::Abandoned,
-            C::AbandonedWithError { .. } => Self::AbandonedWithError,
-            C::CompletedWithFinalizationFailure { .. } => Self::CompletedWithFinalizationFailure,
-            C::RuntimeTerminated { .. } => Self::RuntimeTerminated,
-            C::OutcomeUnknown { .. } => Self::OutcomeUnknown,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Receipt {
     Without,
+    Pending,
     Unavailable,
     Known(Tag),
     Unknown,
+}
+
+impl From<CompletionClass> for Receipt {
+    fn from(class: CompletionClass) -> Self {
+        use CompletionClass as C;
+        Self::Known(match class {
+            C::Completed => Tag::Completed,
+            C::CompletedWithoutResult => Tag::CompletedWithoutResult,
+            C::CallbackPending => Tag::CallbackPending,
+            C::Cancelled => Tag::Cancelled,
+            C::Abandoned => Tag::Abandoned,
+            C::AbandonedWithError => Tag::AbandonedWithError,
+            C::CompletedWithFinalizationFailure => Tag::CompletedWithFinalizationFailure,
+            C::RuntimeTerminated => Tag::RuntimeTerminated,
+            C::OutcomeUnknown => Tag::OutcomeUnknown,
+            _ => return Self::Unknown,
+        })
+    }
 }
 
 /// Evidence returned by a native delivery host. Construct from the native
@@ -66,31 +66,32 @@ pub struct InputReading {
 }
 
 impl InputReading {
-    pub fn from_runtime(
-        phase: Phase,
-        terminal: Option<End>,
-        completion: Result<Option<CompletionOutcome>, RuntimeDriverError>,
-    ) -> Self {
-        let receipt = match completion {
-            Ok(Some(outcome)) => Receipt::Known(Tag::from(&outcome)),
-            // A terminal input can be committed a moment before its receipt.
-            Ok(None)
-                if terminal.is_some()
-                    || matches!(
-                        phase,
-                        Phase::Consumed | Phase::Superseded | Phase::Coalesced | Phase::Abandoned
-                    ) =>
-            {
-                Receipt::Unavailable
+    /// Carry one body-free receipt observation. Only Core can distinguish
+    /// an unfinished receipt from a terminal that will never have one.
+    pub fn from_runtime(read: InputTerminalReceiptObservation) -> Self {
+        use InputTerminalReceiptObservation as Observation;
+        match read {
+            Observation::Pending {
+                phase, terminal, ..
+            } => Self {
+                phase: Some(phase),
+                terminal: Ok(terminal),
+                receipt: Receipt::Pending,
+            },
+            Observation::TerminalWithoutReceipt { terminal, .. } => {
+                Self::ended(terminal, Receipt::Without)
             }
-            Ok(None) | Err(RuntimeDriverError::InputTerminalWithoutReceipt { .. }) => {
-                Receipt::Without
+            Observation::Finalized(summary) => {
+                Self::ended(summary.terminal().clone(), summary.class().into())
             }
-            Err(_) => Receipt::Unavailable,
-        };
+            _ => Self::unsupported(),
+        }
+    }
+
+    fn ended(terminal: End, receipt: Receipt) -> Self {
         Self {
-            phase: Some(phase),
-            terminal: Ok(terminal),
+            phase: None,
+            terminal: Ok(Some(terminal)),
             receipt,
         }
     }
@@ -114,6 +115,20 @@ impl InputReading {
                 .map_err(|_| ()),
         };
         let receipt = match fields.remove("completion") {
+            // Older peers sent just a phase while waiting and could report
+            // consumption without the separate outcome. Decode that shape
+            // only here. Native reads never infer a receipt from a phase.
+            None | Some(Value::Null) if matches!(terminal, Ok(None)) => match phase {
+                Some(Phase::Consumed) => return Self::ended(End::Consumed, Receipt::Without),
+                Some(
+                    Phase::Accepted
+                    | Phase::Queued
+                    | Phase::Staged
+                    | Phase::Applied
+                    | Phase::AppliedPendingConsumption,
+                ) => Receipt::Pending,
+                _ => Receipt::Unknown,
+            },
             None | Some(Value::Null) => Receipt::Without,
             Some(Value::Object(error)) if error.contains_key("unavailable") => Receipt::Unavailable,
             Some(value) => serde_json::from_value(value).map_or(Receipt::Unknown, Receipt::Known),
@@ -143,14 +158,26 @@ impl InputReading {
 
     pub(in crate::mob_announcements) fn into_peer_frame(self) -> Value {
         let Ok(terminal) = self.terminal else {
-            return json!({"unavailable":"unknown input outcome"});
+            return json!({"terminal_outcome":{"outcome_type":"unknown"}});
         };
+        // This redundant field is only for the existing peer protocol.
+        // Core already returned the exact terminal in both final shapes.
+        let phase = self.phase.or_else(|| match terminal.as_ref()? {
+            End::Consumed => Some(Phase::Consumed),
+            End::Superseded { .. } => Some(Phase::Superseded),
+            End::Coalesced { .. } => Some(Phase::Coalesced),
+            End::Abandoned { .. } => Some(Phase::Abandoned),
+            _ => None,
+        });
         let completion = match self.receipt {
             Receipt::Without => Value::Null,
+            Receipt::Pending if terminal.is_none() => Value::Null,
+            Receipt::Pending => json!({"unavailable":"receipt pending"}),
             Receipt::Known(tag) => json!(tag),
-            Receipt::Unknown | Receipt::Unavailable => json!({"unavailable":"receipt unavailable"}),
+            Receipt::Unknown => json!("unknown"),
+            Receipt::Unavailable => json!({"unavailable":"receipt unavailable"}),
         };
-        json!({"phase":self.phase, "terminal_outcome":terminal, "completion":completion})
+        json!({"phase":phase, "terminal_outcome":terminal, "completion":completion})
     }
 
     /// Preserve the typed absorber until the host's input lookup boundary.
@@ -168,18 +195,7 @@ impl InputReading {
     /// the machine requests one. No transition ever reads the label.
     pub(super) fn evidence(&self) -> (Input, Option<&'static str>) {
         let (end, cause) = match &self.terminal {
-            Err(()) => (Input::Unsupported, None),
-            Ok(None) => match self.phase {
-                Some(Phase::Consumed) => (Input::Consumed, None),
-                Some(
-                    Phase::Accepted
-                    | Phase::Queued
-                    | Phase::Staged
-                    | Phase::Applied
-                    | Phase::AppliedPendingConsumption,
-                ) => (Input::Active, None),
-                _ => (Input::Unsupported, None),
-            },
+            Err(()) | Ok(None) => (Input::Unsupported, None),
             Ok(Some(End::Consumed)) => (Input::Consumed, None),
             Ok(Some(End::Superseded { .. } | End::Coalesced { .. })) => (Input::Absorbed, None),
             Ok(Some(End::Abandoned { reason })) => match reason {
@@ -207,13 +223,14 @@ impl InputReading {
         let resumed = matches!(end, Input::ResumedRunFailed);
         match self.receipt {
             Receipt::Without => (end, cause),
+            Receipt::Pending => (Input::PendingReceipt, None),
             Receipt::Unavailable => (Input::Unavailable, None),
             Receipt::Unknown => (Input::Unsupported, None),
             Receipt::Known(tag) => match tag {
                 Tag::Completed | Tag::CompletedWithoutResult => {
                     (Input::Success { opaque, resumed }, None)
                 }
-                Tag::CallbackPending | Tag::CallbackBatchPending => (Input::CallbackPending, None),
+                Tag::CallbackPending => (Input::CallbackPending, None),
                 Tag::OutcomeUnknown => (Input::OutcomeUnknown, Some("outcome_unknown")),
                 Tag::Cancelled => (Input::Failure { opaque, resumed }, Some("cancelled")),
                 Tag::Abandoned => (Input::Failure { opaque, resumed }, Some("abandoned")),
@@ -231,5 +248,167 @@ impl InputReading {
                 ),
             },
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[allow(clippy::unwrap_used)]
+mod reading_tests {
+    use super::super::{HandlingProbe, HandlingRead, Probe};
+    use super::*;
+
+    fn classify(input: &InputReading) -> Probe {
+        let probe = |reading: &InputReading| {
+            HandlingProbe::begin(false, false, 42)
+                .unwrap()
+                .observe(reading)
+                .unwrap()
+        };
+        let local = probe(input);
+        let wire = InputReading::from_peer(input.clone().into_peer_frame());
+        assert_eq!(probe(&wire), local, "peer projection drifted for {input:?}");
+        local
+    }
+
+    fn input_id(n: u128) -> InputId {
+        InputId(uuid::Uuid::from_u128(n))
+    }
+
+    #[test]
+    fn an_ended_input_is_read_again_until_its_receipt_is_final() {
+        for (phase, terminal) in [
+            (Phase::Accepted, None),
+            (Phase::Queued, None),
+            (Phase::Staged, None),
+            (Phase::Applied, None),
+            (Phase::AppliedPendingConsumption, None),
+            (Phase::Consumed, Some(End::Consumed)),
+            (
+                Phase::Abandoned,
+                Some(End::Abandoned {
+                    reason: Reason::ResumedRunFailed,
+                }),
+            ),
+        ] {
+            let reading = InputReading::from_runtime(InputTerminalReceiptObservation::Pending {
+                input_id: input_id(1),
+                phase,
+                terminal,
+                last_run_id: None,
+                attempt_count: 1,
+            });
+            assert_eq!(
+                classify(&reading),
+                Probe::Record(HandlingRead::Again {
+                    next_read_at_ms: 42
+                }),
+                "{reading:?}"
+            );
+        }
+        assert_eq!(
+            classify(&InputReading::unavailable()),
+            Probe::Record(HandlingRead::Again {
+                next_read_at_ms: 42
+            }),
+        );
+    }
+
+    #[test]
+    fn an_end_without_a_receipt_is_read_by_its_outcome() {
+        let read = |terminal| {
+            classify(&InputReading::from_runtime(
+                InputTerminalReceiptObservation::TerminalWithoutReceipt {
+                    input_id: input_id(1),
+                    terminal,
+                    last_run_id: None,
+                    attempt_count: 0,
+                },
+            ))
+        };
+        assert_eq!(
+            read(End::Consumed),
+            Probe::Record(HandlingRead::HandledUnverified)
+        );
+        assert_eq!(
+            read(End::Superseded {
+                superseded_by: input_id(2)
+            }),
+            Probe::Follow(input_id(2))
+        );
+        assert_eq!(
+            read(End::Coalesced {
+                aggregate_id: input_id(3)
+            }),
+            Probe::Follow(input_id(3))
+        );
+        assert_eq!(
+            read(End::Abandoned {
+                reason: Reason::RequeueExpired
+            }),
+            Probe::Record(HandlingRead::Unhandled {
+                cause: "requeue_expired".into(),
+                held: false
+            })
+        );
+    }
+
+    #[test]
+    fn body_free_classes_and_legacy_frames_reach_the_same_owner() {
+        use CompletionClass as C;
+        let observe = |terminal, class: C| classify(&InputReading::ended(terminal, class.into()));
+        for (class, tag) in [
+            (C::Completed, "completed"),
+            (C::CompletedWithoutResult, "completed_without_result"),
+            (C::Cancelled, "cancelled"),
+            (C::Abandoned, "abandoned"),
+            (C::AbandonedWithError, "abandoned_with_error"),
+            (
+                C::CompletedWithFinalizationFailure,
+                "completed_with_finalization_failure",
+            ),
+            (C::RuntimeTerminated, "runtime_terminated"),
+            (C::OutcomeUnknown, "outcome_unknown"),
+            (C::CallbackPending, "callback_pending"),
+        ] {
+            let reading = InputReading::ended(End::Consumed, class.into());
+            let frame = reading.clone().into_peer_frame();
+            assert_eq!(frame["completion"], tag);
+            assert_eq!(frame["phase"], "consumed");
+            let legacy = InputReading::from_peer(json!({
+                "phase": "consumed",
+                "terminal_outcome": {"outcome_type": "consumed"},
+                "completion": tag,
+            }));
+            assert_eq!(classify(&reading), classify(&legacy));
+        }
+        let batch = InputReading::from_peer(json!({
+            "phase":"consumed", "completion":"callback_batch_pending"
+        }));
+        assert_eq!(classify(&batch), observe(End::Consumed, C::CallbackPending));
+        assert_eq!(
+            observe(End::Consumed, C::CompletedWithoutResult),
+            Probe::Record(HandlingRead::Handled)
+        );
+        assert_eq!(
+            observe(
+                End::Abandoned {
+                    reason: Reason::ResumedRunFailed
+                },
+                C::AbandonedWithError
+            ),
+            Probe::Record(HandlingRead::Unhandled {
+                cause: "abandoned_with_error".into(),
+                held: true
+            })
+        );
+        assert_eq!(
+            classify(&InputReading::from_peer(json!({"phase":"consumed"}))),
+            Probe::Record(HandlingRead::HandledUnverified)
+        );
+        assert_eq!(
+            classify(&InputReading::from_peer(json!({"phase":"future"}))),
+            Probe::Record(HandlingRead::Unknown)
+        );
     }
 }

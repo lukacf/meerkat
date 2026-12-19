@@ -1957,29 +1957,20 @@ impl MobNativeDelivery {
         session_id: &str,
         input_id: &str,
     ) -> Result<Option<InputReading>, NativeUnavailable> {
-        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        use meerkat_runtime::terminal_status::InteractionSelector;
         let session = meerkat_core::types::SessionId::parse(session_id)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
         let input = uuid::Uuid::parse_str(input_id)
             .map(meerkat_core::lifecycle::InputId)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
-        let Some(state) = self
+        // A single Core observation binds the input terminal and receipt.
+        // Reading them separately can pair an earlier phase with a later result.
+        let observed = self
             .runtime
-            .input_state(&session, &input)
+            .input_terminal_receipt_observation(&session, InteractionSelector::InputId(input))
             .await
-            .map_err(|error| NativeUnavailable::new(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let completion = self
-            .runtime
-            .input_terminal_completion(&session, &input)
-            .await;
-        Ok(Some(InputReading::from_runtime(
-            state.seed.phase,
-            state.seed.terminal_outcome,
-            completion,
-        )))
+            .map_err(|error| NativeUnavailable::new(error.to_string()))?;
+        Ok(observed.map(|read| InputReading::from_runtime(read.report)))
     }
 }
 
@@ -2854,126 +2845,5 @@ impl AnnouncementNativeDelivery {
         after: u64,
     ) -> boxed_send!('a, Result<MemberMobScan, NativeUnavailable>) {
         Box::pin(async move { self.local.member_mob_end(mob_id, incarnation, after).await })
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
-#[allow(clippy::unwrap_used)]
-mod reading_tests {
-    use meerkat_core::lifecycle::InputId;
-    use meerkat_runtime::{
-        CompletionOutcome, InputAbandonReason, InputLifecycleState, InputTerminalOutcome,
-        RuntimeDriverError,
-    };
-
-    use crate::mob_announcements::handling::{HandlingRead, InputReading, Probe, probe};
-
-    fn classify(input: &InputReading) -> Probe {
-        let local = probe(input, false, 0, false, 42).unwrap();
-        let wire = InputReading::from_peer(input.clone().into_peer_frame());
-        assert_eq!(
-            probe(&wire, false, 0, false, 42).unwrap(),
-            local,
-            "peer projection drifted"
-        );
-        local
-    }
-
-    /// An input that has ended is read again until its receipt is final: a
-    /// run's end commits a moment before its receipt does, and a read in
-    /// between is not a turn that ended without a receipt.
-    #[test]
-    fn an_ended_input_is_read_again_until_its_receipt_is_final() {
-        let consumed = Some(InputTerminalOutcome::Consumed);
-        let between =
-            InputReading::from_runtime(InputLifecycleState::Consumed, consumed.clone(), Ok(None));
-        assert_eq!(
-            classify(&between),
-            Probe::Record(HandlingRead::Again {
-                next_read_at_ms: 42
-            }),
-            "{between:?}"
-        );
-        let receipted = InputReading::from_runtime(
-            InputLifecycleState::Consumed,
-            consumed,
-            Ok(Some(CompletionOutcome::CompletedWithoutResult)),
-        );
-        assert_eq!(
-            classify(&receipted),
-            Probe::Record(HandlingRead::Handled),
-            "{receipted:?}"
-        );
-        let running = InputReading::from_runtime(InputLifecycleState::Staged, None, Ok(None));
-        assert_eq!(
-            classify(&running),
-            Probe::Record(HandlingRead::Again {
-                next_read_at_ms: 42
-            }),
-            "{running:?}"
-        );
-    }
-
-    /// An end that never carries a receipt is read by its outcome: consumed
-    /// on accept is handled_unverified, a superseded input follows the one
-    /// that absorbed it, and a turn a stop kept past its requeue max age is
-    /// unhandled. Any other failed read is read again.
-    #[test]
-    fn an_end_without_a_receipt_is_read_by_its_outcome() {
-        let read = |phase, terminal: InputTerminalOutcome| {
-            let error = RuntimeDriverError::InputTerminalWithoutReceipt {
-                input_id: InputId(uuid::Uuid::nil()),
-                terminal: terminal.clone(),
-            };
-            classify(&InputReading::from_runtime(
-                phase,
-                Some(terminal),
-                Err(error),
-            ))
-        };
-        assert_eq!(
-            read(
-                InputLifecycleState::Consumed,
-                InputTerminalOutcome::Consumed
-            ),
-            Probe::Record(HandlingRead::HandledUnverified)
-        );
-        let absorber = InputId(uuid::Uuid::from_u128(7));
-        assert_eq!(
-            read(
-                InputLifecycleState::Superseded,
-                InputTerminalOutcome::Superseded {
-                    superseded_by: absorber.clone()
-                }
-            ),
-            Probe::Follow(absorber)
-        );
-        assert_eq!(
-            read(
-                InputLifecycleState::Abandoned,
-                InputTerminalOutcome::Abandoned {
-                    reason: InputAbandonReason::RequeueExpired
-                }
-            ),
-            Probe::Record(HandlingRead::Unhandled {
-                cause: "requeue_expired".into(),
-                held: false
-            })
-        );
-        let failed = InputReading::from_runtime(
-            InputLifecycleState::Consumed,
-            Some(InputTerminalOutcome::Consumed),
-            Err(RuntimeDriverError::RecoveryBackoff {
-                reason: "the store is busy".into(),
-            }),
-        );
-        assert_eq!(
-            classify(&failed),
-            Probe::Record(HandlingRead::Again {
-                next_read_at_ms: 42
-            }),
-            "{failed:?}"
-        );
     }
 }

@@ -140,9 +140,14 @@ up to four local hops. A peer lookup stays on the original batch.
 Unrecognized terminal evidence cannot certify success.
 
 Rust hosts implementing `NativeDelivery::input` return an `InputReading`.
-Use `InputReading::from_runtime` with Core's typed evidence or
-`InputReading::from_peer` at the existing JSON boundary. Results and
-callback bodies stay out of the observation. In `record_handling`, call
+Pass the report from Core's `input_terminal_receipt_observation` to
+`InputReading::from_runtime`. One read distinguishes a pending receipt,
+a finalized one and an input that ended without one. Results and callback
+bodies stay out of the observation. The peer adapter
+`InputReading::from_peer` also accepts both older callback tags. Current
+senders report `callback_pending` for one or more callbacks.
+
+In `record_handling`, call
 `BatchHandling::decide` on the current record in the item transaction.
 Only its callback can obtain the item decisions. A duplicate final
 read makes no changes. A failed item write rolls back the entire read.

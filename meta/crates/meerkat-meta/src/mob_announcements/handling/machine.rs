@@ -3,6 +3,11 @@
 //! handling read, apply it to a durable record and direct the resulting
 //! item movements after admission. Each command is local to one transaction.
 
+#![allow(
+    clippy::assign_op_pattern,
+    reason = "The DSL emits complete assignments for generated counters"
+)]
+
 use meerkat_machine_dsl::machine;
 
 machine! {
@@ -27,7 +32,7 @@ machine! {
             CallbackPending,
             Unavailable,
             Unsupported,
-            Active,
+            PendingReceipt,
             Consumed,
             Absorbed,
             Retired,
@@ -184,13 +189,13 @@ machine! {
             to Proposed
             emit Opaque
         }
-        // The following inputs require positive evidence of no receipt.
-        transition AwaitEnd {
-            on input Active
+        transition AwaitReceipt {
+            on input PendingReceipt
             guard { self.lifecycle_phase == Phase::Reading }
             to Deferred
             emit Wait
         }
+        // The following inputs require positive evidence of no receipt.
         transition ConsumedOnAdmission {
             on input Consumed
             guard { self.lifecycle_phase == Phase::Reading }

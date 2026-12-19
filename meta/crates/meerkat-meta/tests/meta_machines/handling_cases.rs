@@ -111,7 +111,7 @@ fn only_a_new_failure_can_move_items_and_it_must_close_the_transaction() {
 fn the_complete_evidence_vocabulary_drives_live_obligations() {
     for (input, effect) in [
         (I::Consumed, E::Unverified),
-        (I::Active, E::Wait),
+        (I::PendingReceipt, E::Wait),
         (I::CallbackPending, E::Wait),
         (I::OutcomeUnknown, E::HeldFailure),
         (I::Unsupported, E::Opaque),
@@ -175,7 +175,19 @@ fn the_service_and_the_item_transaction_consume_generated_dispositions() {
     assert!(transaction.contains("current.decide(") && transaction.contains("items.decide("));
     assert!(!transaction.contains("HandlingRead::") && !transaction.contains("held_cause"));
     assert!(!handling.contains("KNOWN_ABANDON_REASONS"));
-    assert!(native.contains("InputReading::from_runtime("));
+    let read = native
+        .split_once("async fn admitted_input(")
+        .unwrap()
+        .1
+        .split_once("pub enum IdentityService")
+        .unwrap()
+        .0;
+    assert!(read.contains("InputReading::from_runtime("));
+    assert_eq!(
+        read.matches(".input_terminal_receipt_observation(").count(),
+        1
+    );
+    assert!(!read.contains(".input_terminal_completion(") && !read.contains(".input_state("));
     assert!(!native.contains("to_value(outcome)"));
 }
 

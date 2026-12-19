@@ -193,6 +193,7 @@ fn revocation_selects_one_of_several_live_grants_and_refuses_ambiguous_lists() {
         ("/grants/0/grant_id", json!("")),
         ("/grants/0/grant_id", json!("bad")),
         ("/grants/0/expires_at_ms", Value::Null),
+        ("/grants/0/expires_at_ms", json!(u64::MAX)),
         ("/grants/1/status", json!("expired")),
         ("/grants/1/status", json!("revoked")),
         ("/grants/1/subject/kind", json!("session")),
@@ -200,10 +201,12 @@ fn revocation_selects_one_of_several_live_grants_and_refuses_ambiguous_lists() {
     ] {
         let mut changed = list.clone();
         *changed.pointer_mut(path).unwrap() = value;
-        assert!(
-            check_grants(&revoke(SECOND), &view(&changed)).is_err(),
-            "{path}"
-        );
+        let projected = view(&changed);
+        assert!(check_grants(&revoke(SECOND), &projected).is_err(), "{path}");
+        if path.starts_with("/grants/0/") {
+            assert_eq!(projected["complete"], false);
+            assert_eq!(projected["active"], json!([]));
+        }
     }
     list["unreadable"] = json!([{"grant_id":"other"}]);
     assert!(check_grants(&revoke(SECOND), &view(&list)).is_err());

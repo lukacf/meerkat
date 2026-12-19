@@ -426,7 +426,12 @@ function RunningControls({ teamSha256, request, busy }) {
       const detail = failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
       if (decision || action === "controls") setControls(null);
-      if (action === "confirm" && pending.operation === "publish") {
+      if (action === "review" && command.operation === "revoke") {
+        // The host may have observed a different grant list. Retire just
+        // that snapshot until a fresh controls response replaces it.
+        setControls(current => current && { ...current, reads: null });
+        setError(`${detail} Choose Refresh to check the current grants before changing access.`);
+      } else if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
       } else if (action === "confirm" && pending.operation === "run_once") {
@@ -470,7 +475,7 @@ function RunningControls({ teamSha256, request, busy }) {
         results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
-        {controls.reads.length ? <>
+        {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>
           <p>Review access for each member. Signing in to a service and granting a read are separate decisions.</p>
           <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
             row={row} disabled={editingDisabled} review={perform} />)}</ul>

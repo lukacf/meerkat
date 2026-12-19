@@ -418,8 +418,31 @@ test("incomplete lists and mismatched host selections never offer a revocation d
   await click("Review revocation");
   assert.equal(calls.at(-1).grant_id, grant.grant_id);
   assert.ok(!button("Revoke access"));
-  assert.match(text(), /Nothing was confirmed/);
+  assert.match(text(), /Nothing was confirmed.*Refresh/);
+  assert.ok(!button("Review revocation") && !button("Review sign-in"));
   assert.ok(calls.every(command => command.action !== "confirm"));
+});
+
+test("a failed revocation review retires stale access actions and keeps schedule drafts until refresh", async t => {
+  let snapshot = multiple;
+  const { click, calls, button, edit, document } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [snapshot] };
+    throw new Error("The selected grant expired.");
+  });
+  await edit('input[type="time"]', "09:15");
+  await click("Review revocation");
+  assert.match(document.querySelector('[role="alert"]').textContent, /expired.*Refresh/);
+  assert.ok(!button("Review revocation") && !button("Revoke access") && !button("Review sign-in"));
+  assert.ok(!button("Review daily schedule").disabled && !button("Review one-time run").disabled);
+  assert.equal(document.querySelector('input[type="time"]').value, "09:15");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "review"]);
+  snapshot = { ...multiple, active: [secondGrant] };
+  await click("Refresh");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "review", "controls"]);
+  assert.ok(button("Review revocation").getAttribute("aria-label").includes(secondGrant.grant_id));
+  assert.ok(!document.body.textContent.includes(grant.grant_id));
+  assert.ok(button("Review sign-in") && button("Review member rebuild"));
+  assert.equal(document.querySelector('input[type="time"]').value, "09:15");
 });
 
 test("cancelling a schedule keeps inputs editable without submitting any confirmation", async t => {

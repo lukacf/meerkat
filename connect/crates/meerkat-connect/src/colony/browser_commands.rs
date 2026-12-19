@@ -280,13 +280,18 @@ fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
                     .as_str()
                     .and_then(canonical_grant_id)
                     .is_some_and(|id| ids.insert(id))
-                    && grant["expires_at_ms"].is_u64()
+                    // The operator must be able to display the exact expiry as a JS Date.
+                    && grant["expires_at_ms"]
+                        .as_u64()
+                        .is_some_and(|ms| ms <= 8_640_000_000_000_000)
             })
         });
     view["complete"] = json!(complete);
+    // Keep the rest of the controls usable even when this listing is malformed.
     view["active"] = Value::Array(
         list["grants"]
             .as_array()
+            .filter(|_| complete)
             .into_iter()
             .flatten()
             .filter(|g| operator::active_grant(row, g))

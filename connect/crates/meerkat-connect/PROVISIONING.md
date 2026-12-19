@@ -216,6 +216,26 @@ self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
 
+### Collect registry recommendations
+
+With `remote-mcpb`, give each standalone session its own
+`provisioning::research::registry::Registry`. Mount it with
+`ConnectorTools::with_registry_search`. Add
+`with_registry_recommendations` with a `RegistryRecommendationSink` to
+let the agent recommend observed servers and packages for inspection.
+Both options are required. Before revealing private details, call
+`Registry::finish` to block new registry searches. This leaves earlier
+listings available for review. Close Exa separately with `Exa::finish`
+if enabled. Requests already in flight can still complete on either route.
+
+The sink receives the registry’s exact listing, the agent’s public need
+and rationale, and the session, run and call IDs. Deduplicate those IDs
+across all suggestion kinds. Check `PackageListing::conflicts_with`
+against the latest `Registry::packages()` before showing a recommendation.
+A later search can reveal conflicting checksums for the same URL.
+Treat the listing and recommendation as unverified. Keep publisher checks,
+software approval, launch and access decisions separate.
+
 ### Make host setup options discoverable
 
 With `connector-research`, register a proposal sink using `with_proposals`.

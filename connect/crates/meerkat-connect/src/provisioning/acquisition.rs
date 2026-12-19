@@ -371,7 +371,25 @@ impl Installation {
         decision: &StoredDecision,
         node_version: &str,
     ) -> Result<(), AttachError> {
-        live::attach(session, decision, &self.offer, &self.staged, node_version).await
+        self.attach_tracked(session, decision, node_version)
+            .await
+            .map(|_| ())
+    }
+
+    /// As for [Self::attach], retaining an observation for later access reviews.
+    pub async fn attach_tracked(
+        &self,
+        session: LiveSession<'_, impl Fn() -> Option<ToolCatalogView>>,
+        decision: &StoredDecision,
+        node_version: &str,
+    ) -> Result<live::Attachment, AttachError> {
+        live::attach_reviewed(
+            session,
+            decision,
+            &self.offer,
+            live::Source::Bundle(&self.staged, node_version),
+        )
+        .await
     }
 }
 

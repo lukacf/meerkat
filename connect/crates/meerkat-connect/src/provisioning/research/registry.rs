@@ -17,6 +17,11 @@ use std::{
 use toolkit_package::ContentDigest;
 use url::Url;
 
+#[cfg(feature = "remote-mcpb")]
+pub(in crate::provisioning) mod recommend;
+#[cfg(feature = "remote-mcpb")]
+pub use recommend::{RegistryRecommendation, RegistryRecommendationSink};
+
 const LIMIT: usize = 8;
 const PAGE: usize = 20;
 const MAX_BYTES: usize = 512 * 1024;
@@ -44,6 +49,17 @@ pub struct PackageListing {
     pub version: String,
     pub archive_url: String,
     pub archive_sha256: ContentDigest,
+}
+
+#[cfg(feature = "remote-mcpb")]
+impl PackageListing {
+    /// A later lookup may reveal inconsistent digests for the same URL.
+    /// Recheck the complete session inventory before presenting a recommendation.
+    pub fn conflicts_with(&self, listings: &[Self]) -> bool {
+        listings.iter().any(|other| {
+            other.archive_url == self.archive_url && other.archive_sha256 != self.archive_sha256
+        })
+    }
 }
 
 /// Only omission means a new search. A null or malformed page selection

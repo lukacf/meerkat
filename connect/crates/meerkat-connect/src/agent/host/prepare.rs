@@ -65,10 +65,7 @@ pub(super) fn show_packages(packages: &[PackageListing]) {
             package.version,
             package.archive_url
         );
-        if packages.iter().any(|other| {
-            other.archive_url == package.archive_url
-                && other.archive_sha256 != package.archive_sha256
-        }) {
+        if package.conflicts_with(packages) {
             eprintln!(
                 "Conflicting registry digests for this URL. This listing starts with {}… Verify independently before selecting.",
                 &package.archive_sha256.as_str()[..12]

@@ -32,6 +32,7 @@ use candidate::Candidate;
 mod cleanup;
 mod listing;
 mod prepare;
+mod reapproval;
 mod remote;
 mod retained;
 mod setup;
@@ -162,6 +163,8 @@ struct Session<'a> {
     grants: Grants,
     accounts: Accounts,
     routes: HttpRoutes,
+    attachments:
+        std::collections::BTreeMap<String, meerkat_connect::provisioning::live::Attachment>,
     agent: DynAgent,
     inbox: Arc<Inbox>,
     catalog: Arc<RwLock<Catalog>>,
@@ -311,7 +314,9 @@ impl<'a> Session<'a> {
             tools
         };
         let tools = if let Some(registry) = registry {
-            tools.with_registry_search(registry)
+            tools
+                .with_registry_search(registry)
+                .with_registry_recommendations(inbox.clone())
         } else {
             tools
         };
@@ -350,7 +355,7 @@ impl<'a> Session<'a> {
                 ToolCategoryOverride::Disable
             },
             grant_gated_tools: Some(GrantGatedTools::default().with_unconfigured_mcp_servers()),
-            external_tools: Some(recommend::compose(Arc::new(tools), inbox.clone())),
+            external_tools: Some(Arc::new(tools)),
             tool_discovery: ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
             ..AgentBuildConfig::new(&options.model)
         };
@@ -366,6 +371,7 @@ impl<'a> Session<'a> {
             grants,
             accounts,
             routes,
+            attachments: Default::default(),
             agent,
             inbox,
             catalog,
@@ -620,18 +626,16 @@ impl<'a> Session<'a> {
         };
         let name = &offer.server;
         candidate.describe()?;
-        if self
-            .routes
-            .router()
-            .active_server_names()
-            .await
-            .iter()
-            .any(|current| current == name.as_str())
+        if self.attachments.contains_key(name.as_str())
+            || self
+                .routes
+                .router()
+                .active_server_names()
+                .await
+                .iter()
+                .any(|current| current == name.as_str())
         {
-            eprintln!(
-                "This server is already attached. This session cannot renew access in place."
-            );
-            return Ok(());
+            return self.review_attached(index, terminal).await;
         }
         self.grants.present(&held)?;
         let answer = terminal
@@ -652,7 +656,7 @@ impl<'a> Session<'a> {
             router: self.routes.router(),
             catalog: || self.agent.tool_catalog_view(),
         };
-        let after_attachment = match candidate {
+        let (after_attachment, attachment) = match candidate {
             Candidate::Local(local) => {
                 if let Err(err) = local.stage(terminal, self.root, &self.options).await {
                     eprintln!(
@@ -704,9 +708,9 @@ impl<'a> Session<'a> {
                     entry.before_launch()?;
                 }
                 self.grants.decide(&held, true).await?;
-                installation.attach(session,&held,&version).await
+                let attachment = installation.attach_tracked(session,&held,&version).await
                     .map_err(|err| format!("Connector attachment failed for {name}. Check the reviewed tool and schema before retrying. {err}"))?;
-                action
+                (action, attachment)
             }
             Candidate::Http(route) => {
                 if let Some(read) = route.selected_read()
@@ -738,10 +742,20 @@ impl<'a> Session<'a> {
                     return Err("Account authorization changed before attachment".into());
                 }
                 self.grants.decide(&held, true).await?;
-                self.routes.attach(session, &held, route).await?;
-                action
+                let attachment = self.routes.attach_tracked(session, &held, route).await?;
+                (action, attachment)
             }
         };
+        self.attachments.insert(name.to_string(), attachment);
+        self.after_access(&offer, after_attachment, terminal).await
+    }
+
+    async fn after_access(
+        &mut self,
+        offer: &Connector,
+        after_attachment: prepare::AfterAcceptance,
+        terminal: &Terminal,
+    ) -> Result<()> {
         eprintln!("{} is available to this agent.", offer.tool);
         if matches!(after_attachment, prepare::AfterAcceptance::Request)
             && self.grants.outstanding()? == 0
@@ -1057,17 +1071,15 @@ mod tests {
     async fn registry_recommendations_require_search_and_a_bound_run() -> super::Result<()> {
         use super::{Catalog, Config, ConnectorTools, Grants, Inbox, Registry, recommend};
         use meerkat_core::{
-            ToolCallView, ToolDispatchContext, ToolMutationClass,
+            AgentToolDispatcher, ToolCallView, ToolDispatchContext, ToolMutationClass,
             approval::review::ReviewEntrySupport,
         };
         use std::sync::Arc;
         let root = tempfile::tempdir()?;
         let grants = Grants::open(root.path(), &Config::default()).await?;
         let session = grants.bindings.session_id().clone();
-        let bare = Arc::new(ConnectorTools::new(&grants.bindings, || {
-            Catalog::new(Vec::new())
-        })?);
-        let disabled = recommend::compose(bare, Arc::new(Inbox::new(session.clone(), None)));
+        let disabled = ConnectorTools::new(&grants.bindings, || Catalog::new(Vec::new()))?
+            .with_registry_recommendations(Arc::new(Inbox::new(session.clone(), None)));
         assert!(
             !disabled
                 .tools()
@@ -1083,7 +1095,15 @@ mod tests {
         ));
         let connectors = ConnectorTools::new(&grants.bindings, || Catalog::new(Vec::new()))?
             .with_registry_search(registry);
-        let enabled = recommend::compose(Arc::new(connectors), inbox.clone());
+        assert!(
+            !connectors
+                .tools()
+                .iter()
+                .any(|d| recommend::reserved(d.name.as_str()))
+        );
+        let enabled = connectors
+            .with_registry_recommendations(inbox.clone())
+            .with_registry_recommendations(inbox.clone());
         let context = ToolDispatchContext::default().with_runtime_identity(session, None);
         let tools = enabled.tools();
         for (name, address, url) in [

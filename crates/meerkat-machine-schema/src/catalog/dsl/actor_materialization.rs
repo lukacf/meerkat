@@ -44,7 +44,8 @@ macro_rules! actor_materialization_dsl {
                 }
 
                 input ClaimInput {
-                    Reserve { id: ClaimId, inserted: bool },
+                    Insert { id: ClaimId },
+                    Bind { requested: Option<ClaimId>, attached: bool, cleanup: bool },
                     Recover { id: ClaimId },
                     Stage { id: ClaimId },
                     OfferRevival { id: ClaimId },
@@ -60,13 +61,15 @@ macro_rules! actor_materialization_dsl {
                     Closing,
                     PlanCleanup { id: ClaimId },
                     CleanupFinished { id: ClaimId },
-                    EndPreparation { id: ClaimId },
                     Attach { expected: Option<ClaimId> },
                     Discard,
                     Remove,
                 }
 
                 effect ClaimEffect {
+                    Bound,
+                    Direct { generation: u64 },
+                    Observe,
                     RevivalOffered { id: ClaimId },
                     Build { id: ClaimId },
                     RevivalChecked { needs_reset: bool },
@@ -83,6 +86,11 @@ macro_rules! actor_materialization_dsl {
                 // entry via CleanupFinished or registration removal. Discard /
                 // Remove abandon any unfinished step at teardown. Wake is a
                 // local broadcast with no semantic feedback.
+                // Bind and Recover issue a binding, never permission to build.
+                // Begin checks the claim or the generation again at use.
+                disposition Bound => local seam SurfaceResultAlignment,
+                disposition Direct => local seam SurfaceResultAlignment,
+                disposition Observe => local seam SurfaceResultAlignment,
                 disposition RevivalOffered => local seam SurfaceResultAlignment,
                 disposition RevivalChecked => local seam SurfaceResultAlignment,
                 disposition Build => local seam OwnerRealizationPlusFeedback,
@@ -133,21 +141,67 @@ macro_rules! actor_materialization_dsl {
                 // A new unique registration owns rollback from birth. A
                 // builder taking a pre-existing slot inherits only what the
                 // entry still owes. Replay of the same preparation is inert.
-                transition Reserve {
-                    on input Reserve { id, inserted }
-                    guard { self.lifecycle_phase == Phase::Vacant }
-                    guard { !inserted || self.generation == 0 }
+                helper returning_preparation(requested: Option<ClaimId>, cleanup: bool, current: Option<ClaimId>, recovery: bool) -> bool {
+                    cleanup && requested.is_some() && current == requested && !recovery
+                }
+
+                transition Insert {
+                    on input Insert { id }
+                    guard { self.lifecycle_phase == Phase::Vacant && self.generation == 0 }
                     update {
                         self.current = Some(id);
-                        self.rollback = self.rollback || inserted;
+                        self.rollback = true;
                     }
                     to Prepared
                 }
-                transition ConfirmReservation {
-                    on input Reserve { id, inserted }
-                    guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id)
-                        && !inserted && !self.recovery }
+                transition Reserve {
+                    on input Bind { requested, attached, cleanup }
+                    guard { !attached && !cleanup && requested.is_some() && self.lifecycle_phase == Phase::Vacant }
+                    update { self.current = requested; }
                     to Prepared
+                    emit Bound
+                }
+                transition ConfirmReservation {
+                    on input Bind { requested, attached, cleanup }
+                    guard { !attached && !cleanup && requested.is_some() }
+                    guard { self.lifecycle_phase == Phase::Prepared && self.current == requested && !self.recovery }
+                    to Prepared
+                    emit Bound
+                }
+                transition DirectBinding {
+                    on input Bind { requested, attached, cleanup }
+                    guard { !attached && !cleanup && requested.is_none() && self.lifecycle_phase == Phase::Vacant }
+                    to Vacant
+                    emit Direct { generation: self.generation }
+                }
+                transition EndPreparation {
+                    on input Bind { requested, attached, cleanup }
+                    guard { self.lifecycle_phase == Phase::Prepared && returning_preparation(requested, cleanup, self.current, self.recovery) }
+                    update { self.current = None; self.revival = false; }
+                    to Vacant
+                    emit Observe
+                    emit Wake
+                }
+                transition ObserveVacant {
+                    on input Bind { requested, attached, cleanup }
+                    guard { self.lifecycle_phase == Phase::Vacant && (attached || cleanup) }
+                    to Vacant
+                    emit Observe
+                }
+                transition ObservePrepared {
+                    on input Bind { requested, attached, cleanup }
+                    guard { self.lifecycle_phase == Phase::Prepared }
+                    guard { attached || cleanup || requested.is_none() }
+                    guard { !returning_preparation(requested, cleanup, self.current, self.recovery) }
+                    to Prepared
+                    emit Observe
+                }
+                transition ObserveBusy {
+                    per_phase [Staged, CreatingPrepared, CreatingStaged, CreatingDirect, Built, Retained, Aborting]
+                    on input Bind { requested, attached, cleanup }
+                    guard { attached || cleanup || requested.is_none() }
+                    to Staged
+                    emit Observe
                 }
                 transition RecoverVacant {
                     on input Recover { id }
@@ -158,6 +212,7 @@ macro_rules! actor_materialization_dsl {
                         self.restore_retained = false;
                     }
                     to Prepared
+                    emit Bound
                 }
                 transition RecoverRetained {
                     on input Recover { id }
@@ -168,6 +223,7 @@ macro_rules! actor_materialization_dsl {
                         self.restore_retained = true;
                     }
                     to Prepared
+                    emit Bound
                 }
                 transition Stage {
                     on input Stage { id }
@@ -319,13 +375,6 @@ macro_rules! actor_materialization_dsl {
                     on input CleanupFinished { id }
                     guard { self.lifecycle_phase == Phase::Aborting && self.current == Some(id)
                         && !self.rollback && !self.recovery }
-                    update { self.current = None; self.revival = false; }
-                    to Vacant
-                    emit Wake
-                }
-                transition EndPreparation {
-                    on input EndPreparation { id }
-                    guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id) && !self.recovery }
                     update { self.current = None; self.revival = false; }
                     to Vacant
                     emit Wake

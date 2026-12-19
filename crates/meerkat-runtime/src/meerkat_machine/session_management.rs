@@ -4563,22 +4563,17 @@ impl MeerkatMachine {
                 });
             }
             let claim_id = crate::ActorClaimId(uuid::Uuid::new_v4());
-            {
-                let mut state = entry
-                    .materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state.recover(claim_id) {
-                    return Err(RuntimeDriverError::ValidationFailed {
-                        reason: format!(
-                            "session {} already has an actor-materialization owner",
-                            witness.session_id()
-                        ),
-                    });
-                }
-            }
-            // Recovering the attachment's actor hands the registration to
-            // this caller.
+            let binding = entry
+                .materialization_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recover(claim_id)
+                .ok_or_else(|| RuntimeDriverError::ValidationFailed {
+                    reason: format!(
+                        "session {} already has an actor-materialization owner",
+                        witness.session_id()
+                    ),
+                })?;
             entry.stamp_adoption(self.next_registration_use());
             let claim_state = Arc::clone(&entry.materialization_claim_state);
             let runtime_authority = crate::session_runtime_bindings_authority(
@@ -4586,7 +4581,7 @@ impl MeerkatMachine {
                 entry.epoch_id.clone(),
                 Arc::clone(&entry.dsl_authority),
                 Arc::clone(&entry.handle_teardown_gate),
-                crate::ActorBinding::Exact(claim_id),
+                binding,
                 Arc::clone(&claim_state),
                 Arc::downgrade(&self.shared),
             );

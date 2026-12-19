@@ -2638,7 +2638,6 @@ impl MeerkatMachine {
             dsl_authority_shared,
             quiescence,
             handle_teardown_gate,
-            live_attachment,
             materialization_claim_state,
         ) = {
             let sessions = self.sessions.read().await;
@@ -2656,7 +2655,6 @@ impl MeerkatMachine {
                 Arc::clone(&entry.dsl_authority),
                 entry.quiescence.clone(),
                 Arc::clone(&entry.handle_teardown_gate),
-                entry.has_live_attachment(),
                 Arc::clone(&entry.materialization_claim_state),
             )
         };
@@ -2667,40 +2665,26 @@ impl MeerkatMachine {
         ) && self
             .has_terminal_supervisor_cleanup_authority(&session_id)
             .await;
-        let actor_binding = match requested_claim_id {
-            Some(id) if terminal_supervisor_cleanup_bindings => {
-                materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .end_preparation(id);
-                crate::ActorBinding::Observer
-            }
-            Some(id) if !live_attachment => {
-                // Reserve and stamp under one session map lock. Discard and
-                // unregister see both or neither. An occupied slot refuses
-                // before this call acquires the entry or installs any handles.
-                let sessions = self.sessions.read().await;
-                if !materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reserve(id)
-                {
-                    return Err(RuntimeDriverError::MaterializationRegistrationOwned { session_id });
-                }
-                if let Some(entry) = sessions.get(&session_id)
+        let (actor_binding, live_attachment) = {
+            let sessions = self.sessions.read().await;
+            let entry = sessions.get(&session_id).filter(|entry| {
+                entry.epoch_id == epoch_id
                     && Arc::ptr_eq(&entry.materialization_claim_state, &materialization_claim_state)
-                {
-                    entry.stamp_adoption(self.next_registration_use());
-                }
-                crate::ActorBinding::Exact(id)
+            }).ok_or_else(|| RuntimeDriverError::StaleAuthority {
+                reason: format!("session {session_id} changed while preparing runtime bindings"),
+            })?;
+            let attached = entry.has_live_attachment();
+            let binding = materialization_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bind(requested_claim_id, attached, terminal_supervisor_cleanup_bindings)
+                .ok_or_else(|| RuntimeDriverError::MaterializationRegistrationOwned {
+                    session_id: session_id.clone(),
+                })?;
+            if binding.claim_id().is_some() {
+                entry.stamp_adoption(self.next_registration_use());
             }
-            None if !live_attachment && !terminal_supervisor_cleanup_bindings => {
-                materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .direct_binding()
-            }
-            _ => crate::ActorBinding::Observer,
+            (binding, attached)
         };
         let materialization_claim_id = actor_binding.claim_id();
         // A committed terminal outbox is process-owned predecessor authority.

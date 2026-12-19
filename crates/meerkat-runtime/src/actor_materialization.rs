@@ -32,8 +32,11 @@ pub(crate) enum RevivalStep {
 
 /// What the binding carries to Begin. A direct binding can be cloned.
 /// Acquiring the slot still requires a successful generated transition.
-#[derive(Clone, Copy)]
-pub(crate) enum ActorBinding {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ActorBinding(Binding);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Binding {
     Exact(ClaimId),
     Direct(u64),
     Observer,
@@ -41,9 +44,9 @@ pub(crate) enum ActorBinding {
 
 impl ActorBinding {
     pub(crate) fn claim_id(self) -> Option<ClaimId> {
-        match self {
-            Self::Exact(id) => Some(id),
-            Self::Direct(_) | Self::Observer => None,
+        match self.0 {
+            Binding::Exact(id) => Some(id),
+            Binding::Direct(_) | Binding::Observer => None,
         }
     }
 }
@@ -64,9 +67,7 @@ impl RuntimeActorMaterializationClaimState {
     pub(crate) fn for_insertion(id: Option<ClaimId>) -> Option<Self> {
         let mut slot = Self::new();
         if let Some(id) = id {
-            slot.owner
-                .apply(ClaimInput::Reserve { id, inserted: true })
-                .ok()?;
+            slot.owner.apply(ClaimInput::Insert { id }).ok()?;
         }
         Some(slot)
     }
@@ -86,15 +87,35 @@ impl RuntimeActorMaterializationClaimState {
         true
     }
 
-    pub(crate) fn reserve(&mut self, id: ClaimId) -> bool {
-        self.apply(ClaimInput::Reserve {
-            id,
-            inserted: false,
+    pub(crate) fn bind(
+        &mut self,
+        requested: Option<ClaimId>,
+        attached: bool,
+        cleanup: bool,
+    ) -> Option<ActorBinding> {
+        self.binding(ClaimInput::Bind {
+            requested,
+            attached,
+            cleanup,
         })
     }
 
-    pub(crate) fn recover(&mut self, id: ClaimId) -> bool {
-        self.apply(ClaimInput::Recover { id })
+    pub(crate) fn recover(&mut self, id: ClaimId) -> Option<ActorBinding> {
+        self.binding(ClaimInput::Recover { id })
+    }
+
+    fn binding(&mut self, command: ClaimInput) -> Option<ActorBinding> {
+        let step = self.owner.apply(command).ok()?;
+        Some(ActorBinding(match step.effects() {
+            [ClaimEffect::Bound] => Binding::Exact(self.owner.state().current?),
+            [ClaimEffect::Direct { generation }] => Binding::Direct(*generation),
+            [ClaimEffect::Observe] => Binding::Observer,
+            [ClaimEffect::Observe, ClaimEffect::Wake] => {
+                self.changed.notify_waiters();
+                Binding::Observer
+            }
+            _ => return None,
+        }))
     }
 
     pub(crate) fn stage(&mut self, id: ClaimId) -> bool {
@@ -119,15 +140,15 @@ impl RuntimeActorMaterializationClaimState {
             registration,
         } = read;
         let revival = matches!(route, BuildRoute::Revival);
-        let input = match binding {
-            ActorBinding::Observer => return None,
-            ActorBinding::Exact(id) => ClaimInput::Begin {
+        let input = match binding.0 {
+            Binding::Observer => return None,
+            Binding::Exact(id) => ClaimInput::Begin {
                 id,
                 revival,
                 session,
                 registration,
             },
-            ActorBinding::Direct(generation) => ClaimInput::BeginDirect {
+            Binding::Direct(generation) => ClaimInput::BeginDirect {
                 id: ClaimId(uuid::Uuid::new_v4()),
                 generation,
                 revival,
@@ -208,10 +229,6 @@ impl RuntimeActorMaterializationClaimState {
         self.apply(ClaimInput::CleanupFinished { id })
     }
 
-    pub(crate) fn end_preparation(&mut self, id: ClaimId) {
-        self.apply(ClaimInput::EndPreparation { id });
-    }
-
     pub(crate) fn attach(&mut self, expected: Option<ClaimId>) -> bool {
         self.apply(ClaimInput::Attach { expected })
     }
@@ -237,14 +254,6 @@ impl RuntimeActorMaterializationClaimState {
 
     pub(crate) fn changed(&self) -> &Arc<Notify> {
         &self.changed
-    }
-
-    pub(crate) fn direct_binding(&self) -> ActorBinding {
-        if self.is_vacant() {
-            ActorBinding::Direct(self.owner.state().generation)
-        } else {
-            ActorBinding::Observer
-        }
     }
 
     pub(crate) fn owns(&self, id: ClaimId) -> bool {
@@ -325,11 +334,7 @@ mod tests {
             ClaimId(uuid::Uuid::from_u128(2)),
         ] {
             events.extend([
-                Reserve { id, inserted: true },
-                Reserve {
-                    id,
-                    inserted: false,
-                },
+                Insert { id },
                 Recover { id },
                 Stage { id },
                 OfferRevival { id },
@@ -340,9 +345,19 @@ mod tests {
                 Abort { id },
                 PlanCleanup { id },
                 CleanupFinished { id },
-                EndPreparation { id },
                 Attach { expected: Some(id) },
             ]);
+            for requested in [None, Some(id)] {
+                for attached in [false, true] {
+                    for cleanup in [false, true] {
+                        events.push(Bind {
+                            requested,
+                            attached,
+                            cleanup,
+                        });
+                    }
+                }
+            }
             for session in [
                 MeerkatPhase::Initializing,
                 MeerkatPhase::Idle,
@@ -436,7 +451,12 @@ mod tests {
                     match event {
                         ClaimInput::Closing | ClaimInput::Remove | ClaimInput::Discard => {}
                         ClaimInput::Attach { expected } => assert_eq!(*expected, Some(current)),
-                        ClaimInput::Reserve { id, .. }
+                        ClaimInput::Bind { requested, .. } => {
+                            if before != after || matches!(step.effects(), [ClaimEffect::Bound]) {
+                                assert_eq!(*requested, Some(current));
+                            }
+                        }
+                        ClaimInput::Insert { id }
                         | ClaimInput::Recover { id }
                         | ClaimInput::BeginDirect { id, .. }
                         | ClaimInput::Stage { id }
@@ -450,8 +470,7 @@ mod tests {
                         | ClaimInput::CommitComposition { id }
                         | ClaimInput::Abort { id }
                         | ClaimInput::PlanCleanup { id }
-                        | ClaimInput::CleanupFinished { id }
-                        | ClaimInput::EndPreparation { id } => {
+                        | ClaimInput::CleanupFinished { id } => {
                             assert_eq!(*id, current, "a second claimant changed {before:?}");
                         }
                     }
@@ -514,9 +533,39 @@ mod tests {
                     ));
                 }
                 if before.current.is_some() && after.current.is_none() {
-                    assert_eq!(step.effects(), &[ClaimEffect::Wake]);
+                    assert_eq!(step.effects().last(), Some(&ClaimEffect::Wake));
                 }
                 match event {
+                    ClaimInput::Bind {
+                        requested,
+                        attached,
+                        cleanup,
+                    } => match step.effects() {
+                        [ClaimEffect::Bound] => {
+                            assert!(!attached && !cleanup);
+                            assert!(requested.is_some());
+                            assert_eq!(after.current, *requested);
+                        }
+                        [ClaimEffect::Direct { generation }] => {
+                            assert!(!attached && !cleanup && requested.is_none());
+                            assert_eq!(before.phase(), ClaimPhase::Vacant);
+                            assert_eq!(*generation, before.generation);
+                            assert_eq!(before, after);
+                        }
+                        [ClaimEffect::Observe] => {
+                            assert!(*attached || *cleanup || requested.is_none());
+                            assert_eq!(before, after);
+                        }
+                        [ClaimEffect::Observe, ClaimEffect::Wake] => {
+                            assert!(*cleanup && before.current.is_some());
+                            assert_eq!(after.phase(), ClaimPhase::Vacant);
+                        }
+                        other => panic!("unexpected binding effects {other:?}"),
+                    },
+                    ClaimInput::Recover { id } => {
+                        assert_eq!(step.effects(), &[ClaimEffect::Bound]);
+                        assert_eq!(after.current, Some(*id));
+                    }
                     ClaimInput::OfferRevival { id } => {
                         assert_eq!(step.effects(), &[ClaimEffect::RevivalOffered { id: *id }]);
                         assert!(!before.revival && after.revival);
@@ -575,21 +624,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_binding_effect_offers_a_builder() {
+        let id = ClaimId(uuid::Uuid::from_u128(1));
+        for requested in [None, Some(id)] {
+            for (attached, cleanup) in [(true, false), (false, true), (true, true)] {
+                let mut slot = Slot::for_insertion(requested).unwrap();
+                let observation = slot.bind(requested, attached, cleanup).unwrap();
+                assert_eq!(observation.claim_id(), None);
+                assert_eq!(slot.begin(observation, BuildRoute::Ordinary, IDLE), None);
+                if cleanup || requested.is_none() {
+                    assert!(slot.is_vacant());
+                } else {
+                    assert!(slot.is_prepared(id));
+                }
+            }
+        }
+        let mut slot = Slot::new();
+        let direct = slot.bind(None, false, false).unwrap();
+        let builder = slot.bind(Some(id), false, false).unwrap();
+        assert_eq!(slot.begin(direct, BuildRoute::Ordinary, IDLE), None);
+        let observer = slot.bind(None, false, false).unwrap();
+        assert_eq!(slot.begin(observer, BuildRoute::Ordinary, IDLE), None);
+        assert_eq!(slot.begin(builder, BuildRoute::Ordinary, IDLE), Some(id));
+    }
+
+    #[test]
     fn failed_build_returns_the_staged_slot_and_rollback_survives_until_removal() {
         let id = ClaimId(uuid::Uuid::from_u128(1));
         let mut slot = Slot::for_insertion(Some(id)).expect("inserted");
-        assert!(slot.reserve(id));
+        let binding = slot.bind(Some(id), false, false).unwrap();
         assert!(slot.stage(id));
-        assert_eq!(
-            slot.begin(ActorBinding::Exact(id), BuildRoute::Ordinary, IDLE),
-            Some(id)
-        );
+        assert_eq!(slot.begin(binding, BuildRoute::Ordinary, IDLE), Some(id));
         slot.build_lost(id);
         assert!(!slot.stage(id));
-        assert_eq!(
-            slot.begin(ActorBinding::Exact(id), BuildRoute::Ordinary, IDLE),
-            Some(id)
-        );
+        assert_eq!(slot.begin(binding, BuildRoute::Ordinary, IDLE), Some(id));
         assert!(slot.abort(id));
         assert_eq!(slot.rollback_required(id), Some(true));
         assert!(!slot.created(id, IDLE));
@@ -597,14 +665,13 @@ mod tests {
         assert!(!slot.cleanup_finished(id));
         assert_eq!(slot.rollback_required(id), Some(true));
         slot.remove();
-        assert!(!slot.reserve(id));
+        assert!(slot.bind(Some(id), false, false).is_none());
         assert!(!slot.attach(None));
     }
 
     #[test]
     fn revival_is_one_shot_and_rechecks_registration_at_every_handoff() {
         let id = ClaimId(uuid::Uuid::from_u128(1));
-        let binding = ActorBinding::Exact(id);
         let retired = RegistrationRead {
             session: MeerkatPhase::Retired,
             ..IDLE
@@ -615,6 +682,7 @@ mod tests {
         };
         for staged in [false, true] {
             let mut slot = Slot::for_insertion(Some(id)).unwrap();
+            let binding = slot.bind(Some(id), false, false).unwrap();
             if staged {
                 assert!(slot.stage(id));
             }
@@ -636,7 +704,7 @@ mod tests {
             assert_eq!(slot.check_revival(id, IDLE), Some(RevivalStep::AlreadyIdle));
             assert!(slot.attach(Some(id)));
             assert_eq!(slot.check_revival(id, IDLE), None);
-            assert!(slot.reserve(id));
+            let binding = slot.bind(Some(id), false, false).unwrap();
             assert!(slot.offer_revival(id));
             assert_eq!(slot.begin(binding, BuildRoute::Revival, IDLE), Some(id));
             slot.build_lost(id);
@@ -652,23 +720,23 @@ mod tests {
         let first = ClaimId(uuid::Uuid::from_u128(1));
         let second = ClaimId(uuid::Uuid::from_u128(2));
         let mut slot = Slot::new();
-        let stale = slot.direct_binding();
+        let stale = slot.bind(None, false, false).unwrap();
         assert!(slot.attach(None));
         assert_eq!(slot.begin(stale, BuildRoute::Ordinary, IDLE), None);
-        assert!(slot.recover(first));
+        assert_eq!(slot.recover(first).unwrap().claim_id(), Some(first));
         assert!(!slot.abort(first));
         slot.end_recovery(first);
         assert!(slot.is_vacant());
-        assert!(slot.recover(second));
+        let binding = slot.recover(second).unwrap();
         assert_eq!(
-            slot.begin(ActorBinding::Exact(second), BuildRoute::Ordinary, IDLE),
+            slot.begin(binding, BuildRoute::Ordinary, IDLE),
             Some(second)
         );
         slot.end_recovery(first);
         assert!(slot.created(second, IDLE));
         slot.end_recovery(second);
         assert!(slot.is_retained());
-        assert!(slot.recover(first));
+        assert_eq!(slot.recover(first).unwrap().claim_id(), Some(first));
         slot.end_recovery(first);
         assert!(slot.is_retained());
     }

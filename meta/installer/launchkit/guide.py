@@ -1116,7 +1116,17 @@ From My deployments the operator can manage that colony, review service
 requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message
 or a JSON object, choose Review one-time run, check recipients and confirm
-Run once. Check Recent workflow runs for the outcome. In View results, a
+Run once. Check Recent workflow runs for the outcome.
+For an Excel download, design a workflow. Instruct the reporting member to
+return only a JSON table, for example {"headers":["Day","Count"],"rows":[["Mon",12]],"sum_columns":["Count"]}.
+Ask for at most 26 columns and 1000 rows, with identifiers as strings,
+numbers as numbers and sum_columns only for numeric totals. Require a
+coverage note or plain-text explanation when evidence is missing. Never
+invent observations. In View results the operator chooses Review Excel
+download, checks the member output, then downloads the workbook. Prose
+exports as text lines. This does not grant a write to the team, update
+a cloud workbook or automatically publish files on scheduled runs.
+In View results, a
 member can propose a new optional read even when the plan began without
 services. The operator can review a stop, copy and edit the proposal,
 choose a source, approve the update and redeploy. Access needs a separate

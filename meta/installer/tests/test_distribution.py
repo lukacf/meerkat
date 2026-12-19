@@ -504,6 +504,33 @@ def test_stale_sdk_or_frontend_cannot_be_packaged(bundle_source, tmp_path):
     assert not (tmp_path / "stale-web.zip").exists()
 
 
+def test_shared_workbook_encoder_is_an_exact_frontend_input(bundle_source):
+    root, _, _ = bundle_source
+    name = distribution.WORKBOOK_ENCODER
+    source = root.parent.parent / name
+    source.parent.mkdir(parents=True)
+    source.write_text("export function workbook() {}")
+    path = root / "web/dist/app.js.map"
+    data = json.loads(path.read_text())
+    data["sources"].append("../../../../" + name)
+    data["sourcesContent"].append(source.read_text())
+    path.write_text(json.dumps(data))
+    assert distribution._frontend_inputs(root)[name] == hashlib.sha256(source.read_bytes()).hexdigest()
+    source.write_text("changed")
+    with pytest.raises(distribution.DistributionError, match="frontend is stale"):
+        distribution._frontend_inputs(root)
+    sibling = source.with_name("other.mjs")
+    sibling.write_text(data["sourcesContent"][-1])
+    source.unlink()
+    source.symlink_to(sibling)
+    with pytest.raises(distribution.DistributionError):
+        distribution._frontend_inputs(root)
+    data["sources"][-1] = "../../../../" + name.replace("xlsx.mjs", "other.mjs")
+    path.write_text(json.dumps(data))
+    with pytest.raises(distribution.DistributionError):
+        distribution._frontend_inputs(root)
+
+
 def test_installed_package_sources_in_the_frontend_map_are_not_source_inputs(bundle_source, tmp_path):
     root, wheel, _ = bundle_source
     # A dependency's own source map can name files its package does not ship

@@ -102,6 +102,9 @@ def _digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
+WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
+
+
 def _frontend_inputs(root):
     """Require the prebuilt assets to contain the current public source inputs."""
     inputs = {}
@@ -117,9 +120,14 @@ def _frontend_inputs(root):
                 raise DistributionError("The prebuilt frontend source map is invalid.")
             path = source_map.parent / name
             resolved = path.resolve()
-            if not resolved.is_relative_to(repo):
+            # One shared public source lives in Connect. Bind its exact
+            # checkout path and bytes, leaving every other sibling out.
+            if name == f"../../../../{WORKBOOK_ENCODER}" and resolved == repo.parent / WORKBOOK_ENCODER:
+                located = Path(WORKBOOK_ENCODER)
+            elif resolved.is_relative_to(repo):
+                located = resolved.relative_to(repo)
+            else:
                 raise DistributionError("The prebuilt frontend is stale. Build it from the current checkout first.")
-            located = resolved.relative_to(repo)
             # Installed packages are not public source inputs: package-lock.json
             # pins them, and their own source maps can name files the packages
             # do not ship (inline-style-parser's index.js, the MCP SDK's

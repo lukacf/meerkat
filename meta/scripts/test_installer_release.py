@@ -1966,6 +1966,7 @@ BASE_TREE = {
     forge.INSTALLER_CI: "python-version: '3.12'\nnode-version: '22'\n"
                         "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n",
     ".github/workflows/ci.yml": "ci",
+    forge.WORKBOOK_ENCODER: "Excel writer",
     M + "console/package-lock.json": "console lock",
     M + "console/src/app.ts": "console",
     M + "crates/meerkat-meta/src/lib.rs": "rust",
@@ -2118,6 +2119,7 @@ class EvidenceTests(unittest.TestCase):
             f"trees:{M}packages/console-components": (M + "packages/console-components/index.ts", "changed components"),
             f"trees:{M}sdk/python": (M + "sdk/python/meerkat_meta/__init__.py", "changed sdk"),
             f"files:{forge.INSTALLER_CI}": (forge.INSTALLER_CI, BASE_TREE[forge.INSTALLER_CI] + "# changed\n"),
+            f"files:{forge.WORKBOOK_ENCODER}": (forge.WORKBOOK_ENCODER, "new Excel writer"),
             f"files:{M}console/package-lock.json": (M + "console/package-lock.json", "changed console lock"),
             f"files:{M}installer/web/package-lock.json": (M + "installer/web/package-lock.json", "changed web lock"),
             f"files:{M}installer/requirements-standalone.txt": (M + "installer/requirements-standalone.txt", "changed"),

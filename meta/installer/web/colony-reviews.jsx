@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit } from "./colony-services.mjs";
 import { PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
@@ -193,6 +194,7 @@ function RunOutput({ output, disabled, onPrepareRead }) {
     {output.text.trim() ? <>
       <p>Untrusted model output</p>
       <CopyableText text={output.text} label="Copy result" />
+      <WorkbookExport output={output} disabled={disabled} />
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
@@ -239,7 +241,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
-      {open && results.outputs.map(output => <RunOutput key={output.step} output={output}
+      {open && results.outputs.map(output => <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
         disabled={disabled} onPrepareRead={onPrepareRead} />)}
     </li>;
   }

@@ -239,21 +239,24 @@ reports=$(mktemp -d) &&
   reports=$(cd "$reports" && pwd -P) &&
   printf 'Private output directory: %s\n' "$reports" &&
   ./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
-    --node "${NODE:?}" --continue-after-approval
+    --node "${NODE:?}"
 ```
 
 1. Ask “Can you put these shipments in Excel and total the units?
    North shipped 42 units, South 37, Central 81.”
-2. When the agent suggests the writer, type `/workbook` and paste the
-   private directory printed above. Check the path and the built-in
+2. When the agent suggests the writer, type `/setup` and choose the built-in
+   Excel writer. You can also type `/workbook` directly. Paste the private
+   directory printed above. Check the path and the built-in
    package details. Type `offer excel and continue` to let the agent
    request the tool. At this point nothing has been installed.
 3. Type `/list`. Use `/review N` with the **candidate** number for
    `excel / save_workbook`. Check the operation, destination, duration
    and archive digest against the offer. To proceed, enter `approve excel`,
-   `install excel` and `launch excel` at their separate prompts. To refuse
-   the request, enter `deny excel` at the approval prompt.
-4. After launch the agent can finish the task. Type `/quit` and open
+   `install excel` and `launch excel and continue` at their separate prompts.
+   The last command resumes the task with one model turn that can use
+   available tools and incur charges. Use `launch excel` to wait for your
+   next message, or `deny excel` at the approval prompt to refuse access.
+4. After launch and continuation the agent can finish the task. Type `/quit` and open
    `report.xlsx` in the printed directory. Check each region and the total
    of **160**. The file survives shutdown. Use a fresh directory for
    another run. The writer refuses to replace an existing report.
@@ -261,9 +264,10 @@ reports=$(mktemp -d) &&
 For a public task that needs a missing hosted tool, start a separate
 session with `--registry-search` for the MCP Registry or `--exa-search`
 for web research. Model-selected queries leave your computer. Keep
-private details out of search sessions. Use `/list` to see suggestions.
-Before using `/explore N` on a registry lead, verify the publisher,
-HTTPS address and account-free access independently. Inspect the operation
+private details out of search sessions. Type `/setup` to choose a discovery
+result, or press Enter at the number prompt to cancel. For a registry lead,
+verify the publisher, HTTPS address and account-free access independently.
+Use `/review` for the separate access request. Inspect the operation
 and exact arguments before granting access. Check any spreadsheet against
 the source data, especially when the model copied text or numbers.
 

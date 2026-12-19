@@ -344,12 +344,10 @@ impl<'a> Session<'a> {
             .clone();
         let proposals = self.inbox.proposals()?;
         let listings = self.inbox.listings()?;
-        if !proposals.is_empty() || !listings.is_empty() {
-            eprintln!(
-                "Use /setup to choose a discovery result. Use /review separately for open access requests."
-            );
-        }
+        let mut has_setup = false;
         for (i, proposal) in proposals.iter().enumerate() {
+            let available = self.setup_route(proposal, &catalog).is_some();
+            has_setup |= available;
             eprintln!(
                 "Unverified suggestion {}   {:?} for {:?} via {:?}   {:?}",
                 i + 1,
@@ -361,7 +359,7 @@ impl<'a> Session<'a> {
             if self.writer.matches_proposal(proposal) {
                 if self.options.node.is_none() {
                     eprintln!("Start with --node to use the built-in Excel writer.");
-                } else if self.writer.available(&catalog) {
+                } else if available {
                     eprintln!(
                         "Local setup available. Use /workbook to choose the destination and review the built-in Excel writer."
                     );
@@ -371,7 +369,7 @@ impl<'a> Session<'a> {
             if let Some(observation) = self.inbox.observation(i)? {
                 eprintln!("{observation}");
             }
-            if let Some(profile) = remote::profile(proposal) {
+            if available && let Some(profile) = remote::profile(proposal) {
                 eprintln!(
                     "Public profile {} for {} on {}. Use /profile {} to review before contacting it.",
                     profile.name(),
@@ -381,24 +379,21 @@ impl<'a> Session<'a> {
                 );
             }
             if slack::suggestion(proposal) {
-                if let Some(app) = self.accounts.slack() {
-                    if app.profile.setup().available(&catalog) {
-                        eprintln!(
-                            "Use /slack {} to review one public channel page with your registered Slack app.",
-                            i + 1
-                        );
-                    }
-                } else if self.options.web_search {
+                if self.options.web_search {
                     eprintln!("Slack setup is unavailable with --web-search.");
-                } else if meerkat_connect::provisioning::slack::research_lead().available(&catalog)
-                {
+                } else if available && self.accounts.slack().is_some() {
+                    eprintln!(
+                        "Use /slack {} to review one public channel page with your registered Slack app.",
+                        i + 1
+                    );
+                } else if available {
                     eprintln!(
                         "Use /slack {} to supply a reviewed app registration and select a public channel page.",
                         i + 1
                     );
                 }
             } else if proposal.bundle.is_some() {
-                if self.options.node.is_some() {
+                if available {
                     eprintln!("Use /prepare {} to inspect the proposed bundle.", i + 1);
                 } else {
                     eprintln!("Start with --node to use local packages.");
@@ -419,12 +414,24 @@ impl<'a> Session<'a> {
             }
         }
         for (i, item) in listings.iter().enumerate() {
+            if !setup::public_listing(item) {
+                eprintln!(
+                    "Slack requires sign-in. Ask for a channel read with the official Slack MCP documentation."
+                );
+                continue;
+            }
+            has_setup = true;
             eprintln!(
                 "Registry lead {0}   {1:?} version {2:?} at {3:?}. Use /explore {0} to review.",
                 i + 1,
                 item.name,
                 item.version,
                 item.endpoint
+            );
+        }
+        if has_setup {
+            eprintln!(
+                "Use /setup to choose a discovery result. Use /review separately for open access requests."
             );
         }
         for (i, item) in self.candidates.iter().enumerate() {

@@ -4,7 +4,7 @@ use super::{Catalog, LocalSetup, Result, Session, Terminal, prepare, remote, sla
 use meerkat_connect::provisioning::{Id, proposal::Proposal, research::registry::Listing};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Route {
+pub(super) enum Route {
     Workbook,
     Slack,
     Bundle,
@@ -26,7 +26,7 @@ impl Choice {
                 "Public registry · {:?} version {:?} at {:?}",
                 item.name, item.version, item.endpoint
             ),
-            Self::Suggestion(_, route, proposal) => {
+            Self::Suggestion(i, route, proposal) => {
                 let label = match route {
                     Route::Workbook => "Built-in Excel writer",
                     Route::Slack if !proposal.provider.eq_ignore_ascii_case("slack") => {
@@ -38,9 +38,25 @@ impl Choice {
                     Route::Public => "Public read without sign-in",
                     Route::Hosted => "Hosted read (choose sign-in method)",
                 };
+                let scope = if let Some(draft) = &proposal.public_read {
+                    format!(
+                        " · {} for {} with {}",
+                        draft.resource,
+                        draft.purpose,
+                        serde_json::json!(draft.arguments)
+                    )
+                } else if let Some(lead) = &proposal.bundle {
+                    format!(" · {:?} SHA-256 {}", lead.archive_url, lead.archive_sha256)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{label} · {:?} via {:?} for {:?} · {:?}",
-                    proposal.provider, proposal.operation, proposal.need, proposal.source
+                    "{label} · {:?} via {:?} for {:?} · {:?}{scope} (suggestion {})",
+                    proposal.provider,
+                    proposal.operation,
+                    proposal.need,
+                    proposal.source,
+                    i + 1
                 )
             }
         }
@@ -82,7 +98,36 @@ fn selected(input: &str, choices: &[Choice]) -> Option<usize> {
     (index < choices.len() && (index + 1).to_string() == input).then_some(index)
 }
 
+fn recheck<'a>(index: usize, choice: &'a Choice, current: &[Choice]) -> Result<&'a Choice> {
+    if current.get(index) != Some(choice) {
+        return Err("Discovery results changed. Open /setup again.".into());
+    }
+    Ok(choice)
+}
+
+pub(super) fn public_listing(item: &Listing) -> bool {
+    // Directory listings only support public inspection. A Slack registration
+    // requires a separate operator review tied to the official citation.
+    item.endpoint != slack::ENDPOINT
+}
+
 impl Session<'_> {
+    pub(super) fn setup_route(&self, proposal: &Proposal, catalog: &Catalog) -> Option<Route> {
+        route(
+            proposal,
+            catalog,
+            &self.writer,
+            self.options.node.is_some(),
+            self.options.web_search,
+            |server, tool| {
+                self.candidates.iter().any(|entry| {
+                    let offer = entry.offer();
+                    &offer.server == server || offer.tool == tool
+                })
+            },
+        )
+    }
+
     fn choices(&self) -> Result<Vec<Choice>> {
         let catalog = self
             .catalog
@@ -91,24 +136,14 @@ impl Session<'_> {
             .clone();
         let mut choices = Vec::new();
         for (i, proposal) in self.inbox.proposals()?.into_iter().enumerate() {
-            if let Some(route) = route(
-                &proposal,
-                &catalog,
-                &self.writer,
-                self.options.node.is_some(),
-                self.options.web_search,
-                |server, tool| {
-                    self.candidates.iter().any(|entry| {
-                        let offer = entry.offer();
-                        &offer.server == server || offer.tool == tool
-                    })
-                },
-            ) {
+            if let Some(route) = self.setup_route(&proposal, &catalog) {
                 choices.push(Choice::Suggestion(i, route, Box::new(proposal)));
             }
         }
         for (i, item) in self.inbox.listings()?.into_iter().enumerate() {
-            choices.push(Choice::Registry(i, item));
+            if public_listing(&item) {
+                choices.push(Choice::Registry(i, item));
+            }
         }
         Ok(choices)
     }
@@ -135,10 +170,7 @@ impl Session<'_> {
             eprintln!("Setup cancelled.");
             return Ok(None);
         };
-        let choice = &choices[index];
-        if self.choices()?.get(index) != Some(choice) {
-            return Err("Discovery results changed. Open /setup again.".into());
-        }
+        let choice = recheck(index, &choices[index], &self.choices()?)?;
         use Choice::{Registry, Suggestion};
         let action = match choice {
             Registry(i, _) => self.explore(terminal, Some(*i)).await?,
@@ -194,6 +226,11 @@ mod tests {
             endpoint: "https://example.org/mcp".into(),
             website: None,
         };
+        assert!(public_listing(&item));
+        assert!(!public_listing(&Listing {
+            endpoint: slack::ENDPOINT.into(),
+            ..item.clone()
+        }));
         let menu = [
             Choice::Suggestion(0, Route::Workbook, Box::new(proposal(&writer))),
             Choice::Registry(0, item.clone()),
@@ -204,7 +241,10 @@ mod tests {
             version: "2".into(),
             ..item
         };
-        assert_ne!(menu.get(1), Some(&Choice::Registry(0, changed)));
+        assert!(recheck(1, &menu[1], &menu).is_ok());
+        assert!(recheck(1, &Choice::Registry(0, changed), &menu).is_err());
+        assert!(recheck(1, &menu[1], &menu[..1]).is_err());
+        assert!(recheck(0, &menu[1], &menu).is_err());
         for answer in [
             "",
             "cancel",
@@ -276,5 +316,7 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(choose(&lead, false, false), Some(Route::Public));
+        let label = Choice::Suggestion(3, Route::Public, Box::new(lead)).description();
+        assert!(label.contains("suggestion 4") && label.contains(r#""query":"example""#));
     }
 }

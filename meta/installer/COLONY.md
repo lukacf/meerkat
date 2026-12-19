@@ -227,11 +227,13 @@ Registry and Exa. Omit both search flags for private tasks.
 ```
 
 Ask “Find the Microsoft Learn MCP server in the registry and check its
-publisher. Wait for me to inspect it.” Type `/list`. For a registry lead,
-verify the publisher and HTTPS address independently. Use `/explore N`
-to review inspection of lead number N. Inspection lists the server's tools.
-Review the exact operation, arguments and access before using one. Ask
-the agent to continue the task after approval. Type `/quit` to exit.
+publisher. Wait for me to inspect it.” Type `/setup` and select the registry
+entry from that menu. Verify the publisher and HTTPS address independently.
+Confirm the hostname before listing tools. Review the exact operation and
+arguments, then use `/review` for access. When the last connection prompt
+offers it, type `connect NAME and continue` with the displayed server name
+to resume the task. This sends a model turn that can use available tools
+and incur charges. Type `/quit` to exit.
 
 The [agent walkthrough](../../connect/crates/meerkat-connect/examples/connect_agent/README.md)
 covers hosted services, local packages and the Excel writer. A successful

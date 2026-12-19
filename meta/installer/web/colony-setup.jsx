@@ -167,16 +167,17 @@ function Background({ controls, stop, setStop, question, busy, onStop }) {
           <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
           <StopActivity controls={controls} />
           {stop.read && <>
-            <p>{stop.read.proposal ? "Untrusted proposal for a new optional read" : "Set up"}{" "}
+            <p>{stop.read.manual ? "Your new optional read"
+              : stop.read.proposal ? "Untrusted proposal for a new optional read" : "Set up"}{" "}
               <strong>{stop.read.operation}</strong> on <strong>{stop.read.resource}</strong> for {stop.read.identity}
               {" "}· Purpose {stop.read.purpose}</p>
-            {stop.read.proposal
-              ? <p>This read is outside the team’s plan. After stopping, review the team and choose Copy to new read
-                  to check the proposal. Adding the read requires a separate review for this deployment.</p>
+            {stop.read.manual || stop.read.proposal
+              ? <p>After stopping, review the team and choose Copy to new read. The host checks the scope
+                  before you choose a source. Adding the read requires a separate review for this deployment.</p>
               : <p>After stopping, review the team and choose Add optional services.</p>}
             {stop.read.registryLead && <p>Unverified address kept for setup · <code>{stop.read.registryLead.endpoint}</code>.
               You can review it after stopping. The service has not been contacted by this search.</p>}
-            <p>The suggestion stays in this window. Nothing is sent to Finder or granted by stopping.</p>
+            <p>{stop.read.manual ? "Your draft" : "The suggestion"} stays in this window. Nothing is sent to Finder or granted by stopping.</p>
             <p>If you add a service, replace the old daily schedules after deployment.</p>
           </>}
         </div>
@@ -204,7 +205,7 @@ const messages = {
 export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, onRestart, onOpenLatest }) {
   const { file, ownsSelection } = review;
   const management = !plan;
-  // Keep only a local suggestion for this selected team. The host receives
+  // Keep the read draft local to this selected team. The host receives
   // the ordinary stop request and must confirm every subsequent decision.
   const [requestedRead, setRequestedRead] = useState(review.requestedRead);
   const [returnRun, setReturnRun] = useState(review.returnRun);

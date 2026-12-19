@@ -149,7 +149,7 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
   const clean = !local && !Object.values(details).some(Boolean);
   const { operation, input_schema_json, ...release } = details;
   const { tool } = scope;
-  const choose = installed => change({ installed, packageSchema: review?.input_schema_json, args: [] });
+  const choose = installed => change({ installed, packageSchema: review?.input_schema_json, packageFields: review?.fields, args: [] });
   if (stale) return <>
     <p role="alert">The host’s installation for <code>{tool}</code> changed or is no longer available.
       Choose the package again and review its arguments before continuing.</p>

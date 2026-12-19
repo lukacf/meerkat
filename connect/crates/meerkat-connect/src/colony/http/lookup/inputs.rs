@@ -1,4 +1,4 @@
-//! Optional form hints from a closed, authenticated listing. Project only
+//! Optional form hints for inspected MCP input schemas. Project only
 //! the parts an operator can fill in. This does not validate any arguments.
 
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ fn annotation(key: &str) -> bool {
     )
 }
 
-pub(super) fn fields(schema: &Value) -> Option<Vec<Value>> {
+pub(crate) fn fields(schema: &Value) -> Option<Vec<Value>> {
     let root = schema.as_object()?;
     if root.get("type")? != "object"
         || !root.iter().all(|(key, value)| match key.as_str() {

@@ -439,8 +439,22 @@ impl PortableTeam {
                     .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
                 instructions.push(format!(
-                    "Optional read of {} on {} for {}. This needs destination setup. If needed, explain why. To help the operator discover a connector for a public service, finish with the following two plain lines. Replace <service> with only the public product name and kind of read (up to 256 bytes). This searches for a connector, not for the requested content. Omit the user's search terms, selectors, project names, account details and private data. If the service is private or unknown, omit the Public search line. Do not add formatting or text after the final line.\nPublic search <service> MCP connector\n{}",
-                    row.operation, row.resource, row.purpose, find_line(row)
+                    concat!(
+                        "Optional read of {} on {} for {}. This needs destination setup. ",
+                        "If needed, explain why. In prose, finish with the following lines. ",
+                        "In a JSON handoff that allows missing_sources, put only these lines ",
+                        "in needed_read, separated by the JSON escape \\n. Keep the explanation ",
+                        "in source. Replace <service> with only the public product name and ",
+                        "kind of read (up to 256 bytes). This searches for a connector. Omit ",
+                        "the user's search terms, selectors, project names, account details ",
+                        "and private data. If the service is private or unknown, omit the ",
+                        "Public search line. Keep the final line exact.\n",
+                        "Public search <service> MCP connector\n{}"
+                    ),
+                    row.operation,
+                    row.resource,
+                    row.purpose,
+                    find_line(row)
                 ));
             }
             let mut discovery = BTreeMap::new();

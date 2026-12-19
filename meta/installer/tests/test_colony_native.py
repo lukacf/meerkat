@@ -3,6 +3,8 @@
 Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
+MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks two JSON handoffs with
+a missing source, one previously declared and one new.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
 Microsoft Learn and sends three reviewed requests to the team model.
 CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
@@ -99,15 +101,20 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
     home = tmp_path.resolve()
     node = which(os.environ["CONNECT_FIXTURE_NODE"])
     assert node, "CONNECT_FIXTURE_NODE must select an executable"
-    # The host discovers Node on its own PATH. No setup request selects a path.
-    (home / "node").symlink_to(Path(node).resolve(strict=True))
+    # Exercise both a desktop shortcut and ordinary PATH lookup. No setup
+    # request selects a path.
+    selected_node = Path(node).resolve(strict=True)
     config = (Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
               if os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE") == "1" else None)
     live_finder = os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER") == "1"
-    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config,
-                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-                                      # Keep the fixture Node first. Live provider helpers need system tools.
-                                      "PATH": os.pathsep.join((str(home), os.defpath)) if config else str(home)})
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
+    if config:
+        (home / "node").symlink_to(selected_node)
+        # Keep the fixture Node first. Live provider helpers need system tools.
+        env["PATH"] = os.pathsep.join((str(home), os.defpath))
+    else:
+        env.update(PATH=str(home), MEERKAT_COLONY_NODE=str(selected_node))
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config, colony_env=env)
     team = _team(optional_member="research:main")
     numbers = [str(100 + (uuid4().int % 900)) for _ in range(3)]
     inspect = await asyncio.to_thread(_package_request, home, numbers)
@@ -188,7 +195,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         preview = (await plan.setup(listing))["result"]
         assert preview["local_mirror"] and preview["files"] == ["manifest.json", "server.mjs"]
         assert preview["tool"] == read["tool"] and preview["software"]["archive_sha256"] == inspect["pin"]
-        assert "input_schema_json" not in preview
+        assert "input_schema_json" not in preview and "fields" not in preview
         assert "raw_operation" not in preview["software"] and "schema_sha256" not in preview["software"]
         assert str(home) not in json.dumps(preview)
         return {"action": "list_package_tools", "review_id": preview["review_id"],
@@ -209,6 +216,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         assert preview["local_mirror"] and preview["files"] == ["manifest.json", "server.mjs"]
         assert preview["tool"] == read["tool"]
         assert preview["input_schema_json"] == (schema if select else inspect["input_schema_json"])
+        assert preview["fields"] == [{"name": "channel", "type": "string", "required": True}]
         assert preview["software"]["archive_sha256"] == inspect["pin"]
         assert preview["software"]["raw_operation"] == inspect["operation"]
         assert preview["software"]["schema_sha256"] == sha256(schema.encode()).hexdigest()
@@ -387,13 +395,79 @@ async def test_packaged_workflow_reaches_both_results(tmp_path):
     await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config)
 
 
-async def _live_installed_read(client, digest, instance, numbers):
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_HANDOFF") == "1", "requires live handoff opt-in")
+async def test_missing_source_in_live_json_handoff(tmp_path):
+    for declared in (True, False):
+        home = tmp_path.resolve() / ("declared" if declared else "new")
+        home.mkdir(mode=0o700)
+        client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]),
+                              Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"]),
+                              colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+        await _missing_source_handoff(client, declared)
+
+
+async def _missing_source_handoff(client, declared):
+    # No request syntax in the task. It must reach the researcher through
+    # the production host instructions and survive the JSON handoff.
+    plan = json.loads(EXAMPLE.read_bytes())
+    for member in plan["agent_classes"]:
+        member.update(provider="anthropic", model="claude-opus-5-5")
+    source, = plan["requirements"].pop("research:main")["needs"]
+    if declared:
+        plan["requirements"]["research:main"] = {"may_request": [{**source, "review": "operator"}]}
+    plan["agent_classes"][0]["instructions"] = (
+        "Collect exact facts from approved launch channel messages for the editor. Never invent values. "
+        "If an external read is missing, request the necessary read for yourself in the missing-source handoff.")
+    research, edit = plan["flows"][0]["steps"]
+    research["prompt"] = (
+        "Read the three numbers in launch-channel in message order. Return only a JSON object with observations "
+        "(an array of numbers) and missing_sources (an array of objects with string fields source and needed_read). "
+        "If blocked, explain the gap in source and use the host's exact read request in needed_read. "
+        "Leave missing_sources empty if you have the data.")
+    edit["prompt"] = "Report a total, or explain the gap to the operator. Do not ask for a separate read."
+    state = {"id": "briefing", "version": 1, "status": "ready", "blueprint": plan}
+    team = selected_team(state, state["id"], state["version"], sha256(export_team(plan)).hexdigest())
+    startup = await client.plan(team)
+    try:
+        bindings = [{"kind": "text", "text": "Calendar has no recorded numbers."}]
+        if declared:
+            bindings.append({"kind": "skip"})
+        review = (await startup.setup({"action": "prepare", "bindings": bindings}))["result"]
+        await startup.setup({"action": "authorize", "review_id": review["review_id"],
+                             "destination_sha256": review["destination_sha256"], "confirm": team.project})
+        exited = await startup.deploy(str(uuid4()))
+        instance = (await _running(client, team.digest, exited))["instance"]
+        try:
+            outputs = await _live_briefing(client, team.digest, instance, {
+                "text": "Get the numbers from the launch channel, using its message history. "
+                        "Request the necessary missing read if you cannot access it."})
+            reader, = (row for row in outputs if row["step"] == "research")
+            editor, = (row for row in outputs if row["step"] == "edit")
+            raw = reader["text"].strip()
+            if raw.startswith("```"):
+                language, raw = raw.split("\n", 1)
+                assert language.rstrip().lower() in ("```", "```json") and raw.endswith("\n```")
+                raw = raw.removesuffix("\n```")
+            report = json.loads(raw)
+            assert len(report["missing_sources"]) == 1 and report["observations"] == []
+            request = reader["missing_read" if declared else "proposed_read"]
+            assert request["identity"] == reader["member"] == "research:main"
+            if declared:
+                assert all(request[key] == source[key] for key in ("operation", "resource", "purpose"))
+            assert "missing_read" not in editor and "proposed_read" not in editor
+            controls = await client.control(team.digest, {"action": "controls"}, instance)
+            assert controls["reads"] == [] and controls["schedules"] == []
+        finally:
+            stopped = await client.control(team.digest, {"action": "stop"}, instance)
+            assert stopped["status"] == "stopped" and await asyncio.to_thread(exited.wait, 15)
+    finally:
+        await startup.close()
+
+
+async def _live_briefing(client, digest, instance, params):
     async def command(action, **fields):
         return await client.control(digest, {"action": action, **fields}, instance)
 
-    # Only the local fixture knows the three numbers. No model prompt,
-    # archive metadata or session history contains them before the call.
-    params = {"text": "Call launch_channel and report all three numbers in message order. Include every number."}
     review = await command("run_once", flow="briefing", params_json=json.dumps(params))
     receipt = await command("confirm", review_id=review["review_id"])
     async with asyncio.timeout(180):
@@ -407,7 +481,15 @@ async def _live_installed_read(client, digest, instance, numbers):
                     break
             await asyncio.sleep(1)
     result = await command("run_results", run_id=run["run_id"])
-    reader, = (row for row in result["outputs"] if row["step"] == "research")
+    return result["outputs"]
+
+
+async def _live_installed_read(client, digest, instance, numbers):
+    # Only the local fixture knows the three numbers. No model prompt,
+    # archive metadata or session history contains them before the call.
+    params = {"text": "Call launch_channel and report all three numbers in message order. Include every number."}
+    outputs = await _live_briefing(client, digest, instance, params)
+    reader, = (row for row in outputs if row["step"] == "research")
     text = reader["text"]
     for expected in numbers:
         _, match, text = text.partition(expected)

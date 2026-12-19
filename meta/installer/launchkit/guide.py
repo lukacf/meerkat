@@ -1025,6 +1025,13 @@ validation.
 For handoffs use depends_on. The runtime passes each step's final reply
 to dependent steps. Do not instruct members to message or wait for one
 another. Assign the reviewed result to the final step.
+If a research step hands off JSON and a missing source can block it, allow
+a missing_sources array. For one blocking source, ask the researcher to
+put one object in that array with only two strings. Explain the gap in
+source. Set needed_read to the host's exact request line alone. An optional
+Public search line may precede it in the same string, separated by the
+JSON escape \\n. Leave the array empty when data is sufficient. Keep
+user-specified formats intact.
 Use the Local colony export check from validation to explain whether
 the plan fits. A valid package alone says nothing about this handoff.
 If they choose the local colony, use a mac or linux target, fixed members

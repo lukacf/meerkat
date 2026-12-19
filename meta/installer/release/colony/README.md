@@ -82,6 +82,13 @@ Keep the unpacked directory and Python installation in place. The shortcut
 uses both on every launch. If a file changed or an extra file appeared,
 unpack a fresh copy of the verified archive and install the shortcut again.
 
+For local Node MCPB packages, install a trusted Node.js runtime before
+installing the shortcut. The shortcut remembers the resolved executable
+path so the desktop can find it without the terminal's search path. If
+Node moves, install the shortcut again and reopen Forge. Existing package
+approvals still require their reviewed runtime. Other sources work without
+Node.
+
 ## Create and deploy a colony
 
 Set your desktop to open local HTML files in your browser. On Linux, Forge
@@ -441,6 +448,14 @@ work before confirming a stop. For a new read, choose **Review stop for
 proposed read**, confirm and stay in the same window. Review the restart
 and choose **Copy to new read**. A suggestion is an editable draft. Check
 it for private information before sending anything to Finder.
+
+If the result describes missing access without a recognized request,
+open **Missing a service?** under the step that needs it. Enter the
+operation, resource and purpose. Choose **Review stop for new read**.
+Check the member and any active work before stopping. Stay in the same
+window for **Review restart** and **Copy to new read**. You can edit
+the draft before the host checks it. Grant access separately after
+deployment.
 
 You can also stop the team yourself and choose **Add a read** in the team
 and services review. Choose the member and enter an operation, resource

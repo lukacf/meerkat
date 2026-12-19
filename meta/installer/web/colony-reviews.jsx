@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit, validRegistryLead } from "./colony-services.mjs";
-import { Registry } from "./colony-services.jsx";
+import { ReadNames, Registry } from "./colony-services.jsx";
 import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
   checkedPublicReads, checkedReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
-  replacementAvailable, replacementDraft, runOnceReview } from "./colony-reviews.mjs";
+  readConflict, replacementAvailable, replacementDraft, runOnceReview, validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -312,7 +312,25 @@ function ScheduleList({ schedules, workflows, reads, disabled, review }) {
   </li>)}</ul>;
 }
 
-function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs }) {
+function ManualRead({ identity, controls, disabled, onPrepareRead }) {
+  const [names, setNames] = useState({ operation: "", resource: "", purpose: "" });
+  const draft = { manual: true, identity, ...names };
+  const conflict = readConflict(draft, controls.reads, controls.missing_reads);
+  return <details>
+    <summary>Missing a service?</summary>
+    <p>Add a new optional read for <strong><bdi>{identity}</bdi></strong> on this computer.
+      The host must check the scope after stopping.</p>
+    <fieldset disabled={disabled}>
+      <ReadNames names={names} change={setNames} />
+      {conflict && <p role="alert">{conflict}</p>}
+      <SetupNotice canPrepare />
+      <button type="button" className="setup-action" disabled={disabled || !!conflict || !validManualRead(draft)}
+        onClick={() => onPrepareRead(draft)}>Review stop for new read</button>
+    </fieldset>
+  </details>;
+}
+
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
@@ -330,6 +348,8 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs }) 
         The host must check the proposed scope.</p>
       <ReadSetup origin={[runId, output.step]} scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
     </section>}
+    {onPrepareRead && controls.missing_reads && !output.proposed_read && !output.missing_read &&
+      <ManualRead identity={output.member} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead} />}
   </div>;
 }
 
@@ -376,7 +396,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
         return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} history={history} disabled={disabled}
+          inputs={inputs} history={history} disabled={disabled} controls={controls}
           onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;
@@ -730,7 +750,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         // failed refresh after a confirmed removal can be retried safely.
         if (draft) {
           const { params_json, ...source } = draft;
-          setReplacement({ ...source, format: "json", drafts: { json: params_json } });
+          setReplacement({ ...source, ...workflowInputDraft(params_json) });
         }
         if (action === "confirm" && pending.operation === "daily") setReplacement(null);
         receivedDecision = true;

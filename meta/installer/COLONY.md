@@ -612,6 +612,20 @@ the draft before choosing a source. If you keep the exact scope, you can
 copy the member’s suggested public search into Finder for separate review.
 Check for private details first. Copying sends nothing and grants no access.
 
+For JSON handoffs, Forge recognizes a single entry in `missing_sources`
+with two strings, `source` and `needed_read`. The request must end the
+`needed_read` string with the host’s exact request line. Only the
+recorded step identifies the member. The next step still receives the
+original JSON.
+
+If the result describes missing access without a recognized request,
+open **Missing a service?** under the step that needs it. Enter the
+operation, resource and purpose. Choose **Review stop for new read**.
+Check the member and any active work before stopping. Stay in the same
+window for **Review restart** and **Copy to new read**. You can edit
+the draft before the host checks it. Grant access separately after
+deployment.
+
 If the member described a need in chat or you have no suggestion to copy,
 enter the read yourself.
 

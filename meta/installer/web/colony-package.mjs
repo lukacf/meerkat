@@ -55,7 +55,9 @@ function validSoftware(value, listing = false) {
 }
 
 function validReview(result, listing) {
-  return exact(result, listing ? reviewKeys : [...reviewKeys, "input_schema_json"]) &&
+  const keys = listing ? reviewKeys : [...reviewKeys, "input_schema_json"];
+  if (!listing && result && Object.hasOwn(result, "fields")) keys.push("fields");
+  return exact(result, keys) &&
     reviewId(result.review_id) && digest(result.review_sha256) && validSoftware(result.software, listing) &&
     text(result.description) && Array.isArray(result.files) && result.files.every(relativeFile) &&
     result.files.includes(result.software.entrypoint) && new Set(result.files).size === result.files.length &&

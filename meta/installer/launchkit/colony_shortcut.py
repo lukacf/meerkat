@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import plistlib
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -107,6 +108,14 @@ def _mac(command):
 def install_shortcut(args, command: list[str], home: Path):
     """Only trusted launcher arguments belong here. Never copy the shell environment."""
     environment = [f"META_FORGE_HOME={home}", f"META_FORGE_PORT={args.port}"]
+    # A desktop launch may not inherit the installer's Node search path.
+    # Retain only the executable. No package code or version probe runs here.
+    search = os.pathsep.join(folder for folder in os.get_exec_path() if os.path.isabs(folder))
+    node = shutil.which("node", path=search) if search else None
+    if node:
+        selected = os.path.realpath(node)
+        if selected.isprintable() and "=" not in selected:
+            environment.append(f"MEERKAT_COLONY_NODE={selected}")
     command = [*command, "--port", str(args.port)]
     if args.guide_host is not None:
         environment.append(f"XDG_CONFIG_HOME={os.environ['XDG_CONFIG_HOME']}")

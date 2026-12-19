@@ -379,11 +379,30 @@ fn line(text: &str) -> Result<()> {
     Ok(())
 }
 
-// Resolve only host-selected absolute search directories. No browser or
+// Resolve only a host-selected path or absolute search directories. No browser or
 // directory metadata can supply the executable, its path or its arguments.
 fn node() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    select_node(
+        std::env::var_os("MEERKAT_COLONY_NODE").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+fn select_node(
+    selected: Option<&std::ffi::OsStr>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    // A desktop shortcut carries one host-selected executable. If it has
+    // gone away, do not silently substitute a different runtime from PATH.
+    // Runtime::checked_digest still verifies the file before any probe.
+    if let Some(selected) = selected {
+        let file = Path::new(selected);
+        return (file.is_absolute()
+            && file.is_file()
+            && file.canonicalize().ok()?.as_os_str() == selected)
+            .then(|| file.to_owned());
+    }
+    std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("node"))
         .find(|path| path.is_file())?
@@ -592,9 +611,13 @@ impl Review {
                 );
             }
             view["local_reads"] = json!(update.local_reads);
-            if public && (node().is_some() || !self.installed.is_empty()) {
+            let has_node = public && node().is_some();
+            if public && !has_node {
+                view["package_node_missing"] = json!(true);
+            }
+            if public && (has_node || !self.installed.is_empty()) {
                 view["allow_packages"] = json!(true);
-                if node().is_some() {
+                if has_node {
                     view["allow_package_listing"] = json!(true);
                     if !providers.is_empty() && !update.retrying() {
                         view["allow_package_finder"] = json!(true);
@@ -1022,11 +1045,14 @@ impl Review {
                 let key = (url, operation);
                 self.inspected.remove(&key);
                 let inspection = inventory.select(key.1.clone())?;
-                let result = json!({
+                let mut result = json!({
                     "url":inspection.endpoint(), "operation":key.1,
                     "description":inspection.provider_description(), "input_schema":inspection.input_schema(),
                     "audience":inspection.audience(), "definition_sha256":inspection.definition_digest(),
                 });
+                if let Some(fields) = http::input_fields(inspection.input_schema()) {
+                    result["fields"] = Value::Array(fields);
+                }
                 self.inspected.insert(key, inspection);
                 Ok(result)
             }

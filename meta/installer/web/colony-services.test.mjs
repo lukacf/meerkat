@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
-import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows,
+import { checkPreview, endpointHost, fixedArguments, prepareReads, requiredArgumentRows, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { checkPackageReview, checkPackageTools, checkSelectedPackage, packageError } from "./colony-package.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
@@ -782,6 +782,25 @@ test("only the copied proposal at the same host revision can show its original r
   assert.deepEqual(calls, Array(4).fill({ action: "extend_read", ...localRead }));
 });
 
+test("a manual handoff requires an eligible member and host epoch, with no model or search fields", async t => {
+  const { render, click, button, calls } = await mount(t, noSlots);
+  const manual = { manual: true, identity: localRead.member, operation: localRead.operation,
+    resource: localRead.resource, purpose: localRead.purpose };
+  for (const change of [{ manual: false }, { proposal: true }, { public_search: "ignored" },
+    { identity: "missing:main" }, { resource: "bad name" }]) {
+    await render(noSlots, { ...manual, ...change });
+    assert.ok(!button(copyRead));
+  }
+  await render({ ...noSlots, extend_epoch: undefined }, manual);
+  assert.ok(!button(copyRead));
+  await render(noSlots, manual);
+  await click(copyRead);
+  assert.ok(button("Choose a source"));
+  await render({ ...noSlots, extend_members: ["other:main"] }, manual);
+  assert.ok(!button("Choose a source") && !button(copyRead));
+  assert.deepEqual(calls, []);
+});
+
 test("a member proposal takes two explicit copies and keeps Finder out of the local read command", async t => {
   const { render, click, edit, button, document, calls, ready, window } = await mount(t, noSlots);
   await render(noSlots, proposedRead);
@@ -1458,12 +1477,12 @@ test("Finder rejects malformed or mixed service suggestions and limits them to s
   }
 });
 
-async function inspectPublic(ui, selected, input_schema) {
+async function inspectPublic(ui, selected, input_schema, fields) {
   await ui.edit("Type inspect maps.example to allow this connection", "inspect maps.example");
   await ui.click("List tools at maps.example", { url: endpoint, operations: [operation, "GET_MAP"] });
   assert.ok(ui.button("Review tool definition").disabled);
   await ui.edit("Operation reported by the server", selected);
-  await ui.click("Review tool definition", { url: endpoint, operation: selected, definition_sha256, input_schema });
+  await ui.click("Review tool definition", { url: endpoint, operation: selected, definition_sha256, input_schema, ...(fields && { fields }) });
 }
 
 const limitLabel = "Result text limit per read";
@@ -1786,6 +1805,84 @@ const inspected = { operation, definition_sha256, input_schema: inputs };
 const selectionReview = { ...finderReview("select").finder, ...listed };
 const argumentsReview = { ...finderReview("draft").finder, operation, definition_sha256, input_schema_json: JSON.stringify(inputs, null, 2) };
 const publicArguments = { id: "001", count: 0, open: false };
+
+const fillFields = "Fill required fields";
+
+const hostFields = [
+  { name: "count", type: "integer", required: false },
+  { name: "id", type: "string", required: true },
+  { name: "open", type: "boolean", required: false },
+];
+
+test("only the complete host field list for the reviewed schema can supply blank rows", () => {
+  const [count, id, open] = hostFields;
+  assert.deepEqual(requiredArgumentRows(inputs, hostFields), [{ name: "id", type: "identifier", value: "" }]);
+  for (const fields of [
+    undefined, null, [], {}, [id], [count, id, null], [count, id, id], [count, id, open, open],
+    [count, { ...id, name: "other" }, open], [count, { ...id, value: "pre-filled" }, open],
+    [count, { ...id, required: false }, open], [count, { ...id, required: 1 }, open],
+    [count, { ...id, type: "integer" }, open], [count, id, { ...open, required: true }],
+  ]) assert.equal(requiredArgumentRows(inputs, fields), null);
+  for (const patch of [
+    { type: ["object"] }, { required: "id" }, { required: [] }, { required: ["id", "id"] },
+    { required: ["id", "missing"] }, { required: ["constructor"] }, { properties: null },
+    { properties: { ...inputs.properties, open: { type: "string" } } },
+  ]) assert.equal(requiredArgumentRows({ ...inputs, ...patch }, hostFields), null);
+  for (const amount of [16, 17]) {
+    const fields = Array.from({ length: amount }, (_, i) => ({ ...id, name: "arg_" + i }));
+    const schema = { type: "object", required: fields.map(row => row.name),
+      properties: Object.fromEntries(fields.map(row => [row.name, { type: "string" }])) };
+    assert.equal(requiredArgumentRows(schema, fields)?.length, amount === 16 ? 16 : undefined);
+  }
+});
+
+test("absent or inconsistent public hints keep manual setup and Finder available", async t => {
+  const ui = await mount(t, finderServices);
+  await ui.edit("Source", "public");
+  await ui.edit("Public HTTPS MCP endpoint", endpoint);
+  for (const fields of [undefined, hostFields.slice(1)]) {
+    await inspectPublic(ui, operation, inputs, fields);
+    assert.ok(!ui.button(fillFields) && ui.button("Add argument") && ui.button(draftArguments));
+    await ui.click("Choose again");
+  }
+});
+
+test("a public inspection offers editable required fields without defaults, Finder or approval", async t => {
+  const ui = await mount(t);
+  const { edit, click, calls, button, document } = ui;
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(!button(fillFields));
+  await inspectPublic(ui, operation, { ...inputs, required: ["count", "id", "open"], properties: {
+    id: { type: "string", default: "north" }, open: { type: "boolean", default: true },
+    count: { type: "integer", minimum: 0, examples: [23] }, optional: { type: "string" },
+  } }, [...hostFields.map(field => ({ ...field, required: true })), { name: "optional", type: "string", required: false }]);
+  const check = document.querySelector('[type="checkbox"]');
+  await act(async () => check.click());
+  assert.ok(!button(fillFields));
+  await act(async () => check.click());
+  await click("Add public search phrases");
+  assert.ok(!button(fillFields));
+  await click("Remove public search phrases");
+  await click(fillFields);
+  assert.ok(!button(fillFields) && !check.checked);
+  const rows = [...document.querySelectorAll(".portable-daily-fields")];
+  assert.deepEqual(rows.map(row => [...row.querySelectorAll("input, select")].map(input => input.value)),
+    [["count", "integer", ""], ["id", "identifier", ""], ["open", "boolean", ""]]);
+  await act(async () => check.click());
+  await click("Review service access");
+  assert.equal(calls.length, 2);
+  await edit("Value", "0", 0);
+  await edit("Value", "001", 1);
+  await edit("Value", "false", 2);
+  assert.ok(!check.checked && !button(fillFields));
+  await act(async () => check.click());
+  await click("Review service access", new Error("Host declined"));
+  assert.deepEqual(calls[2], { action: "prepare", bindings: [{ kind: "public", url: endpoint,
+    operation, definition_sha256, public_arguments: publicArguments, confirm: "read" }] });
+  await click("Choose again");
+  assert.ok(!button("Remove") && !button(fillFields));
+});
 
 async function listForFinder(ui) {
   await ui.edit("Source", "public");
@@ -3199,6 +3296,16 @@ test("a mismatched package review or receipt cannot authorize a launch or a serv
   assert.ok(!button(installLabel));
 });
 
+test("a host without Node explains the missing package option without blocking other sources", async t => {
+  const { edit, document, click, calls } = await mount(t, { ...stopped, package_node_missing: true });
+  await click("Add optional services");
+  assert.equal(document.body.textContent.split("New local MCPB packages need Node").length - 1, 1);
+  assert.doesNotMatch(document.body.textContent, /Local Node MCPB package/);
+  await edit("Source", "text");
+  assert.doesNotMatch(document.body.textContent, /New local MCPB packages need Node/);
+  assert.deepEqual(calls, []);
+});
+
 test("only a stopped optional read can select a staged package for its own tool", async t => {
   const { edit, render, document, click, calls } = await mount(t, { ...services, optional: [later], allow_packages: true });
   assert.doesNotMatch(document.body.textContent, /Local Node MCPB package/);
@@ -3628,7 +3735,7 @@ test("a reused host review ID cannot revive a package request in another Finder 
 const installedQuestion = { ...finderReview("installed_draft").finder, review_id: "installed-question",
   receipt_sha256: installed.receipt_sha256, operation: software.raw_operation, input_schema_json: packageReview.input_schema_json };
 
-async function installForDraft(ui, input_schema_json = packageReview.input_schema_json) {
+async function installForDraft(ui, input_schema_json = packageReview.input_schema_json, fields) {
   const { edit, click, button } = ui;
   await edit("Source", "installed");
   await edit("Operation setup", "manual");
@@ -3636,12 +3743,44 @@ async function installForDraft(ui, input_schema_json = packageReview.input_schem
   await edit("Public input schema JSON", input_schema_json);
   await edit("Independent SHA-256 pin", archive_sha256);
   await edit(downloadConfirm, inspectPackage.confirm);
-  await click(inspectLabel, { ...packageReview, input_schema_json });
+  await click(inspectLabel, { ...packageReview, input_schema_json, ...(fields && { fields }) });
   assert.ok(!button(draftArguments));
   await edit(installConfirm, installPhrase);
   await click(installLabel, installed);
   await ui.render({ ...packageFinder, installed: [installed] });
 }
+
+test("package reviews without host field hints keep manual setup and Finder available", async t => {
+  const ui = await mount(t, packageFinder);
+  await installForDraft(ui, JSON.stringify(inputs));
+  assert.ok(!ui.button(fillFields) && ui.button("Add argument") && ui.button(draftArguments));
+});
+
+test("only the current reviewed installation offers blank fields and filling retires Finder", async t => {
+  const ui = await mount(t, packageFinder);
+  const { edit, click, calls, button, document, render } = ui;
+  const input_schema_json = JSON.stringify(inputs);
+  await installForDraft(ui, input_schema_json, hostFields);
+  assert.ok(button(fillFields));
+  await render({ ...packageFinder, installed: [{ ...installed, receipt_sha256: "a".repeat(64) }] });
+  assert.ok(!button(fillFields));
+  await render({ ...packageFinder, installed: [installed] });
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: { ...installedQuestion, input_schema_json } });
+  assert.ok(button("Send to model"));
+  const before = calls.length;
+  await click(fillFields);
+  assert.equal(calls.length, before);
+  assert.ok(!button("Send to model") && !button(draftArguments) && !button(fillFields));
+  assert.equal(document.querySelector('[type="checkbox"]').checked, false);
+  assert.deepEqual([...document.querySelectorAll(".portable-daily-fields input, .portable-daily-fields select")]
+    .map(input => input.value), ["id", "identifier", ""]);
+  await edit("Value", "trail_1");
+  await click("Choose another package");
+  await click("Use installed package");
+  assert.ok(!button(fillFields) && !button("Remove") && button("Add argument"));
+  assert.equal(calls.length, before);
+});
 
 test("Finder drafts for a reviewed installation only after disclosure and leaves access and edits to the operator", async t => {
   const ui = await mount(t, packageFinder);

@@ -382,9 +382,10 @@ pub use meerkat_schedule::{
     ScheduleStoreKind, ScheduleStoreWakeMode, ScheduleTargetDelivery, ScheduleTargetProbe,
     ScheduleToolDispatcher, ScheduleToolError, ScheduleWriteJudge, ScheduleWriteVerdict,
     ScheduledMobAction, ScheduledMobBackendKind, ScheduledMobRuntimeMode, ScheduledSessionAction,
-    SessionMaterializationSpec, SessionTargetBinding, TargetBinding, TargetProbeOutcome,
-    TriggerSpec, UpdateScheduleRequest, dispatch_schedule_list_where, handle_schedule_tools_call,
-    schedule_session_creation_not_allowed, schedule_target_not_a_peer, schedule_tools_list,
+    SelectedSchedule, SessionMaterializationSpec, SessionTargetBinding, TargetBinding,
+    TargetProbeOutcome, TriggerSpec, UpdateScheduleRequest, dispatch_schedule_list_where,
+    handle_schedule_tools_call, schedule_session_creation_not_allowed, schedule_target_not_a_peer,
+    schedule_tools_list,
 };
 // What a schedule's definition holds beside the released request, and the
 // hosts a surface attaches for it: the items `ScheduleService`'s

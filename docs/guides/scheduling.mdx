@@ -993,6 +993,16 @@ from the store. An operation the other writer already made answers what it
 answers for that state: a pause of a schedule that writer paused answers
 the paused schedule, a delete of one it deleted the deleted schedule.
 
+When a host selects a schedule from a list, pass that selection to the
+service. For example, `service.selected_by_target(&schedule).delete().await`
+follows the observed target and labels through a rename. A change to the
+target or labels returns `ScheduleStoreError::Concurrency`. Read the list
+again and decide whether the schedule still belongs in the selection.
+
+If the decision also depends on the cadence or phase, use
+`service.as_observed(&schedule)` to require the same row on every attempt.
+Its `update_and_resume` method commits both changes together.
+
 An update is applied again in the same way, and its caller's precondition
 is kept. Each time, the update is applied to the schedule as it is then
 read, and an update that names a revision (`expected_revision`) is refused

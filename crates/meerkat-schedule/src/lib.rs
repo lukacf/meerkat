@@ -54,7 +54,8 @@ pub use runnable::{
     HostRunnableRegistry, HostRunnableRegistryError, RunnableProbe, ScheduleRunnableHost,
 };
 pub use service::{
-    ReservedHostRunnable, ScheduleService, WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE,
+    ReservedHostRunnable, ScheduleService, SelectedSchedule, WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+    WORKGRAPH_WAIT_RUNNABLE,
 };
 pub use store::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,

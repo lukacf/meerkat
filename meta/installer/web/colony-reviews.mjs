@@ -210,6 +210,44 @@ function matchesGrantChange(details, command, controls) {
     read.active.every(grant => deadlines.get(grant.grant_id) === grant.expires_at_ms);
 }
 
+function sameWorkflow(selected, candidate) {
+  return selected?.all_steps_receive_parameters === true &&
+    candidate.definition_digest === selected.definition_digest &&
+    Array.isArray(candidate.steps) && candidate.steps.length === selected.steps.length &&
+    candidate.steps.every((step, index) => {
+      const expected = selected.steps[index];
+      return step?.step === expected.step && step.member === expected.member &&
+        JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
+    });
+}
+
+// Only a stale schedule selected in this calendar can supply a draft. An
+// absent or unusable draft never takes away the ordinary removal decision.
+export function replacementDraft(details, controls) {
+  const { id, flow, time, timezone, revision, replacement, deployment } = details;
+  const rows = controls.schedules.filter(row => row.id === id);
+  if (rows.length !== 1 || details.current !== false || details.phase !== "active" ||
+      !["flow", "time", "timezone", "current", "phase", "revision"].every(key => rows[0][key] === details[key]) ||
+      !Number.isSafeInteger(revision) || revision < 1 ||
+      !text(deployment) || !text(flow) || !text(time) || !text(timezone) ||
+      !/^[a-zA-Z][a-zA-Z0-9_+/-]{0,127}$/.test(timezone) || timezone.split("/").includes("") ||
+      !dailyReview({ flow, time, timezone, inputs: "" }) ||
+      !object(replacement) || !sameWorkflow(controls.workflows[flow], replacement)) return null;
+  const { params_json, definition_digest, steps } = replacement;
+  // Check the container only. The original text is the sole source for
+  // display and submission, including integers beyond browser precision.
+  if (!text(params_json) || new TextEncoder().encode(params_json).length > 16 * 1024) return null;
+  try {
+    if (!object(JSON.parse(params_json))) return null;
+  } catch { return null; }
+  return { id, flow, time, timezone, params_json, definition_digest, steps, deployment };
+}
+
+export function replacementAvailable(draft, controls) {
+  return !controls.schedules.some(row => row.id === draft.id || row.flow === draft.flow) &&
+    sameWorkflow(controls.workflows[draft.flow], draft);
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls) {
   if (command.action === "review") {
@@ -222,12 +260,7 @@ function matchesSelection(details, command, controls) {
     const selected = controls?.workflows[command.flow];
     return details.operation === command.action && details.flow === command.flow &&
       details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&
-      workflow([command.flow, details]) && details.definition_digest === selected?.definition_digest &&
-      details.steps.length === selected.steps.length && details.steps.every((step, index) => {
-        const expected = selected.steps[index];
-        return step.step === expected.step && step.member === expected.member &&
-          JSON.stringify(step.receives_outputs_from) === JSON.stringify(expected.receives_outputs_from);
-      });
+      workflow([command.flow, details]) && sameWorkflow(selected, details);
   }
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }

@@ -324,6 +324,75 @@ fn schedule_view(review: &Review, row: &Schedule) -> Value {
     view
 }
 
+// A removal review is the last opportunity to copy the operator's saved
+// inputs. Keep them out of ordinary listings. This draft grants no authority
+// to run a workflow or to create another schedule.
+fn removal_details(review: &Review, row: &Schedule) -> Value {
+    let mut view = schedule_view(review, row);
+    if view["current"] == false
+        && let Some(draft) = replacement_draft(review, row, &view)
+    {
+        view["replacement"] = draft;
+    }
+    view
+}
+
+fn replacement_draft(review: &Review, row: &Schedule, view: &Value) -> Option<Value> {
+    if row.phase != meerkat::SchedulePhase::Active
+        || !row.read_at_wake().is_empty()
+        || row.condition().is_some()
+        || row.successor().is_some()
+        || row.expires_at_utc().is_some()
+        || row.ended().is_some()
+        || row.config.commissioning_agent.is_some()
+    {
+        return None;
+    }
+    let mut saved: Value = serde_json::from_str(daily::workflow(&row.target)?).ok()?;
+    let previous = saved["deployment"].as_str()?;
+    if !review
+        .flows
+        .earlier_bindings
+        .iter()
+        .any(|digest| digest == previous)
+    {
+        return None;
+    }
+    // Bind the *entire* request, including role targets. A matching workflow
+    // name or definition digest alone cannot identify its recipients.
+    saved["deployment"] = json!(review.flows.binding);
+    let inputs = saved["request"]["params"].to_string();
+    let (spec, details) = daily_request(
+        review,
+        view["time"].as_str()?,
+        view["timezone"].as_str()?,
+        view["flow"].as_str()?,
+        &inputs,
+    )
+    .ok()?;
+    let expected: Value = serde_json::from_str(daily::workflow(&spec.target)?).ok()?;
+    // Let Core resolve the defaults in memory. A customized calendar entry
+    // cannot be reproduced by the daily form. No schedule is persisted here.
+    let spec = Schedule::new(spec).ok()?;
+    if saved != expected
+        || row.config.description != spec.config.description
+        || row.config.labels != spec.config.labels
+        || row.config.planning_horizon_days != spec.config.planning_horizon_days
+        || row.config.planning_horizon_occurrences != spec.config.planning_horizon_occurrences
+        || row.overdue() != spec.overdue()
+        || row.trigger != spec.trigger
+        || row.misfire_policy != spec.misfire_policy
+        || row.overlap_policy != spec.overlap_policy
+        || row.missing_target_policy != spec.missing_target_policy
+    {
+        return None;
+    }
+    Some(json!({
+        "params_json": inputs, "steps": details["steps"],
+        "definition_digest": details["definition_digest"],
+    }))
+}
+
 impl<'a> Host<'a> {
     fn check(&self) -> Result<()> {
         if !self.runtime.speaks_for_composition()
@@ -464,7 +533,7 @@ impl<'a> Host<'a> {
                     .ok_or(STALE)?;
                 Plan {
                     summary: "Stop future runs of this schedule. A run already admitted may still finish.",
-                    details: schedule_view(self.review, &row),
+                    details: removal_details(self.review, &row),
                     account: None,
                     effect: Effect::Remove(row.schedule_id, row.revision),
                 }

@@ -609,7 +609,7 @@ async fn serve(
     let review = if inputs.options.interactive || inputs.unattended {
         let (team, sources) = inputs.reviewed_plan()?;
         let mut flows = operator::Workflows::from_team(&team)?;
-        flows.binding = daily::binding(inputs);
+        (flows.binding, flows.earlier_bindings) = daily::bindings(inputs);
         let managed = guided && cfg!(unix) && inputs.managed();
         let finder = if managed {
             inputs.options.finder.clone()

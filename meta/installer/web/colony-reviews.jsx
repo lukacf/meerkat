@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { publicResultLimit } from "./colony-services.mjs";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
-  checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, runOnceReview } from "./colony-reviews.mjs";
+  checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, replacementAvailable,
+  replacementDraft, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -84,35 +85,42 @@ function WorkflowRecipients({ steps }) {
   </>;
 }
 
-function WorkflowForm({ workflows, flows, disabled, review, daily = false }) {
-  const [flow, select] = useState(flows[0]);
-  const [format, setFormat] = useState("text");
-  const [drafts, setDrafts] = useState({});
-  const inputs = drafts[format] ?? "";
+function WorkflowForm({ workflows, flows, disabled, review, daily = false, replacement, setReplacement }) {
   const [zones] = useState(() => daily ? [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
-  const [timezone, setTimezone] = useState(zones[0]);
-  const [time, setTime] = useState("");
+    "UTC", ...(replacement ? [replacement.timezone] : []), ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
+  const [manual, setManual] = useState({ flow: flows[0], format: "text", drafts: {}, timezone: zones[0], time: "" });
+  // A replacement belongs to the running deployment. Keep the latest edits
+  // across controls refreshes that temporarily unmount this form.
+  const { flow, format, drafts, timezone, time } = replacement ?? manual;
+  const update = patch => (replacement ? setReplacement : setManual)(current => ({ ...current, ...patch }));
+  const inputs = drafts[format] ?? "";
+  const heading = useRef(null);
+  useEffect(() => { heading.current?.focus(); }, [replacement?.id]);
   const command = daily ? dailyReview({ flow, time, timezone, inputs, format }) : runOnceReview(flow, format, inputs);
   return <>
+    {replacement && <>
+      <h4 ref={heading} tabIndex={-1}>Replacement for {flow}</h4>
+      <p>Check the previous time, time zone and inputs. Review and save this schedule to start future runs.</p>
+      <button type="button" className="setup-action" disabled={disabled} onClick={() => setReplacement(null)}>
+        Discard replacement
+      </button>
+    </>}
     <div className="portable-daily-fields">
-      <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled} value={flow} onChange={event => {
-        select(event.target.value);
-        setDrafts({});
-      }}>
+      <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled || !!replacement} value={flow}
+        onChange={event => update({ flow: event.target.value, drafts: {} })}>
         {flows.map(id => <option key={id}>{id}</option>)}
       </select></label>
       <label>{daily ? "Daily input format" : "Input format"}
-        <select disabled={disabled} value={format} onChange={event => setFormat(event.target.value)}>
+        <select disabled={disabled} value={format} onChange={event => update({ format: event.target.value })}>
           <option value="text">Plain text</option>
           <option value="json">JSON object (advanced)</option>
         </select>
       </label>
       {daily && <>
         <label>Daily start time<input type="time" disabled={disabled} value={time}
-          onChange={event => setTime(event.target.value)} /></label>
+          onChange={event => update({ time: event.target.value })} /></label>
         <label>Time zone<select disabled={disabled} value={timezone}
-          onChange={event => setTimezone(event.target.value)}>
+          onChange={event => update({ timezone: event.target.value })}>
           {zones.map(zone => <option key={zone}>{zone}</option>)}
         </select></label>
       </>}
@@ -121,7 +129,7 @@ function WorkflowForm({ workflows, flows, disabled, review, daily = false }) {
       {daily && "Daily run · "}{format === "text" ? "Message for all steps (optional)" : "JSON inputs for all steps (optional)"}
       <textarea rows={3} disabled={disabled} autoComplete="off" value={inputs} spellCheck={false}
         placeholder={format === "json" ? "{}" : "Leave blank to run without inputs"}
-        onChange={event => setDrafts({ ...drafts, [format]: event.target.value })} />
+        onChange={event => update({ drafts: { ...drafts, [format]: event.target.value } })} />
     </label>
     <p>Keep secrets out of these inputs.{format === "json" && " Use unique keys and up to 16 KiB."}</p>
     <WorkflowRecipients steps={workflows[flow].steps} />
@@ -145,23 +153,29 @@ function ScheduleList({ schedules, disabled, review }) {
   </li>)}</ul>;
 }
 
-function RunOutput({ output, disabled, onPrepareRead }) {
+function CopyableText({ text, label }) {
   const [notice, setNotice] = useState("");
   async function copy() {
     try {
-      await navigator.clipboard.writeText(output.text);
+      await navigator.clipboard.writeText(text);
       setNotice("Copied.");
     } catch {
       setNotice("Select the text above to copy it manually.");
     }
   }
+  return <>
+    <pre tabIndex={0}>{text}</pre>
+    <button type="button" className="setup-action" onClick={copy}>{label}</button>
+    {notice && <p role="status">{notice}</p>}
+  </>;
+}
+
+function RunOutput({ output, disabled, onPrepareRead }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
       <p>Untrusted model output</p>
-      <pre tabIndex={0}>{output.text}</pre>
-      <button type="button" className="setup-action" onClick={copy}>Copy result</button>
-      {notice && <p role="status">{notice}</p>}
+      <CopyableText text={output.text} label="Copy result" />
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
@@ -331,7 +345,7 @@ function WorkflowInputs({ details, messageText }) {
   </>;
 }
 
-function Decision({ pending, disabled, decide }) {
+function Decision({ pending, disabled, decide, replacement }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
   const workflow = pending.operation === "run_once" || pending.operation === "daily";
@@ -350,6 +364,14 @@ function Decision({ pending, disabled, decide }) {
     </>}
     {pending.details.flow && <p><strong>{pending.details.flow}</strong>
       {pending.details.time && <> · {pending.details.time} ({pending.details.timezone})</>}</p>}
+    {pending.draft && <>
+      <h4>Saved daily inputs</h4>
+      <CopyableText text={pending.draft.params_json} label="Copy inputs" />
+      {replacement ? <p>Finish or discard the draft for {replacement.flow} before preparing another replacement.
+        You can cancel removal to return to your draft.</p> :
+        <p>Both removal options stop future runs. Preparing a replacement copies these inputs and the previous
+          time into a draft in this tab. Review and save it separately. Access grants stay unchanged.</p>}
+    </>}
     {workflow ? <>
       <WorkflowRecipients steps={pending.details.steps} />
       <WorkflowInputs details={pending.details} messageText={pending.messageText} />
@@ -365,6 +387,8 @@ function Decision({ pending, disabled, decide }) {
       <button type="button" className="setup-action primary" disabled={disabled}
         aria-label={pending.operation === "revoke" ? `Revoke access for grant ${pending.details.grant_id}` : undefined}
         onClick={() => decide("confirm")}>{decisions[pending.operation]}</button>
+      {pending.draft && !replacement && <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => decide("confirm", true)}>Remove and prepare replacement</button>}
     </div>
   </section>;
 }
@@ -377,6 +401,7 @@ export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepa
 function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   const [controls, setControls] = useState(null);
   const [pending, setPending] = useState(null);
+  const [replacement, setReplacement] = useState(null);
   const [found, setFound] = useState(null);
   const [results, setResults] = useState(null);
   const [progress, setProgress] = useState("");
@@ -384,7 +409,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   const [message, setMessage] = useState("");
   const panel = useRef(null);
   const feedback = useRef(null);
-  useEffect(() => { feedback.current?.focus(); }, [message, error]);
+  useEffect(() => { if (error || !replacement?.id) feedback.current?.focus(); }, [message, error, replacement?.id]);
   const started = useRef(false);
   const locked = useRef(false);
   const disabled = busy || Boolean(progress);
@@ -396,6 +421,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   async function perform(command, selection) {
     const { action } = command;
     const decision = action === "confirm" || action === "cancel";
+    const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
     locked.current = true;
     if (action !== "run_results") setFound(null);
@@ -439,21 +465,41 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         if (typeof result?.message !== "string" || !result.message.trim()) {
           throw new Error("The host did not return a receipt.");
         }
+        // Controls stay unmounted until a matching calendar returns. A
+        // failed refresh after a confirmed removal can be retried safely.
+        if (draft) {
+          const { params_json, ...source } = draft;
+          setReplacement({ ...source, format: "json", drafts: { json: params_json } });
+        }
+        if (action === "confirm" && pending.operation === "daily") setReplacement(null);
         setMessage(result.message);
       } else if (action !== "controls") {
         setProgress("Preparing the host review…");
         const offer = await request(command);
+        if (action === "daily" && replacement && offer?.details && offer.details.deployment !== replacement.deployment) {
+          setReplacement(null);
+          throw new Error("The deployment changed. Refresh before reviewing this schedule again.");
+        }
         const review = action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
           : checkedReview(offer, command, controls);
         // Only decode text that this form encoded and the host echoed exactly.
         // Advanced JSON stays verbatim, including integers outside JS precision.
         const messageText = (action === "run_once" || action === "daily") && selection.format === "text"
           ? JSON.parse(review.details.params_json).text : undefined;
-        setPending({ ...review, operation: command.operation ?? action, messageText });
+        setPending({ ...review, operation: command.operation ?? action, messageText,
+          draft: action === "unschedule" ? replacementDraft(review.details, controls) : null });
         return;
       }
       setProgress("Checking colony controls…");
-      setControls(checkedControls(await request({ action: "controls" })));
+      const next = checkedControls(await request({ action: "controls" }));
+      if (!panel.current) return;
+      const candidate = draft ?? replacement;
+      if (candidate && !(action === "confirm" && pending.operation === "daily") &&
+          !replacementAvailable(candidate, next)) {
+        setReplacement(null);
+        setError("The calendar or workflow changed. Check the current schedules before creating a replacement.");
+      }
+      setControls(next);
     } catch (failure) {
       const detail = failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
@@ -493,8 +539,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
     {progress && <p role="status">{progress}</p>}
     {message && <p ref={error ? null : feedback} tabIndex={-1} role="status">{message}</p>}
     {error && <p ref={feedback} tabIndex={-1} role="alert">{error}</p>}
-    {pending && <Decision pending={pending} disabled={disabled}
-      decide={action => perform({ action, review_id: pending.review_id })} />}
+    {pending && <Decision pending={pending} disabled={disabled} replacement={replacement}
+      decide={(action, prepareReplacement) => perform({ action, review_id: pending.review_id }, { prepareReplacement })} />}
     {controls && <div hidden={Boolean(pending)}>
       {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
         <h3>Run a workflow once</h3>
@@ -526,7 +572,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         <h3>Daily schedules</h3>
         <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />
         {flows.length
-          ? <WorkflowForm daily key={workflowKey(flows)}
+          ? <WorkflowForm daily key={replacement?.id ?? workflowKey(flows)} replacement={replacement}
+            setReplacement={setReplacement}
             workflows={controls.workflows} flows={flows} disabled={editingDisabled} review={perform} />
           : <p>{workflows.length
             ? "Remove an existing schedule before changing its time."

@@ -364,8 +364,43 @@ async fn daily_review_round_trips_through_the_destination_calendar() {
     assert_eq!(view["time"], "09:02");
     assert_eq!(view["timezone"], "Europe/Stockholm");
     assert_eq!(view["phase"], "active");
+    assert!(removal_details(&review, &row).get("replacement").is_none());
     review.flows.binding = "changed".into();
     assert_eq!(schedule_view(&review, &row)["current"], false);
+    assert!(removal_details(&review, &row).get("replacement").is_none());
+    review.flows.earlier_bindings.push("original".to_owned());
+    assert!(schedule_view(&review, &row).get("replacement").is_none());
+    let draft = &removal_details(&review, &row)["replacement"];
+    assert_eq!(draft["params_json"], details["effective_params_json"]);
+    assert_eq!(draft["steps"], details["steps"]);
+    assert_eq!(draft["definition_digest"], details["definition_digest"]);
+    assert!(!daily::current(&review, &row.target));
+    let mut changed = row.clone();
+    changed.config.planning_horizon_days += 1;
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
+    changed = row.clone();
+    changed.config.name = Some("other".into());
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
+    let mut changed = row.clone();
+    let meerkat::TargetBinding::HostRunnable(binding) = &mut changed.target else {
+        panic!()
+    };
+    let mut redirected = stored;
+    redirected["request"]["role_targets"]["research"] = json!(["editor:main"]);
+    binding.params = Some(meerkat::HostRunnableParams::try_from(redirected).unwrap());
+    assert!(
+        removal_details(&review, &changed)
+            .get("replacement")
+            .is_none()
+    );
     owner.delete(&row.schedule_id).await.unwrap();
     assert!(owner.list().await.unwrap().is_empty());
 }

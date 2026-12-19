@@ -1,3 +1,5 @@
+import { request } from "./state.mjs";
+import { canReviewPortableTeam, verifiedPortableTeam } from "./capability-requirements.mjs";
 import { colonyFetch } from "./colony-session.mjs";
 
 const statuses = new Set(["idle", "review", "starting", "running", "stopping", "stopped", "unconfirmed", "unavailable", "failed"]);
@@ -25,11 +27,29 @@ export function checkColonyStatus(value, version, file) {
   return value;
 }
 
-export function colonyRequest(guideId, version, file, body, signal, providers = false) {
+// A deployment record identifies a previous launch. Only the current saved
+// plan, compiled again to exactly those bytes, can resume startup review.
+export async function reviewRestart(guideId, version, digest, signal) {
+  const stale = () => new Error("This deployment no longer matches the saved team. Open the latest setup to check what changed.");
+  const state = await request(`/api/guide/${encodeURIComponent(guideId)}`, { signal });
+  const plan = state?.blueprint;
+  if (state?.id !== guideId || state.version !== version || state.status !== "ready" ||
+      state.proposal != null || state.operation?.status === "running" || !canReviewPortableTeam(plan)) {
+    throw stale();
+  }
+  const validation = await request("/api/blueprint/validate", {
+    signal, method: "POST", body: plan, timeoutMs: 60000,
+  });
+  const file = await verifiedPortableTeam(plan, validation);
+  if (!file || validation.local_team_browser !== true || file.portable_team_sha256 !== digest) throw stale();
+  return { plan, file };
+}
+
+export function colonyRequest(guideId, version, file, body, signal, { providers, management } = {}) {
   const selection = { version, sha256: file.portable_team_sha256 };
   return colonyFetch(guideId, body
     ? { body: { ...body, ...selection }, signal, providers }
-    : { query: "?" + new URLSearchParams(selection), signal, providers });
+    : { query: "?" + new URLSearchParams(management ? { ...selection, view: "deployment" } : selection), signal, providers });
 }
 
 // A ticket is a short-lived form field. Keep it out of URLs, history entries,

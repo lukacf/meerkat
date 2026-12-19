@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -212,13 +213,14 @@ test('receipt-read authentication failures remain authoritative while ordinary p
 test('an earlier colony revision can be managed without deploying the latest guide', async () => {
   const previous = { version: 2, sha256: 'a'.repeat(64) };
   const base = `/api/guide/${setup.id}`;
+  const management = base + '/colony?' + new URLSearchParams({ ...previous, view: 'deployment' });
   const commands = [];
   let crashed = false;
   await mounted(async (url, options) => {
     if (url.startsWith('/api/guide/list')) return { setups: [setup] };
     if (url === base) return { id: setup.id, version: 7 };
     if (url === base + '/colony' && !options.body) return { deployments: [previous] };
-    if (url === base + '/colony?' + new URLSearchParams(previous))
+    if (url === management)
       return crashed ? { ...previous, status: 'unconfirmed' } : { ...previous, status: 'running', instance: 'old' };
     if (options.body) {
       commands.push(JSON.parse(options.body));
@@ -226,7 +228,7 @@ test('an earlier colony revision can be managed without deploying the latest gui
       return { reads: [], schedules: [], workflows: {} };
     }
     return null;
-  }, async ({ document, click, button, settle }) => {
+  }, async ({ document, calls, click, button, settle, opened }) => {
     assert.match(document.body.textContent, /Local colony · Revision 2/);
     await click('Open and manage');
     assert.equal(commands.length, 0);
@@ -242,9 +244,73 @@ test('an earlier colony revision can be managed without deploying the latest gui
     assert.doesNotMatch(document.body.textContent, /Your colony is running/);
     assert.ok(button('Check status'));
     assert.ok(!button('Open in Meta Console') && !button('Stop colony'));
+    assert.match(document.body.textContent, /different colony/i);
+    assert.ok(!button('Review restart') && !button('Resume setup review') && !button('Deploy'));
     assert.deepEqual(commands.map(row => row.command.action), ['controls', 'controls']);
     await click('Close review');
-    assert.ok(button('Manage colony'));
+    await click('Manage colony');
+    await click('Open latest setup');
+    assert.deepEqual(opened, [setup.id]);
+    assert.ok(calls.filter(call => call.url.startsWith(base + '/colony?')).every(call => call.url === management));
+    assert.ok(!calls.some(call => call.url === '/api/blueprint/validate'));
+  }, true);
+});
+
+for (const { name, pending, mismatch } of [
+  { name: 'a stopped deployment resumes its pending review after validating the saved team', pending: true },
+  { name: 'a stopped deployment without a pending review returns to model access before restart' },
+  { name: 'a different compiled team cannot resume the selected deployment review', pending: true, mismatch: true },
+]) test(name, async () => {
+  const blueprint = { project: { name: setup.name, slug: 'reading' }, target: 'linux',
+    topology: { mode: 'hub', entrypoint: 'lead:main' }, flows: [], connections: [],
+    agent_classes: [{ id: 'lead', instances: 1, tools: { read_only: true } }] };
+  const portable_team = JSON.stringify({ schema_version: 1, entrypoint: 'lead:main',
+    definition_toml: '[mob]\nid = "reading"\n', roster: [{ identity: 'lead:main' }], edges: [],
+    requirements: { schema_version: 1, project: 'reading', needs: [], may_request: [] } }, null, 2) + '\n';
+  const portable_team_sha256 = createHash('sha256').update(portable_team).digest('hex');
+  const selection = { version: 7, sha256: mismatch ? 'b'.repeat(64) : portable_team_sha256 };
+  const base = `/api/guide/${setup.id}`, colony = base + '/colony';
+  const management = colony + '?' + new URLSearchParams({ ...selection, view: 'deployment' });
+  const review = colony + '?' + new URLSearchParams(selection);
+  const providers = colony + '/providers?' + new URLSearchParams(selection);
+  const validate = '/api/blueprint/validate', validations = [];
+  await mounted(async (url, options) => {
+    if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+    if (url === base) return { id: setup.id, version: selection.version, status: 'ready', blueprint };
+    if (url === colony && !options.body) return { deployments: [selection] };
+    if (url === management) return { ...selection, status: 'stopped', ...(pending && { setup_pending: true }) };
+    if (url === validate) {
+      validations.push(JSON.parse(options.body));
+      return { valid: true, local_team_browser: true, portable_team, portable_team_sha256 };
+    }
+    if (url === review) return pending ? { ...selection, status: 'review', review_id: 'pending-review',
+      team: portable_team, services: { required: [], optional: [], servers: [], ready: true, authorized: true } }
+      : { ...selection, status: 'stopped' };
+    if (url === providers) return { ...selection, host_configured: true, providers: [] };
+    return null;
+  }, async ({ document, calls, click, button, settle }) => {
+    await click('Open and manage');
+    await click('Manage colony');
+    assert.deepEqual(calls.filter(call => call.url.startsWith(colony + '?')), [{ url: management, method: 'GET' }]);
+    assert.ok(calls.every(call => call.method === 'GET'));
+    assert.ok(!button('Deploy') && !button(pending ? 'Review restart' : 'Resume setup review'));
+    const before = calls.length;
+    await click(pending ? 'Resume setup review' : 'Review restart');
+    await act(settle);
+    assert.deepEqual(validations, [blueprint]);
+    const expected = [{ url: base, method: 'GET' }, { url: validate, method: 'POST' }];
+    if (!mismatch) expected.push({ url: review, method: 'GET' });
+    if (!pending) expected.push({ url: providers, method: 'GET' });
+    assert.deepEqual(calls.slice(before), expected);
+    if (mismatch) {
+      assert.match(document.querySelector('[role="alert"]').textContent, /could not verify.*saved team/i);
+      assert.ok(!button('Deploy') && !button('Review team and services'));
+    } else if (pending) {
+      assert.match(document.querySelector('[aria-label="Colony members"]').textContent, /lead:main/);
+      assert.ok(button('Cancel setup') && button('Deploy'));
+    } else {
+      assert.ok(button('Review team and services') && !button('Deploy'));
+    }
   }, true);
 });
 

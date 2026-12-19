@@ -35,6 +35,16 @@ them.
 
 ## [Unreleased]
 
+## [0.9.28] - 2026-12-19
+
+### Added
+
+- Connect agents can request tools for operator review. A running agent can
+  receive its first tool without recreating the team.
+- Forge teams can run outside the authoring application. The source
+  installer can resume interrupted setup. Prebuilt companion downloads
+  have a separate publication process.
+
 ### Fixed
 
 - Workers can lift a manual WorkGraph hold with `workgraph_unblock` at the
@@ -50,6 +60,13 @@ them.
 
 ### Breaking
 
+- **Stop all WorkGraph writers and back up the whole store before upgrading.**
+  Upgrade readers and writers together before resuming work. A 0.9.27 reader
+  can show an earlier order as current after the same worker reclaims an item.
+  A 0.9.27 writer can erase the new claim revision, leaving that order
+  apparently current even after returning to 0.9.28. To roll back, stop
+  writers, restore the matching pre-upgrade backup and reconcile later work.
+
 - Upgrade WorkGraph event readers before the first unblock. Older readers
   cannot decode the new `unblocked` event. In exhaustive matches, handle
   `WorkGraphEventKind::Unblocked` and `WorkGraphHostedToolContract::Unblock`.
@@ -60,6 +77,24 @@ them.
   `WorkGraphLifecycleEffect::Unblocked`. The generated WorkGraph kernel adds
   `Input::Unblock`, `InputKind::Unblock`, `Effect::Unblocked`,
   `EffectKind::Unblocked` and `TransitionId::UnblockBlocked`.
+- Exhaustive matches on the generated variant enums must also handle
+  `WorkGraphLifecycleInputVariant::Unblock` and
+  `WorkGraphLifecycleEffectVariant::Unblocked`.
+- In the WorkGraph lifecycle, inserting those variants increases each
+  following implicit Rust discriminant by one. Match by name and rebuild
+  numeric lookup tables. The affected ranges are inclusive.
+  - `WorkGraphLifecycleInput::*`, `WorkGraphLifecycleInputVariant::*` and
+    `InputKind::*` shift from `RefreshEligibility` through `SetAudience`
+    (9–26 become 10–27).
+  - `WorkGraphLifecycleEffect::*`, `WorkGraphLifecycleEffectVariant::*` and
+    `EffectKind::*` shift from `Blocked` through
+    `UnpairedAdmissionIdentityRejected` (6–22 become 7–23).
+    For both generated variant enums, the corresponding `PartialOrd`
+    positions also move by one. Existing variants keep their relative order.
+  - `WorkGraphEventKind::*` shifts from `Closed` through
+    `ExecutionTransitioned` (6–12 become 7–13).
+  - The generated WorkGraph kernel's `TransitionId::*` shifts from
+    `BlockOpen` through `SetAudienceFailed` (16–339 become 17–340).
 
 ## [0.9.27] - 2026-12-18
 
@@ -64175,7 +64210,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.27...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.28...HEAD
+[0.9.28]: https://github.com/lukacf/meerkat/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/lukacf/meerkat/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25

@@ -25,10 +25,12 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         &review,
         &decision,
         &daily,
+        &json!({"action":"run_once","flow":"briefing"}),
         &json!({"action":"controls"}),
     ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [
+            "idempotency_key",
             "duration_ms",
             "method",
             "role_targets",
@@ -51,6 +53,9 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
         json!({"action":"confirm"}),
         json!({"action":"run_results","run_id":"unknown"}),
+        json!({"action":"run_once","flow":"briefing","params_json":{}}),
+        json!({"action":"run_once","flow":"briefing","time":"09:00"}),
+        json!({"action":"run_once","flow":"briefing","run_id":Uuid::new_v4()}),
         json!({"action":"grant","tool":"minutes"}),
         json!({"action":"unschedule","id":"not-an-id"}),
     ] {
@@ -197,4 +202,90 @@ async fn daily_review_round_trips_through_the_destination_calendar() {
     assert_eq!(schedule_view(&review, &row)["current"], false);
     owner.delete(&row.schedule_id).await.unwrap();
     assert!(owner.list().await.unwrap().is_empty());
+}
+
+#[test]
+fn run_once_uses_the_reviewed_workflow_and_the_same_bounded_inputs_as_daily() {
+    let (review, _, _) = crate::release_run::tests::fixture();
+    let Request::RunOnce { flow, params_json } =
+        serde_json::from_value(json!({"action":"run_once","flow":"prototype"})).unwrap()
+    else {
+        panic!("expected a one-time workflow review")
+    };
+    assert_eq!(params_json, "{}");
+    assert!(run_once_plan(&review, "other", "{}").is_err());
+    let oversized = format!("{}{{}}", " ".repeat(16384));
+    for invalid in ["[]", "null", r#"{"a":{"x":1,"x":2}}"#, &oversized] {
+        assert!(run_once_plan(&review, &flow, invalid).is_err());
+    }
+
+    let inputs = r#"{ "role_targets": "input only", "topic": "test" }"#;
+    let plan = run_once_plan(&review, &flow, inputs).unwrap();
+    assert_eq!(plan.details["operation"], "run_once");
+    assert_eq!(plan.details["flow"], flow);
+    assert_eq!(plan.details["params_json"], inputs);
+    assert_eq!(
+        plan.details["steps"],
+        review.flows.report()["prototype"]["steps"]
+    );
+    assert_eq!(
+        plan.details["steps"][1]["receives_outputs_from"],
+        json!(["build"])
+    );
+    let Effect::RunOnce(_, request) = plan.effect else {
+        panic!("unexpected effect")
+    };
+    assert_eq!(request["flow_id"], "prototype");
+    assert_eq!(request["params"]["role_targets"], "input only");
+    assert_eq!(
+        request["role_targets"],
+        json!({"producer":["producer:main"],"tester":["tester:main"]})
+    );
+    assert!(request.get("idempotency_key").is_none());
+    let daily = daily_request(&review, "09:02", "UTC", &flow, inputs).unwrap();
+    let payload: Value = serde_json::from_str(daily::workflow(&daily.target).unwrap()).unwrap();
+    assert_eq!(request, payload["request"]);
+}
+
+#[test]
+fn run_once_consumes_the_review_even_when_meta_admission_is_uncertain() {
+    let (review, run_id, _) = crate::release_run::tests::fixture();
+    let mut commands = Commands::default();
+    let offer = |commands: &mut Commands| {
+        let request = Request::RunOnce {
+            flow: "prototype".into(),
+            params_json: "{}".into(),
+        };
+        let offer = commands.offer(request, run_once_plan(&review, "prototype", "{}").unwrap());
+        serde_json::from_value::<Uuid>(offer["review_id"].clone()).unwrap()
+    };
+    let stale = offer(&mut commands);
+    let changed = run_once_plan(&review, "prototype", r#"{"changed":true}"#).unwrap();
+    assert!(commands.take(stale).unwrap().validate(changed).is_err());
+    assert!(commands.take(stale).is_err());
+
+    let id = offer(&mut commands);
+    let plan = run_once_plan(&review, "prototype", "{}").unwrap();
+    let Effect::RunOnce(workflow, request) = commands.take(id).unwrap().validate(plan).unwrap()
+    else {
+        panic!("expected one workflow submission")
+    };
+    for uncertain in [
+        Err(UNCONFIRMED),
+        Ok(json!({"run_id":run_id})),
+        Ok(json!({"run_id":run_id,"role_targets":{"producer":["guest:main"]}})),
+        Ok(json!({"run_id":"unknown","role_targets":request["role_targets"]})),
+    ] {
+        assert!(
+            run_receipt(workflow, uncertain)
+                .unwrap_err()
+                .contains("unconfirmed")
+        );
+        assert!(commands.take(id).is_err());
+    }
+    let reply = json!({"run_id":run_id, "role_targets":request["role_targets"]});
+    assert_eq!(
+        run_receipt(workflow, Ok(reply)).unwrap(),
+        format!("Workflow started. Run ID {run_id}")
+    );
 }

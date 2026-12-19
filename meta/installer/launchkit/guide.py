@@ -1079,8 +1079,11 @@ can select a fixed excerpt, a supported local JSON report or a specific
 service read. Ask them to review exact sources and access before Deploy.
 Deployment starts a local background host. Closing Forge leaves it running.
 From My deployments the operator can manage that colony, review service
-requests, confirm a daily schedule separately or stop it. Open in Meta
-Console opens the running team's own Console.
+requests, confirm a daily schedule separately or stop it. For a manual workflow,
+use Manage colony in Forge. Choose the workflow, enter a plain-text message
+or a JSON object, choose Review one-time run, check recipients and confirm
+Run once. Check Recent workflow runs for the outcome. Open in Meta Console
+is for talking directly to members. A chat message does not start a workflow.
 For private build review, require a workflow with a producer and a separate
 reviewer. The browser cannot approve chat-only builds, run an automated
 playtest or set up a hosted arcade. Explain these limits before acceptance.

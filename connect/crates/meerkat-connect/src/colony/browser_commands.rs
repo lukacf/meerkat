@@ -15,6 +15,7 @@ use super::{
 use meerkat::{
     CalendarFieldSpec, CreateScheduleRequest, Schedule, ScheduleId, ScheduleRevision, TriggerSpec,
 };
+use meerkat_connect::portable::workflow::ReviewedWorkflow;
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +45,11 @@ pub(super) enum Request {
         operation: Operation,
         identity: String,
         tool: String,
+    },
+    RunOnce {
+        flow: String,
+        #[serde(default = "empty_params")]
+        params_json: String,
     },
     Daily {
         time: String,
@@ -127,6 +133,7 @@ enum Effect<'a> {
     Revoke(&'a Read, String),
     Respawn(&'a Read, String),
     Account(&'a super::Id, AccountAction),
+    RunOnce(&'a ReviewedWorkflow, Value),
     Create(Box<CreateScheduleRequest>),
     Remove(ScheduleId, ScheduleRevision),
 }
@@ -367,6 +374,9 @@ impl<'a> Host<'a> {
                 let row = selection(self.review, identity, tool)?;
                 self.access(row, *operation).await?
             }
+            Request::RunOnce { flow, params_json } => {
+                run_once_plan(self.review, flow, params_json)?
+            }
             Request::Daily {
                 time,
                 timezone,
@@ -547,6 +557,11 @@ impl<'a> Host<'a> {
                     },
                 }
             }
+            Effect::RunOnce(workflow, request) => {
+                // A lost reply can still mean Meta admitted this run. The
+                // review has already been consumed and must never be replayed.
+                return run_receipt(workflow, self.rpc("meta/run_flow", request).await);
+            }
             Effect::Create(spec) => {
                 self.calendar()?.create(*spec).await.map_err(|_| {
                     "Schedule unconfirmed. Check the calendar and time zone before retrying."
@@ -589,6 +604,36 @@ fn check_grants(operation: Operation, view: &Value) -> Result<Option<String>> {
     }
 }
 
+fn activation(review: &Review, flow: &str, params: &str) -> Result<Value> {
+    review
+        .flows
+        .activation(flow, params)
+        .ok_or("Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.")
+}
+
+fn run_once_plan<'a>(review: &'a Review, flow: &str, params_json: &str) -> Result<Plan<'a>> {
+    let request = activation(review, flow, params_json)?;
+    let workflow = review.flows.reviewed.get(flow).ok_or(STALE)?;
+    Ok(Plan {
+        summary: "Run this workflow once now. Every step receives all inputs and the full output of its dependencies. The run can incur model costs.",
+        details: json!({
+            "operation":"run_once", "flow":flow, "params_json":params_json,
+            "definition_digest":workflow.definition_digest(),
+            "all_steps_receive_parameters":true, "steps":workflow.steps(),
+        }),
+        account: None,
+        effect: Effect::RunOnce(workflow, request),
+    })
+}
+
+fn run_receipt(workflow: &ReviewedWorkflow, result: Result<Value>) -> Result<String> {
+    let id = result
+        .ok()
+        .and_then(|reply| workflow.admitted(&reply))
+        .ok_or("Workflow start unconfirmed. Check workflow runs before submitting again.")?;
+    Ok(format!("Workflow started. Run ID {id}"))
+}
+
 fn daily_request(
     review: &Review,
     time: &str,
@@ -596,9 +641,7 @@ fn daily_request(
     flow: &str,
     params: &str,
 ) -> Result<CreateScheduleRequest> {
-    let request = review.flows.activation(flow, params).ok_or(
-        "Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.",
-    )?;
+    let request = activation(review, flow, params)?;
     if !zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         || zone.split('/').any(str::is_empty)
     {

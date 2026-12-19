@@ -6421,32 +6421,39 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     items.push(current.clone());
     let scoped_edges = joined_edges;
 
-    let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
-    let previous_ready = previous
-        .map(|item| item_ready_with_graph(item, event.at, &items, scoped_edges))
-        .transpose()?
-        .unwrap_or(false);
-    let previous_expired_claim = previous
-        .and_then(|item| item.claim.as_ref())
-        .filter(|claim| claim.expiry_observed_at.is_none())
-        .and_then(|claim| claim.lease_expires_at)
-        .is_some_and(|lease_expires_at| lease_expires_at <= event.at);
-    if (current_ready && !previous_ready)
-        || (matches!(event.kind, WorkGraphEventKind::Claimed) && previous_ready)
-        || (matches!(event.kind, WorkGraphEventKind::Released)
-            && previous_expired_claim
-            && current_ready)
-        || (matches!(event.kind, WorkGraphEventKind::ReadinessObserved) && current_ready)
-    {
-        push_fact_once(
-            event,
-            WorkGraphFact::ItemReady {
-                item_id: current.id.clone(),
-                item_revision: previous
-                    .filter(|_| matches!(event.kind, WorkGraphEventKind::Claimed))
-                    .map_or(current.revision, |item| item.revision),
-            },
-        );
+    let current_terminal = WorkGraphMachine::classify_terminality(current)?;
+    // ItemReady describes live work. Once the owner has witnessed this
+    // item's end, its own readiness cannot contribute a fact. Do not
+    // demand a child-join verdict just to discard it on close. A parent
+    // that may become ready and the namespace still need their own facts.
+    if !current_terminal {
+        let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
+        let previous_ready = previous
+            .map(|item| item_ready_with_graph(item, event.at, &items, scoped_edges))
+            .transpose()?
+            .unwrap_or(false);
+        let previous_expired_claim = previous
+            .and_then(|item| item.claim.as_ref())
+            .filter(|claim| claim.expiry_observed_at.is_none())
+            .and_then(|claim| claim.lease_expires_at)
+            .is_some_and(|lease_expires_at| lease_expires_at <= event.at);
+        if (current_ready && !previous_ready)
+            || (matches!(event.kind, WorkGraphEventKind::Claimed) && previous_ready)
+            || (matches!(event.kind, WorkGraphEventKind::Released)
+                && previous_expired_claim
+                && current_ready)
+            || (matches!(event.kind, WorkGraphEventKind::ReadinessObserved) && current_ready)
+        {
+            push_fact_once(
+                event,
+                WorkGraphFact::ItemReady {
+                    item_id: current.id.clone(),
+                    item_revision: previous
+                        .filter(|_| matches!(event.kind, WorkGraphEventKind::Claimed))
+                        .map_or(current.revision, |item| item.revision),
+                },
+            );
+        }
     }
     if previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed) {
         for edge in scoped_edges.iter().filter(|edge| {
@@ -6497,7 +6504,6 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
         }
     }
 
-    let current_terminal = WorkGraphMachine::classify_terminality(current)?;
     let newly_terminal = previous
         .map(|previous| {
             WorkGraphMachine::classify_terminality(previous)

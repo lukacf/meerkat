@@ -53,7 +53,7 @@ from .gcp_access import GcpAccessService
 from .gcp_transport import GcpIapTransport
 from .ssh_profiles import configured_ssh_transport
 from .rehearsal import RehearsalService, StartNotAdmitted, start_request_fingerprint
-from .provider_settings import ProviderSettings, ProviderSettingsUnavailable, canonical_setup_provider
+from .provider_settings import GuideProviderSettings, ProviderSettingsUnavailable, canonical_setup_provider
 from .checker_setup import CheckerSetupService
 from .toolkit_saved_requests import ToolkitSavedRequests, ToolkitSavedRequestsError, MAX_MANIFEST_BYTES
 from .service_callback import MCP_CALLBACK_PATH, callback_landing, callback_unavailable
@@ -123,7 +123,7 @@ def local_colony_available():
 
 
 STUDIO_ROOT = setup_home()
-provider_settings = ProviderSettings(STUDIO_ROOT)
+provider_settings = GuideProviderSettings(STUDIO_ROOT)
 architect = ArchitectService(STUDIO_ROOT, local_colony_available=local_colony_available)
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
@@ -2179,8 +2179,16 @@ def provider_public_status():
         public['effective_model'] = route['model']
     settings_root = setup_settings_root(STUDIO_ROOT)
     lent = settings_root != setup_runtime_root(STUDIO_ROOT)
+    choices = getattr(architect, 'guide_model_choices', None)
+    browser = choices is not None and route is None
+    saved = None
     try:
-        locked = canonical_setup_provider(settings_root)
+        if browser:
+            from .provider_settings import canonical_setup_settings, GuideModelUnavailable
+            saved = canonical_setup_settings(settings_root, include_models=not lent)
+            locked = saved['provider'] if saved is not None else None
+        else:
+            locked = canonical_setup_provider(settings_root)
         binding_error = None
     except ProviderSettingsUnavailable as error:
         # A previous generation only lends its settings; it never binds a fresh one.
@@ -2195,6 +2203,37 @@ def provider_public_status():
         if locked is not None and locked != route['provider']:
             binding_error = 'The saved setup provider differs from this selected model host. Preserve its native state.'
         locked = route['provider']
+    if browser and not binding_error and not public['load_error']:
+        for row in public['providers']:
+            name = row['provider']
+            if locked and name != locked:
+                continue
+            offered = choices.get(name, [])
+            editable = (not locked or lent) and row['editable'] and 'MOBKIT_ARCHITECT_MODEL' not in os.environ
+            if editable and offered:
+                row['model_choices'] = offered
+                if lent:
+                    row['inherited_provider'] = True
+            try:
+                if editable and offered and not row['configured']:
+                    # Preselect Core's default only for a new key. Existing key-only
+                    # setups keep their historical model until explicitly changed.
+                    model = offered[0]
+                else:
+                    model, _ = architect.guide_models_for(name, None, saved)
+            except GuideModelUnavailable:
+                row['guide_model_unavailable'] = True
+                if name == public['effective_provider']:
+                    public['effective_provider'] = None
+                    public['model_repair_provider'] = name
+                continue
+            except ProviderSettingsUnavailable as error:
+                binding_error = str(error)
+                break
+            if model in offered:
+                row['guide_model'] = model
+                if name == public['effective_provider']:
+                    public['effective_model'] = model
     return {**public, 'locked_provider': locked, 'provider_binding_error': binding_error,
             'work_active': bool(provider_owned_work() or architect.provider_stop_failed),
             'runtime_status': architect.state}
@@ -2204,6 +2243,7 @@ class ProviderSettingsBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     provider: str = Field(pattern='^(openai|anthropic|gemini)$', strict=True)
     api_key: str = Field(min_length=1, max_length=4096, strict=True, repr=False)
+    guide_model: str | None = Field(default=None, min_length=1, max_length=100, strict=True, repr=False)
 
 
 @app.get('/api/provider-settings')
@@ -2243,7 +2283,15 @@ async def save_provider_settings(value: ProviderSettingsBody):
                 for row in public['providers']):
             raise HTTPException(409, 'This provider uses the selected native model host. Its credentials cannot be replaced here.')
         try:
-            provider_settings.save(value.provider, value.api_key)
+            row = next(item for item in public['providers'] if item['provider'] == value.provider)
+            if row.get('guide_model_unavailable') and value.guide_model is None:
+                raise HTTPException(409, 'Select a replacement Guide model before saving.')
+            if value.guide_model is not None:
+                if value.guide_model not in row.get('model_choices', ()):
+                    raise HTTPException(409, 'Choose an available Guide model before starting a new setup team.')
+                provider_settings.save(value.provider, value.api_key, guide_model=value.guide_model)
+            else:
+                provider_settings.save(value.provider, value.api_key)
         except ProviderSettingsUnavailable as error:
             raise HTTPException(409, str(error)) from None
         except ValueError:

@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from uuid import uuid4
@@ -18,6 +19,8 @@ CONTENT = json.dumps({"definition_toml": '[profiles.writer]\nprovider = "openai"
 TEAM = SelectedTeam("guide", 3, "briefing", hashlib.sha256(CONTENT).hexdigest(), CONTENT)
 INSTANCE = str(uuid4())
 LAUNCH = str(uuid4())
+CATALOG = {"anthropic": ["claude-opus-5-5", "claude-haiku-4-5"],
+           "openai": ["gpt-6.1-sol"], "gemini": ["gemini-3.1-pro-preview"]}
 
 
 def operator(tmp_path, source):
@@ -25,8 +28,9 @@ def operator(tmp_path, source):
     path.write_text(f"""#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
-home = Path(os.environ["HOME"])
 action = sys.argv[1]
+if action != "browser-models":
+    home = Path(os.environ["HOME"])
 args = dict(zip(sys.argv[2::2], sys.argv[3::2], strict=True))
 
 def reply(value):
@@ -40,6 +44,62 @@ def reply(value):
 
 def make_client(tmp_path, source):
     return client.ColonyClient(tmp_path, operator(tmp_path, source), None, colony_env={"HOME": str(tmp_path)})
+
+
+async def test_guide_models_preserves_native_defaults_and_excludes_host_inputs(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "guide-private")
+    pin = operator(tmp_path, f"""
+assert sys.argv[1:] == ["browser-models"] and sys.stdin.read() == ""
+assert set(os.environ) <= {{"RKAT_WORKER_THREADS", "LC_CTYPE"}}
+reply({CATALOG!r})
+""")
+    native = client.ColonyClient(tmp_path, pin, tmp_path / "config.toml", colony_env={
+        "HOME": str(tmp_path), "OPENAI_API_KEY": "destination-private", "OTHER": "private"})
+    assert await native.guide_models() == CATALOG
+    assert list(tmp_path.iterdir()) == [pin.path]
+    with pin.path.open("a") as output:
+        output.write("# changed")
+    with pytest.raises(client.ColonyError):
+        await native.guide_models()
+
+
+@pytest.mark.parametrize("source", [
+    "sys.exit(2)", "reply({'error': 'private'})", "reply({'openai': ['gpt-5']})",
+    "reply(catalog | {'private': []})", "reply(catalog); sys.exit(1)",
+    "reply(catalog); print('private')", "print(json.dumps(catalog), end='')",
+    "print('{\"openai\": [],' + json.dumps(catalog)[1:])",
+    f"print(' ' * {client.CATALOG_LIMIT} + json.dumps(catalog))",
+    *(f"reply(dict(catalog, openai={models!r}))" for models in [
+        [], "gpt-5", [None], ["gpt-5", "gpt-5"], ["claude-opus-5-5"], ["gpt-" + "x" * 97],
+        ["gpt-5\n"], ["gpt-5 private"], ["gpt-5", {"key": "private"}],
+    ]),
+])
+async def test_guide_models_rejects_invalid_response_without_native_diagnostics(tmp_path, source):
+    native = make_client(tmp_path, f'catalog = {CATALOG!r}\nprint("private", file=sys.stderr)\n' + source)
+    with pytest.raises(client.ColonyError, match="Guide models") as failure:
+        await native.guide_models()
+    assert "private" not in str(failure.value)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_guide_models_reaps_stalled_child(tmp_path, monkeypatch, cancel):
+    started = tmp_path / "started"
+    native = make_client(tmp_path, f"""
+Path({str(started)!r}).write_text(str(os.getpid()))
+reply({CATALOG!r})
+time.sleep(30)
+""")
+    monkeypatch.setattr(client, "CATALOG_TIMEOUT", 5 if cancel else .5)
+    task = asyncio.create_task(native.guide_models())
+    if cancel:
+        async with asyncio.timeout(2):
+            while not started.exists():
+                await asyncio.sleep(.01)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else client.ColonyError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(started.read_text()), 0)
 
 
 async def test_live_plan_preserves_host_inputs_and_retries_native_refusals(tmp_path, monkeypatch):
@@ -283,7 +343,6 @@ reply({"receipt":{"token":"private"}})
 
 
 async def test_destination_keys_are_private_per_team_and_never_applied_to_forge(tmp_path, monkeypatch):
-    import os
     from launchkit.provider_settings import ProviderSettings
 
     ProviderSettings(tmp_path, environ={}).save("openai", "guide-only")

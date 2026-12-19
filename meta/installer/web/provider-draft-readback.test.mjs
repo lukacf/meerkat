@@ -67,11 +67,11 @@ async function mounted(read, verify, props = {}) {
   };
   const settle = async () => act(async () => new Promise(done => setTimeout(done, 5)));
   const click = async label => { await act(async () => button(label).click()); await settle(); };
-  const choose = async provider => {
-    const select = document.querySelector("select");
+  const choose = async (value, selector = "#setup-guide-provider") => {
+    const select = document.querySelector(selector);
     assert.ok(select); assert.equal(select.disabled, false);
     await act(async () => {
-      select.value = provider;
+      select.value = value;
       select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     });
   };
@@ -229,4 +229,142 @@ test("first-run host model needs no replacement key and retains the unsent idea"
     assert.ok(![...document.querySelectorAll("button")].some(item => item.textContent === "Save locally"));
     assert.equal(calls.length, 1, "opening setup only reads host configuration");
   }, { firstRun: true, idea: "fixture unsent project idea" });
+});
+
+const guideSettings = (overrides = {}) => ({
+  ...settings(),
+  providers: [
+    { provider: "openai", editable: true, guide_model: "openai-default", model_choices: ["openai-default"] },
+    { provider: "anthropic", editable: true, guide_model: "claude-sonnet-4-6",
+      model_choices: ["claude-opus-5-5", "claude-sonnet-4-6"] },
+    { provider: "gemini", editable: true, guide_model: "host-gemini" },
+  ],
+  effective_provider: null,
+  ...overrides,
+});
+
+test("browser colony first run saves only the selected provider's offered Guide model and key", async () => {
+  await mounted(call => {
+    if (call.url === "/api/architect/status") return { status: "stopped" };
+    const next = guideSettings();
+    if (call.method === "PUT") {
+      next.effective_provider = "anthropic";
+      Object.assign(next.providers[1], { configured: true, source: "saved", guide_model: "claude-opus-5-5" });
+    }
+    return next;
+  }, async ({ document, calls, button, click, choose, enter }) => {
+    const model = () => document.querySelector("#setup-guide-model");
+    assert.equal(model().value, "openai-default");
+    await choose("anthropic");
+    assert.equal(model().labels[0].textContent, "Guide model");
+    assert.deepEqual([...model().options].map(option => option.value), ["claude-opus-5-5", "claude-sonnet-4-6"]);
+    assert.equal(model().value, "claude-sonnet-4-6");
+    assert.match(document.body.textContent, /does not verify provider access.*colony needs separate model access/);
+    assert.match(document.body.textContent, /fixed after the guide first starts/);
+    await choose("claude-opus-5-5", "#setup-guide-model");
+    await enter("fixture-draft");
+    await choose("openai");
+    assert.equal(model().value, "openai-default");
+    assert.equal(document.querySelector("input").value, "");
+    await choose("anthropic");
+    assert.equal(model().value, "claude-sonnet-4-6");
+    await choose("claude-opus-5-5", "#setup-guide-model");
+    await enter("fixture-key");
+    await click("Check saved settings");
+    assert.equal(model().value, "claude-opus-5-5");
+    await click("Save locally");
+    assert.deepEqual(calls.filter(c => c.method !== "GET"), [{ url: "/api/provider-settings", method: "PUT",
+      body: { provider: "anthropic", api_key: "fixture-key", guide_model: "claude-opus-5-5" } }]);
+    assert.equal(document.querySelector("input").value, "");
+    assert.doesNotMatch(document.body.textContent, /fixture-key|fixture-draft/);
+    assert.match(document.querySelector(".setup-provider-configured").textContent, /Anthropic.*claude-opus-5-5/);
+    assert.equal(button("Continue").disabled, false);
+    await choose("claude-sonnet-4-6", "#setup-guide-model");
+    assert.equal(button("Start guide").disabled, true);
+    assert.equal(button("Save locally").disabled, true);
+    assert.equal(document.querySelector(".setup-provider-return") === null, true);
+  }, { browserColony: true, firstRun: true, idea: "An unsent draft" });
+});
+
+test("a lost model save requires readback and restores the server's model without resubmitting", async () => {
+  await mounted(call => {
+    if (call.method === "PUT") return new Error("fixture-private");
+    if (call.url === "/api/architect/status") return { status: "stopped" };
+    return guideSettings({ effective_provider: "anthropic" });
+  }, async ({ document, calls, click, choose, enter }) => {
+    await choose("claude-opus-5-5", "#setup-guide-model");
+    await enter("fixture-private");
+    await click("Save locally");
+    assert.equal(document.querySelector("#setup-guide-model").disabled, true);
+    assert.equal(document.querySelector("input").value, "");
+    assert.doesNotMatch(document.body.textContent, /fixture-private/);
+    await click("Check saved settings");
+    assert.equal(document.querySelector("#setup-guide-model").value, "claude-sonnet-4-6");
+    assert.equal(calls.filter(c => c.method !== "GET").length, 1);
+  }, { browserColony: true });
+});
+
+test("fixed models and non-colony setup retain key-only saves", async () => {
+  for (const [browserColony, provider, expected] of [[true, "gemini", "host-gemini"], [false, "anthropic", "claude-sonnet-4-6"]]) {
+    await mounted(call => call.url === "/api/provider-settings" ? guideSettings() : { status: "stopped" },
+      async ({ document, calls, click, choose, enter }) => {
+        await choose(provider);
+        assert.equal(document.querySelector("#setup-guide-model") === null, true);
+        assert.equal(document.querySelector(".setup-provider-model strong").textContent, expected);
+        await enter("fixture-private");
+        await click("Save locally");
+        assert.deepEqual(calls.find(c => c.method === "PUT").body, { provider, api_key: "fixture-private" });
+      }, { browserColony });
+  }
+});
+
+test("guide startup fixes the model while still allowing a stopped guide's key to be replaced", async () => {
+  const locked = guideSettings({ effective_provider: "anthropic", locked_provider: "anthropic", effective_model: "actual-model" });
+  await mounted(call => call.url === "/api/provider-settings" ? locked : { status: "stopped" },
+    async ({ document, calls, click, enter }) => {
+      assert.equal(document.querySelector("#setup-guide-provider").disabled, true);
+      assert.equal(document.querySelector("#setup-guide-model") === null, true);
+      assert.match(document.querySelector(".setup-provider-configured").textContent, /actual-model/);
+      await enter("replacement-key");
+      await click("Save locally");
+      assert.deepEqual(calls.find(c => c.method === "PUT").body, { provider: "anthropic", api_key: "replacement-key" });
+    }, { browserColony: true });
+});
+
+test("the browser honors host models and pauses model edits while work is active", async () => {
+  let held = true;
+  await mounted(call => {
+    if (call.url === "/api/architect/status") return { status: "stopped" };
+    const next = guideSettings({ effective_provider: "anthropic", work_active: held });
+    if (!held) {
+      next.effective_model = "current-host-model";
+      Object.assign(next.providers[1], { source: "native_host_config", configured: true, editable: false });
+    }
+    return next;
+  }, async ({ document, click, calls }) => {
+    assert.equal(document.querySelector("#setup-guide-model").disabled, true);
+    held = false;
+    await click("Check saved settings");
+    assert.equal(document.querySelector("#setup-guide-model") === null, true);
+    assert.equal(document.querySelector("input") === null, true);
+    assert.match(document.querySelector(".setup-provider-configured").textContent, /current-host-model/);
+    assert.doesNotMatch(document.body.textContent, /claude-opus|claude-sonnet/);
+    assert.ok(calls.every(c => c.method === "GET"));
+  }, { browserColony: true, firstRun: true });
+});
+
+test("an unavailable selection can be replaced before the first guide start", async () => {
+  const stale = guideSettings({ model_repair_provider: "anthropic" });
+  Object.assign(stale.providers[1], { guide_model: undefined, guide_model_unavailable: true, configured: true });
+  await mounted(call => call.url === "/api/provider-settings" ? stale : { status: "stopped" },
+    async ({ document, calls, click, enter }) => {
+      assert.equal(document.querySelector("#setup-guide-provider").value, "anthropic");
+      assert.equal(document.querySelector("#setup-guide-model").value, "claude-opus-5-5");
+      assert.match(document.body.textContent, /Your saved model is unavailable/);
+      assert.equal(calls.some(c => c.method === "PUT"), false);
+      await enter("fixture-replacement");
+      await click("Save locally");
+      assert.deepEqual(calls.find(c => c.method === "PUT").body,
+        { provider: "anthropic", api_key: "fixture-replacement", guide_model: "claude-opus-5-5" });
+    }, { browserColony: true, firstRun: true });
 });

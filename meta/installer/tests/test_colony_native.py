@@ -559,6 +559,10 @@ async def _exercise(home, binary, config, *, extend=False):
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
     client = ColonyClient(home, binary, config, colony_env=env)
+    before = set(home.iterdir())
+    models = await client.guide_models()
+    assert set(models) == {"anthropic", "openai", "gemini"}
+    assert set(home.iterdir()) == before
     team = _team()
     status = {"action": "status"}
     assert await client.control(team.digest, status) == {"status": "absent"}

@@ -15,13 +15,17 @@ from threading import Event, Thread
 import time
 from uuid import UUID
 
+from .blueprint import MODEL
 from .colony_providers import ColonyProviders
 from .local_team import SelectedTeam, retained_file
 from .meta_host_startup import ExactFile, _joined_filesystem, _json
+from .schema import check_model_provider
 
 
 REQUEST_LIMIT = 1 << 20
 RESPONSE_LIMIT = 4 << 20
+CATALOG_LIMIT = 64 << 10
+CATALOG_TIMEOUT = 5
 COMMAND_TIMEOUT = 315
 # Include an active command (300 s), scheduler drain (900 s), Meta shutdown
 # (377 s), and the native connection and acknowledgement deadlines.
@@ -33,11 +37,11 @@ class ColonyError(RuntimeError):
 
 
 @contextmanager
-def _transport():
+def _transport(message="Could not confirm the local colony response. Check its status before retrying."):
     try:
         yield
     except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
-        raise ColonyError("Could not confirm the local colony response. Check its status before retrying.") from None
+        raise ColonyError(message) from None
 
 
 def _uuid(value: str):
@@ -78,18 +82,20 @@ async def _finish(process: asyncio.subprocess.Process):
 
 
 async def _close(process: asyncio.subprocess.Process):
-    process.stdin.close()
-    try:
-        await asyncio.wait_for(process.wait(), 2)
-    except TimeoutError:
-        with suppress(ProcessLookupError):
-            process.kill()
-        # An oversized response can pause the stdout transport and its exit notification.
+    if process.stdin is not None:
+        process.stdin.close()
         with suppress(TimeoutError):
-            async with asyncio.timeout(2):
-                while await process.stdout.read(65536):
-                    pass
-                await process.wait()
+            await asyncio.wait_for(process.wait(), 2)
+            return
+    # A read-only command has no input pipe to close on cancellation.
+    with suppress(ProcessLookupError):
+        process.kill()
+    # An oversized response can pause the stdout transport and its exit notification.
+    with suppress(TimeoutError):
+        async with asyncio.timeout(2):
+            while await process.stdout.read(65536):
+                pass
+            await process.wait()
 
 
 def _detach(args, env, receipt: bytes) -> Event:
@@ -152,6 +158,33 @@ class ColonyClient:
         return await asyncio.create_subprocess_exec(
             await self._executable(), action, *args, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=RESPONSE_LIMIT)
+
+    async def guide_models(self) -> dict[str, list[str]]:
+        """Read Core's ordered model IDs before selecting a team or credentials."""
+        with _transport("Could not load Guide models. Check the installed colony version."):
+            async with asyncio.timeout(CATALOG_TIMEOUT):
+                process = await asyncio.create_subprocess_exec(
+                    await self._executable(), "browser-models", env={"RKAT_WORKER_THREADS": "2"},
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, limit=CATALOG_LIMIT)
+                try:
+                    catalog = await _response(process)
+                    await _finish(process)
+                except BaseException:
+                    await _close(process)
+                    raise
+            if set(catalog) != {"anthropic", "openai", "gemini"}:
+                raise ValueError
+            for provider, models in catalog.items():
+                if not isinstance(models, list) or not models:
+                    raise ValueError
+                for model in models:
+                    if not isinstance(model, str) or len(model) > 100 or not re.fullmatch(MODEL, model):
+                        raise ValueError
+                    check_model_provider(provider, model)
+                if len(set(models)) != len(models):
+                    raise ValueError
+            return catalog
 
     def _selection(self, team: SelectedTeam) -> tuple[dict, dict[str, str]]:
         if self._config is not None:

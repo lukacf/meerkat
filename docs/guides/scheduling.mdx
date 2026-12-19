@@ -1084,6 +1084,22 @@ due once and has fired plans nothing when it is revised.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
+## When an occurrence wakes the driver
+
+For an active schedule, a pending occurrence wakes the driver at its due
+time. A claimed occurrence wakes it at lease expiry if it has an expiry,
+including while dispatching or awaiting completion. Terminal occurrences
+contribute no wakeup. Resuming a schedule restores those same choices.
+
+The in-memory and SQLite stores derive these choices from the occurrence
+lifecycle. A wakeup asks the driver to check what is due. Only the lifecycle
+machine can grant a claim or decide how to handle a missed delivery.
+
+The store orders each schedule’s history by due time in milliseconds,
+then revision and occurrence ordinal. It applies the page limit after
+checking the exact time bounds. The agent tool uses that same order for
+its cursor, including when a new revision has the same due time.
+
 ## Executor Lease And Crash Recovery
 
 The store issues a fenced executor lease to one driver incarnation. Only that

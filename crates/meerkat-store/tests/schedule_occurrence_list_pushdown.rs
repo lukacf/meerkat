@@ -275,7 +275,8 @@ async fn pushed_down_listing_matches_the_reference_filter_chain() {
             limit: Some(2),
             ..OccurrenceFilter::default()
         },
-        // Unpushed LIMIT (terminal exclusion active): Rust-side bound.
+        // Terminal exclusion is exact. Timestamp bounds still require
+        // the store's full-precision membership check.
         OccurrenceFilter {
             limit: Some(1),
             ..OccurrenceFilter::default()
@@ -299,6 +300,66 @@ async fn pushed_down_listing_matches_the_reference_filter_chain() {
             "pushdown diverged from the reference chain for {filter:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_inconsistent_index_cannot_make_a_page_look_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedule.sqlite3");
+    let store = SqliteScheduleStore::open(&path).unwrap();
+    let actual = commit_schedule(&store, "actual").await;
+    let indexed = commit_schedule(&store, "indexed").await;
+    let row = commit_occurrence(&store, &actual, 0, Utc::now()).await;
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE schedule_occurrences SET schedule_id = ?1 WHERE occurrence_id = ?2",
+            params![
+                indexed.schedule_id.to_string(),
+                row.occurrence_id.to_string()
+            ],
+        )
+        .unwrap();
+    for due_before_utc in [None, Some(row.due_at_utc)] {
+        let err = store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(indexed.schedule_id.clone()),
+                due_before_utc,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("occurrence index disagrees"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_page_limits_apply_to_exact_matches_even_between_milliseconds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SqliteScheduleStore::open(dir.path().join("schedule.sqlite3")).expect("open store");
+    let schedule = commit_schedule(&store, "precision").await;
+    let first = chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    commit_occurrence(&store, &schedule, 0, first).await;
+    let next = commit_occurrence(&store, &schedule, 1, first + Duration::milliseconds(1)).await;
+    let mut filter = OccurrenceFilter {
+        schedule_id: Some(schedule.schedule_id),
+        due_after_utc: Some(first + Duration::nanoseconds(1)),
+        limit: Some(0),
+        ..Default::default()
+    };
+    assert!(
+        store
+            .list_occurrences(filter.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    filter.limit = Some(1);
+    assert_eq!(store.list_occurrences(filter).await.unwrap(), [next]);
 }
 
 /// The bounded-scan payoff, pinned: with terminal rows excluded in SQL, a

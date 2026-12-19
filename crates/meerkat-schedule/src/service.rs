@@ -2015,14 +2015,14 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         include_terminal: bool,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 include_terminal,
-                ..OccurrenceFilter::default()
-            })
-            .await
-            .map_err(Into::into)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// List one schedule's occurrences under an explicit store filter (phase,
@@ -2032,15 +2032,12 @@ impl ScheduleService {
     pub async fn list_occurrences_matching(
         &self,
         schedule_id: &ScheduleId,
-        filter: OccurrenceFilter,
+        mut filter: OccurrenceFilter,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                ..filter
-            })
-            .await
-            .map_err(Into::into)
+        filter.schedule_id = Some(schedule_id.clone());
+        let rows = self.store.list_occurrences(filter.clone()).await?;
+        filter.validate_page(&rows)?;
+        Ok(rows)
     }
 
     /// Read one occurrence of `schedule_id`. An occurrence that belongs to a
@@ -2051,6 +2048,16 @@ impl ScheduleService {
         occurrence_id: &OccurrenceId,
     ) -> Result<Option<Occurrence>, ScheduleDomainError> {
         let occurrence = self.store.get_occurrence(occurrence_id).await?;
+        if let Some(row) = &occurrence {
+            crate::types::validate_occurrence_index_projection(row)
+                .map_err(ScheduleStoreError::Internal)?;
+            if &row.occurrence_id != occurrence_id {
+                return Err(ScheduleStoreError::Internal(
+                    "occurrence store returned a different occurrence".into(),
+                )
+                .into());
+            }
+        }
         Ok(occurrence.filter(|occurrence| &occurrence.schedule_id == schedule_id))
     }
 
@@ -2298,12 +2305,7 @@ impl ScheduleService {
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<bool, ScheduleDomainError> {
         let unfinished = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_filtered(&schedule.schedule_id, false)
             .await?;
         if unfinished
             .iter()
@@ -2398,25 +2400,18 @@ impl ScheduleService {
     {
         let schedule = self.get(schedule_id).await?;
         let store_now_utc = self.store.get_store_time_utc().await?;
-        let mut held = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let mut held = self.pending_occurrences(&schedule.schedule_id).await?;
         let walk_start_utc = newest_planned_due_utc(&schedule, &held)
             .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(walk_start_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(walk_start_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         held.extend(
             from_the_walk_start
@@ -2494,15 +2489,7 @@ impl ScheduleService {
             self.notify_mutation();
         }
 
-        let pending = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(occurrence.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let pending = self.pending_occurrences(&occurrence.schedule_id).await?;
 
         let mut updated_pending = Vec::new();
         for pending_occurrence in pending {
@@ -2583,15 +2570,14 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        Ok(self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                include_terminal: false,
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// The plan for `schedule` over pending occurrences its caller already
@@ -2671,13 +2657,14 @@ impl ScheduleService {
             Some(_) => return Ok(BTreeSet::new()),
         };
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(read_from_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(read_from_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         Ok(from_the_walk_start
             .into_iter()
@@ -3001,6 +2988,7 @@ mod tests {
 
     struct AtomicMutationProbeStore {
         inner: Arc<dyn ScheduleStore>,
+        rewrite_read: Option<fn(&mut [Occurrence])>,
         atomic_calls: AtomicUsize,
         standalone_schedule_commits: AtomicUsize,
         /// Every schedule a write handed this store, in order.
@@ -3011,6 +2999,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: Arc::new(MemoryScheduleStore::new()),
+                rewrite_read: None,
                 atomic_calls: AtomicUsize::new(0),
                 standalone_schedule_commits: AtomicUsize::new(0),
                 written_schedules: std::sync::Mutex::new(Vec::new()),
@@ -3151,14 +3140,22 @@ mod tests {
             &self,
             occurrence_id: &OccurrenceId,
         ) -> Result<Option<Occurrence>, ScheduleStoreError> {
-            self.inner.get_occurrence(occurrence_id).await
+            let mut row = self.inner.get_occurrence(occurrence_id).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(row.as_mut_slice());
+            }
+            Ok(row)
         }
 
         async fn list_occurrences(
             &self,
             filter: OccurrenceFilter,
         ) -> Result<Vec<Occurrence>, ScheduleStoreError> {
-            self.inner.list_occurrences(filter).await
+            let mut rows = self.inner.list_occurrences(filter).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(&mut rows);
+            }
+            Ok(rows)
         }
 
         async fn list_receipts(
@@ -3804,6 +3801,84 @@ mod tests {
             planning_horizon_days: Some(1),
             planning_horizon_occurrences: Some(planning_horizon_occurrences),
         }
+    }
+
+    #[tokio::test]
+    async fn a_store_cannot_choose_a_different_page_order_for_listing_or_refill()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore {
+            rewrite_read: Some(<[Occurrence]>::reverse),
+            ..AtomicMutationProbeStore::new()
+        };
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "ordered",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        assert_eq!(base.list_occurrences(&id).await?.len(), 3);
+        let service = ScheduleService::new(Arc::new(probe));
+        for result in [
+            service.list_occurrences(&id).await.map(|_| ()),
+            service.plan_refill_from_store(&id).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(ScheduleDomainError::Store(
+                ScheduleStoreError::Internal(ref reason)
+            )) if reason.contains("invalid page order")),
+                "{result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_matching_store_row_cannot_rewrite_the_occurrence_index()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "projection",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        let key = base.list_occurrences(&id).await?[0].occurrence_id.clone();
+        let changes: [fn(&mut [Occurrence]); 7] = [
+            |rows| rows[0].phase = OccurrencePhase::Completed,
+            |rows| rows[0].due_at_utc += Duration::milliseconds(1),
+            |rows| rows[0].lease_expires_at_utc = Some(rows[0].due_at_utc),
+            |rows| rows[0].occurrence_ordinal.0 += 1,
+            |rows| rows[0].schedule_revision.0 += 1,
+            |rows| rows[0].occurrence_id = OccurrenceId::new(),
+            |rows| rows[0].schedule_id = ScheduleId::new(),
+        ];
+        for change in changes {
+            let service = ScheduleService::new(Arc::new(AtomicMutationProbeStore {
+                inner: Arc::clone(&probe.inner),
+                rewrite_read: Some(change),
+                ..AtomicMutationProbeStore::new()
+            }));
+            for result in [
+                service.list_occurrences(&id).await.map(|_| ()),
+                service.get_schedule_occurrence(&id, &key).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(ScheduleDomainError::Store(
+                        ScheduleStoreError::Internal(ref reason)
+                    )) if reason.contains("projection does not match machine_state")),
+                    "{result:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn planned_due_times(planned: &PlannedScheduleOccurrences) -> Vec<chrono::DateTime<Utc>> {

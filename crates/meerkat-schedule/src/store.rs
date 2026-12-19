@@ -319,9 +319,82 @@ pub struct OccurrenceFilter {
     pub include_terminal: bool,
     pub due_after_utc: Option<DateTime<Utc>>,
     pub due_before_utc: Option<DateTime<Utc>>,
-    /// At most this many rows: the first `limit` matching rows in the
-    /// listing's `(due_at, schedule_revision, occurrence_ordinal)` order.
+    /// At most this many matching rows in store page order.
     pub limit: Option<usize>,
+}
+
+impl OccurrenceFilter {
+    /// Exact membership for a validated occurrence. A store can prefilter
+    /// using its index, then apply this same test before counting a match.
+    pub fn matches(&self, occurrence: &Occurrence) -> bool {
+        (self.include_terminal || !occurrence.is_terminal())
+            && self
+                .schedule_id
+                .as_ref()
+                .is_none_or(|id| &occurrence.schedule_id == id)
+            && self.phase.is_none_or(|phase| occurrence.phase == phase)
+            && self
+                .due_after_utc
+                .is_none_or(|after| occurrence.due_at_utc >= after)
+            && self
+                .due_before_utc
+                .is_none_or(|before| occurrence.due_at_utc <= before)
+    }
+
+    /// Enforce the store contract before a page can drive a cursor or a
+    /// planning decision. This checks the rows actually returned. Only the
+    /// store can ensure completeness when it takes the prefix of a query.
+    pub fn validate_page(&self, rows: &[Occurrence]) -> Result<(), ScheduleStoreError> {
+        if self.limit.is_some_and(|limit| rows.len() > limit) {
+            return Err(ScheduleStoreError::Internal(
+                "occurrence store exceeded the requested page size".into(),
+            ));
+        }
+        let mut previous = None;
+        for row in rows {
+            crate::types::validate_occurrence_index_projection(row)
+                .map_err(ScheduleStoreError::Internal)?;
+            if !self.matches(row) {
+                return Err(ScheduleStoreError::Internal(
+                    "occurrence store returned a row outside the requested filter".into(),
+                ));
+            }
+            let key = OccurrencePageKey::of(row);
+            // Different schedules can have a row at the same position.
+            if previous
+                .is_some_and(|last| key < last || (self.schedule_id.is_some() && key == last))
+            {
+                return Err(ScheduleStoreError::Internal(
+                    "occurrence store returned an invalid page order".into(),
+                ));
+            }
+            previous = Some(key);
+        }
+        Ok(())
+    }
+}
+
+/// The order the store lists one schedule's occurrences in, and the position
+/// a page cursor names. A revision bump re-plans with new ordinals and a
+/// refill appends later rows, so `(due_at, revision, ordinal)` stays a strict
+/// order across both: a row already returned never sorts after the cursor.
+/// Callers see the cursor only as an opaque string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OccurrencePageKey {
+    pub(crate) due_at_ms: i64,
+    pub(crate) schedule_revision: u64,
+    pub(crate) occurrence_ordinal: u64,
+}
+
+impl OccurrencePageKey {
+    /// The sortable, store-independent position of this row within its schedule.
+    pub fn of(occurrence: &Occurrence) -> Self {
+        Self {
+            due_at_ms: occurrence.due_at_utc.timestamp_millis(),
+            schedule_revision: occurrence.schedule_revision.0,
+            occurrence_ordinal: occurrence.occurrence_ordinal.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,20 +702,6 @@ pub(crate) fn renew_occurrence_lease(
         .map(OccurrenceLifecycleMutator::into_authorized_write)
 }
 
-pub(crate) fn occurrence_next_action_at(occurrence: &Occurrence) -> Option<DateTime<Utc>> {
-    match occurrence.phase {
-        OccurrencePhase::Pending => Some(occurrence.due_at_utc),
-        OccurrencePhase::Claimed
-        | OccurrencePhase::Dispatching
-        | OccurrencePhase::AwaitingCompletion => occurrence.lease_expires_at_utc,
-        OccurrencePhase::Completed
-        | OccurrencePhase::Skipped
-        | OccurrencePhase::Misfired
-        | OccurrencePhase::Superseded
-        | OccurrencePhase::DeliveryFailed => None,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleStoreKind {
     Disabled,
@@ -851,8 +910,9 @@ pub trait ScheduleStore: Send + Sync {
         occurrence_id: &OccurrenceId,
     ) -> Result<Option<Occurrence>, ScheduleStoreError>;
 
-    /// The occurrences matching `filter`, in `(due_at, schedule_revision,
-    /// occurrence_ordinal)` order, with `filter.limit` applied to that order.
+    /// The occurrences accepted by [`OccurrenceFilter::matches`], in
+    /// [`OccurrencePageKey::of`] order. Apply
+    /// `filter.limit` in that order. A zero limit returns no rows.
     /// Paged readers (`meerkat_schedule_occurrences` with a cursor) rely on
     /// both: a custom store must keep this order and cut by it.
     async fn list_occurrences(
@@ -1646,7 +1706,7 @@ impl ScheduleStore for MemoryScheduleStore {
                     .get(&occurrence.schedule_id)
                     .is_some_and(|schedule| schedule.phase == SchedulePhase::Active)
             })
-            .filter_map(occurrence_next_action_at)
+            .filter_map(Occurrence::next_action_at_utc)
             .min();
         let next_refill_at_utc = state.refill_queue.first().map(|(deadline, _)| *deadline);
         let next_action_at_utc = match (next_occurrence_action_at_utc, next_refill_at_utc) {
@@ -1927,38 +1987,35 @@ impl ScheduleStore for MemoryScheduleStore {
         &self,
         filter: OccurrenceFilter,
     ) -> Result<Vec<Occurrence>, ScheduleStoreError> {
-        let mut occurrences: Vec<Occurrence> = self
-            .inner
-            .read()
-            .await
-            .occurrences
-            .values()
-            .filter(|occurrence| {
-                (filter.include_terminal || !occurrence.is_terminal())
-                    && filter
-                        .schedule_id
-                        .as_ref()
-                        .is_none_or(|schedule_id| &occurrence.schedule_id == schedule_id)
-                    && filter.phase.is_none_or(|phase| occurrence.phase == phase)
-                    && filter
-                        .due_after_utc
-                        .is_none_or(|due_after| occurrence.due_at_utc >= due_after)
-                    && filter
-                        .due_before_utc
-                        .is_none_or(|due_before| occurrence.due_at_utc <= due_before)
-            })
-            .cloned()
-            .collect();
-        occurrences.sort_by_key(|occurrence| {
-            (
-                occurrence.due_at_utc,
-                occurrence.schedule_revision,
-                occurrence.occurrence_ordinal,
-            )
-        });
-        if let Some(limit) = filter.limit {
-            occurrences.truncate(limit);
+        if filter.limit == Some(0) {
+            return Ok(Vec::new());
         }
+        // Preserve the map's ID order for ties between different schedules.
+        let order = |a: &Occurrence, b: &Occurrence| {
+            OccurrencePageKey::of(a)
+                .cmp(&OccurrencePageKey::of(b))
+                .then_with(|| a.occurrence_id.cmp(&b.occurrence_id))
+        };
+        let mut occurrences: Vec<Occurrence> = {
+            let state = self.inner.read().await;
+            let matching = state.occurrences.values().filter(|row| filter.matches(row));
+            if let Some(limit) = filter
+                .limit
+                .filter(|limit| *limit < state.occurrences.len())
+            {
+                // Pick the prefix among borrowed rows. A small page should not
+                // clone every occurrence in the matching set.
+                let mut rows: Vec<_> = matching.collect();
+                if limit < rows.len() {
+                    rows.select_nth_unstable_by(limit, |a, b| order(a, b));
+                    rows.truncate(limit);
+                }
+                rows.into_iter().cloned().collect()
+            } else {
+                matching.cloned().collect()
+            }
+        };
+        occurrences.sort_unstable_by(order);
         Ok(occurrences)
     }
 
@@ -2015,19 +2072,20 @@ impl ScheduleStore for MemoryScheduleStore {
                 active_schedules
                     .get(&occurrence.schedule_id)
                     .is_some_and(|phase| *phase == SchedulePhase::Active)
-                    && occurrence_next_action_at(occurrence)
-                        .is_some_and(|action_at| action_at <= store_now_utc)
             })
-            .map(|occurrence| {
-                (
+            .filter_map(|occurrence| {
+                let action_at = occurrence
+                    .next_action_at_utc()
+                    .filter(|when| *when <= store_now_utc)?;
+                Some((
                     (
-                        occurrence_next_action_at(occurrence).unwrap_or(occurrence.due_at_utc),
+                        action_at,
                         occurrence.due_at_utc,
                         occurrence.schedule_revision,
                         occurrence.occurrence_ordinal,
                     ),
                     occurrence.occurrence_id.clone(),
-                )
+                ))
             })
             .collect();
         occurrence_order.sort_by_key(|(key, _)| *key);
@@ -2630,6 +2688,75 @@ mod one_occurrence_per_due_time_tests {
             ),
             "{call}: a second occurrence for one due time is refused as a failed write \
              precondition: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bounded_memory_read_is_the_ordered_prefix_even_when_schedules_tie() {
+        let store = MemoryScheduleStore::new();
+        let now = whole_milliseconds(Utc::now());
+        for _ in 0..2 {
+            let created =
+                Schedule::apply(None, crate::ScheduleLifecycleInput::Create(hourly(now))).unwrap();
+            let schedule = created.schedule().clone();
+            store
+                .commit_schedule_write(created.into_authorized_write())
+                .await
+                .unwrap();
+            for (i, hours) in (0..9).zip((1..=9).rev()) {
+                let plan = Occurrence::planned_write_from_schedule(
+                    &schedule,
+                    OccurrenceOrdinal(i),
+                    now + Duration::hours(hours),
+                )
+                .unwrap();
+                store.commit_occurrence_write(plan).await.unwrap();
+            }
+        }
+        let all = store
+            .list_occurrences(OccurrenceFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 18);
+        for pair in all.chunks_exact(2) {
+            assert_eq!(
+                OccurrencePageKey::of(&pair[0]),
+                OccurrencePageKey::of(&pair[1])
+            );
+            assert!(pair[0].occurrence_id < pair[1].occurrence_id);
+        }
+        for limit in 0..=19 {
+            let filter = OccurrenceFilter {
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let rows = store.list_occurrences(filter.clone()).await.unwrap();
+            filter.validate_page(&rows).unwrap();
+            assert_eq!(rows, &all[..limit.min(all.len())]);
+        }
+
+        let one = OccurrenceFilter {
+            schedule_id: Some(all[0].schedule_id.clone()),
+            limit: Some(3),
+            ..Default::default()
+        };
+        let mut page = store.list_occurrences(one.clone()).await.unwrap();
+        assert_eq!(page.len(), 3);
+        one.validate_page(&page).unwrap();
+        page.swap(0, 1);
+        assert!(one.validate_page(&page).is_err());
+        assert!(
+            one.validate_page(&[all[0].clone(), all[0].clone()])
+                .is_err()
+        );
+        assert!(one.validate_page(&all[1..2]).is_err());
+        assert!(
+            OccurrenceFilter {
+                limit: Some(0),
+                ..Default::default()
+            }
+            .validate_page(&all[..1])
+            .is_err()
         );
     }
 

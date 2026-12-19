@@ -162,6 +162,11 @@ impl Names {
             })
             .take(64)
             .collect();
+        // Reuse the embedded host’s reserved-name policy even for a
+        // resource whose punctuation normalizes to a host command.
+        if !meerkat_connect::embedded::valid_tool_name(&base) {
+            self.tools.insert(base.clone());
+        }
         (
             unique(&mut self.tools, &base),
             unique(&mut self.servers, &format!("connect-{number}")),

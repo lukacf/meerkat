@@ -1,3 +1,5 @@
+import { canonicalJson } from "./state.mjs";
+
 // Only the destination can validate a binding. Keep in-progress form fields,
 // registry results and provider descriptions out of requests and storage.
 export function endpointHost(value) {
@@ -82,7 +84,7 @@ export function publicResultLimit({ public_result_kib = 16 }) {
 
 function binding(draft, services, optional) {
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
-  if (optional && !kind) return { kind: "skip" };
+  if (optional && !kind && !services.addition?.extension) return { kind: "skip" };
   if (kind === "text") {
     if (!text || text.trim() !== text || /\p{Cc}/u.test(text))
       throw new Error("Enter one line without surrounding spaces.");
@@ -143,10 +145,19 @@ function readScope({ member, operation, resource, purpose }) {
   return JSON.stringify([member, operation, resource, purpose]);
 }
 
-export function matchesOptionalReads({ addition, optional, authorized }) {
+export function matchesOptionalReads({ addition, required, optional, authorized, extend_members = [] }) {
   if (!addition) return true;
-  if (!authorized || typeof addition.epoch !== "string" || !/^[1-9][0-9]*$/.test(addition.epoch) ||
-      !Array.isArray(addition.missing) || !addition.missing.length) return false;
+  const { extension } = addition;
+  if (authorized !== true || typeof addition.epoch !== "string" || !/^[1-9][0-9]*$/.test(addition.epoch) ||
+      !Array.isArray(extend_members) || !extend_members.every(member => typeof member === "string" && member.trim()) ||
+      !Array.isArray(addition.missing) || (!addition.missing.length &&
+        (!extend_members.length || (!extension && (addition.pending || addition.retry_sha256))))) return false;
+  if (extension != null && (!extend_members.includes(extension.member) ||
+      (Object.hasOwn(extension, "operator_reviewed") && extension.operator_reviewed !== true) ||
+      ![extension.operation, extension.resource, extension.purpose, extension.tool, extension.server]
+        .every(value => typeof value === "string" && value.trim()) ||
+      [...required, ...(optional ?? [])].some(row => row.member === extension.member &&
+        row.operation === extension.operation && row.resource === extension.resource))) return false;
   const available = new Set((optional ?? []).map(readScope));
   return addition.missing.every(row => row?.tool && available.delete(readScope(row)));
 }
@@ -230,13 +241,45 @@ export function reviewGroups(review) {
   };
 }
 
+// A local scope and its one optional binding are a single reviewed update.
+// Compare the complete wire document, including the fixed inputs, without
+// relying on the order in which the host serialized object keys.
+function matchesExtension(review, extension, bindings, project) {
+  const { member, operation, resource, purpose, tool, server } = extension;
+  const local_read_v1 = { member, operation, resource, purpose };
+  const source = { project };
+  const [binding] = bindings;
+  if (bindings.length !== 1 || typeof project !== "string" || !project) return false;
+  const row = { ...local_read_v1, tool };
+  if (binding.kind === "text") {
+    const description = review?.source?.snapshots?.[0]?.description;
+    if (description !== undefined && typeof description !== "string") return false;
+    source.snapshots = [{ ...row, operator_reviewed: true, data: { text: binding.text },
+      ...(description !== undefined && { description }) }];
+  } else if (["public", "hosted", "oauth"].includes(binding.kind)) {
+    const remote = { ...row, server, raw_operation: binding.operation, public_arguments: binding.public_arguments };
+    if (binding.kind === "hosted") remote.hosted = binding.hosted;
+    else remote.url = binding.url;
+    if (binding.kind === "public") {
+      remote.public_definition_sha256 = binding.definition_sha256;
+      if (binding.public_result_kib !== undefined) remote.public_result_kib = binding.public_result_kib;
+    } else remote.account = binding.account;
+    source.http_reads = [remote];
+  } else return false;
+  return canonicalJson(review) === canonicalJson({ local_read_v1, source });
+}
+
 // Check both timing and membership. Optional sources must never appear in the
 // startup section, even if their member and resource also occur there.
-export function checkPreview(prepared, services, bindings) {
-  const { review } = prepared;
+export function checkPreview(prepared, services, bindings, project) {
+  const addition = services.addition;
+  const extension = addition?.extension;
+  const review = extension ? prepared.review?.source : prepared.review;
+  if (extension ? !matchesExtension(prepared.review, extension, bindings, project) :
+      (review && ("local_read_v1" in review || "source" in review)))
+    throw new Error("The update does not match the new read and source. Check the stopped team again.");
   if (!review?.project || !prepared.review_id || !/^[a-f0-9]{64}$/.test(prepared.destination_sha256))
     throw new Error("The destination preview is incomplete. Review the sources again.");
-  const addition = services.addition;
   if (prepared.epoch !== addition?.epoch ||
       (addition?.retry_sha256 && prepared.destination_sha256 !== addition.retry_sha256))
     throw new Error("The review does not match the current service update. Check the stopped colony again.");

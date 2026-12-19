@@ -184,13 +184,38 @@ pub(super) async fn verify_resume(state: &Path, supplied: &MobDefinition) -> Res
     }
 }
 
+// An extension always needs a previously committed definition, including
+// on Start::Open. Refuse before opening accounts and again at declaration.
+pub(super) async fn require_deployed(state: &Path) -> Result<()> {
+    snapshot(&state.join(EVENT_LOG_DB_FILE_NAME))
+        .await?
+        .ok_or("no existing team definition at this destination")?;
+    Ok(())
+}
+
+pub(super) enum Change {
+    Open,
+    Reopen,
+    Append(NonZeroU64),
+}
+
+impl Change {
+    pub(super) fn new(apply_at: Option<NonZeroU64>, extended: bool) -> Self {
+        match apply_at {
+            Some(epoch) => Self::Append(epoch),
+            None if extended => Self::Reopen,
+            None => Self::Open,
+        }
+    }
+}
+
 pub(super) async fn configure(
     store: &dyn ToolkitStore,
     generation: Uuid,
     digests: &[ContentDigest],
     state: &Path,
     supplied: &MobDefinition,
-    apply_at: Option<NonZeroU64>,
+    change: Change,
     previous: impl FnOnce(usize) -> Result<MobDefinition>,
 ) -> Result<Option<Update>> {
     let pins = existing(store, generation, digests).await?;
@@ -200,7 +225,7 @@ pub(super) async fn configure(
     }
     let path = state.join(EVENT_LOG_DB_FILE_NAME);
     let Some(snapshot) = snapshot(&path).await? else {
-        if apply_at.is_some() {
+        if !matches!(change, Change::Open) {
             return Err("no existing team definition at this destination".into());
         }
         pin(store, generation, digests).await?;
@@ -211,7 +236,7 @@ pub(super) async fn configure(
         if old_len != digests.len() {
             return Err("stored team already has these gates without matching file pins".into());
         }
-        if apply_at.is_some() {
+        if matches!(change, Change::Append(_)) {
             return Err(DeclarationError::AlreadyApplied.into());
         }
         return Ok(None);
@@ -230,7 +255,7 @@ pub(super) async fn configure(
     if proposal.observed_revision() != epoch {
         return Err("the stored definition changed during review".into());
     }
-    if apply_at.map(NonZeroU64::get) != Some(epoch) {
+    if !matches!(change, Change::Append(requested) if requested.get() == epoch) {
         return Err(DeclarationError::Review {
             fields: proposal.diverged_fields().to_vec(),
             epoch,
@@ -453,6 +478,125 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_requires_a_stopped_committed_team_and_replays_exact_prefixes() -> Result<()>
+    {
+        use super::super::{LocalDeployment, ReviewedFile, Start, pinned_additions};
+        use serde_json::{Value, json};
+
+        let temp = tempfile::tempdir()?;
+        let root = &temp.path().join("host");
+        let project = "extend-stopped";
+        let mut team: Value = serde_json::from_str(
+            &include_str!("../../../tests/fixtures/portable/team.json")
+                .replace("launch-brief", project),
+        )?;
+        // No startup sources or optional reads on the original deployment.
+        team["requirements"]["needs"] = json!([]);
+        team["requirements"]["may_request"] = json!([]);
+        let design = serde_json::to_vec(&team)?;
+        let digest = ContentDigest::of_bytes(&design);
+        let files = ["one", "two"].map(|resource| {
+            let scope = json!({"member":"researcher:main", "operation":"documents.read",
+                "resource":resource, "purpose":"fact-check"});
+            let mut row = scope.clone();
+            row["operator_reviewed"] = json!(true);
+            row["tool"] = json!(format!("read_{resource}"));
+            row["description"] = json!("Verified text excerpt");
+            row["data"] = json!({"text":"Reviewed data"});
+            serde_json::to_vec(&json!({"local_read_v1":scope,
+                "source":{"project":project,"snapshots":[row]}}))
+            .unwrap()
+        });
+        let pins = files.each_ref().map(|bytes| ContentDigest::of_bytes(bytes));
+        let deployment = |count: usize| {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(&design, &digest).unwrap(),
+                None,
+                files
+                    .iter()
+                    .zip(&pins)
+                    .take(count)
+                    .map(|(bytes, pin)| ReviewedFile::new(bytes, pin).unwrap()),
+                |_, _| true,
+            )
+        };
+        let open = |count| {
+            deployment(count)
+                .unwrap()
+                .prepare(root, Start::Open, |_| panic!("snapshot only"))
+        };
+        assert!(Box::pin(open(1)).await.is_err());
+        assert!(!root.exists());
+        let pending = Box::pin(open(0)).await?;
+        let selected = pending.selection.clone();
+        let state = pending.generation_dir.clone();
+        drop(pending);
+        assert!(Box::pin(open(1)).await.is_err());
+        let observed = || pinned_additions(root, project, &digest, None);
+        assert_eq!(observed().await?, Some((selected.clone(), vec![])));
+
+        let initial = Box::pin(open(0)).await?;
+        let runtime = Box::pin(initial.prepared.builder.build()).await?;
+        assert!(Box::pin(open(1)).await.is_err());
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+        let review = async |count| {
+            deployment(count)?
+                .addition_review(root, &selected, || panic!("snapshot only"))
+                .await
+        };
+        let epoch = Box::pin(review(0)).await?.unwrap().epoch;
+        let append = |count, epoch| {
+            deployment(count).unwrap().prepare(
+                root,
+                Start::Append {
+                    epoch,
+                    expected: Some(&selected),
+                },
+                |_| panic!("snapshot only"),
+            )
+        };
+        assert!(Box::pin(append(2, epoch)).await.is_err());
+        assert!(
+            Box::pin(append(1, epoch.checked_add(1).unwrap()))
+                .await
+                .is_err()
+        );
+        assert!(Box::pin(open(1)).await.is_err());
+        assert_eq!(observed().await?, Some((selected.clone(), vec![])));
+
+        // Recover the exact wrapper after interruption between pin and commit.
+        let store = deployment(0)?.open_selection_store(root)?;
+        pin(&store, selected.generation, &pins[..1]).await?;
+        let pending = Box::pin(review(1)).await?.unwrap();
+        assert!(pending.retry_last);
+        assert_eq!(pending.epoch, epoch);
+        let first = Box::pin(append(1, epoch)).await?;
+        assert!(first.update.is_some());
+        assert_eq!(first.prepared.optional_reads.len(), 1);
+        drop(first);
+        let next = Box::pin(review(1)).await?.unwrap();
+        assert!(!next.retry_last);
+        assert!(next.epoch > epoch);
+        assert!(Box::pin(append(2, epoch)).await.is_err());
+        let second = Box::pin(append(2, next.epoch)).await?;
+        assert!(second.update.is_some());
+        assert_eq!(second.selection, selected);
+        drop(second);
+        assert_eq!(observed().await?, Some((selected.clone(), pins.to_vec())));
+        assert!(Box::pin(open(1)).await.is_err());
+        let resumed =
+            Box::pin(deployment(2)?.resume_selected(root, &selected, |_| panic!("snapshot only")))
+                .await?;
+        assert_eq!(resumed.generation_dir, state);
+        assert_eq!(resumed.selection.active, digest);
+        assert_eq!(resumed.prepared.optional_reads.len(), 2);
+        assert!(resumed.update.is_none());
+        Ok(())
+    }
+
     fn files() -> [ContentDigest; 3] {
         [b"a", b"b", b"c"].map(|bytes| ContentDigest::of_bytes(bytes))
     }
@@ -501,9 +645,15 @@ mod tests {
         assert_eq!(pinned(&store, generation).await.unwrap(), pins);
         assert!(verify_resume(&state, &desired).await.is_err());
         let retry = |at, old: MobDefinition| {
-            configure(&store, generation, pins, &state, &desired, at, move |_| {
-                Ok(old)
-            })
+            configure(
+                &store,
+                generation,
+                pins,
+                &state,
+                &desired,
+                Change::new(at, false),
+                move |_| Ok(old),
+            )
         };
         assert!(retry(None, prior.clone()).await.is_err());
         assert!(retry(NonZeroU64::new(2), prior.clone()).await.is_err());

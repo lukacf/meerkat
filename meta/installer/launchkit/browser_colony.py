@@ -41,6 +41,7 @@ _COMMANDS = {
         "registry": {"keyword", "confirm"},
         "discover": {"url", "confirm"},
         "inspect": {"url", "operation"},
+        "extend_read": {"member", "operation", "resource", "purpose"},
         "prepare": {"bindings"},
         "skip": set(),
         "authorize": {"review_id", "destination_sha256", "confirm"},

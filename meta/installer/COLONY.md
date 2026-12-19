@@ -205,6 +205,30 @@ untrusted text.
    the member’s grant separately. Replace schedules for the previous
    team revision. Check prior results before starting a new run.
 
+### When the original plan has no matching read
+
+You can add one optional read to a deployed colony on this computer.
+The saved Guide plan, startup access and member identities stay the same.
+
+1. In **Manage colony**, check for unfinished work and schedules. Choose
+   **Stop colony**, confirm the stop, then choose **Review restart**.
+   Open the team and services review.
+2. Choose **Add a read** and select the member. Give the read a logical
+   operation such as `documents.read`, a resource such as `learn-docs`
+   and a purpose such as `fact-check`. Use public names. The host checks
+   the request against the roster and existing reads.
+3. Choose **Choose a source**. You can use Finder here. Check the exact
+   service operation and inputs or the excerpt you supply. Review the new
+   read and its source together. **Discard service update** cancels the
+   proposal before approval.
+4. Apply the update and deploy. In **Manage colony**, review access for
+   that member separately. Existing grants can remain active. Replace
+   schedules tied to the earlier team revision.
+
+If the host stopped during an update, re-enter the same source and check
+the interrupted read before approving it again. The read remains pending
+until the host confirms the updated team definition.
+
 ### Ending a service grant
 
 In **Manage colony**, find the member and the read. Check the grant ID and

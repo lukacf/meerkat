@@ -186,7 +186,7 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
     <h4>{selected && <><mark>Selected read</mark>{" "}</>}{scope.member} · {scope.resource}</h4>
     <p>{scope.operation} · {scope.purpose}</p>
     <Field label="Source" value={draft.source} onChange={choose}>
-      <option value="">{optional ? "Leave unconfigured" : "Choose a source…"}</option>
+      <option value="">{optional && !services.addition?.extension ? "Leave unconfigured" : "Choose a source…"}</option>
       {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
         <option key={i} value={`hosted:${i}`}>{identity.publisher}/{identity.name} {identity.version} · {strategy}</option>)}
       <option value="oauth">MCP service with sign-in</option>
@@ -238,10 +238,12 @@ function Source({ scope, services, draft, replace, optional, selected, ...action
 function Review({ prepared, services, edit, run }) {
   const [confirm, setConfirm] = useState("");
   const { review, destination_sha256 } = prepared;
-  const { project } = review;
+  const { local_read_v1: extension } = review;
+  const source = extension ? review.source : review;
+  const { project } = source;
   const adding = prepared.epoch != null;
   const confirmation = approvalText(prepared);
-  const { required, optional } = reviewGroups(review);
+  const { required, optional } = reviewGroups(source);
   const omitted = (services.optional ?? []).filter(scope => !optional.some(row => row.tool === scope.tool));
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
@@ -260,8 +262,14 @@ function Review({ prepared, services, edit, run }) {
       <ReviewedSources rows={required} services={services} />
     </>}
     {optional.length > 0 && <>
-      <h4>Optional sources</h4>
-      <p>These reads stay off until you grant access separately after deployment.</p>
+      {extension ? <>
+        <h4>New local read and source</h4>
+        <p>This changes only this deployment. Startup access stays the same.
+          Grant this read separately after deployment.</p>
+      </> : <>
+        <h4>Optional sources</h4>
+        <p>These reads stay off until you grant access separately after deployment.</p>
+      </>}
       <ReviewedSources rows={optional} services={services} />
     </>}
     {omitted.length > 0 && <p>Left unconfigured · {omitted.map(row => row.member + " / " + row.resource).join(", ")}</p>}
@@ -317,15 +325,25 @@ function SavedGroup({ title, rows, compact }) {
   </details>;
 }
 
-function SavedSources({ summary }) {
+function SavedSources({ summary, localReads = [] }) {
   const { required, optional, skipped } = summary;
-  const compact = required.length + optional.length + skipped.length > 6;
+  const total = required.length + optional.length + skipped.length;
+  if (!total) return <p>This team has no saved service sources.</p>;
+  const compact = total > 6;
   return <section className="portable-reads" aria-label="Saved service sources">
     <h4>Saved sources</h4>
     <SavedGroup title="Available at startup" rows={required} compact={compact} />
     {optional.length > 0 && <p>Saving an optional source grants no access. Earlier grants may still be active.
       Check access after deployment before granting a read.</p>}
     <SavedGroup title="Optional sources" rows={optional} compact={compact} />
+    {localReads.length > 0 && <details>
+      <summary>Reads added on this computer ({localReads.length})</summary>
+      <p>These optional reads belong to this deployment. The portable team and startup access are unchanged.</p>
+      <ul>{localReads.map(row => <li key={row.sha256}>
+        {row.member} · {row.operation} on {row.resource} · Purpose {row.purpose}
+        <small>Update SHA-256 <code>{row.sha256}</code></small>
+      </li>)}</ul>
+    </details>}
     <SavedGroup title="Skipped optional reads" rows={skipped} compact={compact} />
   </section>;
 }
@@ -357,16 +375,53 @@ function Account({ server, services, run }) {
   </section>;
 }
 
-// The parent keys the initial setup by review ID. A new host revision
-// invalidates drafts and confirmations for the previous stopped team.
+function NewRead({ members, cancel, run }) {
+  const [member, setMember] = useState("");
+  const [operation, setOperation] = useState("");
+  const [resource, setResource] = useState("");
+  const [purpose, setPurpose] = useState("");
+  const name = value => /^[a-z][a-z0-9_-]*$/.test(value);
+  const validOperation = operation.length <= 192 && operation.includes(".") && operation.split(".").every(name);
+  const validLabel = value => value.length <= 80 && name(value);
+  const complete = members.includes(member) && validOperation && validLabel(resource) && validLabel(purpose);
+  return <section className="portable-workflows" aria-label="Add a read">
+    <h3>Add a read</h3>
+    <p>This adds an optional read only to this deployment on this computer. The portable team and startup access
+      stay the same. You’ll review a source here and grant access separately after deployment.</p>
+    <p>If you apply the update, replace existing daily schedules after deployment.</p>
+    <Field label="Member" value={member} onChange={setMember}>
+      <option value="">Choose a member…</option>
+      {members.map(id => <option key={id} value={id}>{id}</option>)}
+    </Field>
+    <p>Use public names without secrets. Name the read here, then choose the service and its operation
+      after the host checks these names.</p>
+    <Field label="Operation" placeholder="documents.read" value={operation} onChange={setOperation} />
+    {operation && !validOperation && <p role="alert">Use a dotted operation such as documents.read, up to 192 characters.</p>}
+    <Field label="Resource" placeholder="learn-docs" value={resource} onChange={setResource} />
+    {resource && !validLabel(resource) && <p role="alert">Use a resource such as learn-docs, up to 80 characters.</p>}
+    <Field label="Purpose" placeholder="fact-check" value={purpose} onChange={setPurpose} />
+    {purpose && !validLabel(purpose) && <p role="alert">Use a purpose such as fact-check, up to 80 characters.</p>}
+    <div className="portable-export-actions">
+      <Action onClick={cancel}>Cancel new read</Action>
+      <Action primary disabled={!complete} onClick={() => run({ action: "extend_read", member, operation, resource, purpose })}>
+        Choose a source
+      </Action>
+    </div>
+  </section>;
+}
+
+// A new revision or local scope invalidates drafts and confirmations,
+// even when the host discards and replaces a read at the same revision.
 export function ColonyServices(props) {
-  return <ServiceEditor key={props.services.addition?.epoch ?? "initial"} {...props} />;
+  const { epoch, extension, retry_sha256 } = props.services.addition ?? {};
+  const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256]);
+  return <ServiceEditor key={key} {...props} />;
 }
 
 // The stopped host can allocate a different tool. Match the declared read
 // against the current missing slots before showing any member-provided text.
 function requestedScope(hint, optional, addition) {
-  if (!addition || addition.pending || addition.retry_sha256 || !validReadHint(hint)) return;
+  if (!addition || addition.extension || addition.pending || addition.retry_sha256 || !validReadHint(hint)) return;
   const matches = row => row.member === hint.identity && row.operation === hint.operation &&
     row.resource === hint.resource && row.purpose === hint.purpose;
   const declared = optional.filter(matches);
@@ -375,12 +430,13 @@ function requestedScope(hint, optional, addition) {
     !Object.hasOwn(row, "operator_reviewed") || row.operator_reviewed === true)) return missing[0];
 }
 
-function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
+function ServiceEditor({ services, project, request, busy, onReady, requestedRead }) {
   const [drafts, setDrafts] = useState({});
   const [inventory, setInventory] = useState(null);
   const [prepared, setPrepared] = useState(null);
   const [finderId, setFinderId] = useState(null);
   const [editing, setEditing] = useState(!!services.addition?.pending);
+  const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState(false);
@@ -390,12 +446,13 @@ function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
   const saved = savedSourceSummary(services);
   const valid = saved !== null && matchesOptionalReads(services);
   const addition = valid && services.addition;
-  const selected = authorized === true && !interrupted && requestedScope(requestedRead, services.optional, addition);
-  const adding = !!(authorized && addition && (editing || addition.pending || addition.retry_sha256));
-  const choices = adding ? { ...services, required: [], optional: addition.missing } : services;
+  const extension = addition?.extension;
+  const selected = authorized === true && !interrupted && requestedScope(requestedRead, services.optional ?? [], addition);
+  const adding = !!(authorized && addition && (extension || editing || addition.pending || addition.retry_sha256));
+  const choices = adding ? { ...services, required: [], optional: extension ? [extension] : addition.missing } : services;
   const { required, optional = [] } = choices;
   const skip = !required.length && !optional.some(row => drafts[scopeKey(row)]?.kind);
-  const ready = valid && authorized === true && services.ready === true && !adding && !uncertain && !checking;
+  const ready = valid && authorized === true && services.ready === true && !creating && !adding && !uncertain && !checking;
   useLayoutEffect(() => { onReady(ready); }, [ready, onReady]);
   useEffect(() => { if (error) alert.current?.focus(); }, [error]);
 
@@ -436,7 +493,7 @@ function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
       if (skip && !interrupted && !adding) return run({ action: "skip" });
       const draftsInOrder = [...required, ...optional].map(scope => drafts[scopeKey(scope)] ?? {});
       const command = prepareReads(choices, draftsInOrder);
-      run(command, result => setPrepared(checkPreview(result, choices, command.bindings)));
+      run(command, result => setPrepared(checkPreview(result, choices, command.bindings, project)));
     } catch (failure) { setError(failure.message); }
   }
 
@@ -484,9 +541,14 @@ function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
           {required.map(scope => source(scope, false))}
         </>}
         {optional.length > 0 && <>
-          <h3>{adding ? "Additional optional services" : "Optional services"}</h3>
-          <p>Choose sources for reads you may grant later. Each needs a separate approval after deployment.
-            You can add skipped sources while the colony is stopped.</p>
+          {extension ? <>
+            <h3>Source for the new local read</h3>
+            <p>Choose a source to review with this read. You can grant access separately after deployment.</p>
+          </> : <>
+            <h3>{adding ? "Additional optional services" : "Optional services"}</h3>
+            <p>Choose sources for reads you may grant later. Each needs a separate approval after deployment.
+              You can add skipped sources while the colony is stopped.</p>
+          </>}
           {optional.map(scope => source(scope, true))}
         </>}
         <Action primary disabled={skip && (interrupted || adding)} onClick={prepare}>
@@ -499,12 +561,14 @@ function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
       }} run={run} />}
       {adding && !addition.retry_sha256 &&
         <Action onClick={() => run({ action: "skip" })}>Discard service update</Action>}
-      {authorized && !adding && <>
+      {authorized && !adding && creating && <NewRead members={services.extend_members ?? []} run={run}
+        cancel={() => { setCreating(false); setError(""); }} />}
+      {authorized && !adding && !creating && <>
         <h3>Service setup</h3>
         {destination_sha256 && <p>Approved destination SHA-256 <code>{destination_sha256}</code></p>}
         {additions_sha256.map(hash => <p key={hash}>Approved update SHA-256 <code>{hash}</code></p>)}
         {!saved && !destination_sha256 && !additions_sha256.length && <p>No optional sources configured.</p>}
-        {saved ? <SavedSources summary={saved} /> : optional.length > 0 && (destination_sha256 || additions_sha256.length > 0) &&
+        {saved ? <SavedSources summary={saved} localReads={services.local_reads} /> : optional.length > 0 && (destination_sha256 || additions_sha256.length > 0) &&
           <p>After deployment, sign in to optional services as needed and review a separate grant for each read.</p>}
         {addition?.missing.length > 0 && <>
           {!saved && <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>}
@@ -512,6 +576,8 @@ function ServiceEditor({ services, request, busy, onReady, requestedRead }) {
             {" on "}<bdi>{selected.resource}</bdi> for <bdi>{selected.purpose}</bdi></p>}
           <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
         </>}
+        {services.extend_members?.length > 0 &&
+          <Action onClick={() => { setCreating(true); setNotice(""); setError(""); }}>Add a read</Action>}
         {services.servers.length > 0 && <>
           <p>The host handles sign-in. Follow the provider’s prompts in your browser.</p>
           <p>Wrong account or operation? Cancel setup and ask the Guide to copy the plan

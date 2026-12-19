@@ -37,7 +37,7 @@ use meerkat_connect::{
         PortableTeam,
         destination::DestinationReads,
         host::PreparedMetaTeam,
-        local::{DeclarationError, LocalDeployment, ReviewedFile, Start},
+        local::{DeclarationError, LocalDeployment, ReviewedFile, Start, local_plan},
         selection::{ContentDigest, TeamSelection},
     },
 };
@@ -63,7 +63,7 @@ struct Options {
     /// Required with --destination at startup. Use the digest reviewed with --check.
     #[arg(long, requires = "destination", visible_alias = "snapshots-sha256")]
     destination_sha256: Option<String>,
-    /// Append a file of previously unconfigured optional reads. Repeat in order.
+    /// Include reviewed optional read files in order, including any local declarations.
     #[arg(long)]
     add_reads: Vec<PathBuf>,
     /// Reviewed SHA-256 for each --add-reads file, in the same order.
@@ -147,12 +147,33 @@ fn catalog_with_additions(
     source: Option<&[u8]>,
     additions: &[Vec<u8>],
 ) -> Result<DestinationReads> {
+    catalog_sources(team, source, additions.iter().map(Vec::as_slice))
+}
+
+// Unwrap only for the catalog. File approval, selection and schedule bindings
+// all use the original export and the complete ordered additions.
+pub(crate) fn local_catalog(
+    project: &str,
+    team_bytes: &[u8],
+    base: Option<&[u8]>,
+    additions: &[Vec<u8>],
+) -> Result<(PortableTeam, DestinationReads)> {
+    let (team, sources) = local_plan(project, team_bytes, additions.iter().map(Vec::as_slice))?;
+    let records = catalog_sources(&team, base, sources)?;
+    Ok((team, records))
+}
+
+fn catalog_sources<'a>(
+    team: &PortableTeam,
+    source: Option<&[u8]>,
+    additions: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<DestinationReads> {
     // A single trusted operator supplies the local records. Core checks
     // the member session and grants. Other hosts can narrow local access.
     Ok(DestinationReads::parse_with_public_reads(
         team,
         source,
-        additions.iter().map(Vec::as_slice),
+        additions,
         |_, _| true,
         report::source(),
     )?)
@@ -286,13 +307,12 @@ async fn run_team(
         .collect::<Result<Vec<_>>>()
         .map_err(|_| "additional reads differ from the reviewed SHA-256")?;
     if options.check {
-        let team = PortableTeam::parse(project, &bytes)?;
         let startup_draft = options
             .draft_startup
             .as_ref()
             .map(|_| {
                 draft::startup_with_policy(
-                    &team,
+                    &PortableTeam::parse(project, &bytes)?,
                     &mut std::io::stdin().lock(),
                     allow_public(config),
                 )
@@ -304,10 +324,10 @@ async fn run_team(
             .iter()
             .map(|bytes| ContentDigest::of_bytes(bytes))
             .collect::<Vec<_>>();
-        let catalog = |team, additions: &[Vec<u8>]| {
-            catalog_with_additions(team, destination.map(Vec::as_slice), additions)
+        let catalog = |additions: &[Vec<u8>]| {
+            local_catalog(project, &bytes, destination.map(Vec::as_slice), additions)
         };
-        let mut records = catalog(&team, &additions)?;
+        let (mut team, mut records) = catalog(&additions)?;
         // Only offer scopes that the host would report as unconfigured. Validate
         // the proposed bytes through exactly the same path as an --add-reads file.
         let check_reads = |sources: &DestinationReads| {
@@ -320,8 +340,7 @@ async fn run_team(
             http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
         };
         if options.draft_read.is_some() {
-            let current =
-                PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
+            let current = team.prepare_meta(Some(check_reads(&records)?))?;
             let draft = draft::collect_with_policy(
                 project,
                 &current.unconfigured_reads,
@@ -331,7 +350,7 @@ async fn run_team(
             )?;
             digests.push(ContentDigest::of_bytes(&draft));
             additions.push(draft);
-            records = catalog(&team, &additions)?;
+            (team, records) = catalog(&additions)?;
         }
         // Validate all optional names and routes before creating any durable state.
         // The check uses a memory-only account service and starts no server.
@@ -588,7 +607,7 @@ async fn serve(
         builder.keep_gating_state(true)
     };
     let review = if inputs.options.interactive || inputs.unattended {
-        let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
+        let (team, sources) = inputs.reviewed_plan()?;
         let mut flows = operator::Workflows::from_team(&team)?;
         flows.binding = daily::binding(inputs);
         let managed = guided && cfg!(unix) && inputs.managed();
@@ -598,7 +617,7 @@ async fn serve(
             None
         };
         let names = if finder.is_some() {
-            inputs.reserved_names()?
+            inputs.reserved_names(sources)?
         } else {
             Default::default()
         };

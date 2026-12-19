@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import React, { act } from "react";
 import { checkColonyStatus, openColonyConsole } from "./colony-setup.mjs";
 import { startColonySession, colonyFetch } from "./colony-session.mjs";
+import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 
@@ -67,6 +69,86 @@ test("the startup review must cover the compiled team and every requested read",
   assert.throws(() => checkColonyStatus({ ...status, team }, 8, optionalFile));
   const result = { ...status, team, services: { required: [], optional: [read] } };
   assert.equal(checkColonyStatus(result, 8, optionalFile), result);
+});
+
+test("the host can offer roster members and return the exact requested read before it is applied", () => {
+  const member = "writer:main";
+  const read = { member, operation: "documents.read", resource: "learn-docs", purpose: "fact-check" };
+  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { needs: [], may_request: [] } });
+  const file = { portable_team_sha256: "b".repeat(64), portable_team: team };
+  const status = { version: 1, status: "review", review_id: "stopped", sha256: file.portable_team_sha256, team };
+  const check = (patch, command) => checkColonyStatus({ ...status,
+    services: { authorized: true, required: [], optional: [], extend_members: [member], ...patch } }, 1, file, command);
+  const command = { action: "extend_read", ...read };
+  assert.ok(check({}));
+  assert.ok(check({ addition: { extension: read } }, command));
+  for (const patch of [{ extend_members: ["other:main"] }, { extend_members: [member, member] }, { authorized: false },
+    { required: [read] }, { optional: [read] }]) assert.throws(() => check(patch));
+  assert.throws(() => check({}, command));
+  assert.throws(() => check({ addition: { extension: { ...read, resource: "other" } } }, command));
+});
+
+test("a stopped team with no original reads offers setup and pauses deployment while adding one", async t => {
+  const window = browser(t);
+  window.sessionStorage.setItem("forge.colony.session", "y".repeat(43));
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  const { BrowserColonySetup } = await loadTestModule("colony-setup.jsx", { loader: { ".css": "empty" } });
+  const { createRoot } = await import("react-dom/client");
+  const member = "writer:main";
+  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { project: "trails", needs: [], may_request: [] } });
+  const file = { portable_team: team, portable_team_sha256: "a".repeat(64) };
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(options.method ?? "GET");
+    return Response.json({ version: 1, status: "review", review_id: "stopped", team, sha256: file.portable_team_sha256,
+      services: { authorized: true, ready: true, required: [], optional: [], saved_sources: [], servers: [],
+        extend_members: [member], addition: null } });
+  };
+  const root = createRoot(document.querySelector("main"));
+  const previous = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => root.render(React.createElement(BrowserColonySetup, { guideId: "example", version: 1,
+      plan: { project: { name: "Trails", slug: "trails" } }, review: { file, ownsSelection: () => true } })));
+    const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
+    assert.equal(button("Deploy").disabled, false);
+    await act(async () => button("Add a read").click());
+    assert.ok(button("Deploy").disabled);
+    await act(async () => button("Cancel new read").click());
+    assert.equal(button("Deploy").disabled, false);
+    assert.deepEqual(calls, ["GET"]);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
+});
+
+test("committed local reads require ordered distinct updates, optional saved sources and the original declarations", () => {
+  const member = "lead:main";
+  const declared = { member, operation: "map.read", resource: "trails", purpose: "update", effect: "read" };
+  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { needs: [], may_request: [declared] } });
+  const file = { portable_team_sha256: "b".repeat(64), portable_team: team };
+  const first = { member, operation: "documents.read", resource: "learn-docs", purpose: "fact-check", sha256: "d".repeat(64) };
+  const second = { ...first, resource: "maps", sha256: "e".repeat(64) };
+  const local_reads = [first, second];
+  const saved_sources = local_reads.map(({ sha256, ...read }) =>
+    ({ ...read, tool: read.resource, kind: "excerpt", operator_reviewed: true }));
+  const services = { required: [], authorized: true, saved_sources, local_reads, optional: [declared, ...saved_sources],
+    additions_sha256: [first.sha256, "a".repeat(64), second.sha256] };
+  const check = patch => checkColonyStatus({ version: 1, status: "review", review_id: "stopped",
+    sha256: file.portable_team_sha256, team, services: { ...services, ...patch } }, 1, file);
+  assert.ok(check({}));
+  for (const patch of [{ local_reads: [] }, { optional: saved_sources }, { optional: [declared] }, { required: [first] },
+    { local_reads: [second, first] }, { additions_sha256: [second.sha256] }, { additions_sha256: [first.sha256, first.sha256] },
+    { local_reads: [{ ...first, extra: true }, second] },
+    { saved_sources: [] }, { saved_sources: [{ ...saved_sources[0], operator_reviewed: false }, saved_sources[1]] },
+    { saved_sources: [{ ...saved_sources[0], purpose: "other" }, saved_sources[1]] }]) assert.throws(() => check(patch));
+  for (const bad of [{ ...first, member: "other:main" }, { ...first, sha256: second.sha256 },
+    { ...first, operation: declared.operation, resource: declared.resource }]) {
+    assert.throws(() => check({ local_reads: [bad, second], optional: [declared, bad, second],
+      saved_sources: [{ ...saved_sources[0], ...bad }, saved_sources[1]] }));
+  }
 });
 
 test("Console receives one transient POST field at the host's local admission endpoint", t => {

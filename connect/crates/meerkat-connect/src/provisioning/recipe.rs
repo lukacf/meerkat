@@ -256,6 +256,19 @@ impl Recipe {
         Ok(location)
     }
 
+    pub(super) fn valid_entrypoint(entrypoint: &str) -> bool {
+        !(entrypoint.len() > 240
+            || ![".js", ".mjs", ".cjs"]
+                .into_iter()
+                .any(|ext| entrypoint.ends_with(ext))
+            || entrypoint.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }))
+    }
+
     fn validate_inputs(&self) -> Result<(), RecipeError> {
         if self.license.chars().any(char::is_control) {
             return Err(RecipeError::Invalid("expected plain license text"));
@@ -264,16 +277,7 @@ impl Recipe {
             Id::new(key)?;
         }
         // Staging repeats these checks against the actual script and expanded argv.
-        if self.entrypoint.len() > 240
-            || ![".js", ".mjs", ".cjs"]
-                .into_iter()
-                .any(|ext| self.entrypoint.ends_with(ext))
-            || self.entrypoint.split('/').any(|part| {
-                matches!(part, "" | "." | "..")
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
+        if !Self::valid_entrypoint(&self.entrypoint)
             || self.arguments.len() > 128
             || self.arguments.iter().any(|arg| {
                 arg.len() > 8192 || arg.contains('$') || arg.chars().any(char::is_control)

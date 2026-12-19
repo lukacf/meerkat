@@ -285,9 +285,10 @@ impl Review {
                 let software = files.store.review(&pin)?;
                 self.installed.insert(
                     tool.to_owned(),
-                    json!({
-                        "tool":tool, "receipt_sha256":pin, "software":software,
-                    }),
+                    package::Installed {
+                        view: json!({"tool":tool, "receipt_sha256":pin, "software":software}),
+                        input_schema_json: None,
+                    },
                 );
             }
             Some(pins.last().ok_or("Missing addition pin.")?.clone())

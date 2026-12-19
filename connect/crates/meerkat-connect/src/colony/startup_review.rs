@@ -50,6 +50,18 @@ pub(super) enum Action {
         mode: finder::Mode,
         need: String,
     },
+    FinderPackages {
+        tool: String,
+        model: String,
+        need: String,
+        package_ids: Vec<ContentDigest>,
+    },
+    FinderInstalledDraft {
+        tool: String,
+        model: String,
+        need: String,
+        receipt_sha256: ContentDigest,
+    },
     FinderSelect {
         model: String,
         need: String,
@@ -67,6 +79,17 @@ pub(super) enum Action {
         confirm: String,
     },
     Registry(Search),
+    PreviewPackageListing(Box<package::listing::Discover>),
+    ListPackageTools {
+        review_id: Uuid,
+        review_sha256: ContentDigest,
+        confirm: String,
+    },
+    SelectPackageTool {
+        review_id: Uuid,
+        review_sha256: ContentDigest,
+        operation: Id,
+    },
     InspectPackage(Box<package::Inspect>),
     InstallPackage {
         review_id: Uuid,
@@ -230,8 +253,8 @@ pub(super) struct Review {
     interrupted: bool,
     question: Option<finder::Question>,
     registry: Registry,
-    package: Option<Box<package::Pending>>,
-    installed: BTreeMap<String, Value>,
+    package: Option<package::Step>,
+    installed: BTreeMap<String, package::Installed>,
     inventory: Option<PublicInventory>,
     inspected: BTreeMap<(String, Id), PublicInspection>,
 }
@@ -571,7 +594,18 @@ impl Review {
             view["local_reads"] = json!(update.local_reads);
             if public && (node().is_some() || !self.installed.is_empty()) {
                 view["allow_packages"] = json!(true);
-                view["installed"] = json!(self.installed.values().collect::<Vec<_>>());
+                if node().is_some() {
+                    view["allow_package_listing"] = json!(true);
+                    if !providers.is_empty() && !update.retrying() {
+                        view["allow_package_finder"] = json!(true);
+                    }
+                }
+                view["installed"] = json!(
+                    self.installed
+                        .values()
+                        .map(|item| &item.view)
+                        .collect::<Vec<_>>()
+                );
             }
         }
         Ok(view)
@@ -595,8 +629,16 @@ impl Review {
         }
         if matches!(
             action,
-            Action::InspectPackage(_) | Action::InstallPackage { .. }
-        ) {
+            Action::FinderPackages { .. }
+                | Action::FinderInstalledDraft { .. }
+                | Action::PreviewPackageListing(_)
+                | Action::ListPackageTools { .. }
+                | Action::SelectPackageTool { .. }
+                | Action::InspectPackage(_)
+                | Action::InstallPackage { .. }
+        ) || (matches!(action, Action::FinderQuery { .. })
+            && question.as_ref().is_some_and(finder::Question::is_package))
+        {
             let addition = self
                 .addition
                 .as_ref()
@@ -614,37 +656,124 @@ impl Review {
             .await?
             .filter(|c| c.revision == addition.revision)
             .ok_or("Review the current stopped team again.")?;
-            match action {
-                Action::InspectPackage(request) => {
-                    // Inspection is read-only. Release before the network request.
-                    // Install takes a new claim through the final staging write.
+            if let Action::FinderInstalledDraft { tool, .. } | Action::FinderPackages { tool, .. } =
+                &action
+                && (node().is_none()
+                    || !addition
+                        .choices()?
+                        .iter()
+                        .any(|(_, candidate, _)| candidate == tool))
+            {
+                return Err("Select a missing optional read with local package support.".into());
+            }
+            use package::Step;
+            let next = match action {
+                Action::FinderInstalledDraft {
+                    tool,
+                    model,
+                    need,
+                    receipt_sha256,
+                } => {
+                    let preview = finder::Question::installed(
+                        team,
+                        config,
+                        model,
+                        need,
+                        self,
+                        tool,
+                        receipt_sha256,
+                    )?;
+                    return self.review_question(preview);
+                }
+                Action::FinderPackages {
+                    tool: _,
+                    model,
+                    need,
+                    package_ids,
+                } => {
                     drop(claim);
+                    let preview = finder::Question::packages(
+                        team,
+                        config,
+                        model,
+                        need,
+                        &self.registry,
+                        &package_ids,
+                    )?;
+                    return self.review_question(preview);
+                }
+                Action::FinderQuery { review_id, confirm } => {
+                    drop(claim);
+                    let preview = question.ok_or("Review the package question again.")?;
+                    return Box::pin(preview.query(team, config, review_id, confirm, self)).await;
+                }
+                Action::PreviewPackageListing(_) | Action::InspectPackage(_) => {
+                    // Release before a network request. Any execution or
+                    // installation must take a fresh claim for the same epoch.
+                    drop(claim);
+                    let tool = match &action {
+                        Action::PreviewPackageListing(request) => &request.tool,
+                        Action::InspectPackage(request) => &request.tool,
+                        _ => unreachable!(),
+                    };
                     if !addition
                         .choices()?
                         .iter()
-                        .any(|(_, tool, _)| *tool == request.tool)
+                        .any(|(_, candidate, _)| candidate == tool)
                     {
                         return Err("Select a missing read on this team.".into());
                     }
                     let node = node().ok_or("No host Node installation available.")?;
-                    let (pending, view) = Box::pin(request.preview(&node)).await?;
-                    self.package = Some(Box::new(pending));
-                    return Ok(view);
+                    match action {
+                        Action::PreviewPackageListing(request) => {
+                            Box::pin(request.preview(&node)).await?
+                        }
+                        Action::InspectPackage(request) => {
+                            let (pending, view) = Box::pin(request.preview(&node)).await?;
+                            (Step::Install(Box::new(pending)), view)
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Action::ListPackageTools {
+                    review_id,
+                    review_sha256,
+                    confirm,
+                } => {
+                    let Some(Step::Launch(launch)) = package else {
+                        return Err("Review the software before listing its tools.".into());
+                    };
+                    Box::pin(launch.list(review_id, review_sha256, &confirm)).await?
+                }
+                Action::SelectPackageTool {
+                    review_id,
+                    review_sha256,
+                    operation,
+                } => {
+                    let Some(Step::Select(selection)) = package else {
+                        return Err("List available tools again.".into());
+                    };
+                    Box::pin(selection.choose(review_id, review_sha256, operation)).await?
                 }
                 Action::InstallPackage {
                     review_id,
                     review_sha256,
                     confirm,
                 } => {
-                    let pending = package.ok_or("Inspect the package before installing.")?;
+                    let Some(Step::Install(pending)) = package else {
+                        return Err("Inspect the package before installing.".into());
+                    };
                     let result =
                         Box::pin(pending.install(root, review_id, review_sha256, &confirm)).await?;
-                    let tool = result["tool"].as_str().ok_or("Missing installed tool.")?;
-                    self.installed.insert(tool.to_owned(), result.clone());
-                    return Ok(result);
+                    let view = result.view.clone();
+                    let tool = view["tool"].as_str().ok_or("Missing installed tool.")?;
+                    self.installed.insert(tool.to_owned(), result);
+                    return Ok(view);
                 }
                 _ => unreachable!(),
-            }
+            };
+            self.package = Some(next.0);
+            return Ok(next.1);
         }
         if let Action::Account {
             server,
@@ -829,7 +958,10 @@ impl Review {
                 let preview = question.ok_or("Review the public question first.")?;
                 Box::pin(preview.query(team, config, review_id, confirm, self)).await
             }
-            Action::Registry(search) => Ok(Box::pin(search.lookup(&self.registry)).await?.result),
+            Action::Registry(search) => {
+                let reply = Box::pin(search.lookup(&self.registry)).await?.result;
+                finder::identify_packages(reply)
+            }
             Action::LookupAccount { url, confirm } => {
                 if self.interrupted
                     || self
@@ -898,9 +1030,13 @@ impl Review {
                 self.inspected.insert(key, inspection);
                 Ok(result)
             }
-            Action::InspectPackage(_) | Action::InstallPackage { .. } => {
-                Err("Review a stopped colony first.".into())
-            }
+            Action::FinderPackages { .. }
+            | Action::FinderInstalledDraft { .. }
+            | Action::PreviewPackageListing(_)
+            | Action::ListPackageTools { .. }
+            | Action::SelectPackageTool { .. }
+            | Action::InspectPackage(_)
+            | Action::InstallPackage { .. } => Err("Review a stopped colony first.".into()),
             Action::Account { .. } => Err("Expected an authorized startup server.".into()),
         }
     }
@@ -933,6 +1069,7 @@ impl Review {
                 } => {
                     self.installed
                         .get(&tool)
+                        .map(|item| &item.view)
                         .filter(|value| {
                             self.addition.is_some()
                                 && scope.operator_reviewed

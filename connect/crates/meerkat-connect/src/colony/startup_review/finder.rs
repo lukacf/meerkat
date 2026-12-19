@@ -5,6 +5,7 @@ use super::super::finder::{Answer, Discovery, Finder, Search, Settings, check_ho
 use super::{ContentDigest, Id, PortableTeam, Result, Review};
 use meerkat_connect::provisioning::http::{PublicInspection, PublicInventory};
 use meerkat_connect::provisioning::lead::ReadLead;
+use meerkat_connect::provisioning::research::registry::{PackageListing, Registry};
 use meerkat_core::{Config, Provider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,12 +63,49 @@ pub(super) fn providers<'a>(
         .collect()
 }
 
+// Resolve both fields from this planner's installation. The browser can
+// identify a receipt but cannot attach an arbitrary schema to a question.
+#[derive(Serialize, PartialEq)]
+struct InstalledDraft {
+    #[serde(skip)]
+    tool: String,
+    receipt_sha256: ContentDigest,
+    operation: Id,
+    input_schema_json: String,
+}
+
+impl InstalledDraft {
+    fn resolve(review: &Review, tool: &str, pin: &ContentDigest) -> Result<Self> {
+        let item = review
+            .installed
+            .get(tool)
+            .filter(|record| {
+                record.view["tool"] == tool && record.view["receipt_sha256"] == pin.as_str()
+            })
+            .ok_or("The package selection changed. Review the installation again.")?;
+        let input_schema_json = item
+            .input_schema_json
+            .clone()
+            .ok_or("No fresh package schema in this review.")?;
+        Ok(Self {
+            tool: tool.to_owned(),
+            receipt_sha256: pin.clone(),
+            operation: serde_json::from_value(item.view["software"]["raw_operation"].clone())?,
+            input_schema_json,
+        })
+    }
+}
+
 // Only the planner can build a disclosure from an actual listing or an
 // inspected definition. These modes are deliberately absent from Mode,
 // the set of methods a browser can name in an ordinary public question.
 #[derive(Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 enum Task {
+    InstalledDraft(InstalledDraft),
+    Packages {
+        packages: Vec<PackageListing>,
+    },
     Select {
         url: String,
         operations: Vec<String>,
@@ -81,7 +119,9 @@ enum Task {
         input_schema: Value,
     },
     #[serde(untagged)]
-    Public { mode: Mode },
+    Public {
+        mode: Mode,
+    },
 }
 
 // The browser's number type cannot represent every schema integer. Keep
@@ -101,7 +141,10 @@ impl Task {
     fn search(&self) -> Search {
         match self {
             Self::Public { mode } => mode.search(),
-            Self::Select { .. } | Self::Draft { .. } => Search::Off,
+            Self::InstalledDraft(_)
+            | Self::Packages { .. }
+            | Self::Select { .. }
+            | Self::Draft { .. } => Search::Off,
         }
     }
 }
@@ -124,7 +167,72 @@ impl Review {
     }
 }
 
+fn package_id(record: &Value) -> Result<ContentDigest> {
+    Ok(ContentDigest::of_bytes(&toolkit_package::canonical_json(
+        record,
+    )?))
+}
+
+// A browser can choose from previous pages but cannot supply any listing
+// contents or override a publisher, version, release URL or digest.
+pub(super) fn identify_packages(mut result: Value) -> Result<Value> {
+    if let Some(rows) = result["packages"].as_array() {
+        let ids = rows.iter().map(package_id).collect::<Result<Vec<_>>>()?;
+        result["package_ids"] = json!(ids);
+    }
+    Ok(result)
+}
+
+fn selected_packages(
+    known: Vec<PackageListing>,
+    ids: &[ContentDigest],
+) -> Result<Vec<PackageListing>> {
+    if !(1..=16).contains(&ids.len()) {
+        return Err("Choose between one and sixteen package listings.".into());
+    }
+    let mut records = BTreeMap::new();
+    for row in known {
+        records.insert(package_id(&json!(row))?.to_string(), row);
+    }
+    ids.iter()
+        .map(|id| {
+            records
+                .remove(id.as_str())
+                .ok_or_else(|| "Choose distinct packages listed during this review.".into())
+        })
+        .collect()
+}
+
 impl Question {
+    pub(super) fn is_package(&self) -> bool {
+        matches!(self.task, Task::Packages { .. } | Task::InstalledDraft(_))
+    }
+
+    pub(super) fn installed(
+        team: &PortableTeam,
+        config: &Config,
+        model: String,
+        need: String,
+        review: &Review,
+        tool: String,
+        receipt: ContentDigest,
+    ) -> Result<Self> {
+        let draft = InstalledDraft::resolve(review, &tool, &receipt)?;
+        Self::new(team, config, model, need, Task::InstalledDraft(draft))
+    }
+
+    pub(super) fn packages(
+        team: &PortableTeam,
+        config: &Config,
+        model: String,
+        need: String,
+        registry: &Registry,
+        ids: &[ContentDigest],
+    ) -> Result<Self> {
+        let packages = selected_packages(registry.packages()?, ids)?;
+        Self::new(team, config, model, need, Task::Packages { packages })
+    }
+
     pub(super) fn preview(
         team: &PortableTeam,
         config: &Config,
@@ -223,6 +331,35 @@ impl Question {
         // Recheck the host's selection. Only the approved fields enter a
         // fresh model context. A suggestion cannot alter the stored read.
         let answer = match self.task {
+            Task::InstalledDraft(draft) => {
+                if InstalledDraft::resolve(review, &draft.tool, &draft.receipt_sha256)? != draft {
+                    return Err("The package changed. Review the public question again.".into());
+                }
+                let schema = toolkit_package::strict_mcpb_json(draft.input_schema_json.as_bytes())?;
+                let validator = jsonschema::validator_for(&schema)
+                    .map_err(|_| "Invalid reviewed input schema.")?;
+                Box::pin(finder.draft_values(&self.need, draft.operation.as_str(), &schema))
+                    .await
+                    .and_then(|args| {
+                        if args.is_empty() {
+                            return Err("Enter arguments manually for an unfiltered read.".into());
+                        }
+                        let value = serde_json::to_value(args)?;
+                        if !validator.is_valid(&value) {
+                            return Err("Draft does not match the reviewed package schema.".into());
+                        }
+                        Ok(json!({"public_arguments":value}))
+                    })
+            }
+            Task::Packages { packages } => {
+                let retained = review.registry.packages()?;
+                if packages.iter().any(|row| !retained.contains(row)) {
+                    return Err(
+                        "The directory results changed. Review the public question again.".into(),
+                    );
+                }
+                Box::pin(finder.recommend_package(&self.need, &packages)).await
+            }
             Task::Public {
                 mode: Mode::Suggest | Mode::Web,
             } => Box::pin(finder.discover(&self.need))
@@ -290,6 +427,34 @@ mod tests {
     const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
     const MODEL: &str = "gpt-6.1-sol";
 
+    #[test]
+    fn package_only_page_ids_bind_exact_records_in_reviewed_order() -> Result<()> {
+        let first = PackageListing {
+            name: "org.example/weather".into(),
+            version: "1".into(),
+            archive_url: "https://example.org/weather.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"first"),
+        };
+        let changed = PackageListing {
+            archive_sha256: ContentDigest::of_bytes(b"changed"),
+            ..first.clone()
+        };
+        let known = vec![first.clone(), changed.clone()];
+        let page = identify_packages(json!({"listings":[], "packages": known}))?;
+        let ids: Vec<ContentDigest> = serde_json::from_value(page["package_ids"].clone())?;
+        assert_ne!(ids[0], ids[1]);
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        assert_eq!(
+            selected_packages(known.clone(), &reversed)?,
+            [changed, first.clone()]
+        );
+        assert!(selected_packages(vec![first], &ids).is_err());
+        assert!(selected_packages(known.clone(), &[ids[0].clone(), ids[0].clone()]).is_err());
+        assert!(selected_packages(known, &[]).is_err());
+        Ok(())
+    }
+
     fn preview(mode: Mode) -> Action {
         Action::FinderPreview {
             model: MODEL.into(),
@@ -353,7 +518,13 @@ mod tests {
         let select = json!({"action":"finder_select", "model":MODEL, "url":url, "need":"Transit"});
         let draft = json!({"action":"finder_draft", "model":MODEL, "url":url, "need":"Transit",
             "operation":"read", "definition_sha256":ContentDigest::of_bytes(b"definition")});
-        for (request, context) in [(select, "operations"), (draft, "input_schema")] {
+        let installed = json!({"action":"finder_installed_draft","model":MODEL,"need":"Transit",
+            "tool":"read_launch","receipt_sha256":ContentDigest::of_bytes(b"receipt")});
+        for (request, context) in [
+            (select, "operations"),
+            (draft, "input_schema"),
+            (installed, "operation"),
+        ] {
             for field in [
                 context,
                 "input_schema_json",
@@ -379,11 +550,50 @@ mod tests {
             );
             assert!(review.question.is_none());
         }
-        for mode in ["select", "draft"] {
+        for mode in ["select", "draft", "installed_draft"] {
             let request =
                 json!({"action":"finder_preview","model":MODEL,"need":"Transit","mode":mode});
             assert!(serde_json::from_value::<Action>(request).is_err());
         }
+        assert!(!root.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn installed_draft_requires_this_planners_exact_installation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("state");
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let config = Config::default();
+        let mut review = Review::open(&team, TEAM, &config, &root).await?;
+        let receipt = ContentDigest::of_bytes(b"receipt");
+        let text = r#"{ "type":"object", "maxProperties":2 }"#;
+        let tool = "read_launch";
+        let item = super::super::package::Installed {
+            view: json!({"tool":tool,"receipt_sha256":receipt,"software":{"raw_operation":"read"}}),
+            input_schema_json: Some(text.to_owned()),
+        };
+        review.installed.insert(tool.into(), item);
+        assert!(InstalledDraft::resolve(&review, tool, &ContentDigest::of_bytes(b"old")).is_err());
+        assert!(InstalledDraft::resolve(&review, "other", &receipt).is_err());
+        let q = Question::installed(
+            &team,
+            &config,
+            MODEL.into(),
+            "Transit".into(),
+            &review,
+            tool.into(),
+            receipt.clone(),
+        )?;
+        assert!(q.is_package());
+        assert_eq!(json!(q)["input_schema_json"], text);
+        let id = q.review_id;
+        review.installed.get_mut(tool).unwrap().input_schema_json = None;
+        assert!(
+            q.query(&team, &config, id, "find".into(), &review)
+                .await
+                .is_err()
+        );
         assert!(!root.exists());
         Ok(())
     }
@@ -409,7 +619,17 @@ mod tests {
             definition_sha256: pin.clone(),
             input_schema: schema.clone(),
         };
+        let installed = Task::InstalledDraft(InstalledDraft {
+            tool: "private_host_tool".into(),
+            receipt_sha256: pin.clone(),
+            operation: Id::new("read")?,
+            input_schema_json: schema.to_string(),
+        });
         for (task, expected) in [
+            (
+                installed,
+                json!({"mode":"installed_draft","operation":"read","receipt_sha256":pin,"input_schema_json":schema.to_string()}),
+            ),
             (
                 select,
                 json!({"mode":"select","url":url,"operations":["read"]}),

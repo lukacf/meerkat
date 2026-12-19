@@ -8,6 +8,9 @@ Microsoft Learn and sends three reviewed requests to the team model.
 CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
 installed-read test. Set MEERKAT_TEST_COLONY_LIVE_PACKAGE=1 with the live config to
 send one workflow to the team after its approved package survives restart.
+MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER=1 also searches the public registry
+and asks the team model to select a result and, separately, draft arguments
+for the approved local fixture. No registry result is downloaded.
 """
 import asyncio
 from base64 import b64encode
@@ -100,6 +103,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
     (home / "node").symlink_to(Path(node).resolve(strict=True))
     config = (Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
               if os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE") == "1" else None)
+    live_finder = os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER") == "1"
     client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config,
                           colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
                                       # Keep the fixture Node first. Live provider helpers need system tools.
@@ -107,6 +111,9 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
     team = _team(optional_member="research:main")
     numbers = [str(100 + (uuid4().int % 900)) for _ in range(3)]
     inspect = await asyncio.to_thread(_package_request, home, numbers)
+    listing = {key: value for key, value in inspect.items() if key not in ("operation", "input_schema_json")}
+    listing["action"] = "preview_package_listing"
+    schema = json.dumps(json.loads(inspect["input_schema_json"]), sort_keys=True, separators=(",", ":"))
     read = {"identity": "research:main", "tool": inspect["tool"]}
     access = {"operation": "messages.history", "resource": "launch-channel", "purpose": "collect-updates"}
     scope = {"member": read["identity"], "tool": read["tool"], **access}
@@ -126,6 +133,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
                 other, install = stale
                 await _expect_rejection(other.setup(install))
                 await _expect_rejection(other.setup(inspect))
+                await _expect_rejection(other.setup(listing))
                 assert other.services["installed"] == []
             assert controls["reads"] == []
             assert controls["missing_reads"] == [{"identity": read["identity"], **access}]
@@ -135,19 +143,86 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         finally:
             await stop(instance, exited)
 
-    async def installation(plan):
-        preview = (await plan.setup(inspect))["result"]
+    async def review_packages(plan):
+        async def setup(action, **fields):
+            return (await plan.setup({"action": action, **fields}))["result"]
+
+        assert plan.services["allow_package_finder"]
+        page = await setup("registry", keyword="mcpb", confirm="search")
+        packages, ids = page["packages"][:16], page["package_ids"][:16]
+        assert 1 <= len(ids) == len(packages)
+        # An opt-in public registry check. Never download or execute a result.
+        matches = [row for row in packages if row["name"].endswith("/uk-air-quality")]
+        assert len(matches) == 1, "The live MCPB directory has changed"
+        request = {"model": "claude-opus-5-5", "need": "Read UK air quality observations"}
+        for invalid in (["0" * 64], ids[:1] * 2):
+            await _expect_rejection(setup("finder_packages", tool=read["tool"], package_ids=invalid, **request))
+        preview = (await setup("finder_packages", tool=read["tool"], package_ids=ids, **request))["finder"]
+        challenge = {"review_id": preview["review_id"]}
+        assert preview == {**challenge, **request, "provider": "anthropic", "mode": "packages", "packages": packages}
+        reply = await setup("finder_query", **challenge, confirm="find")
+        assert set(reply) == {"package", "rationale"}
+        assert reply["package"] == matches[0] and reply["rationale"]
+        await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
+        assert plan.services["installed"] == [] and plan.services["registry_remaining"] == 7
+
+    async def draft_installed_arguments(plan, installed):
+        request = {"action": "finder_installed_draft", "tool": read["tool"],
+                   "receipt_sha256": installed["receipt_sha256"], "model": "claude-opus-5-5",
+                   "need": "Read channel history for the channel named launch"}
+        await _expect_rejection(plan.setup({**request, "receipt_sha256": "0" * 64}))
+        preview = (await plan.setup(request))["result"]["finder"]
+        query = {"action": "finder_query", "review_id": preview["review_id"], "confirm": "find"}
+        assert preview == {"mode": "installed_draft", "review_id": query["review_id"],
+                           "model": request["model"], "provider": "anthropic", "need": request["need"],
+                           "operation": installed["software"]["raw_operation"],
+                           "receipt_sha256": installed["receipt_sha256"],
+                           "input_schema_json": inspect["input_schema_json"]}
+        result = (await plan.setup(query))["result"]
+        assert result == {"public_arguments": {"channel": "launch"}}
+        await _expect_rejection(plan.setup(query))
+        assert not plan.services["addition"]["pending"] and plan.services["saved_sources"] == [base]
+        return result["public_arguments"]
+
+    async def preview_listing(plan):
+        preview = (await plan.setup(listing))["result"]
         assert preview["local_mirror"] and preview["files"] == ["manifest.json", "server.mjs"]
-        assert preview["tool"] == read["tool"] and preview["input_schema_json"] == inspect["input_schema_json"]
+        assert preview["tool"] == read["tool"] and preview["software"]["archive_sha256"] == inspect["pin"]
+        assert "input_schema_json" not in preview
+        assert "raw_operation" not in preview["software"] and "schema_sha256" not in preview["software"]
+        assert str(home) not in json.dumps(preview)
+        return {"action": "list_package_tools", "review_id": preview["review_id"],
+                "review_sha256": preview["review_sha256"], "confirm": "launch once to list tools"}
+
+    async def list_tools(plan, launch):
+        inventory = (await plan.setup(launch))["result"]
+        assert inventory["review_id"] != launch["review_id"]
+        assert inventory == {"review_id": inventory["review_id"], "review_sha256": inventory["review_sha256"],
+                             "tool": read["tool"], "operations": [
+                                 {"operation": inspect["operation"], "input_schema_json": schema}]}
+        assert plan.services["installed"] == [] and plan.services["saved_sources"] == [base]
+        return {"action": "select_package_tool", "review_id": inventory["review_id"],
+                "review_sha256": inventory["review_sha256"], "operation": inspect["operation"]}
+
+    async def installation(plan, select=None):
+        preview = (await plan.setup(select or inspect))["result"]
+        assert preview["local_mirror"] and preview["files"] == ["manifest.json", "server.mjs"]
+        assert preview["tool"] == read["tool"]
+        assert preview["input_schema_json"] == (schema if select else inspect["input_schema_json"])
         assert preview["software"]["archive_sha256"] == inspect["pin"]
         assert preview["software"]["raw_operation"] == inspect["operation"]
+        assert preview["software"]["schema_sha256"] == sha256(schema.encode()).hexdigest()
         assert str(home) not in json.dumps(preview)
+        if select:
+            assert preview["review_id"] != select["review_id"]
+            assert plan.services["installed"] == [] and plan.services["saved_sources"] == [base]
         return {"action": "install_package", "review_id": preview["review_id"],
                 "review_sha256": preview["review_sha256"], "confirm": "install and allow launch"}
 
     plan = await client.plan(team)
     try:
         await _expect_rejection(plan.setup(inspect))
+        await _expect_rejection(plan.setup(listing))
         startup = (await plan.setup({"action": "prepare", "bindings": [
             {"kind": "text", "text": "Calendar checked on Thursday."}, {"kind": "skip"}]}))["result"]
         await plan.setup({"action": "authorize", "review_id": startup["review_id"],
@@ -163,6 +238,9 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         assert plan.services["allow_packages"] and plan.services["installed"] == []
         missing, = plan.services["addition"]["missing"]
         assert {key: missing[key] for key in scope} == scope
+        if live_finder:
+            assert config is not None
+            await review_packages(plan)
         cancelled = await installation(plan)
         await plan.setup({"action": "skip"})
         await _expect_rejection(plan.setup(cancelled))
@@ -171,9 +249,22 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         await _expect_rejection(plan.setup(refused))
         assert (await plan.setup({"action": "skip"}))["services"]["installed"] == []
 
-        approved = await installation(plan)
+        # Launch for inventory, operation selection and installation each consume
+        # a different review. A failed attempt also retires that review.
+        for invalid in ({"confirm": "install and allow launch"}, {"review_sha256": "0" * 64}):
+            launch = await preview_listing(plan)
+            await _expect_rejection(plan.setup({**launch, **invalid}))
+            await _expect_rejection(plan.setup(launch))
+        select = await list_tools(plan, await preview_listing(plan))
+        await _expect_rejection(plan.setup({**select, "operation": "unlisted"}))
+        await _expect_rejection(plan.setup(select))
+
+        launch = await preview_listing(plan)
+        select = await list_tools(plan, launch)
+        approved = await installation(plan, select)
         staged = (await plan.setup(approved))["result"]
-        await _expect_rejection(plan.setup(approved))
+        for replay in (approved, select, launch):
+            await _expect_rejection(plan.setup(replay))
         assert plan.services["installed"] == [staged] and staged["tool"] == read["tool"]
         assert plan.services["saved_sources"] == [base] and not plan.services["additions_sha256"]
         # Even a real launch after staging must leave the read unavailable.
@@ -195,6 +286,8 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         confirmed = (await plan.setup(await installation(plan)))["result"]
         assert confirmed["software"] == staged["software"]
         binding["receipt_sha256"] = confirmed["receipt_sha256"]
+        if live_finder:
+            binding["public_arguments"] = await draft_installed_arguments(plan, confirmed)
         for stale in ({"receipt_sha256": "0" * 64}, {"raw_operation": "other"}):
             await _expect_rejection(plan.setup({**prepare, "bindings": [{**binding, **stale}]}))
         await _expect_rejection(plan.setup({**prepare, "bindings": [{**binding, "public_arguments": {}}]}))

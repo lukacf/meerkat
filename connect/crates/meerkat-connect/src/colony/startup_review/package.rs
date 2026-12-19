@@ -29,6 +29,47 @@ const MAX_REVIEW: usize = 256 * 1024;
 const MAX_MIRROR: usize = 512 * 1024;
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
 
+pub(super) mod listing;
+
+pub(super) enum Step {
+    Launch(Box<listing::Launch>),
+    Select(Box<listing::Select>),
+    Install(Box<Pending>),
+}
+
+fn check_version(runtime: &Runtime, minimum: [u32; 3]) -> Result<()> {
+    let version = runtime
+        .version()
+        .strip_prefix('v')
+        .ok_or("Invalid Node version.")?
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if version.as_slice() < minimum.as_slice() {
+        return Err("This release requires a newer Node runtime.".into());
+    }
+    Ok(())
+}
+
+fn validate_input(
+    url: &str,
+    host: &str,
+    license: &str,
+    mirror: Option<&[u8]>,
+    pin: &ContentDigest,
+) -> Result<()> {
+    if url::Url::parse(url)?.domain() != Some(host) {
+        return Err("Confirm the exact download hostname before inspecting software.".into());
+    }
+    if license.trim().is_empty() || license.len() > 512 || license.chars().any(char::is_control) {
+        return Err("Enter a short, plain-text license.".into());
+    }
+    if mirror.is_some_and(|bytes| ContentDigest::of_bytes(bytes) != *pin) {
+        return Err("The upload differs from the independently verified SHA-256.".into());
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Inspect {
@@ -74,22 +115,13 @@ struct Request {
 
 impl Inspect {
     fn request(self) -> Result<Request> {
-        if url::Url::parse(&self.archive_url)?.domain() != Some(self.confirm.as_str()) {
-            return Err("Confirm the exact download hostname before inspecting software.".into());
-        }
-        if self.license.trim().is_empty()
-            || self.license.len() > 512
-            || self.license.chars().any(char::is_control)
-        {
-            return Err("Enter a short, plain-text license.".into());
-        }
-        if self
-            .mirror_base64
-            .as_ref()
-            .is_some_and(|bytes| ContentDigest::of_bytes(bytes) != self.pin)
-        {
-            return Err("The upload differs from the independently verified SHA-256.".into());
-        }
+        validate_input(
+            &self.archive_url,
+            &self.confirm,
+            &self.license,
+            self.mirror_base64.as_deref(),
+            &self.pin,
+        )?;
         Ok(Request {
             mirror: self.mirror_base64,
             proposal: Proposal {
@@ -188,16 +220,7 @@ impl Request {
         local_mirror: bool,
     ) -> Result<(Pending, Value)> {
         let preview = self.release()?.inspect(&mut archive)?;
-        let version = runtime
-            .version()
-            .strip_prefix('v')
-            .ok_or("Invalid Node version.")?
-            .split('.')
-            .map(str::parse::<u32>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if version.as_slice() < preview.minimum_node().as_slice() {
-            return Err("This release requires a newer Node runtime.".into());
-        }
+        check_version(&runtime, preview.minimum_node())?;
         let draft = preview.draft(self.inputs)?;
         let digest = ContentDigest::of_bytes(&draft);
         let software = ReviewedBundle::from_review(&draft, &digest, &self.proposal)?;
@@ -252,14 +275,22 @@ pub(crate) struct Pending {
     created: Instant,
 }
 
+// The service summary stays compact. Retain the precise schema text only for
+// a fresh review in this planner. A retry can recover an installation for
+// binding, but never the operator's choice to share a schema with a model.
+pub(super) struct Installed {
+    pub(super) view: Value,
+    pub(super) input_schema_json: Option<String>,
+}
+
 impl Pending {
-    pub(crate) async fn install(
+    pub(super) async fn install(
         self,
         root: &Path,
         review_id: Uuid,
         review_sha256: ContentDigest,
         confirm: &str,
-    ) -> Result<Value> {
+    ) -> Result<Installed> {
         if self.review_id != review_id
             || self.digest != review_sha256
             || self.created.elapsed() >= LIFETIME
@@ -271,16 +302,17 @@ impl Pending {
         let software = self.runtime.review(&bundle);
         // Staging rechecks the executable and the retained archive against
         // the original pins. Core access and destination binding come later.
-        let schema = self
-            .proposal
-            .bundle
-            .as_ref()
-            .and_then(BundleLead::input_schema)
+        let lead = self.proposal.bundle.ok_or("Missing package release.")?;
+        let schema = lead
+            .input_schema()
             .ok_or("Missing reviewed package schema.")?;
         let receipt = Store::new(root)
             .stage(bundle, self.archive, self.runtime, schema)
             .await?;
-        Ok(json!({"tool": self.tool, "receipt_sha256": receipt, "software": software}))
+        Ok(Installed {
+            view: json!({"tool": self.tool, "receipt_sha256": receipt, "software": software}),
+            input_schema_json: Some(lead.input_schema_json),
+        })
     }
 }
 

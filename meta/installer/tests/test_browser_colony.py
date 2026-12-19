@@ -159,6 +159,51 @@ async def test_software_inspection_and_installation_require_distinct_host_action
     api.plan.deploy.assert_not_called()
 
 
+async def test_package_listing_only_relays_explicit_steps_to_an_inactive_host(api):
+    review = (await api.post("plan")).json()
+    plan_id = review["review_id"]
+    preview = {"action": "preview_package_listing", "tool": "report", "publisher": "maps",
+               "license": "MIT", "source": "https://example.org/documentation",
+               "archive_url": "https://example.org/maps.mcpb", "archive_sha256": "a" * 64,
+               "pin": "a" * 64, "confirm": "example.org"}
+    listing = {"action": "list_package_tools", "review_id": str(uuid4()), "review_sha256": "b" * 64,
+               "confirm": "launch once to list tools"}
+    select = {"action": "select_package_tool", "review_id": str(uuid4()), "review_sha256": "c" * 64,
+              "operation": "lookup"}
+    for command, invalid in (
+        (preview, [{"operation": "lookup"}, {"input_schema_json": "{}"}, {"mirror_base64": None},
+                   {"mirror_base64": ""}, {"mirror_base64": "x" * 699_053}, {"pin": "bad"},
+                   {"archive_sha256": "A" * 64}]),
+        (listing, [{"confirm": "install and allow launch"}, {"confirm": True}, {"argv": []},
+                   {"review_id": "bad"}, {"review_sha256": "bad"}, {"operation": "lookup"}]),
+        (select, [{"operation": []}, {"input_schema_json": "{}"}, {"confirm": "install and allow launch"},
+                  {"review_id": "bad"}, {"review_sha256": "bad"}, {"grant": True}]),
+    ):
+        for patch in invalid:
+            assert (await api.post("setup", review_id=plan_id, command={**command, **patch})).status_code == 422
+        for field in command:
+            incomplete = {key: value for key, value in command.items() if key != field}
+            assert (await api.post("setup", review_id=plan_id, command=incomplete)).status_code == 422
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+
+    for command in (preview, {**preview, "mirror_base64": "YWJj"}, listing, select):
+        result = {"message": "Host response for " + command["action"]}
+        api.plan.setup.return_value = {"services": api.plan.services, "result": result}
+        response = await api.post("setup", review_id=plan_id, command=command)
+        assert response.json() == {**review, "result": result}
+        api.plan.setup.assert_awaited_once_with(command)
+        api.plan.setup.reset_mock()
+
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    for command in (preview, listing, select):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_finder_confirmation_only_references_the_native_preview(api):
     review = (await api.post("plan")).json()
     plan_id = review["review_id"]
@@ -181,33 +226,65 @@ async def test_finder_confirmation_only_references_the_native_preview(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
-@pytest.mark.parametrize("action", ["finder_select", "finder_draft"])
-async def test_inspected_finder_previews_require_separate_confirmation(api, action):
+async def test_package_finder_only_accepts_distinct_registry_ids(api):
+    review = (await api.post("plan")).json()
+    ids = [f"{n:064x}" for n in reversed(range(16))]
+    preview = {"action": "finder_packages", "tool": "departures", "model": "gpt-6.1-sol",
+               "need": "show departures", "package_ids": ids}
+
+    async def setup(**changes):
+        return await api.post("setup", review_id=review["review_id"], command={**preview, **changes})
+
+    record = {"id": ids[0], "archive_url": "https://example.org/transit.mcpb"}
+    for invalid in (None, ids[0], [], ids + ["a" * 64], [ids[0], ids[0]], [record], [None], [1],
+                    ["a" * 63], ["a" * 65], ["g" * 64], ["A" * 64], ["a" * 64 + "\n"]):
+        assert (await setup(package_ids=invalid)).status_code == 422
+    for extra in ({"packages": [record]}, {"url": record["archive_url"]}, {"records": [record]}):
+        assert (await setup(**extra)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=preview)).status_code == 409
+    api.plan.setup.assert_not_called()
+
+    api.plan.setup.return_value = {"result": {}}
+    assert (await setup()).json() == {**review, "result": {}}
+    api.plan.setup.assert_awaited_once_with(preview)
+
+
+@pytest.mark.parametrize("action,source", [
+    ("finder_select", {"url": "https://transit.example/mcp"}),
+    ("finder_draft", {"url": "https://transit.example/mcp", "operation": "departures",
+                      "definition_sha256": "01af" * 16}),
+    ("finder_packages", {"tool": "departures", "package_ids": ["ab01" * 16]}),
+    ("finder_installed_draft", {"tool": "departures", "receipt_sha256": "ab01" * 16}),
+])
+async def test_inspected_finder_previews_require_separate_confirmation(api, action, source):
     review = (await api.post("plan")).json()
 
     async def setup(command):
         return await api.post("setup", review_id=review["review_id"], command=command)
 
-    preview = {"action": action, "url": "https://transit.example/mcp",
-               "model": "gpt-6.1-sol", "need": "show departures"}
-    operation = {"operation": "departures", "definition_sha256": "01af" * 16}
-    if action == "finder_draft":
-        preview.update(operation)
+    preview = {"action": action, "model": "gpt-6.1-sol", "need": "show departures from Central", **source}
+    for field in source.keys() & {"definition_sha256", "receipt_sha256"}:
         for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n"):
-            assert (await setup({**preview, "definition_sha256": digest})).status_code == 422
-    else:
-        assert (await setup({**preview, **operation})).status_code == 422
+            assert (await setup({**preview, field: digest})).status_code == 422
+    for field in {"url", "operation", "definition_sha256", "receipt_sha256", "tool"} - source.keys():
+        assert (await setup({**preview, field: "a" * 64})).status_code == 422
     for key in preview:
         assert (await setup({k: v for k, v in preview.items() if k != key})).status_code == 422
         assert (await setup({**preview, key: []})).status_code == 422
     for extra in ({"schema": {}}, {"operations": []}, {"settings": {}}, {"mode": "web"},
-                  {"provider": "other"}, {"arguments": {}}, {"confirm": "find"}):
+                  {"provider": "other"}, {"arguments": {}}, {"confirm": "find"},
+                  {"input_schema_json": "{}"}, {"public_arguments": {}}):
         assert (await setup({**preview, **extra})).status_code == 422
     assert (await api.post("control", instance=str(uuid4()), command=preview)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=preview)).status_code == 409
     api.plan.setup.assert_not_called()
 
     finder_id = str(uuid4())
     result = {"finder": {"review_id": finder_id}}
+    if action == "finder_installed_draft":
+        result["finder"].update(mode="installed_draft", model=preview["model"], provider="openai",
+                                need=preview["need"], operation="list_departures",
+                                receipt_sha256=source["receipt_sha256"], input_schema_json='{"type":"object"}')
     api.plan.setup.return_value = {"result": result}
     assert (await setup(preview)).json() == {**review, "result": result}
     api.plan.setup.assert_awaited_once_with(preview)
@@ -219,9 +296,12 @@ async def test_inspected_finder_previews_require_separate_confirmation(api, acti
     for key in preview.keys() - {"action"}:
         assert (await setup({**query, key: preview[key]})).status_code == 422
     api.plan.setup.assert_awaited_once_with(preview)
-    api.plan.setup.return_value = {"result": {}}
-    assert (await setup(query)).status_code == 200
+    draft = action in ("finder_draft", "finder_installed_draft")
+    result = {"public_arguments": {"station": "Central"}} if draft else {}
+    api.plan.setup.return_value = {"result": result}
+    assert (await setup(query)).json() == {**review, "result": result}
     api.plan.setup.assert_awaited_with(query)
+    assert (await api.get()).json() == review
     api.plan.deploy.assert_not_called()
     assert api.store.get(api.state["id"]) == api.state
 

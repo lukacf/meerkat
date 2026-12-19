@@ -157,19 +157,30 @@ impl Finder<'_> {
         operation: &str,
         inspection: &PublicInspection,
     ) -> Result<meerkat_connect::fixed_http_read::PublicReadArguments> {
-        let args = Box::pin(agent::draft(
-            self.config,
-            self.settings,
-            operation,
-            inspection.input_schema(),
-            need,
-        ))
-        .await?;
+        let args = self
+            .draft_values(need, operation, inspection.input_schema())
+            .await?;
         inspection.check_arguments(&args)?;
         if args.is_empty() {
             return Err("No selectors drafted. Enter {} manually for an unfiltered read.".into());
         }
         Ok(args)
+    }
+
+    pub(super) async fn draft_values(
+        &self,
+        need: &str,
+        operation: &str,
+        schema: &serde_json::Value,
+    ) -> Result<meerkat_connect::fixed_http_read::PublicReadArguments> {
+        Ok(Box::pin(agent::draft(
+            self.config,
+            self.settings,
+            operation,
+            schema,
+            need,
+        ))
+        .await?)
     }
 
     pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Answer> {

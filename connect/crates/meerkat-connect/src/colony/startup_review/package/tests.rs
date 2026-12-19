@@ -171,6 +171,11 @@ async fn offline_review_binds_the_unchanged_file_and_runtime_to_one_approval() -
     fs::write(&node, b"inert runtime fixture")?;
 
     let installed = approved.install(dir, id, digest, CONFIRM).await?;
+    assert_eq!(
+        installed.input_schema_json.as_deref(),
+        review["input_schema_json"].as_str()
+    );
+    let installed = installed.view;
     assert_eq!(installed["tool"], "read_launch");
     assert_eq!(installed["software"], review["software"]);
     let receipt = serde_json::from_value(installed["receipt_sha256"].clone())?;

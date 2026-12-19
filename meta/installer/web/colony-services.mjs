@@ -10,6 +10,43 @@ export function endpointHost(value) {
     ? url.hostname : "";
 }
 
+export function registryKeyword(term) {
+  return typeof term === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,79}$/.test(term);
+}
+
+// Preserve the entire suggested object and its types or offer manual entry.
+// Never coerce a list, a null or a numeric identifier into a different value.
+export function suggestedRows(values) {
+  const rows = [];
+  for (const [name, value] of Object.entries(values)) {
+    const type = typeof value === "string" ? "identifier" : typeof value === "boolean" ? "boolean" :
+      Number.isSafeInteger(value) ? "integer" : null;
+    if (!type) return null;
+    rows.push({ name, type, value: String(value) });
+  }
+  try { fixedArguments(rows); }
+  catch { return null; }
+  return rows;
+}
+
+// Catch straightforward mismatches before offering a draft. Only the host
+// evaluates the full JSON Schema, including references and constraints.
+export function matchesInputs(schema, values) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
+  if (Array.isArray(schema.required) && schema.required.some(key => !Object.hasOwn(values, key))) return false;
+  return Object.entries(values).every(([key, value]) => {
+    if (!Object.hasOwn(schema.properties ?? {}, key)) return schema.additionalProperties !== false;
+    const property = schema.properties[key];
+    if (typeof property === "boolean") return property;
+    if (!property || typeof property !== "object") return false;
+    if (Object.hasOwn(property, "const") && property.const !== value) return false;
+    if (Array.isArray(property.enum) && !property.enum.includes(value)) return false;
+    const types = [property.type].flat();
+    return property.type == null || types.includes(typeof value) ||
+      (Number.isSafeInteger(value) && types.includes("integer"));
+  });
+}
+
 export function fixedArguments(rows = []) {
   if (rows.length > 16) throw new Error("Use at most 16 arguments.");
   const result = {};

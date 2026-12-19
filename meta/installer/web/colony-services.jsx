@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
-  prepareReads, reviewGroups, scopeKey,
+  matchesInputs, prepareReads, registryKeyword, reviewGroups, scopeKey, suggestedRows,
 } from "./colony-services.mjs";
 import { Action, Field } from "./colony-services-fields.jsx";
 import { ColonyFinder } from "./colony-finder.jsx";
@@ -32,26 +32,65 @@ function Arguments({ rows = [], change }) {
   </>;
 }
 
-function Registry({ run, select }) {
-  const [keyword, setKeyword] = useState("");
-  const [listings, setListings] = useState(null);
-  return <details>
+function Registry({ run, select, registry = {}, update, url }) {
+  const { keyword = "", listings, fromFinder } = registry;
+  const details = useRef(null);
+  useEffect(() => {
+    if (fromFinder) {
+      details.current.open = true;
+      details.current.querySelector("input").focus();
+    }
+  }, [fromFinder]);
+  return <details ref={details}>
     <summary>Find a public server</summary>
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
-    <Field label="Public keyword" value={keyword} maxLength={80} onChange={term => { setKeyword(term); setListings(null); }} />
-    <Action disabled={!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,79}$/.test(keyword)} onClick={() => {
-      setListings(null);
-      run({ action: "registry", keyword, confirm: "search" }, result => setListings(result.listings));
+    <Field label="Public keyword" value={keyword} maxLength={80} onChange={term => update({ keyword: term })} />
+    <Action disabled={!registryKeyword(keyword)} onClick={() => {
+      update({ keyword });
+      run({ action: "registry", keyword, confirm: "search" }, result => update({ keyword, listings: result.listings }));
     }}>Search public registry{keyword && ` for “${keyword}”`}</Action>
     {listings && <p>{listings.length
       ? "Unverified results. Check the publisher and endpoint independently before connecting."
       : "No eligible servers on this page. Try another keyword."}</p>}
+    {!!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
     {listings?.map(({ name, version, endpoint, website }, i) => <div key={i}>
       <p><bdi>{name}</bdi> · <bdi>{version}</bdi> · <code>{endpoint}</code></p>
       {website && <p>Website · <bdi>{website}</bdi></p>}
-      <Action onClick={() => select(endpoint)}>Use this address</Action>
+      <Action disabled={!!url || !endpointHost(endpoint)} onClick={() => {
+        select(endpoint);
+        details.current.open = false;
+        details.current.querySelector("summary").focus();
+      }}>Use this address</Action>
     </div>)}
   </details>;
+}
+
+function LinkedSuggestion({ draft, change }) {
+  const heading = useRef(null);
+  const { finderLead: lead, inspection, operation, url } = draft;
+  useEffect(() => { heading.current.focus(); }, [lead]);
+  const rows = suggestedRows(lead.public_arguments);
+  const matches = inspection && inspection.url === url && inspection.operation === operation &&
+    operation === lead.operation && /^[a-f0-9]{64}$/.test(inspection.definition_sha256);
+  return <section aria-label="Linked Finder suggestion">
+    <h4 ref={heading} tabIndex={-1}>Finder suggestion · <bdi>{lead.provider}</bdi> · <code><bdi>{lead.operation}</bdi></code></h4>
+    <p>Suggested documentation · <code><bdi>{lead.source}</bdi></code></p>
+    {!inspection ? <p>Choose an endpoint independently and inspect the suggested operation to compare inputs.</p>
+      : !matches ? <p>The inspected operation does not match this suggestion.</p>
+      : !rows?.length ? <p>No arguments were suggested. Check whether this operation needs any.</p>
+      : !matchesInputs(inspection.input_schema, lead.public_arguments)
+        ? <p>Check the inspected inputs and enter the arguments manually.</p>
+      : draft.args?.length || draft.confirmed ? <p>Review the arguments below. Your entries will be kept.</p>
+      : <>
+        <p>Verify that <code>{url}</code> belongs to this provider and <code>{operation}</code> accepts these public arguments.
+          The host checks the schema during service review.</p>
+        <pre>{JSON.stringify(lead.public_arguments, null, 2)}</pre>
+        <Action onClick={() => change({ args: rows, finderLead: null })}>I verified the endpoint and operation · Fill arguments</Action>
+      </>}
+    <Action onClick={() => change(draft.fromLink && !draft.registry && !url
+      ? { kind: "", source: "", fromLink: false, finderLead: null }
+      : { finderLead: null })}>Remove suggestion</Action>
+  </section>;
 }
 
 function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
@@ -62,7 +101,8 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
   return <>
     {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
       <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
-      <Registry run={run} select={selectUrl} />
+      <Registry run={run} select={selectUrl} registry={draft.registry} url={url}
+        update={registry => change({ registry, confirmed: draft.confirmed })} />
       <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
     </>}
     <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>
@@ -82,7 +122,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
           {!profile && <Field label="Operation reported by the server" value={operation}
             onChange={operation => change({ operation })}>
             <option value="">Choose an operation…</option>
-            {listed.map(name => <option key={name}>{name}</option>)}
+            {listed.map(name => <option key={name} value={name}>{name}{draft.finderLead?.operation === name ? " · Finder match" : ""}</option>)}
           </Field>}
           <Action disabled={!listed.includes(operation)} onClick={() => run({ action: "inspect", url, operation }, result => {
             if (result.url !== url || result.operation !== operation ||
@@ -100,6 +140,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
       <p>Definition SHA-256 <code>{inspection.definition_sha256}</code></p>
       <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [] })}>Choose again</Action>
     </>}
+    {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
 }
 
@@ -139,7 +180,7 @@ function Source({ scope, services, draft, replace, optional, ...actions }) {
       <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
     </>}
     {kind === "public" && <PublicRead {...actions} draft={draft} change={change}
-      selectUrl={url => replace({ kind, source: "public", url })} />}
+      selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
         <p>Use a verified address without credentials, query or fragment.</p>
@@ -320,6 +361,8 @@ function ServiceEditor({ services, request, busy, onReady }) {
       discover={command => run(command, result => setInventory({ ...result, key }))}
       replace={draft => {
         setError("");
+        if (inventory?.key === key && (drafts[key]?.source !== draft.source || drafts[key]?.url !== draft.url))
+          setInventory(null);
         setDrafts(current => ({ ...current, [key]: draft }));
       }} />;
   }
@@ -336,7 +379,15 @@ function ServiceEditor({ services, request, busy, onReady }) {
         {interrupted && <p role="alert">The last setup stopped before the host saved its selection.
           Re-enter and approve the same choices to continue.</p>}
         {!interrupted && !addition?.retry_sha256 && (required.length > 0 || optional.length > 0) &&
-          <ColonyFinder services={choices} run={run} finderId={finderId} />}
+          <ColonyFinder services={choices} run={run} finderId={finderId} drafts={drafts}
+            transfer={(key, suggestion) => {
+              setError("");
+              setDrafts(current => ({ ...current,
+                [key]: { ...(current[key]?.kind ? current[key] : {
+                  kind: "public", source: "public", fromLink: !!suggestion.finderLead,
+                }), ...suggestion },
+              }));
+            }} />}
         {required.length > 0 && <>
           <h3>Required services</h3>
           <p>Choose one source for each startup read. You’ll review the exact settings before approving access.</p>

@@ -5354,6 +5354,8 @@ command = "files-server"
             )
         };
         assert_eq!(parse(&params).is_ok(), cfg!(feature = "openai-live"));
+        params["console_voice"]["webrtc_camera"] = json!(true);
+        assert_eq!(parse(&params).is_ok(), cfg!(feature = "openai-live"));
         params["persistent_sessions"] = json!(false);
         assert!(parse(&params).is_err());
         params["persistent_sessions"] = json!(true);

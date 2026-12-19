@@ -82,7 +82,7 @@ async function startServer() {
   };
 }
 
-async function installConsoleFixture(page, { available = true, publishTimeline = () => {} } = {}) {
+async function installConsoleFixture(page, { available = true, camera = false, publishTimeline = () => {} } = {}) {
   const requests = [];
   let timeline = [];
   let sequence = 0;
@@ -192,7 +192,8 @@ async function installConsoleFixture(page, { available = true, publishTimeline =
         identity: params.identity, requestId: params.request_id, closed: false, answerAccepted: false,
         contextPreparation: { phase: "preparing", stage: "generating" },
       });
-      return respond(pendingHandle(channelId, params.identity));
+      const pending = pendingHandle(channelId, params.identity);
+      return respond(camera ? { ...pending, webrtc_camera: true } : pending);
     }
     if (method === "meta/live/playback_owner/register") {
       return respond({ channel_id: params.channel_id, readiness_receipt: `ready-${params.channel_id}` });
@@ -264,11 +265,12 @@ async function installConsoleFixture(page, { available = true, publishTimeline =
     return route.fulfill({ json: { jsonrpc: "2.0", id, error: { code: -32601, message: `Fixture does not implement ${method}` } } });
   });
   await page.addInitScript(() => {
-    window.voiceFixture = { microphoneTracks: [], providers: new Map(), channels: [] };
+    window.voiceFixture = { microphoneTracks: [], cameraTracks: [], providers: new Map(), channels: [] };
     const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
     navigator.mediaDevices.getUserMedia = async (constraints) => {
       const stream = await getUserMedia(constraints);
-      window.voiceFixture.microphoneTracks.push(...stream.getTracks());
+      window.voiceFixture.microphoneTracks.push(...stream.getAudioTracks());
+      window.voiceFixture.cameraTracks.push(...stream.getVideoTracks());
       return stream;
     };
   });
@@ -472,14 +474,65 @@ async function verifyVoiceTranscriptHandoff(page, fixture) {
   await composer.fill("");
 }
 
+// The default CI browser may have no H.264 codec. Exercise the real voice
+// fallback there and also run with an H.264-capable Chromium for the video path.
+async function verifyCamera(browser, url) {
+  const context = await browser.newContext({ permissions: ["microphone", "camera"] });
+  try {
+    const page = await context.newPage();
+    const fixture = await installConsoleFixture(page, { camera: true });
+    await page.goto(`${url}/console`);
+    const capable = await page.evaluate(() => RTCRtpSender.getCapabilities("video")?.codecs
+      .some(codec => codec.mimeType.toLowerCase() === "video/h264"));
+    await openAgent(page, "Alpha");
+    await page.getByRole("button", { name: "Start voice with Alpha" }).click();
+    await waitForVoice(page, fixture.requests);
+    const share = page.getByRole("button", { name: "Share camera with GPT Live" });
+    const stop = page.getByRole("button", { name: "Stop sharing camera" });
+    assert.equal(await page.evaluate(() => window.voiceFixture.cameraTracks.length), 0);
+    if (capable) {
+      await share.click();
+      await stop.waitFor();
+      await page.waitForFunction(async () => {
+        const { peer } = window.voiceFixture.providers.values().next().value;
+        const stats = await peer.getStats();
+        return [...stats.values()].some(row =>
+          row.type === "inbound-rtp" && row.kind === "video" && row.framesDecoded > 0 &&
+          stats.get(row.codecId)?.mimeType?.toLowerCase() === "video/h264");
+      }, undefined, { timeout: 15000 });
+      await stop.click();
+      await share.waitFor();
+      assert.deepEqual(await page.evaluate(() => [
+        window.voiceFixture.cameraTracks.at(-1).readyState,
+        window.voiceFixture.microphoneTracks.at(-1).readyState,
+      ]), ["ended", "live"]);
+      await share.click();
+      await stop.waitFor();
+      assert.equal(await page.evaluate(() => window.voiceFixture.cameraTracks.length), 2);
+    } else {
+      assert.equal(await share.count(), 0);
+    }
+    assert.equal(fixture.requests.filter(r => r.method === "live/webrtc/answer").length, 1);
+    await page.getByRole("button", { name: "End voice conversation" }).click();
+    await page.waitForFunction(() => [...window.voiceFixture.cameraTracks,
+      ...window.voiceFixture.microphoneTracks].every(track => track.readyState === "ended"));
+    console.log(capable ? "Camera E2E passed with H.264, stop, restart and hangup" :
+      "Camera E2E passed with voice fallback on a browser without H.264");
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const { server, url, publishTimeline } = await startServer();
   let browser;
   try {
     browser = await chromium.launch({
       headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
       args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
     });
+    await verifyCamera(browser, url);
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, permissions: ["microphone"] });
     const page = await context.newPage();
     if (process.env.VOICE_DEBUG) {

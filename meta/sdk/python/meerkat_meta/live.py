@@ -139,13 +139,12 @@ class OpenAiLiveSummaryConfig:
 
 @dataclass(frozen=True)
 class OpenAiLiveGatewayConfig:
-    """Public OpenAI Live (``gpt-live-1.1``) host registration.
+    """Public OpenAI Live host registration.
 
     Serialized as ``runtime_options.openai_live`` by ``openai_live()`` or
-    ``runtime_options.console_voice`` by ``console_voice()``. The gateway fixes the
-    execution identity (provider OpenAI, model ``gpt-live-1.1``, this configured
-    API-key binding); the host names only the principal, realm, binding,
-    voice, and optional trusted session instructions. Requires a gateway
+    ``runtime_options.console_voice`` by ``console_voice()``. The gateway uses
+    this API-key binding and defaults to ``gpt-live-1.1``. Only the Console
+    builder's ``webrtc_camera=True`` selects ``gpt-live-1.2``. Requires a gateway
     compiled with ``openai-live``. The stdio registration is mutually exclusive
     with the deprecated :class:`ExperimentalLiveGatewayConfig`.
     """

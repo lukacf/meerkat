@@ -48,7 +48,9 @@ them.
   `gpt-live-1.2`. The default remains `gpt-live-1.1`. With 1.2 the
   TypeScript helper `answerGptLiveVideoOffer` can negotiate an optional
   H.264 camera sender. Sharing starts on user action and can stop or
-  restart independently of the microphone.
+  restart independently of the microphone. Applications can supply a
+  dedicated WebRTC video track with `startVideo`. The controller cancels
+  the source subscription on stop through an abort signal.
 - The native Gemini API supports explicit selection of `gemini-helium`.
   Use `reasoning_effort` to choose from `minimal`, `low`, `medium`, `high`
   and `xhigh`. The Gemini default remains `gemini-4-neon`.

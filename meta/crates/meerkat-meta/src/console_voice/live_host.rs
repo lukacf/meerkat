@@ -147,6 +147,9 @@ impl PublicGptLiveProvisionalCaptionSink for VoiceCaptionHub {
 }
 
 struct SharedHost {
+    /// Immutable for the authenticated registration, including replacement
+    /// channels opened under the same execution identity.
+    webrtc_camera: bool,
     handle: meerkat_mob::MobHandle,
     // Exported with the voice host: the owning public view.
     identity_runtime: Option<crate::identity_first::PublicIdentityRuntime>,
@@ -282,7 +285,12 @@ impl ConsoleVoiceController {
                 binding_authority: binding.clone(),
                 execution_identity: SessionLlmIdentity {
                     provider: meerkat_core::Provider::OpenAI,
-                    model: meerkat::GPT_LIVE_PUBLIC_MODEL.to_string(),
+                    model: if registration.webrtc_camera {
+                        "gpt-live-1.2"
+                    } else {
+                        meerkat::GPT_LIVE_PUBLIC_MODEL
+                    }
+                    .to_string(),
                     self_hosted_server_id: None,
                     provider_params: None,
                     auth_binding: Some(registration.binding.clone()),
@@ -355,6 +363,7 @@ impl ConsoleVoiceController {
             .map_err(|error| format!("invalid public live profile: {error}"))?;
         Ok(Self {
             host: Some(Arc::new(Host(Arc::new(SharedHost {
+                webrtc_camera: registration.webrtc_camera,
                 handle: runtime.mob_handle(),
                 identity_runtime: runtime.identity_runtime(),
                 access,
@@ -511,7 +520,8 @@ pub(crate) mod tests {
                 upgrade: WebSocketUpgrade,
             ) -> axum::response::Response {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    let session = json!({"id":"console_voice_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
+                    let model = capture.body.lock().expect("capture").as_ref().expect("create body")["session"]["model"].clone();
+                    let session = json!({"id":"console_voice_fixture","model":model,"status":"active","expires_at":12345.5});
                     socket.send(SocketMessage::Text(json!({
                         "type":"session.started","event_id":"started","session":session
                     }).to_string().into())).await.expect("session started");
@@ -753,22 +763,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn console_voice_actual_shared_host_opens_owned_pending_channel_without_mutating_background()
      {
-        exercise_shared_host(false, SummaryScenario::Success).await;
+        exercise_shared_host(false, SummaryScenario::Success, false).await;
+    }
+
+    #[tokio::test]
+    async fn console_voice_camera_selects_live_1_2_without_changing_receipt_custody() {
+        exercise_shared_host(false, SummaryScenario::Success, true).await;
     }
 
     #[tokio::test]
     async fn console_voice_actual_shared_host_closes_after_provider_disconnect() {
-        exercise_shared_host(true, SummaryScenario::Success).await;
+        exercise_shared_host(true, SummaryScenario::Success, false).await;
     }
 
     #[tokio::test]
     async fn console_voice_concurrent_summary_failure_is_typed_and_does_not_gate_activation() {
-        exercise_shared_host(false, SummaryScenario::Failure).await;
+        exercise_shared_host(false, SummaryScenario::Failure, false).await;
     }
 
     #[tokio::test]
     async fn console_voice_close_cancels_exact_pending_summary_and_fences_status() {
-        exercise_shared_host(false, SummaryScenario::CancelWhileGenerating).await;
+        exercise_shared_host(false, SummaryScenario::CancelWhileGenerating, false).await;
     }
 
     async fn wait_context(
@@ -2250,7 +2265,11 @@ pub(crate) mod tests {
         runtime.shutdown().await;
     }
 
-    async fn exercise_shared_host(disconnect_provider: bool, scenario: SummaryScenario) {
+    async fn exercise_shared_host(
+        disconnect_provider: bool,
+        scenario: SummaryScenario,
+        camera: bool,
+    ) {
         let _guard = SHARED_HOST_TEST_LOCK.lock().await;
         let contract: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/console_voice_v1.json"))
@@ -2312,7 +2331,7 @@ pub(crate) mod tests {
         );
         let registration = PublicLiveRegistration::parse(&json!({
             "principal":"voice@example.com","realm":"voice",
-            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin"
+            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin","webrtc_camera":camera
         }))
         .expect("registration");
         let ctx = Arc::new(crate::live_wiring::attach_live(
@@ -2428,6 +2447,40 @@ pub(crate) mod tests {
         assert_eq!(pending["target_identity"], "agent-a");
         assert_eq!(pending["capabilities"]["text_in"], false);
         assert_eq!(pending["capabilities"]["text_out"], false);
+        assert_eq!(pending["capabilities"]["video_in"], false);
+        assert_eq!(
+            pending.get("webrtc_camera"),
+            camera.then_some(json!(true)).as_ref()
+        );
+        let replayed = rpc(
+            &app,
+            &token,
+            "meta/console/voice/open",
+            json!({"identity":"agent-a","request_id":"voice-request"}),
+        )
+        .await;
+        assert_eq!(&replayed["result"], pending);
+        if camera {
+            // Exercise the replacement projection with distinct channel
+            // custody without asking the provider to rotate the session.
+            let slot = controller
+                .request_slot(
+                    "voice@example.com",
+                    &open_request("voice-request", "agent-a"),
+                )
+                .await
+                .expect("owned call");
+            let session = slot.state.lock().await.session.clone().expect("session");
+            let mut next = session.pending();
+            next.channel_id = "replacement-channel".into();
+            next.pending_receipt = "replacement-receipt".into();
+            let wire =
+                serde_json::to_value(session.bootstrap(next)).expect("replacement bootstrap");
+            assert_eq!(wire["webrtc_camera"], true);
+            assert_eq!(wire["channel_id"], "replacement-channel");
+            assert_eq!(wire["pending_receipt"], "replacement-receipt");
+            assert_eq!(wire["capabilities"]["video_in"], false);
+        }
         let context = wait_context(
             &app,
             &token,
@@ -2518,6 +2571,11 @@ pub(crate) mod tests {
             0,
             "readiness, summary, and pending open do not create a provider session"
         );
+        let offer = if camera {
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n"
+        } else {
+            "v=0\r\nCONSOLE_FIXTURE_OFFER"
+        };
         let answer = rpc(
             &app,
             &token,
@@ -2526,7 +2584,7 @@ pub(crate) mod tests {
                 "identity":"agent-a","channel_id":pending["channel_id"],
                 "pending_receipt":pending["pending_receipt"],
                 "readiness_receipt":registered["result"]["readiness_receipt"],
-                "token":pending["transport"]["token"],"offer_sdp":"v=0\r\nCONSOLE_FIXTURE_OFFER"
+                "token":pending["transport"]["token"],"offer_sdp":offer
             }),
         )
         .await;
@@ -2797,6 +2855,16 @@ pub(crate) mod tests {
             .expect("create body")
             .clone()
             .expect("provider created");
+        assert_eq!(
+            body["session"]["model"],
+            if camera {
+                "gpt-live-1.2"
+            } else {
+                "gpt-live-1.1"
+            }
+        );
+        assert_eq!(body["transport"]["sdp"], offer);
+        assert!(body["session"].get("video").is_none());
         // Meerkat 0.8.50: an open whose context summary is not ready yet (a
         // Late open) seeds the most recent committed turns verbatim as
         // startup input, at most
@@ -4123,7 +4191,7 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = pending.clone();
         Ok(Some(
-            json!({"required":true, "reason":reason, "replacement":pending,
+            json!({"required":true, "reason":reason, "replacement":self.bootstrap(pending),
                 "canonical_seed_cursor":replacement.canonical_seed_cursor()}),
         ))
     }
@@ -4131,6 +4199,10 @@ impl Session {
 
 #[async_trait]
 impl ConsoleVoiceSession for Session {
+    fn webrtc_camera(&self) -> bool {
+        self.shared.webrtc_camera
+    }
+
     fn pending(&self) -> PendingLiveChannelHandle {
         self.current
             .lock()

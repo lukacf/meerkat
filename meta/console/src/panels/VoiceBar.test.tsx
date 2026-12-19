@@ -10,6 +10,7 @@ const activeState: VoiceSessionSnapshot = {
   target: { identity: "identity:alpha", label: "Alpha" },
   microphoneMuted: false,
   speakerMuted: false,
+  liveSpeech: [],
   error: null,
   notice: null,
 };
@@ -19,9 +20,59 @@ const controls = {
   onClose: vi.fn(),
   onToggleMicrophone: vi.fn(),
   onToggleSpeaker: vi.fn(),
+  onStartCamera: vi.fn(),
+  onStopCamera: vi.fn(),
 };
 
 describe("voice controls", () => {
+  it("only offers camera sharing on the connected call that supports it", () => {
+    const view = render(<VoiceBar state={activeState} {...controls} />);
+    const camera = () => screen.queryByRole("button", { name: /camera/i });
+    expect(camera()).not.toBeInTheDocument();
+    const ready = { ...activeState, camera: "off" as const, activeChannelId: "channel-a" };
+    view.rerender(<VoiceBar state={{ ...ready, phase: "connecting" }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={{ ...ready, reconnecting: true }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={{ ...ready, activeChannelId: null }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={ready} {...controls} />);
+    expect(controls.onStartCamera).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Share camera with GPT Live" }));
+    expect(controls.onStartCamera).toHaveBeenCalledWith("channel-a");
+    view.rerender(<VoiceBar state={{ ...ready, camera: "requesting" }} {...controls} />);
+    expect(screen.queryByText("Sharing camera with GPT Live")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel camera request" }));
+    expect(controls.onStopCamera).toHaveBeenCalledOnce();
+  });
+
+  it("keeps sharing visible during microphone mute and lets the caller stop just video", () => {
+    const onStopCamera = vi.fn();
+    const onClose = vi.fn();
+    const state = { ...activeState, camera: "sharing" as const, microphoneMuted: true };
+    const view = render(<VoiceBar state={state} {...controls} onClose={onClose} onStopCamera={onStopCamera} />);
+    expect(screen.getByTestId("voice-status")).toHaveTextContent("Microphone muted");
+    expect(screen.getByText("Sharing camera with GPT Live")).toHaveAttribute("role", "status");
+    fireEvent.click(screen.getByRole("button", { name: "Stop sharing camera" }));
+    expect(onStopCamera).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    view.rerender(<VoiceBar state={{ ...state, phase: "closing" }} {...controls} />);
+    expect(screen.queryByText("Sharing camera with GPT Live")).not.toBeInTheDocument();
+  });
+
+  it("shows nonfatal camera errors and offers retry only if the peer accepts video", () => {
+    const view = render(<VoiceBar state={{
+      ...activeState, activeChannelId: "channel-a", camera: "off", cameraError: "Camera permission denied.",
+    }} {...controls} />);
+    expect(screen.getByText("Camera permission denied.")).toHaveAttribute("role", "status");
+    expect(screen.getByRole("button", { name: "Share camera with GPT Live" })).toBeEnabled();
+    expect(screen.getByTestId("voice-status")).toHaveTextContent(TALK_READY_STATUS);
+    view.rerender(<VoiceBar state={{ ...activeState, cameraError: "Camera unavailable." }} {...controls} />);
+    expect(screen.getByText("Camera unavailable.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mute microphone" })).toBeEnabled();
+  });
+
   it("labels the persistent voice agent and exposes independent mute controls", () => {
     const view = render(<VoiceBar state={activeState} {...controls} />);
     expect(screen.getByRole("region", { name: "Voice with Alpha" })).toBeInTheDocument();

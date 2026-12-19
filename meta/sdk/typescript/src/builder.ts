@@ -29,7 +29,11 @@ import {
 } from "./models.js";
 import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
-import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
+import type {
+  ConsoleVoiceGatewayConfig,
+  ExperimentalLiveGatewayConfig,
+  OpenAiLiveGatewayConfig,
+} from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
 import { checkedInitProgressHandler } from "./transport.js";
 import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
@@ -251,7 +255,7 @@ export interface MetaBuilderConfig {
   jobCredentialResolver: JobCredentialResolver | null;
   experimentalLiveConfig: ExperimentalLiveGatewayConfig | null;
   openaiLiveConfig: OpenAiLiveGatewayConfig | null;
-  consoleVoiceConfig?: OpenAiLiveGatewayConfig | null;
+  consoleVoiceConfig?: ConsoleVoiceGatewayConfig | null;
 }
 
 function defaultConfig(): MetaBuilderConfig {
@@ -656,7 +660,7 @@ export class MetaBuilder {
    * Requires persistent sessions, console auth, and an `openai-live` gateway.
    * The principal must match the authenticated console subject.
    */
-  consoleVoice(config: OpenAiLiveGatewayConfig): this {
+  consoleVoice(config: ConsoleVoiceGatewayConfig): this {
     this._config.consoleVoiceConfig = config;
     return this;
   }

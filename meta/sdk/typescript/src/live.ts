@@ -32,12 +32,10 @@ export interface LiveAuthBindingRef {
 }
 
 /**
- * Public OpenAI Live (`gpt-live-1.1`) host registration
- * (`runtime_options.openai_live` or `runtime_options.console_voice`, selected
- * by the builder method). The gateway fixes the execution identity
- * (provider OpenAI, model `gpt-live-1.1`, this configured API-key binding); the
- * host names only the principal, realm, binding, voice, and optional trusted
- * session instructions. Requires a gateway compiled with `openai-live`.
+ * Public OpenAI Live host registration. The gateway uses this API-key
+ * binding and defaults to `gpt-live-1.1`. Console voice can also select
+ * `gpt-live-1.2` through {@link ConsoleVoiceGatewayConfig}.
+ * Requires a gateway compiled with `openai-live`.
  */
 export interface OpenAiLiveGatewayConfig {
   readonly principal: string;
@@ -47,6 +45,12 @@ export interface OpenAiLiveGatewayConfig {
   readonly sessionInstructions?: string;
   /** Console voice context summary bounds; every field optional (gateway defaults apply). */
   readonly summary?: OpenAiLiveSummaryConfig;
+}
+
+/** Authenticated HTTP registration for `runtime_options.console_voice`. */
+export interface ConsoleVoiceGatewayConfig extends OpenAiLiveGatewayConfig {
+  /** Select GPT Live 1.2 and let the caller choose when to share a camera. */
+  readonly webrtcCamera?: boolean;
 }
 
 /**
@@ -125,6 +129,18 @@ export function openAiLiveGatewayConfigToWire(
     result.summary = openAiLiveSummaryConfigToWire(config.summary);
   }
   return result;
+}
+
+export function consoleVoiceGatewayConfigToWire(
+  config: ConsoleVoiceGatewayConfig,
+): Record<string, unknown> {
+  asRecord(config, "console voice config");
+  const { webrtcCamera, ...registration } = config;
+  const wire = openAiLiveGatewayConfigToWire(registration);
+  if (webrtcCamera !== undefined && requireBoolean(webrtcCamera, "console voice webrtcCamera")) {
+    wire.webrtc_camera = true;
+  }
+  return wire;
 }
 
 function requirePositiveInteger(value: unknown, context: string): number {

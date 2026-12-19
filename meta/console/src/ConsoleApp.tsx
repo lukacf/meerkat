@@ -7766,6 +7766,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const closeVoice = React.useCallback(() => void voiceRef.current?.close(), []);
   const toggleVoiceMicrophone = React.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
   const toggleVoiceSpeaker = React.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
+  const startVoiceCamera = React.useCallback((channelId: string) => void voiceRef.current?.startCamera(channelId), []);
+  const stopVoiceCamera = React.useCallback(() => voiceRef.current?.stopCamera(), []);
   const openAgentChatRef = React.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
   const selectSidebarAgent = React.useCallback(
@@ -7966,6 +7968,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       onClose={closeVoice}
       onToggleMicrophone={toggleVoiceMicrophone}
       onToggleSpeaker={toggleVoiceSpeaker}
+      onStartCamera={startVoiceCamera}
+      onStopCamera={stopVoiceCamera}
     />
   );
 

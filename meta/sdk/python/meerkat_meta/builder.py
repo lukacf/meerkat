@@ -119,6 +119,8 @@ class MetaBuilderConfig:
     # ``runtime_options.console_mcp`` (``console_mcp()``); ``None`` sends
     # nothing. After every earlier field too, for the same reason.
     console_mcp: bool | None = None
+    # Console-only opt-in. Omit the option on the wire for voice-only hosts.
+    console_voice_webrtc_camera: bool = False
 
 
 class MetaBuilder:
@@ -523,16 +525,23 @@ class MetaBuilder:
         self._config.openai_live_config = config
         return self
 
-    def console_voice(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
+    def console_voice(
+        self, config: OpenAiLiveGatewayConfig, *, webrtc_camera: bool = False
+    ) -> MetaBuilder:
         """Register authenticated console voice via ``runtime_options.console_voice``.
 
         Requires persistent sessions, console auth, and an ``openai-live``
         gateway. The principal must match the authenticated console subject.
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 and let the caller
+        choose when to share a camera. Voice alone defaults to GPT Live 1.1.
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("console_voice requires OpenAiLiveGatewayConfig")
+        if not isinstance(webrtc_camera, bool):
+            raise TypeError("console_voice webrtc_camera must be a boolean")
         config.to_dict()
         self._config.console_voice_config = config
+        self._config.console_voice_webrtc_camera = webrtc_camera
         return self
 
     def experimental_live(

@@ -140,7 +140,27 @@ class Channel {
   emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
 }
 
-class Peer {
+class Peer extends EventTarget {
+  iceGatheringState = "complete";
+  videoDirection = "sendonly";
+  videoSenders: {
+    beforeOffer: boolean;
+    direction: string;
+    codecs: { mimeType: string }[];
+    attached: (CameraTrack | null)[];
+  }[] = [];
+  addTransceiver(_kind: string, init: { direction: string }) {
+    const record = {
+      beforeOffer: !this.offerPrepared, direction: init.direction,
+      codecs: [] as { mimeType: string }[], attached: [] as (CameraTrack | null)[],
+    };
+    this.videoSenders.push(record);
+    return {
+      currentDirection: this.videoDirection,
+      setCodecPreferences: (codecs: { mimeType: string }[]) => { record.codecs = codecs; },
+      sender: { replaceTrack: async (track: CameraTrack | null) => { record.attached.push(track); } },
+    };
+  }
   connectionState = "new";
   iceConnectionState = "new";
   channel = new Channel();
@@ -325,6 +345,230 @@ function harness() {
     hasPageshowListener: () => pageshow !== undefined,
   };
 }
+
+class CameraTrack extends EventTarget {
+  readonly kind = "video";
+  readyState = "live";
+  stop() { this.readyState = "ended"; }
+  end() {
+    this.stop();
+    this.dispatchEvent(new Event("ended"));
+  }
+}
+
+function cameraHarness() {
+  const h = harness();
+  const tracks: CameraTrack[] = [];
+  const getUserMedia = vi.fn(async (_constraints: { audio: false; video: true }) => {
+    const track = new CameraTrack();
+    tracks.push(track);
+    return { getTracks: () => [track] } as unknown as MediaStream;
+  });
+  const codecs = vi.fn(() => [{ mimeType: "video/VP8" }, { mimeType: "video/H264" }]);
+  h.env.camera = { codecs, getUserMedia };
+  h.setRpc((method) => method === "meta/console/voice/open"
+    ? Promise.resolve({ ...pending(), webrtc_camera: true })
+    : undefined);
+  const share = () => h.controller.startCamera(h.controller.getSnapshot().activeChannelId);
+  return { ...h, tracks, getUserMedia, codecs, share };
+}
+
+test("camera negotiation needs the exact Console opt-in, independently of frame input", async () => {
+  for (const flag of [undefined, false, "true", 1]) {
+    const h = cameraHarness();
+    const raw = pending();
+    raw.capabilities.video_in = true;
+    h.setRpc((method) => method === "meta/console/voice/open"
+      ? Promise.resolve(flag === undefined ? raw : { ...raw, webrtc_camera: flag })
+      : undefined);
+    await h.controller.start(target);
+    assert.equal(h.controller.getSnapshot().phase, "active");
+    assert.equal(h.controller.getSnapshot().camera, undefined);
+    assert.equal(h.codecs.mock.calls.length, 0);
+    assert.equal(h.peers[0].videoSenders.length, 0);
+    await h.share();
+    assert.equal(h.getUserMedia.mock.calls.length, 0);
+    await h.controller.close();
+  }
+});
+
+test("one offer negotiates camera alongside voice, capture waits for a click on the active channel", async () => {
+  const h = cameraHarness();
+  const grant = deferred<unknown>();
+  h.setRpc((method) => {
+    if (method === "meta/console/voice/open") return Promise.resolve({ ...pending(), webrtc_camera: true });
+    if (method === "meta/live/status") return grant.promise;
+  });
+  const opening = h.controller.start(target);
+  await flush();
+  const peer = h.peers[0];
+  assert.equal(peer.videoSenders.length, 1);
+  const sender = peer.videoSenders[0];
+  assert.equal(sender.beforeOffer, true);
+  assert.equal(sender.direction, "sendonly");
+  assert.deepEqual(sender.codecs, [{ mimeType: "video/H264" }]);
+  assert.equal(h.calls.filter(c => c.method === "live/webrtc/answer").length, 1);
+  assert.equal(h.controller.getSnapshot().camera, undefined);
+  await h.controller.startCamera("channel-a");
+  assert.equal(h.getUserMedia.mock.calls.length, 0);
+  grant.resolve({
+    phase: "active",
+    handle: {
+      channel_id: "channel-a", target_identity: target.identity,
+      execution_mode: "client_context", activation_receipt: "activated",
+    },
+  });
+  await opening;
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  assert.equal(h.getUserMedia.mock.calls.length, 0);
+  await h.share();
+  assert.deepEqual(h.getUserMedia.mock.calls[0], [{ audio: false, video: true }]);
+  assert.equal(h.controller.getSnapshot().camera, "sharing");
+  assert.equal(sender.attached[0], h.tracks[0]);
+  h.controller.stopCamera();
+  assert.equal(h.tracks[0].readyState, "ended");
+  await flush();
+  assert.equal(sender.attached.at(-1), null);
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  assert.equal(h.streams[0].tracks[0].enabled, true);
+  await h.share();
+  assert.equal(h.peers.length, 1);
+  assert.equal(peer.videoSenders.length, 1);
+  h.tracks[1].end();
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  await h.controller.close();
+});
+
+test("camera signaling sends only the gathered offer and cancels it on close", async () => {
+  for (const cancel of [false, true]) {
+    const h = cameraHarness();
+    h.setPeer(peer => { peer.iceGatheringState = "gathering"; });
+    const opening = h.controller.start(target);
+    await flush();
+    const peer = h.peers[0];
+    assert.equal(h.calls.some(c => c.method === "live/webrtc/answer"), false);
+    assert.equal(h.calls.some(c => c.method === "meta/live/playback_owner/register"), false);
+    if (cancel) await h.controller.close();
+    peer.localDescription!.sdp = "gathered-offer-sdp";
+    peer.iceGatheringState = "complete";
+    peer.dispatchEvent(new Event("icegatheringstatechange"));
+    await opening;
+    const offers = h.calls.filter(c => c.method === "live/webrtc/answer");
+    assert.deepEqual(offers.map(c => c.params.offer_sdp), cancel ? [] : ["gathered-offer-sdp"]);
+    assert.equal(h.getUserMedia.mock.calls.length, 0);
+    await h.controller.close();
+  }
+});
+
+test("a conflicting camera flag on replay of the same channel stops capture", async () => {
+  const h = cameraHarness();
+  await h.controller.start(target);
+  await h.share();
+  h.setRpc(method => method === "meta/console/voice/replacement"
+    ? Promise.resolve(replacement("canonical_context", pending()))
+    : undefined);
+  await h.clock.advance(VOICE_REPLACEMENT_POLL_INTERVAL_MS);
+  assert.equal(h.controller.getSnapshot().phase, "error");
+  assert.match(h.controller.getSnapshot().error!, /conflicting channel authority/);
+  assert.equal(h.tracks[0].readyState, "ended");
+  assert.equal(h.peers.length, 1);
+});
+
+test("a missing H.264 codec or refused video still allows audio and cannot prompt for camera", async () => {
+  for (const refusal of ["codec", "answer"]) {
+    const h = cameraHarness();
+    if (refusal === "codec") h.codecs.mockReturnValue([{ mimeType: "video/VP8" }]);
+    else h.setPeer(peer => { peer.videoDirection = "inactive"; });
+    await h.controller.start(target);
+    await h.share();
+    assert.equal(h.getUserMedia.mock.calls.length, 0);
+    assert.equal(h.controller.getSnapshot().phase, "active");
+    assert.equal(h.controller.getSnapshot().camera, undefined);
+    assert.match(h.controller.getSnapshot().cameraError!, /unavailable/);
+    assert.equal(h.streams[0].tracks[0].enabled, true);
+    await h.controller.close();
+  }
+});
+
+test("camera permission refusal permits a fresh click, and its private details cannot reach the snapshot", async () => {
+  const h = cameraHarness();
+  h.getUserMedia.mockRejectedValueOnce(Object.assign(new Error("private-error"), { name: "NotAllowedError" }));
+  await h.controller.start(target);
+  await h.share();
+  assert.equal(h.controller.getSnapshot().phase, "active");
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  assert.match(h.controller.getSnapshot().cameraError!, /denied/);
+  assert.doesNotMatch(JSON.stringify(h.controller.getSnapshot()), /private-error/);
+  await h.share();
+  assert.equal(h.controller.getSnapshot().camera, "sharing");
+  assert.equal(h.controller.getSnapshot().cameraError, null);
+  h.pagehide();
+  assert.equal(h.tracks[0].readyState, "ended");
+  await flush();
+  assert.equal(h.controller.getSnapshot().camera, undefined);
+});
+
+test("cancelling a pending permission dialog cannot attach a late track or overwrite a fresh share", async () => {
+  const h = cameraHarness();
+  const permission = deferred<MediaStream>();
+  h.getUserMedia.mockReturnValueOnce(permission.promise);
+  await h.controller.start(target);
+  const first = h.share();
+  assert.equal(h.controller.getSnapshot().camera, "requesting");
+  await h.share();
+  assert.equal(h.getUserMedia.mock.calls.length, 1);
+  h.controller.stopCamera();
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  await h.share();
+  const late = new CameraTrack();
+  permission.resolve({ getTracks: () => [late] } as unknown as MediaStream);
+  await first;
+  assert.equal(late.readyState, "ended");
+  assert.deepEqual(h.peers[0].videoSenders[0].attached, [h.tracks[0]]);
+  assert.equal(h.controller.getSnapshot().camera, "sharing");
+  await h.controller.close();
+  assert.equal(h.tracks[0].readyState, "ended");
+});
+
+test("transport interruption immediately stops camera and reconnect never restarts it", async () => {
+  const h = cameraHarness();
+  await h.controller.start(target);
+  await h.share();
+  h.peers[0].disconnect();
+  assert.equal(h.tracks[0].readyState, "ended");
+  await h.share();
+  h.peers[0].reconnect();
+  await flush();
+  assert.equal(h.controller.getSnapshot().camera, "off");
+  assert.equal(h.getUserMedia.mock.calls.length, 1);
+  await h.share();
+  h.peers[0].fail();
+  assert.equal(h.tracks[1].readyState, "ended");
+  assert.equal(h.controller.getSnapshot().camera, undefined);
+  await h.controller.close();
+});
+
+test("replacement has its own camera capability and requires a new click for that channel", async () => {
+  for (const enabled of [true, false]) {
+    const h = cameraHarness();
+    await h.controller.start(target);
+    await h.share();
+    const previous = h.controller.getSnapshot().activeChannelId;
+    const fresh = { ...pending(target.identity, "channel-fresh"), webrtc_camera: enabled };
+    h.setRpc(method => method === "meta/console/voice/replacement"
+      ? Promise.resolve(replacement("canonical_context", fresh))
+      : undefined);
+    await h.clock.advance(VOICE_REPLACEMENT_POLL_INTERVAL_MS);
+    assert.equal(h.tracks[0].readyState, "ended");
+    assert.equal(h.controller.getSnapshot().activeChannelId, "channel-fresh");
+    assert.equal(h.controller.getSnapshot().camera, enabled ? "off" : undefined);
+    await h.controller.startCamera(previous);
+    assert.equal(h.getUserMedia.mock.calls.length, 1);
+    await h.share();
+    assert.equal(h.getUserMedia.mock.calls.length, enabled ? 2 : 1);
+    await h.controller.close();
+  }
+});
 
 test("the context observer sends the exact shared Rust method and request shape", async () => {
   const h = harness();

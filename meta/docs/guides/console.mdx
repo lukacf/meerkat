@@ -1872,11 +1872,29 @@ Credentials stay on the server. The console checks readiness for the selected
 agent before offering voice and checks it again before microphone capture;
 registration or model availability alone does not enable the button.
 
-Click the waveform button to start a `gpt-live-1.1` conversation with the
-selected agent as its background agent. Audio connects without waiting for a
+Click the waveform button to start a conversation with the selected agent
+as its background agent. Voice defaults to `gpt-live-1.1`. Audio connects without waiting for a
 summary of that agent's context; it does not change the background agent's text model.
 The voice strip above the composer names the voice agent and shows separate
 waveforms for your microphone and the live model's audio.
+
+**Optional live camera.** Set `"webrtc_camera": true` inside the gateway's
+`console_voice` registration to use GPT Live 1.2. In TypeScript use
+`gateway.consoleVoice({ ...config, webrtcCamera: true })`. In Python use
+`gateway.console_voice(config, webrtc_camera=True)`. The separate
+`openai_live` registration does not accept this setting.
+
+Start voice, then choose **Share camera with GPT Live** and grant browser
+permission. The camera stays off until you choose to share. The browser sends
+video directly to the Live model. The background agent receives the text
+delegation without the video frames. Choose **Stop sharing camera** to end
+capture while continuing the conversation. Muting the microphone controls
+audio only. Stopping cannot retract images the model already received.
+
+If the browser or the remote peer cannot negotiate H.264, the call continues
+by voice. You can cancel a pending camera request or retry after a permission
+denial. A connection interruption, channel replacement or hangup ends the
+share. Start sharing again explicitly on the active call.
 
 The microphone is requested during the click, alongside the gateway readiness
 check (**Allow microphone access**); a negative readiness releases it again

@@ -118575,6 +118575,20 @@ var CONTEXT_STAGE_TITLES = {
   generating: "being summarised",
   delivering: "being sent to the voice model"
 };
+function CameraControls({ state, onStartCamera, onStopCamera }) {
+  const { activeChannelId, camera, cameraError } = state;
+  if (state.phase !== "active" || state.reconnecting || !camera && !cameraError) return null;
+  const sharing = camera === "sharing";
+  const requesting = camera === "requesting";
+  const tone = sharing ? "live" : requesting ? "info" : cameraError ? "warn" : "neutral";
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "voice-bar__camera", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("span", { className: "voice-bar__camera-status", role: "status", "data-tone": tone, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(StatusMark, { tone }),
+      sharing ? "Sharing camera with GPT Live" : requesting ? "Starting camera" : cameraError ?? "Camera off"
+    ] }),
+    sharing || requesting ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(Button, { size: "sm", onClick: onStopCamera, children: requesting ? "Cancel camera request" : "Stop sharing camera" }) : camera === "off" && activeChannelId ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(Button, { size: "sm", onClick: () => onStartCamera(activeChannelId), children: "Share camera with GPT Live" }) : null
+  ] });
+}
 function Glyph({ name: name2 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", { className: "voice-glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(Icon, { name: name2 }) });
 }
@@ -118719,7 +118733,9 @@ var VoiceBar = import_react144.default.memo(function VoiceBar2({
   sampleWaveform,
   onClose,
   onToggleMicrophone,
-  onToggleSpeaker
+  onToggleSpeaker,
+  onStartCamera,
+  onStopCamera
 }) {
   countRender("VoiceBar");
   if (!state.target && !state.error && !state.notice) return null;
@@ -118831,6 +118847,7 @@ var VoiceBar = import_react144.default.memo(function VoiceBar2({
             /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(AudioWaveform, { source: "speaker", sampleWaveform, active })
           ] })
         ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(CameraControls, { state, onStartCamera, onStopCamera }),
         state.error && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
         contextMessage && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
         state.notice && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "voice-bar__message", role: "status", children: state.notice })
@@ -123876,7 +123893,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3fe2cf796e5d".trim() : "";
+  const named = true ? "95dc06c509dc".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {
@@ -124371,6 +124388,138 @@ function parseContinuity(raw) {
   throw new TypeError("unknown live continuity mode ".concat(mode));
 }
 
+// ../../sdks/typescript/src/live_webrtc.ts
+function waitForLiveWebrtcIce(peer, signal) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout2);
+      peer.removeEventListener("icegatheringstatechange", check2);
+      signal.removeEventListener("abort", abort);
+    };
+    const check2 = () => {
+      if (peer.iceGatheringState === "complete") {
+        cleanup();
+        resolve();
+      }
+    };
+    const abort = () => {
+      cleanup();
+      reject(signal.reason);
+    };
+    const timeout2 = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out gathering WebRTC ICE candidates"));
+    }, 1e4);
+    peer.addEventListener("icegatheringstatechange", check2);
+    signal.addEventListener("abort", abort);
+    if (signal.aborted) abort();
+    else check2();
+  });
+}
+function negotiateVideo(peer, codecs) {
+  const h264 = codecs.filter((codec2) => codec2.mimeType.toLowerCase() === "video/h264");
+  if (!h264.length) return void 0;
+  const video = peer.addTransceiver("video", { direction: "sendonly" });
+  try {
+    video.setCodecPreferences(h264);
+    return video;
+  } catch {
+    video.stop?.();
+    return void 0;
+  }
+}
+function prepareGptLiveCamera(peer, codecs, signal, onChange) {
+  signal.throwIfAborted();
+  const video = negotiateVideo(peer, codecs);
+  return video ? cameraController(video, signal, onChange) : void 0;
+}
+function cameraController(video, signal, onChange) {
+  let share = { phase: "idle" };
+  const owns = (source) => "source" in share && share.source === source;
+  let pending = Promise.resolve();
+  function replace2(track) {
+    const change = pending.then(() => video?.sender.replaceTrack(track));
+    pending = change.catch(() => {
+    });
+    return change;
+  }
+  function ended() {
+    void stop();
+  }
+  function release(next) {
+    const previous3 = share;
+    if (previous3.phase === "closed") return pending;
+    share = { phase: next };
+    if ("track" in previous3) {
+      previous3.track.removeEventListener("ended", ended);
+      previous3.track.stop();
+      void replace2(null);
+    }
+    if ("source" in previous3) {
+      previous3.source.abort();
+      onChange?.();
+    }
+    return pending;
+  }
+  function stop() {
+    return release("idle");
+  }
+  function close() {
+    signal.removeEventListener("abort", close);
+    return release("closed");
+  }
+  signal.addEventListener("abort", close);
+  const available = () => share.phase !== "closed" && video?.currentDirection === "sendonly";
+  async function startVideo(source) {
+    if (!available() || share.phase !== "idle") throw new Error("Camera unavailable or already requested");
+    const attempt = new AbortController();
+    share = { phase: "acquiring", source: attempt };
+    try {
+      const track = await source(attempt.signal);
+      if (!owns(attempt) || !available()) {
+        track.stop();
+        throw new Error("Camera request cancelled");
+      }
+      if (track.kind !== "video" || track.readyState !== "live") {
+        track.stop();
+        throw new Error("No live camera track");
+      }
+      share = { phase: "attaching", source: attempt, track };
+      track.addEventListener("ended", ended);
+      await replace2(track);
+      if (!owns(attempt) || track.readyState !== "live" || !available()) {
+        throw new Error("Camera request cancelled");
+      }
+      share = { phase: "sharing", source: attempt, track };
+      onChange?.();
+    } catch (error48) {
+      if (owns(attempt)) await stop();
+      throw error48;
+    }
+  }
+  return {
+    get available() {
+      return available();
+    },
+    get sharing() {
+      return share.phase === "sharing";
+    },
+    startCamera(mediaDevices) {
+      return startVideo(async () => {
+        const stream = await mediaDevices.getUserMedia({ audio: false, video: true });
+        const tracks = stream.getTracks();
+        const track = tracks.find((t) => t.kind === "video" && t.readyState === "live");
+        for (const other of tracks) if (other !== track) other.stop();
+        if (!track) throw new Error("No live camera track");
+        return track;
+      });
+    },
+    startVideo,
+    stopCamera: stop,
+    close
+  };
+}
+
 // src/lib/voice-captions.ts
 var VOICE_CAPTIONS_METHOD = "meta/console/voice/captions";
 function invalid() {
@@ -124528,6 +124677,10 @@ function browserEnvironment4(baseUrl, callerScope, reportFailure, memberDoor2) {
         video: false
       });
     },
+    camera: {
+      codecs: () => globalThis.RTCRtpSender?.getCapabilities?.("video")?.codecs ?? [],
+      getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints)
+    },
     createPeerConnection: () => new RTCPeerConnection(),
     createMediaStream: (tracks) => new MediaStream(tracks ?? []),
     createAudioElement: () => document.createElement("audio"),
@@ -124582,6 +124735,13 @@ var TransientRpcFailure = class extends Error {
 };
 var Cancelled = class extends Error {
 };
+function parseConsolePending(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new VoiceError("The gateway returned an invalid voice channel.");
+  }
+  const { webrtc_camera, ...handle2 } = raw;
+  return { ...parsePendingLiveChannelHandle(handle2), webrtcCamera: Object.hasOwn(raw, "webrtc_camera") && webrtc_camera === true };
+}
 function parseReplacement(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new VoiceError("The gateway returned an invalid voice recovery response.");
@@ -124593,7 +124753,7 @@ function parseReplacement(raw) {
   }
   if (result.required === false) return null;
   if (result.required !== true || !["canonical_context", "delegation_result"].includes(String(result.reason)) || typeof result.canonical_seed_cursor !== "number" || !Number.isSafeInteger(result.canonical_seed_cursor) || result.canonical_seed_cursor < 0) throw new VoiceError("The gateway returned an invalid voice recovery response.");
-  return parsePendingLiveChannelHandle(result.replacement);
+  return parseConsolePending(result.replacement);
 }
 function voiceError(error48, stage) {
   if (error48 instanceof VoiceError) return error48.message;
@@ -124641,6 +124801,9 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
   const retainedAttempts = /* @__PURE__ */ new Set();
   const publish = (patch2) => {
     snapshot = { ...snapshot, ...patch2 };
+    if (patch2.phase && patch2.phase !== "active") {
+      snapshot = { ...snapshot, camera: void 0, cameraError: null };
+    }
     for (const listener of listeners2) listener();
   };
   const owns = (attempt) => current === attempt && !attempt.abort.signal.aborted && !disposed;
@@ -124700,7 +124863,24 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       if (timer3 !== void 0) env2.clearTimeout(timer3);
     }
   }
+  function cameraState(attempt) {
+    if (attempt.camera?.available) return { camera: attempt.camera.sharing ? "sharing" : "off", cameraError: null };
+    return {
+      camera: void 0,
+      cameraError: attempt.pending?.webrtcCamera ? "Camera sharing is unavailable on this connection. Voice is still available." : null
+    };
+  }
+  function stopCamera(attempt) {
+    if (!attempt.camera) return;
+    attempt.cameraRequest = void 0;
+    void attempt.camera.stopCamera();
+    if (owns(attempt) && snapshot.camera === "requesting") publish(cameraState(attempt));
+  }
   function cleanupPeer(attempt) {
+    const camera = attempt.camera;
+    attempt.camera = void 0;
+    attempt.cameraRequest = void 0;
+    void camera?.close();
     stopContextObservation(attempt);
     stopCaptionObservation(attempt);
     clearReconnectGrace(attempt);
@@ -124899,7 +125079,10 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       attempt.reconnectTimer = void 0;
       transportLost(attempt, peer, message);
     }, VOICE_TRANSPORT_RECONNECT_GRACE_MS);
-    if (snapshot.phase === "active") publish({ reconnecting: true });
+    if (snapshot.phase === "active") {
+      stopCamera(attempt);
+      publish({ reconnecting: true });
+    }
   }
   function transportRestored(attempt, peer) {
     if (attempt.peer !== peer) return;
@@ -125305,11 +125488,27 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     publish({ connectionStage: "transport" });
     assertOwns(attempt);
     preparePeer(attempt);
-    const offer = await connecting(attempt, attempt.peer.createOffer());
+    const peer = attempt.peer;
+    if (pending.webrtcCamera && env2.camera) {
+      try {
+        attempt.camera = prepareGptLiveCamera(peer, env2.camera.codecs(), attempt.abort.signal, () => {
+          if (owns(attempt) && attempt.peer === peer && attempt.camera && snapshot.phase === "active") {
+            publish(cameraState(attempt));
+          }
+        });
+      } catch {
+        attempt.camera = void 0;
+      }
+    }
+    const offer = await connecting(attempt, peer.createOffer());
     assertOwns(attempt);
-    await connecting(attempt, attempt.peer.setLocalDescription(offer));
+    await connecting(attempt, peer.setLocalDescription(offer));
     assertOwns(attempt);
-    const sdp = attempt.peer.localDescription?.sdp;
+    if (attempt.camera) {
+      await connecting(attempt, waitForLiveWebrtcIce(peer, attempt.abort.signal));
+      assertOwns(attempt);
+    }
+    const sdp = peer.localDescription?.sdp;
     if (!sdp?.trim()) throw new VoiceError("The browser could not create a voice connection offer.");
     const readiness = parseLivePlaybackOwnerReadiness(await connecting(
       attempt,
@@ -125429,7 +125628,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
               if (attempt.transportLoss) {
                 throw new VoiceError("Voice connection was lost without new recovery authority. Start voice again.");
               }
-              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt) {
+              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt || pending.webrtcCamera !== attempt.pending.webrtcCamera) {
                 throw new VoiceError("Voice recovery returned conflicting channel authority.");
               }
               return;
@@ -125454,7 +125653,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
               await stop(attempt, null, "Voice closed after 15 minutes of silence.");
               return;
             }
-            publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+            publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
             assertOwns(attempt);
             gates(attempt);
             scheduleSilence(attempt);
@@ -125490,6 +125689,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
         return;
       }
+      stopCamera(attempt);
       attempt.audioResumeTimer ?? (attempt.audioResumeTimer = env2.setTimeout(() => {
         attempt.audioResumeTimer = void 0;
         if (owns(attempt) && context.state !== "running") fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
@@ -125529,10 +125729,10 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         request_id: attempt.requestId
       }, VOICE_CONNECT_TIMEOUT_MS));
       assertOwns(attempt);
-      attempt.active = await activatePending(attempt, parsePendingLiveChannelHandle(raw));
+      attempt.active = await activatePending(attempt, parseConsolePending(raw));
       assertOwns(attempt);
       attempt.lastActivity = env2.now();
-      publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+      publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
       assertOwns(attempt);
       gates(attempt);
       scheduleSilence(attempt);
@@ -125703,6 +125903,30 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
           await stop(blocked);
         }
       });
+    },
+    async startCamera(channelId) {
+      const attempt = current;
+      const camera = attempt?.camera;
+      if (!attempt || !camera?.available || !channelId || !env2.camera || attempt.active?.channelId !== channelId || !owns(attempt) || snapshot.phase !== "active" || snapshot.camera !== "off" || attempt.reconnectTimer !== void 0 || attempt.context?.state !== "running" || !transportReady(attempt)) return;
+      const request = Symbol();
+      attempt.cameraRequest = request;
+      publish({ camera: "requesting", cameraError: null });
+      if (!owns(attempt) || attempt.cameraRequest !== request) return;
+      try {
+        await camera.startCamera(env2.camera);
+      } catch (error48) {
+        if (!owns(attempt) || attempt.cameraRequest !== request) return;
+        const denied = error48 instanceof Error && error48.name === "NotAllowedError";
+        publish({
+          ...cameraState(attempt),
+          cameraError: denied ? "Camera access was denied. Allow camera access in your browser and try again." : "Could not share your camera. Check the camera and try again."
+        });
+      } finally {
+        if (attempt.cameraRequest === request) attempt.cameraRequest = void 0;
+      }
+    },
+    stopCamera() {
+      if (current && owns(current)) stopCamera(current);
     },
     toggleMicrophone() {
       if (!current || !owns(current)) return;
@@ -131153,6 +131377,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const closeVoice = import_react156.default.useCallback(() => void voiceRef.current?.close(), []);
   const toggleVoiceMicrophone = import_react156.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
   const toggleVoiceSpeaker = import_react156.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
+  const startVoiceCamera = import_react156.default.useCallback((channelId) => void voiceRef.current?.startCamera(channelId), []);
+  const stopVoiceCamera = import_react156.default.useCallback(() => voiceRef.current?.stopCamera(), []);
   const openAgentChatRef = import_react156.default.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
   const selectSidebarAgent = import_react156.default.useCallback(
@@ -131303,7 +131529,9 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       sampleWaveform: sampleVoiceWaveform,
       onClose: closeVoice,
       onToggleMicrophone: toggleVoiceMicrophone,
-      onToggleSpeaker: toggleVoiceSpeaker
+      onToggleSpeaker: toggleVoiceSpeaker,
+      onStartCamera: startVoiceCamera,
+      onStopCamera: stopVoiceCamera
     }
   );
   function renderChatPanel(panel) {

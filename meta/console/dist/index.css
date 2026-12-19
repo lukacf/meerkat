@@ -33488,6 +33488,37 @@ button.workgraph-drawer__link-title:focus-visible {
   width: 100%;
   height: 40px;
 }
+.voice-bar__camera {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  gap: 4px 10px;
+}
+.voice-bar__camera-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--_cc-foreground-muted);
+  overflow-wrap: anywhere;
+}
+.voice-bar__camera-status[data-tone=live] {
+  color: var(--_cc-foreground);
+  font-weight: 600;
+}
+.voice-bar__camera-status[data-tone=warn] {
+  color: var(--_cc-warning-ink);
+}
+.voice-bar__camera .cc-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 28px;
+  white-space: normal;
+  line-height: 1.35;
+}
 .voice-bar__message {
   margin: 8px 0 2px;
   color: var(--_cc-foreground-muted);
@@ -33539,6 +33570,9 @@ button.workgraph-drawer__link-title:focus-visible {
   }
 }
 @media (pointer: coarse) {
+  .voice-bar__camera .cc-btn {
+    min-height: 40px;
+  }
   .voice-bar__control {
     width: 40px;
     height: 40px;

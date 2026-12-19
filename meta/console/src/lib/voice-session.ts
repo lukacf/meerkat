@@ -6,6 +6,9 @@ import {
   type LivePlaybackOwnerReadiness,
   type PendingLiveChannelHandle,
 } from "../../../sdk/typescript/src/live";
+import {
+  prepareGptLiveCamera, waitForLiveWebrtcIce, type GptLiveVideo,
+} from "../../../../sdks/typescript/src/live_webrtc";
 import type { MemberDoor } from "../../../packages/console-core/src/mob-door";
 import { callConsoleRpc, callerScopeParam, mobIdParam } from "./network";
 import { errorMessage, httpStatusCode, jsonRpcErrorCode } from "./errors";
@@ -68,6 +71,9 @@ export interface VoiceSessionSnapshot {
   readonly target: VoiceTarget | null;
   readonly microphoneMuted: boolean;
   readonly speakerMuted: boolean;
+  /** Present only when this active channel negotiated a camera sender. */
+  readonly camera?: "off" | "requesting" | "sharing";
+  readonly cameraError?: string | null;
   readonly error: string | null;
   readonly notice: string | null;
   readonly connectionStage?: "opening" | "transport" | "recovery";
@@ -123,6 +129,10 @@ export interface VoiceSessionEnvironment {
   voiceAvailable(identity: string): Promise<VoiceAvailability>;
   createAudioContext(): AudioContext;
   getUserMedia(): Promise<MediaStream>;
+  camera?: {
+    codecs(): readonly { mimeType: string }[];
+    getUserMedia(constraints: { audio: false; video: true }): Promise<MediaStream>;
+  };
   createPeerConnection(): RTCPeerConnection;
   createMediaStream(tracks?: MediaStreamTrack[]): MediaStream;
   createAudioElement(): HTMLAudioElement;
@@ -302,6 +312,10 @@ function browserEnvironment(
         video: false,
       });
     },
+    camera: {
+      codecs: () => globalThis.RTCRtpSender?.getCapabilities?.("video")?.codecs ?? [],
+      getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+    },
     createPeerConnection: () => new RTCPeerConnection(),
     createMediaStream: (tracks) => new MediaStream(tracks ?? []),
     createAudioElement: () => document.createElement("audio"),
@@ -358,7 +372,19 @@ interface FailureWindow {
   timer: ReturnType<typeof setTimeout>;
 }
 
-function parseReplacement(raw: unknown): PendingLiveChannelHandle | null {
+type ConsolePending = PendingLiveChannelHandle & { readonly webrtcCamera: boolean };
+
+// Only the Console host can select the WebRTC camera path for this pending
+// channel. Keep the underlying SDK handle (and video_in frame input) unchanged.
+function parseConsolePending(raw: unknown): ConsolePending {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new VoiceError("The gateway returned an invalid voice channel.");
+  }
+  const { webrtc_camera, ...handle } = raw as Record<string, unknown>;
+  return { ...parsePendingLiveChannelHandle(handle), webrtcCamera: Object.hasOwn(raw, "webrtc_camera") && webrtc_camera === true };
+}
+
+function parseReplacement(raw: unknown): ConsolePending | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new VoiceError("The gateway returned an invalid voice recovery response.");
   }
@@ -377,7 +403,7 @@ function parseReplacement(raw: unknown): PendingLiveChannelHandle | null {
     !Number.isSafeInteger(result.canonical_seed_cursor) ||
     result.canonical_seed_cursor < 0
   ) throw new VoiceError("The gateway returned an invalid voice recovery response.");
-  return parsePendingLiveChannelHandle(result.replacement);
+  return parseConsolePending(result.replacement);
 }
 
 function voiceError(error: unknown, stage?: VoiceSessionSnapshot["connectionStage"]): string {
@@ -423,7 +449,9 @@ interface Attempt {
   /** Barge-in gate between the speaker analyser and `gain` (duck/restore hints). */
   playbackGate?: GainNode;
   nodes: AudioNode[];
-  pending?: PendingLiveChannelHandle;
+  pending?: ConsolePending;
+  camera?: GptLiveVideo;
+  cameraRequest?: symbol;
   readiness?: LivePlaybackOwnerReadiness;
   active?: ActiveLiveChannelHandle;
   openSent: boolean;
@@ -457,6 +485,8 @@ export interface VoiceSession {
   getSnapshot(): VoiceSessionSnapshot;
   start(target: VoiceTarget): Promise<void>;
   close(): Promise<void>;
+  startCamera(channelId: string | null | undefined): Promise<void>;
+  stopCamera(): void;
   toggleMicrophone(): void;
   toggleSpeaker(): void;
   dispose(): void;
@@ -496,6 +526,9 @@ export function createVoiceSession(
 
   const publish = (patch: Partial<VoiceSessionSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
+    if (patch.phase && patch.phase !== "active") {
+      snapshot = { ...snapshot, camera: undefined, cameraError: null };
+    }
     for (const listener of listeners) listener();
   };
   const owns = (attempt: Attempt) => current === attempt && !attempt.abort.signal.aborted && !disposed;
@@ -577,7 +610,30 @@ export function createVoiceSession(
     }
   }
 
+  function cameraState(attempt: Attempt): Pick<VoiceSessionSnapshot, "camera" | "cameraError"> {
+    if (attempt.camera?.available) return { camera: attempt.camera.sharing ? "sharing" : "off", cameraError: null };
+    return {
+      camera: undefined,
+      cameraError: attempt.pending?.webrtcCamera
+        ? "Camera sharing is unavailable on this connection. Voice is still available."
+        : null,
+    };
+  }
+
+  function stopCamera(attempt: Attempt) {
+    if (!attempt.camera) return;
+    attempt.cameraRequest = undefined;
+    void attempt.camera.stopCamera();
+    // A subscriber can cancel upon seeing "requesting", before the SDK
+    // receives a request. Otherwise its onChange callback updates the UI.
+    if (owns(attempt) && snapshot.camera === "requesting") publish(cameraState(attempt));
+  }
+
   function cleanupPeer(attempt: Attempt) {
+    const camera = attempt.camera;
+    attempt.camera = undefined;
+    attempt.cameraRequest = undefined;
+    void camera?.close();
     stopContextObservation(attempt);
     stopCaptionObservation(attempt);
     clearReconnectGrace(attempt);
@@ -791,7 +847,10 @@ export function createVoiceSession(
       attempt.reconnectTimer = undefined;
       transportLost(attempt, peer, message);
     }, VOICE_TRANSPORT_RECONNECT_GRACE_MS);
-    if (snapshot.phase === "active") publish({ reconnecting: true });
+    if (snapshot.phase === "active") {
+      stopCamera(attempt);
+      publish({ reconnecting: true });
+    }
   }
 
   function transportRestored(attempt: Attempt, peer: RTCPeerConnection) {
@@ -1259,7 +1318,7 @@ export function createVoiceSession(
   // This helper never opens a channel or changes the target, mute preferences, or silence clock.
   async function activatePending(
     attempt: Attempt,
-    pending: PendingLiveChannelHandle,
+    pending: ConsolePending,
   ): Promise<ActiveLiveChannelHandle> {
     assertOwns(attempt);
     attempt.pending = pending;
@@ -1274,11 +1333,30 @@ export function createVoiceSession(
     publish({ connectionStage: "transport" });
     assertOwns(attempt);
     preparePeer(attempt);
-    const offer = await connecting(attempt, attempt.peer!.createOffer());
+    const peer = attempt.peer!;
+    if (pending.webrtcCamera && env.camera) {
+      // Negotiate only a sender. User permission and capture happen later,
+      // after both the authority and the transport have confirmed activation.
+      try {
+        attempt.camera = prepareGptLiveCamera(peer, env.camera.codecs(), attempt.abort.signal, () => {
+          if (owns(attempt) && attempt.peer === peer && attempt.camera && snapshot.phase === "active") {
+            publish(cameraState(attempt));
+          }
+        });
+      } catch {
+        // A browser without usable video negotiation can still carry voice.
+        attempt.camera = undefined;
+      }
+    }
+    const offer = await connecting(attempt, peer.createOffer());
     assertOwns(attempt);
-    await connecting(attempt, attempt.peer!.setLocalDescription(offer));
+    await connecting(attempt, peer.setLocalDescription(offer));
     assertOwns(attempt);
-    const sdp = attempt.peer!.localDescription?.sdp;
+    if (attempt.camera) {
+      await connecting(attempt, waitForLiveWebrtcIce(peer, attempt.abort.signal));
+      assertOwns(attempt);
+    }
+    const sdp = peer.localDescription?.sdp;
     if (!sdp?.trim()) throw new VoiceError("The browser could not create a voice connection offer.");
     const readiness = parseLivePlaybackOwnerReadiness(await connecting(attempt,
       env.rpc("meta/live/playback_owner/register", {
@@ -1420,7 +1498,8 @@ export function createVoiceSession(
               if (attempt.transportLoss) {
                 throw new VoiceError("Voice connection was lost without new recovery authority. Start voice again.");
               }
-              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt) {
+              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt ||
+                pending.webrtcCamera !== attempt.pending.webrtcCamera) {
                 throw new VoiceError("Voice recovery returned conflicting channel authority.");
               }
               return;
@@ -1447,7 +1526,7 @@ export function createVoiceSession(
             }
             // A replacement channel is a fresh provider session; its item ids
             // start over, so the provisional rows of the old channel are dropped.
-            publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+            publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
             assertOwns(attempt);
             gates(attempt);
             scheduleSilence(attempt);
@@ -1492,6 +1571,7 @@ export function createVoiceSession(
         fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
         return;
       }
+      stopCamera(attempt);
       attempt.audioResumeTimer ??= env.setTimeout(() => {
         attempt.audioResumeTimer = undefined;
         if (owns(attempt) && context.state !== "running") fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
@@ -1531,10 +1611,10 @@ export function createVoiceSession(
         identity: attempt.target.identity, request_id: attempt.requestId,
       }, VOICE_CONNECT_TIMEOUT_MS));
       assertOwns(attempt);
-      attempt.active = await activatePending(attempt, parsePendingLiveChannelHandle(raw));
+      attempt.active = await activatePending(attempt, parseConsolePending(raw));
       assertOwns(attempt);
       attempt.lastActivity = env.now();
-      publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+      publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
       assertOwns(attempt);
       gates(attempt);
       scheduleSilence(attempt);
@@ -1695,6 +1775,37 @@ export function createVoiceSession(
           await stop(blocked);
         }
       });
+    },
+    async startCamera(channelId) {
+      const attempt = current;
+      const camera = attempt?.camera;
+      if (!attempt || !camera?.available || !channelId || !env.camera ||
+        attempt.active?.channelId !== channelId || !owns(attempt) || snapshot.phase !== "active" ||
+        snapshot.camera !== "off" || attempt.reconnectTimer !== undefined ||
+        attempt.context?.state !== "running" || !transportReady(attempt)) return;
+      // A permission dialog can outlive a stop, replacement or another click.
+      // Never let the old promise change the current channel's camera state.
+      const request = Symbol();
+      attempt.cameraRequest = request;
+      publish({ camera: "requesting", cameraError: null });
+      if (!owns(attempt) || attempt.cameraRequest !== request) return;
+      try {
+        await camera.startCamera(env.camera);
+      } catch (error) {
+        if (!owns(attempt) || attempt.cameraRequest !== request) return;
+        const denied = error instanceof Error && error.name === "NotAllowedError";
+        publish({
+          ...cameraState(attempt),
+          cameraError: denied
+            ? "Camera access was denied. Allow camera access in your browser and try again."
+            : "Could not share your camera. Check the camera and try again.",
+        });
+      } finally {
+        if (attempt.cameraRequest === request) attempt.cameraRequest = undefined;
+      }
+    },
+    stopCamera() {
+      if (current && owns(current)) stopCamera(current);
     },
     toggleMicrophone() {
       if (!current || !owns(current)) return;

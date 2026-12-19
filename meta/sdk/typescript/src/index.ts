@@ -79,6 +79,7 @@ export type {
   ExperimentalLiveChannelStatus,
   ExperimentalLiveExecutionProfileConfig,
   ExperimentalLiveGatewayConfig,
+  ConsoleVoiceGatewayConfig,
   OpenAiLiveGatewayConfig,
   OpenAiLiveSummaryConfig,
   LiveAuthBindingRef,

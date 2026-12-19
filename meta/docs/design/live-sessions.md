@@ -121,6 +121,21 @@ Compile with `openai-live` (the release binary feature). In `rpc_gateway`, suppl
 state. In standalone `meta_gateway`, supply top-level `console_voice`,
 `auth_config`, and `persistent_sessions: true`.
 
+Optionally set `console_voice.webrtc_camera` to `true`. This selects
+`gpt-live-1.2` and advertises a camera sender on Console calls. Omitting it
+or setting it to `false` retains the 1.1 voice flow. Only the host selects
+this capability. The separate `openai_live` registration rejects the option.
+
+The browser reserves a send-only H.264 transceiver before creating the
+offer, waits for ICE gathering, and checks the negotiated direction. A
+share requires the user to start it on that active channel. Permission
+approval alone cannot start capture on a later call. Stop, loss of the
+source, interruption, replacement and close all end the share. The SDK
+cancels the source and stops any track returned after cancellation.
+Voice can continue if the camera is unavailable. Sampled video fragments
+stay out of the durable executor. The generic `video_in` capability still
+refers only to frame uploads.
+
 The console voice registration uses the shared public profile shape:
 
 ```json
@@ -272,9 +287,10 @@ question of its own.
 Both gateway HTTP apps install a console request controller; without the above
 configuration it cannot enable voice or open a provider:
 
-- `meta/console/voice/open {identity, request_id}` returns the raw strict
-  pending handle from the composed shared host; an
-  unconfigured host returns `-32050`, `data.kind: "voice_unavailable"`.
+- `meta/console/voice/open {identity, request_id}` returns the strict pending
+  handle. Camera-enabled hosts add the top-level field `webrtc_camera: true`
+  to this Console response. Read it separately before parsing the generic
+  handle. An unconfigured host returns `-32050`, `data.kind: "voice_unavailable"`.
 - `meta/console/voice/close {identity, request_id}` fences that
   request ID for its authenticated principal, including when close arrives
   before open, while its closed slot is retained as described below. It returns
@@ -436,7 +452,9 @@ recovery has closed that old channel. The console adapter therefore uses
 `meta/console/voice/replacement {identity, request_id}`. It returns
 `{required: false}` or
 `{required: true, reason, replacement, canonical_seed_cursor}`, where
-`replacement` is the full strict pending handle. Install a new peer and owner,
+`replacement` has the same shape as the Console open response. Read its
+own optional `webrtc_camera` flag. Release the previous sender without
+transferring camera consent. Install a new peer and owner,
 answer/acknowledge/activate it under the same pinned request identity, and
 suppress old-peer loss callbacks during intentional replacement. Neither
 receipt invention nor repeatedly calling the old active-only SDK API is valid.
@@ -836,7 +854,8 @@ advertising those generic atoms.
 Meerkat ships a public OpenAI Live path behind the `openai-live` feature (meta
 forwards it as `crates/meerkat-meta/openai-live`): for the released
 `gpt-live-1` catalog row since 0.8.38, and since Core 0.9.20 for
-`gpt-live-1.1`, the model a Meta host now opens. It reuses the strict channel machinery above
+`gpt-live-1.1`, the default for Meta hosts. Console can opt in to
+`gpt-live-1.2` as described above. The public path reuses the strict channel machinery above
 (pending/active receipts, WebRTC answer, playback custody, client-context
 delegation) but has no operator, Gate0 qualification, or factory identity:
 the released catalog row, the host's configured OpenAI API-key binding, and

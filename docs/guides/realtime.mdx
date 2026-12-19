@@ -689,6 +689,15 @@ video, voice remains available. Abort the supplied signal on hangup,
 connection loss or channel replacement, even during setup. Stopping capture
 cannot retract images already shared with the provider.
 
+Applications can also provide a dedicated WebRTC video track from an
+authorized device with `controller.startVideo(acquireTrack)`. The application
+callback receives an abort signal and returns a promise for one live video
+track. Use the signal to cancel the subscription at its source. For example,
+a robot application can attach its own incoming camera track to the call.
+A headless application needs a WebRTC endpoint that can send H.264 alongside
+the call audio. The SDK does not open a robot camera or transcode a device
+feed. Keep the device's access policy and credentials with its owner.
+
 Camera media travels to Live over WebRTC. The broker discards sampled
 image fragments from the sideband and continues to send text delegations
 to the durable executor. The `video_in` flag remains false because it

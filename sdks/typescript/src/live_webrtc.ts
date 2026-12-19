@@ -224,6 +224,7 @@ interface VideoTransceiver {
   readonly currentDirection: string | null;
   readonly sender: { replaceTrack(track: CameraTrack | null): Promise<void> };
   setCodecPreferences(codecs: VideoCodec[]): void;
+  stop?(): void;
 }
 
 export interface GptLiveVideoPeer
@@ -247,6 +248,12 @@ export interface GptLiveVideoOptions {
   waitUntilReady(channelId: string, signal: AbortSignal): Promise<void>;
 }
 
+/**
+ * Acquire one dedicated track for this share. The controller stops the track.
+ * Release the upstream subscription on abort, including during acquisition.
+ */
+export type GptLiveVideoSource = (signal: AbortSignal) => Promise<CameraTrack>;
+
 export interface GptLiveVideo {
   /** False if the browser lacks H.264, the answer declined video, or the call ended. */
   readonly available: boolean;
@@ -255,12 +262,17 @@ export interface GptLiveVideo {
   startCamera(mediaDevices: {
     getUserMedia(constraints: { audio: false; video: true }): Promise<{ getTracks(): CameraTrack[] }>;
   }): Promise<void>;
+  /** Start a host-authorized video source on the same sender as the browser camera. */
+  startVideo(source: GptLiveVideoSource): Promise<void>;
   stopCamera(): Promise<void>;
   /** Releases only this video sender. The caller owns the microphone and peer. */
   close(): Promise<void>;
 }
 
-function waitForIce(peer: GptLiveVideoPeer, signal: AbortSignal): Promise<void> {
+export function waitForLiveWebrtcIce(
+  peer: Pick<GptLiveVideoPeer, "iceGatheringState" | "addEventListener" | "removeEventListener">,
+  signal: AbortSignal,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timeout);
@@ -303,14 +315,12 @@ export async function answerGptLiveVideoOffer(
   const { signal } = options;
   signal.throwIfAborted();
   if (options.model !== "gpt-live-1.2") throw new Error("Video requires a GPT Live 1.2 host");
-  const h264 = options.codecs.filter(codec => codec.mimeType.toLowerCase() === "video/h264");
-  const video = h264.length ? peer.addTransceiver("video", { direction: "sendonly" }) : undefined;
-  video?.setCodecPreferences(h264);
+  const video = negotiateVideo(peer, options.codecs);
   const offer = await peer.createOffer();
   signal.throwIfAborted();
   if (!offer.sdp?.trim()) throw new Error("Missing WebRTC offer SDP");
   await peer.setLocalDescription({ type: "offer", sdp: offer.sdp });
-  await waitForIce(peer, signal);
+  await waitForLiveWebrtcIce(peer, signal);
   signal.throwIfAborted();
   const sdp = peer.localDescription?.sdp;
   if (!sdp?.trim()) throw new Error("Missing gathered WebRTC offer SDP");
@@ -321,11 +331,46 @@ export async function answerGptLiveVideoOffer(
   return cameraController(video, signal);
 }
 
-function cameraController(video: VideoTransceiver | undefined, signal: AbortSignal): GptLiveVideo {
-  let closed = false;
-  let request: symbol | undefined;
-  let camera: CameraTrack | undefined;
-  let sharing = false;
+function negotiateVideo(peer: Pick<GptLiveVideoPeer, "addTransceiver">, codecs: readonly VideoCodec[]) {
+  const h264 = codecs.filter(codec => codec.mimeType.toLowerCase() === "video/h264");
+  if (!h264.length) return undefined;
+  const video = peer.addTransceiver("video", { direction: "sendonly" });
+  try {
+    video.setCodecPreferences(h264);
+    return video;
+  } catch {
+    // Never advertise the browser's default codec list after H.264 setup failed.
+    video.stop?.();
+    return undefined;
+  }
+}
+
+/**
+ * For hosts that already own the signaling and activation handshake. Call once
+ * before creating the offer. Expose sharing only after this call is active.
+ */
+export function prepareGptLiveCamera(
+  peer: Pick<GptLiveVideoPeer, "addTransceiver">,
+  codecs: readonly VideoCodec[],
+  signal: AbortSignal,
+  onChange?: () => void,
+): GptLiveVideo | undefined {
+  signal.throwIfAborted();
+  const video = negotiateVideo(peer, codecs);
+  return video ? cameraController(video, signal, onChange) : undefined;
+}
+
+function cameraController(
+  video: VideoTransceiver | undefined,
+  signal: AbortSignal,
+  onChange?: () => void,
+): GptLiveVideo {
+  type Share =
+    | { phase: "idle" | "closed" }
+    | { phase: "acquiring"; source: AbortController }
+    | { phase: "attaching" | "sharing"; source: AbortController; track: CameraTrack };
+  let share: Share = { phase: "idle" };
+  const owns = (source: AbortController) => "source" in share && share.source === source;
   // Sequence detach after a pending attach, including across stop/start races.
   let pending = Promise.resolve();
   function replace(track: CameraTrack | null) {
@@ -336,57 +381,76 @@ function cameraController(video: VideoTransceiver | undefined, signal: AbortSign
   function ended() {
     void stop();
   }
-  function stop() {
-    request = undefined;
-    sharing = false;
-    if (!camera) return pending;
-    camera.removeEventListener("ended", ended);
-    camera.stop();
-    camera = undefined;
-    // Even a closed peer which refuses detachment has no live capture left.
-    void replace(null);
+  function release(next: "idle" | "closed") {
+    const previous = share;
+    if (previous.phase === "closed") return pending;
+    share = { phase: next };
+    if ("track" in previous) {
+      previous.track.removeEventListener("ended", ended);
+      previous.track.stop();
+      // Even a closed peer which refuses detachment has no live capture left.
+      void replace(null);
+    }
+    if ("source" in previous) {
+      previous.source.abort();
+      onChange?.();
+    }
     return pending;
   }
+  function stop() {
+    return release("idle");
+  }
   function close() {
-    closed = true;
     signal.removeEventListener("abort", close);
-    return stop();
+    return release("closed");
   }
   signal.addEventListener("abort", close);
-  const available = () => !closed && video?.currentDirection === "sendonly";
+  const available = () => share.phase !== "closed" && video?.currentDirection === "sendonly";
+  async function startVideo(source: GptLiveVideoSource) {
+    if (!available() || share.phase !== "idle") throw new Error("Camera unavailable or already requested");
+    const attempt = new AbortController();
+    share = { phase: "acquiring", source: attempt };
+    try {
+      const track = await source(attempt.signal);
+      if (!owns(attempt) || !available()) {
+        track.stop();
+        throw new Error("Camera request cancelled");
+      }
+      if (track.kind !== "video" || track.readyState !== "live") {
+        track.stop();
+        throw new Error("No live camera track");
+      }
+      share = { phase: "attaching", source: attempt, track };
+      track.addEventListener("ended", ended);
+      await replace(track);
+      if (!owns(attempt) || track.readyState !== "live" || !available()) {
+        throw new Error("Camera request cancelled");
+      }
+      share = { phase: "sharing", source: attempt, track };
+      onChange?.();
+    } catch (error) {
+      if (owns(attempt)) await stop();
+      throw error;
+    }
+  }
   return {
     get available() {
       return available();
     },
     get sharing() {
-      return sharing;
+      return share.phase === "sharing";
     },
-    async startCamera(mediaDevices) {
-      if (!available() || request) throw new Error("Camera unavailable or already requested");
-      const attempt = Symbol();
-      request = attempt;
-      try {
+    startCamera(mediaDevices) {
+      return startVideo(async () => {
         const stream = await mediaDevices.getUserMedia({ audio: false, video: true });
         const tracks = stream.getTracks();
         const track = tracks.find(t => t.kind === "video" && t.readyState === "live");
         for (const other of tracks) if (other !== track) other.stop();
         if (!track) throw new Error("No live camera track");
-        if (request !== attempt || !available()) {
-          track.stop();
-          throw new Error("Camera request cancelled");
-        }
-        camera = track;
-        track.addEventListener("ended", ended);
-        await replace(track);
-        if (request !== attempt || track.readyState !== "live" || !available()) {
-          throw new Error("Camera request cancelled");
-        }
-        sharing = true;
-      } catch (error) {
-        if (request === attempt) await stop();
-        throw error;
-      }
+        return track;
+      });
     },
+    startVideo,
     stopCamera: stop,
     close,
   };

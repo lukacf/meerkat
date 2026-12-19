@@ -1,5 +1,5 @@
 import React from "react";
-import { StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
+import { Button, StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
 import { useReducedMotion, useVizTokens } from "../../../packages/console-components/src/viz/tokens";
 import { Icon } from "../icon";
 import type { VoiceSessionSnapshot } from "../lib/voice-session";
@@ -24,6 +24,31 @@ interface VoiceBarProps {
   onClose: () => void;
   onToggleMicrophone: () => void;
   onToggleSpeaker: () => void;
+  onStartCamera: (channelId: string) => void;
+  onStopCamera: () => void;
+}
+
+function CameraControls({ state, onStartCamera, onStopCamera }: Pick<VoiceBarProps, "state" | "onStartCamera" | "onStopCamera">) {
+  const { activeChannelId, camera, cameraError } = state;
+  if (state.phase !== "active" || state.reconnecting || (!camera && !cameraError)) return null;
+  const sharing = camera === "sharing";
+  const requesting = camera === "requesting";
+  const tone: Tone = sharing ? "live" : requesting ? "info" : cameraError ? "warn" : "neutral";
+  return (
+    <div className="voice-bar__camera">
+      <span className="voice-bar__camera-status" role="status" data-tone={tone}>
+        <StatusMark tone={tone} />
+        {sharing ? "Sharing camera with GPT Live" : requesting ? "Starting camera" : cameraError ?? "Camera off"}
+      </span>
+      {sharing || requesting ? (
+        <Button size="sm" onClick={onStopCamera}>
+          {requesting ? "Cancel camera request" : "Stop sharing camera"}
+        </Button>
+      ) : camera === "off" && activeChannelId ? (
+        <Button size="sm" onClick={() => onStartCamera(activeChannelId)}>Share camera with GPT Live</Button>
+      ) : null}
+    </div>
+  );
 }
 
 function Glyph({ name }: { name: string }): React.JSX.Element {
@@ -224,6 +249,8 @@ export const VoiceBar = React.memo(function VoiceBar({
   onClose,
   onToggleMicrophone,
   onToggleSpeaker,
+  onStartCamera,
+  onStopCamera,
 }: VoiceBarProps): React.JSX.Element | null {
   countRender("VoiceBar");
   if (!state.target && !state.error && !state.notice) return null;
@@ -359,6 +386,7 @@ export const VoiceBar = React.memo(function VoiceBar({
           </div>
         </div>
       )}
+      <CameraControls state={state} onStartCamera={onStartCamera} onStopCamera={onStopCamera} />
       {state.error && <p className="voice-bar__message voice-bar__message--error" role="alert">{state.error}</p>}
       {contextMessage && <p className="voice-bar__message voice-bar__message--error" role="alert">{contextMessage}</p>}
       {state.notice && <p className="voice-bar__message" role="status">{state.notice}</p>}

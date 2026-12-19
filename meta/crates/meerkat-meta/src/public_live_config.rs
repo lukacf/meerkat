@@ -11,6 +11,9 @@ pub struct PublicLiveRegistration {
     pub realm: RealmId,
     pub binding: AuthBindingRef,
     pub voice: String,
+    /// Offer a send-only camera track on the Console's GPT Live 1.2
+    /// connection. The caller must still start sharing in the browser.
+    pub webrtc_camera: bool,
     pub session_instructions: Option<String>,
     /// Bounds and model for the concurrent context summary.
     pub summary: ConsoleVoiceSummaryConfig,
@@ -66,6 +69,8 @@ struct RegistrationWire {
     realm: String,
     auth_binding: BindingWire,
     voice: String,
+    #[serde(default)]
+    webrtc_camera: bool,
     session_instructions: Option<String>,
     summary: Option<SummaryWire>,
 }
@@ -154,6 +159,7 @@ impl PublicLiveRegistration {
                 origin: BindingOrigin::Configured,
             },
             voice: nonempty(&wire.voice, "voice")?,
+            webrtc_camera: wire.webrtc_camera,
             session_instructions: wire
                 .session_instructions
                 .map(|instructions| nonempty(&instructions, "session_instructions"))
@@ -187,6 +193,7 @@ mod tests {
     fn public_live_registration_preserves_exact_configured_binding() {
         let parsed = PublicLiveRegistration::parse(&registration()).expect("registration");
         assert_eq!(parsed.principal, "alice");
+        assert!(!parsed.webrtc_camera);
         assert_eq!(parsed.binding.origin, BindingOrigin::Configured);
         assert_eq!(parsed.binding.realm, parsed.realm);
         assert_eq!(parsed.binding.binding.as_str(), "openai");
@@ -195,6 +202,29 @@ mod tests {
         assert_eq!(parsed.summary.max_input_bytes, 64 * 1024);
         assert_eq!(parsed.summary.max_output_bytes, 4 * 1024);
         assert!(parsed.summary.model.is_none());
+    }
+
+    #[test]
+    fn camera_opt_in_requires_an_explicit_boolean() {
+        let mut value = registration();
+        for flag in [false, true] {
+            value["webrtc_camera"] = json!(flag);
+            assert_eq!(
+                PublicLiveRegistration::parse(&value)
+                    .expect("registration")
+                    .webrtc_camera,
+                flag
+            );
+        }
+        for invalid in [
+            Value::Null,
+            json!("true"),
+            json!(1),
+            json!({"model":"gpt-live-1.2"}),
+        ] {
+            value["webrtc_camera"] = invalid;
+            assert!(PublicLiveRegistration::parse(&value).is_err());
+        }
     }
 
     #[test]

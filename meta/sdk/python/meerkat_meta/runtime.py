@@ -2179,7 +2179,10 @@ class MetaRuntime:
         if self._config.openai_live_config is not None:
             runtime_options["openai_live"] = self._config.openai_live_config.to_dict()
         if self._config.console_voice_config is not None:
-            runtime_options["console_voice"] = self._config.console_voice_config.to_dict()
+            console_voice = self._config.console_voice_config.to_dict()
+            if self._config.console_voice_webrtc_camera is True:
+                console_voice["webrtc_camera"] = True
+            runtime_options["console_voice"] = console_voice
         if self._config.declare_spec_update_expected_revision is not None:
             runtime_options["mob_composition"] = {"authority": "authoritative"}
             runtime_options["declare_spec_update"] = {

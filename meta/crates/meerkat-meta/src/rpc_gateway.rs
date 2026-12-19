@@ -10026,16 +10026,22 @@ comms = true
         });
         let parsed = parse_gateway_runtime_options(&json!({"runtime_options":options}), None)
             .expect("console voice registration");
-        assert!(parsed.console_voice.is_some());
+        assert!(!parsed.console_voice.as_ref().expect("voice").webrtc_camera);
         assert!(parsed.openai_live.is_none());
         assert!(parsed.strict_live_registered());
         // Console voice and the external live channel coexist under one shared
         // live owner; the gateway arbitrates them, it does not refuse them.
         let mut with_live = options.clone();
         with_live["live"] = json!(true);
+        with_live["console_voice"]["webrtc_camera"] = json!(true);
         let shared = parse_gateway_runtime_options(&json!({"runtime_options":with_live}), None)
             .expect("console voice beside the external live channel");
-        assert!(shared.console_voice.is_some());
+        assert!(shared.console_voice.expect("console voice").webrtc_camera);
+        for value in [true, false] {
+            let mut stdio = registration.clone();
+            stdio["webrtc_camera"] = json!(value);
+            assert!(parse_gateway_openai_live_option(&stdio).is_err());
+        }
         assert!(matches!(shared.live, GatewayLiveOption::Enabled { .. }));
         for (field, value) in [
             ("auth_config", Value::Null),
@@ -10094,6 +10100,7 @@ comms = true
                     origin: meerkat_core::BindingOrigin::Configured,
                 },
                 voice: "marin".to_string(),
+                webrtc_camera: false,
                 session_instructions: Some(
                     "Synthetic system prompt for the voice profile.".to_string()
                 ),
@@ -12159,6 +12166,9 @@ fn parse_gateway_live_auth_binding(
 
 #[cfg(feature = "openai-live")]
 fn parse_gateway_openai_live_option(value: &Value) -> Result<GatewayOpenAiLiveOption, String> {
+    if value.get("webrtc_camera").is_some() {
+        return Err("webrtc_camera belongs on runtime_options.console_voice".to_string());
+    }
     GatewayOpenAiLiveOption::parse(value)
         .map_err(|error| format!("runtime_options.openai_live: {error}"))
 }

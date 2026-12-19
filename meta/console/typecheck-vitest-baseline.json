@@ -179,12 +179,6 @@
       "count": 1
     },
     {
-      "file": "console/src/lib/use-voice-controller.test.tsx",
-      "code": 2741,
-      "message": "Property 'liveSpeech' is missing in type '{ phase: \"idle\"; target: null; microphoneMuted: false; speakerMuted: false; error: null; notice: null; }' but required in type 'VoiceSessionSnapshot'.",
-      "count": 1
-    },
-    {
       "file": "console/src/lib/voice-session.test.ts",
       "code": 2307,
       "message": "Cannot find module 'node:assert/strict' or its corresponding type declarations.",
@@ -338,12 +332,6 @@
       "file": "console/src/panels/transcript-window.test.ts",
       "code": 2339,
       "message": "Property 'to' does not exist on type '{ kind: \"parked\"; index: number; height: number; } | { kind: \"spacer\"; from: number; to: number; height: number; }'.\n  Property 'to' does not exist on type '{ kind: \"parked\"; index: number; height: number; }'.",
-      "count": 1
-    },
-    {
-      "file": "console/src/panels/VoiceBar.test.tsx",
-      "code": 2741,
-      "message": "Property 'liveSpeech' is missing in type '{ phase: \"active\"; target: { identity: string; label: string; }; microphoneMuted: false; speakerMuted: false; error: null; notice: null; }' but required in type 'VoiceSessionSnapshot'.",
       "count": 1
     },
     {

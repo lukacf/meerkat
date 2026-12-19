@@ -214,11 +214,30 @@ impl VoiceError {
     }
 }
 
+/// Only Console voice offers camera sharing. Keep the generic pending
+/// receipt, transport and frame-upload capabilities intact on this wire.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct VoiceBootstrap {
+    #[serde(flatten)]
+    pending: PendingLiveChannelHandle,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    webrtc_camera: bool,
+}
+
 /// These methods must delegate to shared live authority. A successful close
 /// means no later activation can emerge from this exact host-owned open.
 #[async_trait]
 pub(crate) trait ConsoleVoiceSession: Send + Sync {
     fn pending(&self) -> PendingLiveChannelHandle;
+    fn webrtc_camera(&self) -> bool {
+        false
+    }
+    fn bootstrap(&self, pending: PendingLiveChannelHandle) -> VoiceBootstrap {
+        VoiceBootstrap {
+            pending,
+            webrtc_camera: self.webrtc_camera(),
+        }
+    }
     async fn close(&self) -> Result<(), VoiceError>;
     async fn dispatch(
         &self,
@@ -441,7 +460,7 @@ impl RequestSlot {
         })
     }
 
-    async fn result(&self) -> Result<PendingLiveChannelHandle, VoiceError> {
+    async fn result(&self) -> Result<VoiceBootstrap, VoiceError> {
         loop {
             let changed = self.changed.notified();
             let state = self.state.lock().await;
@@ -452,7 +471,7 @@ impl RequestSlot {
                 return Err(error);
             }
             if let Some(session) = state.session.as_ref() {
-                return Ok(session.pending());
+                return Ok(session.bootstrap(session.pending()));
             }
             drop(state);
             changed.await;
@@ -1126,6 +1145,7 @@ impl ConsoleVoiceController {
             authentication,
         )
         .await
+        .map(|bootstrap| bootstrap.pending)
     }
 
     /// Open a call for a caller a token identified: the session it opens
@@ -1146,7 +1166,7 @@ impl ConsoleVoiceController {
         request: VoiceRequest,
         resolved: Option<String>,
         authentication: Option<crate::http_sse::StreamAuthentication>,
-    ) -> Result<PendingLiveChannelHandle, VoiceError> {
+    ) -> Result<VoiceBootstrap, VoiceError> {
         request.validate()?;
         if principal.trim().is_empty() {
             return Err(VoiceError::Unauthorized);
@@ -2196,6 +2216,18 @@ mod tests {
             .expect("close while read pending");
         host.session.release_context.notify_one();
         assert_eq!(pending.await.expect("read task"), Err(VoiceError::Closed));
+    }
+
+    #[test]
+    fn the_browser_cannot_select_the_camera_or_live_model() {
+        for (key, value) in [
+            ("webrtc_camera", serde_json::json!(true)),
+            ("model", serde_json::json!("gpt-live-1.2")),
+        ] {
+            let mut request = serde_json::json!({"identity":"agent-a","request_id":"request-a"});
+            request[key] = value;
+            assert!(serde_json::from_value::<VoiceRequest>(request).is_err());
+        }
     }
 
     #[test]

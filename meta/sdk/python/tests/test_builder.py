@@ -152,6 +152,32 @@ class TestBuilderChain:
         with pytest.raises(TypeError, match="OpenAiLiveGatewayConfig"):
             Meta.builder().console_voice({"principal": "alice@example.com"})
 
+    def test_webrtc_camera_is_an_explicit_console_only_option(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        builder = Meta.builder().openai_live(config).console_voice(config, webrtc_camera=True)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {**config.to_dict(), "webrtc_camera": True}
+        assert options["openai_live"] == config.to_dict()
+        assert "webrtc_camera" not in options["openai_live"]
+
+        builder.console_voice(config, webrtc_camera=False)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == config.to_dict()
+        builder.console_voice(config, webrtc_camera=True).console_voice(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert "webrtc_camera" not in options["console_voice"]
+
+        with pytest.raises(TypeError, match="webrtc_camera"):
+            Meta.builder().openai_live(config, webrtc_camera=True)
+        for invalid in (None, "true", "false", 1, 0):
+            with pytest.raises(TypeError, match="webrtc_camera"):
+                Meta.builder().console_voice(config, webrtc_camera=invalid)
+
     def test_openai_live_reaches_public_runtime_option(self):
         b = Meta.builder().openai_live(
             OpenAiLiveGatewayConfig(

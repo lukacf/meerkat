@@ -9461,7 +9461,15 @@ async fn the_offering_member_reads_whether_its_offer_across_is_carried() {
     let unseen = carried_as_the_liaison_reads(&desks, &host, "unseen").await;
     assert_every_read_says(&unseen, "not_known", "an order no pass saw");
 
-    assert!(host.work_order_host().offers_not_carried(ACROSS).is_empty());
+    let id = the_order_in(&host, &desk, "liaison", meerkat::WorkOrderState::Offered)
+        .await
+        .id;
+    assert!(
+        !host
+            .work_order_host()
+            .passed_offers(ACROSS)
+            .not_yet_carried(&id)
+    );
 
     // The accepting mob is unloaded, and a pass runs: it reads the row's
     // orders from the store and leaves the offer not carried.
@@ -9475,9 +9483,9 @@ async fn the_offering_member_reads_whether_its_offer_across_is_carried() {
         "neither the pass nor a read loaded a mob"
     );
 
-    let left = host.work_order_host().offers_not_carried(ACROSS);
-    assert_eq!(left.len(), 1);
-    let id = meerkat::WorkOrderId::new(left[0].as_str()).expect("observed order");
+    let asleep = host.work_order_host().passed_offers(ACROSS);
+    assert!(asleep.not_yet_carried(&id));
+    assert!(!asleep.not_yet_carried(&meerkat::WorkOrderId::new("other").expect("another order")));
 
     // A request that names the mob loads it; the operator's apply in that
     // load carries the offer. One more pass reads the sending half with
@@ -9497,7 +9505,16 @@ async fn the_offering_member_reads_whether_its_offer_across_is_carried() {
         "carried",
         "an offer a pass read with its receiving half",
     );
-    assert!(host.work_order_host().offers_not_carried(ACROSS).is_empty());
+    assert!(
+        !host
+            .work_order_host()
+            .passed_offers(ACROSS)
+            .not_yet_carried(&id)
+    );
+    assert!(
+        asleep.not_yet_carried(&id),
+        "an earlier page retains the observation it began with"
+    );
     assert_eq!(
         host.work_order_host()
             .offer_as_last_passed(&WorkExchangeId::new(ACROSS).expect("pair"), &id),

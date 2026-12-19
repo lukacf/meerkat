@@ -336,7 +336,7 @@ const HAND_OVERS_FOLLOWED: u64 = 64;
 
 /// Which way something the carrier did not carry was to go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NotCarriedDirection {
+enum NotCarriedDirection {
     /// An offer: the sending half is offered and the accepting mob's graph
     /// holds no receiving half of it.
     Offer,
@@ -358,7 +358,7 @@ impl NotCarriedDirection {
 
 /// Why a pass did not carry something.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum NotCarriedCause {
+enum NotCarriedCause {
     /// The offering mob is not loaded, or is loaded with no WorkGraph: a
     /// pass writes only where both mobs of a row are loaded.
     OfferingMobNotLoaded,
@@ -385,36 +385,64 @@ impl NotCarriedCause {
     }
 }
 
-/// One thing a pass left not carried under a row: an order of the offering
-/// mob (the sending half), which way, and why. The orders are the record
-/// of what waits; this is what the last pass saw of it, and only the pass
-/// knows the cause.
-#[derive(Clone)]
-pub(super) struct NotCarried {
+/// What a pass could not carry for one sending half.
+#[derive(PartialEq, Eq)]
+struct NotCarried {
     direction: NotCarriedDirection,
-    /// The sending half.
-    order: WorkOrderId,
     cause: NotCarriedCause,
 }
 
-/// The generated pass result for one sending half.
-#[derive(Default)]
+/// One relay result. An outstanding decision can coexist with an offer
+/// the pass saw on both sides.
 struct HalfPassed {
-    /// What the relay could not carry, with the observed cause.
     left: Option<NotCarried>,
-    /// The half is offered and the pass read it with its receiving half:
-    /// its offer is carried.
     offer_carried: bool,
 }
 
-/// What one pass saw of the sending halves of a row.
 #[derive(Default)]
 struct RowPassed {
-    /// What it left not carried.
-    left: Vec<NotCarried>,
-    /// The offered sending halves it read with their receiving half, by
-    /// order id: the offers it saw carried.
-    offers_carried: BTreeSet<WorkOrderId>,
+    // Keep the iteration order of the pass for the operator. Look up an
+    // individual answer or a previous refusal by the same typed key.
+    halves: indexmap::IndexMap<WorkOrderId, HalfPassed>,
+}
+
+impl RowPassed {
+    fn outstanding(&self) -> impl Iterator<Item = (&WorkOrderId, &NotCarried)> {
+        self.halves
+            .iter()
+            .filter_map(|(id, half)| Some((id, half.left.as_ref()?)))
+    }
+
+    fn awaits_roster(&self) -> bool {
+        self.outstanding().any(|(_, left)| told_to_ask_again(left))
+    }
+}
+
+/// A reader can examine a whole page from the same observation without
+/// holding the carrier lock. Each pass is immutable once published.
+pub(crate) struct PassedOffers(Vec<Arc<RowPassed>>);
+
+impl PassedOffers {
+    fn read(&self, order: &WorkOrderId) -> WorkOrderCarried {
+        let mut answer = WorkOrderCarried::NotKnown;
+        for half in self.0.iter().filter_map(|row| row.halves.get(order)) {
+            if half
+                .left
+                .as_ref()
+                .is_some_and(|left| left.direction == NotCarriedDirection::Offer)
+            {
+                return WorkOrderCarried::NotYet;
+            }
+            if half.offer_carried {
+                answer = WorkOrderCarried::Carried;
+            }
+        }
+        answer
+    }
+
+    pub(crate) fn not_yet_carried(&self, order: &WorkOrderId) -> bool {
+        self.read(order) == WorkOrderCarried::NotYet
+    }
 }
 
 /// What the mob `mob` publishes from now on: its change signal, for which
@@ -697,10 +725,10 @@ impl WorkOrderHost {
             .get(&(pair.to_string(), generation))
             .cloned();
         last.iter()
-            .flat_map(|pass| &pass.left)
-            .map(|left| {
+            .flat_map(|pass| pass.outstanding())
+            .map(|(order, left)| {
                 let mut entry = serde_json::Map::new();
-                entry.insert("order_id".to_string(), left.order.as_str().into());
+                entry.insert("order_id".to_string(), order.as_str().into());
                 entry.insert("direction".to_string(), left.direction.as_str().into());
                 entry.insert("cause".to_string(), left.cause.as_str().into());
                 if let NotCarriedCause::Refused(refusal) = &left.cause {
@@ -711,20 +739,20 @@ impl WorkOrderHost {
             .collect()
     }
 
-    /// The sending halves under the pair `pair` whose offer the last pass
-    /// left not carried, by order id, for a follower's read: that an offer
-    /// is not yet carried, and nothing of why.
-    pub(crate) fn offers_not_carried(&self, pair: &str) -> Vec<String> {
-        self.carrier
+    /// Read all generations of the pair together, as the offering member does.
+    pub(crate) fn passed_offers(&self, pair: &str) -> PassedOffers {
+        let passes = self
+            .carrier
             .last_pass
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|((of_pair, _), _)| of_pair == pair)
-            .flat_map(|(_, pass)| &pass.left)
-            .filter(|left| left.direction == NotCarriedDirection::Offer)
-            .map(|left| left.order.as_str().to_string())
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PassedOffers(
+            passes
+                .range((pair.to_owned(), 0)..)
+                .take_while(|((of_pair, _), _)| of_pair == pair)
+                .map(|(_, row)| Arc::clone(row))
+                .collect(),
+        )
     }
 
     /// Whether the offer of the sending half `order` under the pair `pair`
@@ -742,28 +770,7 @@ impl WorkOrderHost {
         pair: &WorkExchangeId,
         order: &WorkOrderId,
     ) -> WorkOrderCarried {
-        let passes = self
-            .carrier
-            .last_pass
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut answer = WorkOrderCarried::NotKnown;
-        for ((of_pair, _), pass) in passes.iter() {
-            if of_pair != pair.as_str() {
-                continue;
-            }
-            if pass
-                .left
-                .iter()
-                .any(|left| left.direction == NotCarriedDirection::Offer && &left.order == order)
-            {
-                return WorkOrderCarried::NotYet;
-            }
-            if pass.offers_carried.contains(order) {
-                answer = WorkOrderCarried::Carried;
-            }
-        }
-        answer
+        self.passed_offers(pair.as_str()).read(order)
     }
 
     /// Keep what this pass saw under `row`, in place of what the pass
@@ -779,7 +786,7 @@ impl WorkOrderHost {
             .last_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if passed.left.is_empty() && passed.offers_carried.is_empty() {
+        if passed.halves.is_empty() {
             let removed = kept.remove(&key);
             drop(kept);
             drop(removed);
@@ -789,17 +796,15 @@ impl WorkOrderHost {
         let before = kept.insert(key, Arc::clone(&next));
         drop(kept);
 
-        for now in &next.left {
+        for (id, now) in next.outstanding() {
             let NotCarriedCause::Refused(refusal) = &now.cause else {
                 continue;
             };
-            let told = before.as_ref().is_some_and(|pass| {
-                pass.left.iter().any(|was| {
-                    was.order == now.order
-                        && was.direction == now.direction
-                        && was.cause == now.cause
-                })
-            });
+            let previous = before
+                .as_ref()
+                .and_then(|pass| pass.halves.get(id))
+                .and_then(|half| half.left.as_ref());
+            let told = previous == Some(now);
             if !told {
                 tracing::warn!(
                     pair = row.pair,
@@ -1067,7 +1072,7 @@ impl WorkOrderHost {
                 Ok((passed, failure)) => {
                     // A pass of the row that was not told to ask again
                     // gives the row its wake by the rosters back.
-                    if !passed.left.iter().any(told_to_ask_again) {
+                    if !passed.awaits_roster() {
                         self.rows_whose_roster_wake_is_used()
                             .remove(&(row.pair.clone(), row.generation));
                     }
@@ -1294,7 +1299,7 @@ impl WorkOrderHost {
 
         // Subscription began before this read, so a change during the pass
         // is already visible to the waiter.
-        if passed.left.iter().any(told_to_ask_again) {
+        if passed.awaits_roster() {
             for (mob, mut changes) in published {
                 self.carry_after_the_next_change_of(&mob, async move {
                     changes.changed().await.is_ok()
@@ -1350,18 +1355,23 @@ impl WorkOrderHost {
         inbox: &WorkGraphService,
         route: Route<'_>,
     ) -> Result<(RowPassed, Option<String>), String> {
+        let sending = orders(inbox, &open_halves(exchange)).await?;
         let mut passed = RowPassed::default();
+        passed.halves.reserve(sending.len());
         let mut first_failure = None;
-        for sent in orders(inbox, &open_halves(exchange)).await? {
+        for sent in sending {
             let (half, failed) = self.carry_half(row, exchange, inbox, route, &sent).await?;
-            passed.left.extend(half.left);
-            if half.offer_carried {
-                passed.offers_carried.insert(sent.id.clone());
+            if (half.left.is_some() || half.offer_carried)
+                && passed.halves.insert(sent.id, half).is_some()
+            {
+                return Err("the pass observed the same sending half twice".to_owned());
             }
             if first_failure.is_none() {
                 first_failure = failed;
             }
         }
+        // A sparse receipt must not keep the capacity of the full open set.
+        passed.halves.shrink_to_fit();
         Ok((passed, first_failure))
     }
 
@@ -1508,11 +1518,7 @@ impl WorkOrderHost {
                     };
                     return Ok((
                         HalfPassed {
-                            left: Some(NotCarried {
-                                direction,
-                                order: sent.id.clone(),
-                                cause,
-                            }),
+                            left: Some(NotCarried { direction, cause }),
                             offer_carried: carried,
                         },
                         failure,

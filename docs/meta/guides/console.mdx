@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [416dead4c3ed](https://github.com/lukacf/meerkat/commit/416dead4c3edd6607ecf15b225f58791d8a5034c) on 2026-12-18; Meta version 0.9.27 at that commit.*
+*Mirrored from Meerkat Meta main at [072fc6b9e998](https://github.com/lukacf/meerkat/commit/072fc6b9e99899c79d2125b8f4c363b01d5a53cf) on 2026-12-19; Meta version 0.9.28 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -2220,6 +2220,22 @@ the initial view depends on the item count, links and pane width.
 - **Ready** covers work available to claim or reclaim. **Backlog** covers
   open, unclaimed work. **Release** selects unfinished work labelled
   `release` or `release:<name>`. **History** shows terminal items.
+
+#### Resume unfinished work
+
+A manual block can keep an item in **Waiting** even with no visible
+prerequisites. When the reason for the stop has cleared, choose **Unblock**
+on the original item. This action appears for operators who can manage work
+on gateways that support it. It returns the item to **Open** without an
+owner, preserving the history, wait note, evidence and dependencies.
+Check **Ready** again before choosing **Claim**. A future start time,
+snooze or unfinished prerequisite can still delay work.
+
+If a lease has expired and the gateway confirms the item is ready at the
+displayed revision, choose **Reclaim** to take the work. A **Stale** label
+alone is insufficient. For a current claim, use **Release** when you want
+to hand the work back. If the revision changed, refresh and review the
+current holder and status before acting.
 
 #### Review several items together
 

@@ -37,8 +37,10 @@ fn only_typed_selections_and_decisions_enter_the_host() {
             "missing_read",
             "proposed_read",
             "public_search",
+            "slack_page",
             "idempotency_key",
             "duration_ms",
+            "grant_window",
             "method",
             "role_targets",
             "grant_id",
@@ -183,7 +185,9 @@ fn reloaded_public_search_is_visible_in_review_and_keeps_the_tool_grant() -> cra
     );
     let grants = json!({"gate":{"next_build":{"gated":{"tools":["learn_docs"]}}},"grants":[]});
     let view = read_view(&review, row, &grants);
-    let operation = Operation::Grant {};
+    let operation = Operation::Grant {
+        grant_window: GrantWindow::TenMinutes,
+    };
     check_grants(&operation, &view)?;
     assert_eq!(
         access_details(&operation, view)["read"]["public_read"],
@@ -211,10 +215,26 @@ fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
     let gate = json!({"gated":{"mcp_servers":["documents"]}});
     let mut list = json!({"gate":{"running":gate,"next_build":gate},"grants":[]});
     let view = |list: &Value| read_view(&review, row, list);
-    assert!(check_grants(&Operation::Grant {}, &view(&list)).is_ok());
+    assert!(
+        check_grants(
+            &Operation::Grant {
+                grant_window: GrantWindow::TenMinutes
+            },
+            &view(&list)
+        )
+        .is_ok()
+    );
     assert!(check_grants(&revoke(FIRST), &view(&list)).is_err());
     list["unreadable"] = json!([{"grant_id":"unreadable"}]);
-    assert!(check_grants(&Operation::Grant {}, &view(&list)).is_err());
+    assert!(
+        check_grants(
+            &Operation::Grant {
+                grant_window: GrantWindow::TenMinutes
+            },
+            &view(&list)
+        )
+        .is_err()
+    );
     list["unreadable"] = json!([]);
     let grant = direct_grant(row, FIRST);
     let unrelated = direct_grant(&review.available[1], SECOND);
@@ -224,7 +244,15 @@ fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
         active["active"],
         json!([{"grant_id":FIRST,"expires_at_ms":1000}])
     );
-    assert!(check_grants(&Operation::Grant {}, &active).is_err());
+    assert!(
+        check_grants(
+            &Operation::Grant {
+                grant_window: GrantWindow::TenMinutes
+            },
+            &active
+        )
+        .is_err()
+    );
     assert!(check_grants(&revoke(FIRST), &active).is_ok());
     assert!(check_grants(&revoke(SECOND), &active).is_err());
     assert!(check_grants(&Operation::Respawn {}, &active).is_ok());
@@ -245,7 +273,15 @@ fn revocation_selects_one_of_several_live_grants_and_refuses_ambiguous_lists() {
     list["grants"][1]["expires_at_ms"] = json!(2000);
     let view = |list: &Value| read_view(&review, &row, list);
     let both = view(&list);
-    assert!(check_grants(&Operation::Grant {}, &both).is_err());
+    assert!(
+        check_grants(
+            &Operation::Grant {
+                grant_window: GrantWindow::TenMinutes
+            },
+            &both
+        )
+        .is_err()
+    );
     assert!(check_grants(&Operation::Respawn {}, &both).is_err());
     for id in [FIRST, SECOND] {
         let operation = revoke(id);
@@ -553,6 +589,46 @@ fn run_once_uses_the_reviewed_workflow_and_the_same_bounded_inputs_as_daily() {
 }
 
 #[test]
+fn only_workflow_reviews_for_the_slack_member_show_the_configured_page() {
+    let (review, _, _) = crate::release_run::tests::fixture();
+    let once = Request::RunOnce {
+        flow: "prototype".into(),
+        params_json: "{}".into(),
+    };
+    let daily = Request::Daily {
+        time: "09:02".into(),
+        timezone: "UTC".into(),
+        flow: "prototype".into(),
+        params_json: "{}".into(),
+    };
+    let mut plan = run_once_plan(&review, "prototype", "{}").unwrap();
+    let (_, mut scheduled) = daily_request(&review, "09:02", "UTC", "prototype", "{}").unwrap();
+    let page = Some(("tester:main", 37));
+    for (request, details) in [(&once, &mut plan.details), (&daily, &mut scheduled)] {
+        for other in [None, Some(("other:main", 37))] {
+            let mut unrelated = details.clone();
+            bind_review(&mut unrelated, &review, request, other);
+            assert!(unrelated.get("slack_page").is_none());
+        }
+        let mut expected = details.clone();
+        expected["deployment"] = json!(review.flows.binding);
+        expected["slack_page"] = json!({"member":"tester:main","limit":37});
+        bind_review(details, &review, request, page);
+        assert_eq!(*details, expected);
+    }
+    let mut changed = run_once_plan(&review, "prototype", "{}").unwrap();
+    bind_review(
+        &mut changed.details,
+        &review,
+        &once,
+        Some(("tester:main", 38)),
+    );
+    let mut commands = Commands::default();
+    commands.offer(once, plan);
+    assert!(commands.pending.take().unwrap().validate(changed).is_err());
+}
+
+#[test]
 fn daily_review_tracks_recipient_changes_even_with_the_same_workflow_digest() {
     let mut team = PortableTeam::parse(
         "launch-desk",
@@ -648,4 +724,88 @@ fn run_once_consumes_the_review_even_when_meta_admission_is_uncertain() {
         run_receipt(workflow, Ok(reply)).unwrap(),
         format!("Workflow started. Run ID {run_id}")
     );
+}
+
+#[test]
+fn grant_window_is_reviewed_and_comes_only_from_the_selected_operation() {
+    let row = read("research:main");
+    let base =
+        json!({"action":"review","operation":"grant","identity":"research:main","tool":"minutes"});
+    let select = |value: Value| {
+        let mut request = base.clone();
+        request["grant_window"] = value;
+        request
+    };
+    assert_eq!(json!(GrantWindow::EXTENDED), json!(["1h", "8h", "24h"]));
+    for (request, millis) in [
+        (base.clone(), 600_000u64),
+        (select(json!("1h")), 3_600_000),
+        (select(json!("8h")), 28_800_000),
+        (select(json!("24h")), 86_400_000),
+    ] {
+        let Request::Review(access) = serde_json::from_value(request.clone()).unwrap() else {
+            panic!()
+        };
+        let Operation::Grant { grant_window } = access.operation else {
+            panic!()
+        };
+        let details = access_details(&access.operation, json!({}));
+        assert_eq!(details.get("grant_window"), request.get("grant_window"));
+        let mut expected = operator::grant_request(&row);
+        expected["duration_ms"] = json!(millis);
+        assert_eq!(operator::grant_request_for(&row, grant_window), expected);
+        let mut receipt = json!({"applies":"now","grant":direct_grant(&row,FIRST)});
+        receipt["grant"]["issued_at_ms"] = json!(900);
+        receipt["grant"]["expires_at_ms"] = json!(900 + millis);
+        assert!(grant_receipt(&row, grant_window, &receipt).is_ok());
+        for invalid in [json!(899), json!(901 + millis), Value::Null] {
+            receipt["grant"]["expires_at_ms"] = invalid;
+            assert!(grant_receipt(&row, grant_window, &receipt).is_err());
+        }
+    }
+    for invalid in [
+        Value::Null,
+        json!(true),
+        json!(3600000),
+        json!("10m"),
+        json!("48h"),
+        json!("1H"),
+        json!(["1h"]),
+        json!({"1h":null}),
+    ] {
+        assert!(
+            serde_json::from_value::<Request>(select(invalid.clone())).is_err(),
+            "{invalid}"
+        );
+    }
+    for op in ["login", "respawn", "account", "logout"] {
+        let mut request = select(json!("8h"));
+        request["operation"] = json!(op);
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    let mut commands = Commands::default();
+    let plan = |window| Plan {
+        summary: "Review grant",
+        details: access_details(
+            &Operation::Grant {
+                grant_window: window,
+            },
+            json!({}),
+        ),
+        account: None,
+        effect: Effect::Grant(&row, window),
+    };
+    let offer = commands.offer(
+        serde_json::from_value(base).unwrap(),
+        plan(GrantWindow::TenMinutes),
+    );
+    let id = serde_json::from_value(offer["review_id"].clone()).unwrap();
+    assert!(
+        commands
+            .take(id)
+            .unwrap()
+            .validate(plan(GrantWindow::TwentyFourHours))
+            .is_err()
+    );
+    assert!(commands.take(id).is_err());
 }

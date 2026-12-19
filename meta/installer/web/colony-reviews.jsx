@@ -3,7 +3,7 @@ import { WorkbookExport } from "./colony-workbook.jsx";
 import { publicResultLimit } from "./colony-services.mjs";
 import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
-  checkedPublicReads, checkedReview, checkedRunResults, checkedRunStatus, dailyReview, publicationOptions,
+  checkedPublicReads, checkedReview, checkedRunResults, checkedRunStatus, dailyReview, grantWindows, publicationOptions,
   replacementAvailable, replacementDraft, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
@@ -23,7 +23,15 @@ function GrantDetails({ grant }) {
   return <>Active direct grant · <code>{grant.grant_id}</code> · Expires <time dateTime={expiry}>{expiry}</time></>;
 }
 
-function ReadAccess({ row, disabled, review }) {
+const grantHours = { "1h": 1, "8h": 8, "24h": 24 };
+
+function GrantNotice({ duration }) {
+  return <p>The grant starts on approval{duration && <> and lasts <strong>{duration}</strong></>}, even if the tool becomes available later.
+    Any turn by this member can use the read while the grant is active and the tool is available.
+    The grant does not schedule work or renew automatically. Core confirms the grant and its expiry.</p>;
+}
+
+function ReadAccess({ row, disabled, review, windows }) {
   const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
   const operations = accessOperations(row);
   return <li>
@@ -63,6 +71,15 @@ function ReadAccess({ row, disabled, review }) {
         disabled={disabled} onClick={() => review({ action: "review", operation: action, identity, tool })}>
         {actions[action]}</button>)}
     </div>
+    {operations.includes("grant") && windows.length > 0 && <details>
+      <summary>Longer grants for unattended work</summary>
+      <GrantNotice />
+      <div className="portable-export-actions">
+        {windows.map(duration => <button key={duration} type="button" className="setup-action" disabled={disabled}
+          onClick={() => review({ action: "review", operation: "grant", identity, tool, grant_window: duration })}>
+          Review {grantHours[duration]}-hour grant</button>)}
+      </div>
+    </details>}
   </li>;
 }
 
@@ -199,7 +216,41 @@ function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false
   </>;
 }
 
-function ScheduleList({ schedules, disabled, review }) {
+// Compare two host observations only. The browser clock cannot decide
+// whether access is active, whether a tool is needed or whether a run can start.
+function ScheduledReads({ row, workflows, reads }) {
+  if (!row.current || !row.flow || !Object.hasOwn(workflows, row.flow)) return null;
+  const members = new Set(workflows[row.flow].steps.map(step => step.member));
+  const relevant = reads?.filter(read => members.has(read.identity));
+  if (!relevant) return <p>Refresh to check optional reads for this schedule.</p>;
+  if (!relevant.length) return null;
+  const due = row.next_due_at_utc;
+  const next = Date.parse(due);
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(due) ||
+      !Number.isFinite(next) || !new Date(next).toISOString().startsWith(due.slice(0, 19))) {
+    return <p>Next run time unavailable. Check optional reads under Service access.</p>;
+  }
+  const warnings = relevant.flatMap(({ identity, tool, complete, gated, active }) => {
+    const key = JSON.stringify([identity, tool]);
+    const label = <>{identity} · <code>{tool}</code></>;
+    if (!complete || !gated) return [<li key={key}>{label} · Grant status unavailable. Refresh to check again.</li>];
+    if (!active.length) return [<li key={key}>{label} · No active direct grant reported.</li>];
+    const last = active.reduce((expiry, grant) => Math.max(expiry, grant.expires_at_ms), 0);
+    if (last > next) return [];
+    const expiry = new Date(last).toISOString();
+    return [<li key={key}>{label} · All listed direct grants expire by the next run.
+      Latest expiry · <time dateTime={expiry}>{expiry}</time></li>];
+  });
+  if (!warnings.length) return null;
+  return <div>
+    <strong>Check optional reads before the next run</strong>
+    <ul>{warnings}</ul>
+    <p>If the workflow needs these tools, review Service access close to run time.
+      Scheduling does not renew grants.</p>
+  </div>;
+}
+
+function ScheduleList({ schedules, workflows, reads, disabled, review }) {
   if (!schedules.length) return <p>No schedules saved.</p>;
   return <ul>{schedules.map(row => <li key={row.id}>
     <strong>{row.flow || "Unknown workflow"}</strong> · {row.phase}
@@ -207,6 +258,7 @@ function ScheduleList({ schedules, disabled, review }) {
     <p>Schedule ID · <code>{row.id}</code></p>
     {!row.current ? <p role="alert">This schedule does not match the running colony. Remove it before scheduling again.</p>
       : row.next_due_at_utc && <p>Next run · <time dateTime={row.next_due_at_utc}>{row.next_due_at_utc}</time></p>}
+    <ScheduledReads row={row} reads={reads} workflows={workflows} />
     <button type="button" className="setup-action" disabled={disabled}
       onClick={() => review({ action: "unschedule", id: row.id })}>Review removal</button>
   </li>)}</ul>;
@@ -410,10 +462,14 @@ function Decision({ pending, disabled, decide, replacement }) {
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
   const workflow = pending.operation === "run_once" || pending.operation === "daily";
+  const slackPage = workflow && pending.details.slack_page;
   const phase = accountOperations.includes(pending.operation) && pending.details.read.account_phase;
   const redundant = pending.operation === "login" && phase === "authorized" ? "Already signed in"
     : pending.operation === "logout" && phase === "authorization_required" ? "Already signed out" : null;
   const signInAgain = pending.operation === "login" && phase === "reauth_required";
+  const hours = pending.operation === "grant" && grantHours[pending.details.grant_window];
+  const duration = hours && `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  const confirmLabel = duration ? `Grant access for ${duration}` : signInAgain ? "Sign in again" : decisions[pending.operation];
   return <section className="portable-workflows" aria-label="Host review">
     <h4 ref={heading} tabIndex={-1}>{redundant ?? pending.summary}</h4>
     {redundant ? <p>Member grants stay unchanged.</p>
@@ -429,6 +485,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
       <PublicSearchDetails read={pending.details.read.public_read} />
     </>}
+    {duration && <GrantNotice duration={duration} />}
     {pending.operation === "revoke" && <>
       <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>
       <p>This revokes only the selected grant. Other grants may still allow this read.</p>
@@ -445,6 +502,10 @@ function Decision({ pending, disabled, decide, replacement }) {
     </>}
     {workflow ? <>
       <WorkflowRecipients steps={pending.details.steps} />
+      {slackPage && <p>If <strong>{slackPage.member}</strong> reads Slack, each read requests one page
+        of up to {slackPage.limit} recent {slackPage.limit === 1 ? "message" : "messages"}.
+        Older messages and thread replies may be missing.
+        {pending.operation === "daily" && " A daily run can miss messages or repeat ones from an earlier run."}</p>}
       <WorkflowInputs details={pending.details} messageText={pending.messageText} />
     </> : pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
     {!redundant && <p>This review expires after five minutes.</p>}
@@ -458,7 +519,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       </button>
       {!redundant && <button type="button" className="setup-action primary" disabled={disabled}
         aria-label={pending.operation === "revoke" ? `Revoke access for grant ${pending.details.grant_id}` : undefined}
-        onClick={() => decide("confirm")}>{signInAgain ? "Sign in again" : decisions[pending.operation]}</button>}
+        onClick={() => decide("confirm")}>{confirmLabel}</button>}
       {pending.draft && !replacement && <button type="button" className="setup-action" disabled={disabled}
         onClick={() => decide("confirm", true)}>Remove and prepare replacement</button>}
     </div>
@@ -654,7 +715,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>
           <p>Review access for each member. Signing in to a service and granting a read are separate decisions.</p>
           <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
-            row={row} disabled={editingDisabled} review={perform} />)}</ul>
+            row={row} windows={grantWindows(controls)} disabled={editingDisabled} review={perform} />)}</ul>
         </> : <p>No optional reads configured.</p>}
         {controls.public_read_tools === null &&
           <p role="alert">The host could not verify the public tools for read history. Refresh to check again.</p>}
@@ -673,7 +734,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
       </section>}
       <section className="portable-workflows" aria-label="Daily schedules">
         <h3>Daily schedules</h3>
-        <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />
+        <ScheduleList schedules={controls.schedules} reads={controls.reads} workflows={controls.workflows}
+          disabled={editingDisabled} review={perform} />
         {flows.length
           ? <WorkflowForm daily key={replacement?.id ?? workflowKey(flows)} replacement={replacement}
             setReplacement={setReplacement}

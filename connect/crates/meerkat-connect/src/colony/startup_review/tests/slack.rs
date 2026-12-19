@@ -70,6 +70,12 @@ async fn channel_review_preserves_timing_and_never_prompts_or_exposes_private_se
         review
             .act(&team, TEAM, &config, &root, authorize(&preview))
             .await?;
+        let sources = crate::catalog(&team, Some(&fs::read(root.join("startup.json"))?))?;
+        let (_, owner) = http::Accounts::open(PROJECT, None, &config)?;
+        assert_eq!(
+            owner.for_reads(&sources).slack_page(),
+            Some(("researcher:main", 20))
+        );
         let restored = Review::open(&team, TEAM, &config, &root).await?;
         let view = restored.view(&team, &config)?;
         assert_eq!(restored.ready(), !startup);

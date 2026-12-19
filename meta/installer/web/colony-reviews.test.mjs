@@ -287,6 +287,110 @@ test("grant reviews match the selected target, fixed arguments, public definitio
     assert.throws(() => check({}, reads), /Nothing was confirmed/);
 });
 
+const windowControls = { ...controls, grant_windows: ["1h", "8h", "24h"] };
+const shortGrant = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
+const windowReview = grant_window => ({ ...review, details: { ...review.details, grant_window } });
+
+test("each longer grant requires a separate member choice and an explicit duration on approval", async t => {
+  let snapshot = windowControls;
+  const { calls, click, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "review") return command.grant_window ? windowReview(command.grant_window) : review;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    snapshot = { ...windowControls, reads: [{ ...read, active: [grant] }] };
+    return { message: "Core recorded this grant." };
+  });
+  const longer = [...document.querySelectorAll('[aria-label="Service access"] summary')]
+    .find(node => node.textContent === "Longer grants for unattended work");
+  assert.ok(longer && !longer.parentElement.open);
+  await act(async () => longer.click());
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  for (const hours of [1, 8, 24]) {
+    const label = hours === 1 ? "1 hour" : hours + " hours";
+    await click(`Review ${hours}-hour grant`);
+    assert.deepEqual(calls.at(-1), { ...shortGrant, grant_window: hours + "h" });
+    const panel = document.querySelector('[aria-label="Host review"]');
+    assert.ok(panel.textContent.includes("The grant starts on approval and lasts " + label));
+    assert.match(panel.textContent, /even if the tool becomes available later/);
+    assert.match(panel.textContent, /Any turn by this member can use the read/);
+    assert.match(panel.textContent, /does not schedule work or renew automatically/);
+    assert.match(panel.textContent, /Core confirms the grant and its expiry/);
+    assert.ok(button("Grant access for " + label) && !button("Grant access"));
+    const approving = hours === 24;
+    await click(approving ? "Grant access for " + label : "Cancel");
+    assert.deepEqual(calls.slice(-2), [{ action: approving ? "confirm" : "cancel", review_id: review.review_id },
+      { action: "controls" }]);
+    if (!approving) {
+      await click("Review 10-minute grant");
+      assert.deepEqual(calls.at(-1), shortGrant);
+      assert.ok(button("Grant access") && !button("Grant access for " + label));
+      await click("Cancel");
+    }
+  }
+  assert.match(text(), /Core recorded this grant/);
+  assert.equal(document.querySelector('[aria-label="Service access"] time').dateTime,
+    new Date(grant.expires_at_ms).toISOString());
+  assert.ok(button("Review revocation") && !button("Review 24-hour grant") && !button("Review 10-minute grant"));
+});
+
+test("absent or unfamiliar grant windows preserve only the original ten-minute request", async t => {
+  let snapshot = controls;
+  const { click, calls, button, text } = await mount(t, command => command.action === "controls" ? snapshot
+    : command.action === "review" ? review : { message: "Cancelled." });
+  assert.ok(!button("Review 1-hour grant"));
+  for (const grant_windows of [null, [], "1h", ["1h"], ["1h", "8h", "24h", "48h"], ["8h", "1h", "24h"],
+    ["1h", "8h", "8h"], ["1h", "8h", 24]]) {
+    snapshot = { ...controls, grant_windows };
+    await click("Refresh");
+    assert.doesNotMatch(text(), /Longer grants|Review \d+-hour grant/);
+    assert.throws(() => checkedReview(windowReview("1h"), { ...shortGrant, grant_window: "1h" }, snapshot));
+  }
+  await click("Review 10-minute grant");
+  assert.deepEqual(calls.at(-1), shortGrant);
+  assert.ok(button("Grant access"));
+});
+
+test("an altered grant duration never reaches approval or carries over to another member", async t => {
+  let snapshot = windowControls;
+  const { click, calls, button, text } = await mount(t, command => command.action === "controls" ? snapshot
+    : windowReview("24h"));
+  await click("Review 8-hour grant");
+  assert.match(text(), /Nothing was confirmed/);
+  assert.ok(!button("Grant access for 8 hours") && !button("Grant access for 24 hours") && !button("Grant access"));
+  snapshot = { ...windowControls, reads: [{ ...read, identity: "editor:main" }] };
+  await click("Refresh");
+  await click("Review 10-minute grant");
+  assert.deepEqual(calls.at(-1), { ...shortGrant, identity: "editor:main" });
+  assert.ok(!button("Grant access"));
+  assert.deepEqual(calls.map(call => call.action), ["controls", "review", "controls", "review"]);
+});
+
+test("grant windows must match the advertised choice and appear only on the selected grant", () => {
+  const longer = { ...shortGrant, grant_window: "8h" };
+  const extended = windowReview("8h");
+  const check = (offer, command = longer, snapshot = windowControls) =>
+    assert.throws(() => checkedReview(offer, command, snapshot), /Nothing was confirmed/);
+  check(extended, longer, controls);
+  check(extended, shortGrant);
+  check(review);
+  check(windowReview("24h"));
+  check({ ...extended, grant_window: "8h" });
+  check({ ...extended, details: { ...extended.details, grant_id: grant.grant_id } });
+  check({ ...extended, details: { ...extended.details, read: { ...read, grant_window: "8h" } } });
+  check(extended, { ...longer, grant_id: grant.grant_id });
+  for (const grant_window of [undefined, null, "10m", "8H", "7h", 8, ["8h"]])
+    check(windowReview(grant_window), { ...shortGrant, grant_window });
+  const daily = { action: "daily", flow: "briefing", time: "07:45", timezone: "UTC" };
+  const respawn = { ...shortGrant, operation: "respawn" };
+  for (const [command, offer] of [[daily, dailyOffer(daily)], [revoke, revocation],
+    [respawn, { ...review, details: { ...review.details, operation: "respawn", read: multiple } }]]) {
+    const snapshot = { ...windowControls, reads: [multiple] };
+    assert.ok(checkedReview(offer, command, snapshot));
+    check(offer, { ...command, grant_window: "8h" }, snapshot);
+    check({ ...offer, details: { ...offer.details, grant_window: "8h" } }, command, snapshot);
+  }
+});
+
 test("an explicit confirmation consumes the host review once and refreshes grants", async t => {
   let finish;
   let snapshot = controls;
@@ -464,6 +568,51 @@ test("daily schedule and removal use host reviews and show the saved calendar", 
   assert.deepEqual(calls.slice(4), [{ action: "unschedule", id: schedule.id },
     { action: "cancel", review_id: "unschedule" }, { action: "controls" }]);
   assert.ok(button("Review removal"));
+});
+
+test("next run warnings use the latest reported direct expiry for each workflow member", async t => {
+  const due = "2027-02-05T07:45:00+00:00";
+  const schedule = { id: "saved", flow: "briefing", current: true, phase: "active", next_due_at_utc: due };
+  const early = { ...grant, expires_at_ms: Date.parse(due) - 1 };
+  const equal = { ...secondGrant, expires_at_ms: Date.parse(due) };
+  const idle = { ...read, identity: "other:main" };
+  let snapshot = { ...controls, schedules: [schedule], reads: [idle, { ...read, active: [equal, early] }] };
+  const { calls, document, click, button } = await mount(t, () => snapshot);
+  const panel = () => document.querySelector('[aria-label="Daily schedules"]').textContent;
+  assert.match(panel(), /analyst:main · calendar · All listed direct grants expire by the next run\. Latest expiry · 2027-02-05T07:45:00.000Z/);
+  assert.doesNotMatch(panel(), /other:main|07:44:59/);
+  snapshot = { ...snapshot, reads: [{ ...read, active: [early, secondGrant] }] };
+  await click("Refresh");
+  assert.doesNotMatch(panel(), /Check optional reads|active direct grant|Latest expiry/);
+  snapshot = { ...snapshot, reads: [read, { ...read, identity: "editor:main", complete: false }] };
+  await click("Refresh");
+  assert.match(panel(), /analyst:main · calendar · No active direct grant reported/);
+  assert.match(panel(), /editor:main · calendar · Grant status unavailable/);
+  snapshot = { ...snapshot, reads: [{ ...read, gated: false }] };
+  await click("Refresh");
+  assert.match(panel(), /Grant status unavailable/);
+  assert.doesNotMatch(panel(), /No active direct grant/);
+  assert.ok(!button("Review removal").disabled);
+  assert.ok(calls.every(call => call.action === "controls"));
+});
+
+test("unavailable calendar or stale schedule never implies a grant expiry comparison", async t => {
+  const row = { id: "saved", flow: "briefing", phase: "active", current: true };
+  let snapshot = { ...controls, schedules: [row] };
+  const { click, document, button } = await mount(t, () => snapshot);
+  const panel = () => document.querySelector('[aria-label="Daily schedules"]').textContent;
+  for (const next_due_at_utc of [null, "unknown", "2027-02-05T07:45:00", "2027-02-30T07:45:00Z"]) {
+    snapshot = { ...snapshot, schedules: [{ ...row, next_due_at_utc }] };
+    await click("Refresh");
+    assert.match(panel(), /Next run time unavailable/);
+    assert.doesNotMatch(panel(), /No active direct grant/);
+  }
+  for (const fields of [{ current: false }, { flow: "unknown" }, { flow: "constructor" }]) {
+    snapshot = { ...snapshot, schedules: [{ ...row, next_due_at_utc: "2027-02-05T07:45:00Z", ...fields }] };
+    await click("Refresh");
+    assert.doesNotMatch(panel(), /No active direct grant|Check optional reads/);
+    assert.ok(!button("Review removal").disabled);
+  }
 });
 
 const staleSchedule = { id: "previous", revision: 2, phase: "active", current: false,
@@ -933,7 +1082,7 @@ test("the build review binds the selection, producer, independent responses, tea
   const { details } = offer;
   assert.deepEqual(await check(details), offer);
   for (const change of [
-    { operation: "other" }, { request: { ...scope, resource: "other" } }, { review_id: "other" },
+    { operation: "other" }, { request: { ...scope, resource: "other" } }, { review_id: "other" }, { grant_window: "8h" },
     { html: html + " " }, { content_sha256: "a".repeat(64) }, { team_sha256: "c".repeat(64) },
   ]) await assert.rejects(check({ ...details, ...change }), /does not match/);
   for (const change of [
@@ -1775,4 +1924,38 @@ test("Excel compares the data rows, preserves the chosen rebuild across renders 
   await edit('[aria-label="Recent workflow runs"] input[type="search"]', "abc");
   assert.ok(!button("Download Excel workbook").disabled);
   assert.equal(document.querySelector(".workbook-preview tr:last-child td:last-child").textContent, "13.5");
+});
+
+test("run and schedule reviews show the host's Slack page bound even for startup reads", async t => {
+  const { click, edit, document, calls } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, reads: [] };
+    if (command.action === "cancel") return { message: "Cancelled." };
+    const daily = command.action === "daily";
+    const offer = daily ? dailyOffer(command) : oneTimeOffer(command);
+    offer.details.slack_page = { member: read.identity, limit: daily ? 37 : 1 };
+    return offer;
+  });
+  const reviewText = () => document.querySelector('[aria-label="Host review"]').textContent;
+  await click("Review one-time run");
+  assert.match(reviewText(), /If analyst:main reads Slack, each read requests one page of up to 1 recent message\./);
+  assert.match(reviewText(), /Older messages and thread replies may be missing/);
+  assert.doesNotMatch(reviewText(), /A daily run can miss/);
+  await click("Cancel");
+  await edit('input[type="time"]', "03:30");
+  await click("Review daily schedule");
+  assert.match(reviewText(), /up to 37 recent messages/);
+  assert.match(reviewText(), /A daily run can miss messages or repeat/);
+  assert.ok(calls.every(command => !Object.hasOwn(command, "slack_page")));
+});
+
+test("workflow review rejects malformed Slack limits and unrelated members", () => {
+  const command = { action: "run_once", flow: "briefing" };
+  const offer = oneTimeOffer(command);
+  const page = { member: read.identity, limit: 100 };
+  const check = slack_page => checkedReview({ ...offer, details: { ...offer.details, slack_page } }, command, controls);
+  assert.ok(check(page));
+  for (const invalid of [null, {}, [], { ...page, member: "absent:main" }, { ...page, channel: "extra" },
+    ...[0, 101, 0.5, "50", true, null].map(limit => ({ ...page, limit }))]) {
+    assert.throws(() => check(invalid), /Nothing was confirmed/);
+  }
 });

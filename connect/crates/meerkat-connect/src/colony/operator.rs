@@ -90,9 +90,46 @@ pub(super) fn active_grant(row: &Read, grant: &Value) -> bool {
     matches_grant(row, grant) && grant["status"] == "active"
 }
 
+// The browser can select a bounded request. Meta and Core still decide
+// whether to issue it and report its actual expiry. No schedule can renew it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) enum GrantWindow {
+    #[default]
+    #[serde(skip)]
+    TenMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "8h")]
+    EightHours,
+    #[serde(rename = "24h")]
+    TwentyFourHours,
+}
+
+impl GrantWindow {
+    pub(super) const EXTENDED: [Self; 3] = [Self::OneHour, Self::EightHours, Self::TwentyFourHours];
+
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::TenMinutes
+    }
+
+    pub(super) fn millis(self) -> u64 {
+        let minutes = match self {
+            Self::TenMinutes => 10,
+            Self::OneHour => 60,
+            Self::EightHours => 8 * 60,
+            Self::TwentyFourHours => 24 * 60,
+        };
+        minutes * 60_000
+    }
+}
+
 pub(super) fn grant_request(row: &Read) -> Value {
+    grant_request_for(row, GrantWindow::TenMinutes)
+}
+
+pub(super) fn grant_request_for(row: &Read, window: GrantWindow) -> Value {
     json!({
-        "identity":row.identity, "target":target(row), "duration_ms":600000,
+        "identity":row.identity, "target":target(row), "duration_ms":window.millis(),
         "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
     })
 }

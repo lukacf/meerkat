@@ -1037,7 +1037,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `DurableTailRecoveryCommitAuthorized`(candidate_id: String, disposition: DurableTailRecoveryDisposition, boundary_sequence: u64)
 - `TurnRunFailed`(run_id: RunId, terminal_cause_kind: TurnTerminalCauseKind, error: String)
 - `TurnRunCancelled`(run_id: RunId, reason: TurnCancellationReason)
-- `TurnCheckCompaction`
+- `TurnCheckCompaction`(run_id: RunId)
 - `RequestCancellationAtBoundary`
 - `BoundaryCancelAlreadyPending`
 - `RunStartsHeld`(current_run: Option<RunId>)
@@ -1095,7 +1095,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompletionResolved`
 - `IngressNotice`
 - `SilentIntentApplied`
-- `CheckCompaction`
 - `RecordTerminalOutcome`
 - `RecordRunAssociation`
 - `RecordBoundarySequence`
@@ -34475,6 +34474,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
+- `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
 - `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
@@ -34490,6 +34490,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ops_completion_and_waiters` — abort, wait, abort all, peer ready operation, request cancellation at boundary, completion produced/resolved, wait all satisfied, collect completed result, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, submit op event, resolve op lifecycle transition rejected feedback, notify op watcher, reject surface call, retain discard or evict completed terminal records
 - `realtime_connection_projection` — MCP server connection outcomes and reload, session context advancement, and interaction stream reservation, attachment, completion, expiry, and early closure in the Attached runtime phase
 - `product_turn_streaming` — runtime Reset from Initializing, Idle, Attached, or Retired returns to Idle and emits the Reset runtime notice
-- `recycle_and_compaction` — recycle from idle or retired, initiate recycle, check compaction, and re-enter ready runtime ownership without preserving stale completed records
+- `compaction_at_model_request` — enter a model call from the primitive, recovery, tool resolution, boundary continuation, extraction or extraction retry. Each issues one check for its run. A cancelled boundary issues none.
+- `retire_and_recycle` — retire a runtime, finish any bound run and recycle from idle, attached or retired without preserving stale completed records
 - `model_routing_and_image_operation` — set model routing baseline, request finite switch turn, request until changed switch turn, admit model routing assistant turn, begin image operation, activate image operation override, complete image operation, restore image operation override, project model routing status changed, switch turn denied, switch turn persistent reconfigure requested, switch turn finite override activated/restored, image operation phase changed/denied, and model routing approval terminalized
 - `live_topology_and_supervision` — supervisor trust-edge publication and revocation through PublishSupervisorTrustEdge and RevokeSupervisorTrustEdge

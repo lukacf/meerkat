@@ -8526,7 +8526,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 error: String
             },
             TurnRunCancelled { run_id: RunId, reason: Enum<TurnCancellationReason> },
-            TurnCheckCompaction,
+            TurnCheckCompaction { run_id: RunId },
             RequestCancellationAtBoundary,
             // Typed convergence outcome: a CancelAfterBoundary arrived while
             // a boundary-cancel dispatch was already outstanding. No
@@ -8762,7 +8762,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             CompletionResolved,
             IngressNotice,
             SilentIntentApplied,
-            CheckCompaction,
             RecordTerminalOutcome,
             RecordRunAssociation,
             RecordBoundarySequence,
@@ -9919,7 +9918,10 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition DurableTailRecoveryCommitAuthorized => local seam NoOwnerRealization,
         disposition TurnRunFailed => local seam SurfaceResultAlignment,
         disposition TurnRunCancelled => local seam SurfaceResultAlignment,
-        disposition TurnCheckCompaction => local seam NoOwnerRealization,
+        // The handoff accepts this grant once. Its resolution goes back
+        // to the request builder. The issuing turn needs no additional
+        // acknowledgement to leave the calling phase.
+        disposition TurnCheckCompaction => local seam OwnerRealizationOnly,
         disposition RequestCancellationAtBoundary => local seam NoOwnerRealization,
         disposition BoundaryCancelAlreadyPending => local seam NoOwnerRealization,
         disposition RunStartsHeld => local seam SurfaceResultAlignment,
@@ -9983,7 +9985,6 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition CompletionResolved => local seam NoOwnerRealization,
         disposition IngressNotice => external seam SurfaceResultAlignment,
         disposition SilentIntentApplied => external seam SurfaceResultAlignment,
-        disposition CheckCompaction => local seam NoOwnerRealization,
         disposition RecordTerminalOutcome => local seam NoOwnerRealization,
         disposition RecordRunAssociation => local seam NoOwnerRealization,
         disposition RecordBoundarySequence => local seam NoOwnerRealization,
@@ -26677,7 +26678,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
             to Running
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition PrimitiveAppliedImmediateCompleted {
@@ -26815,7 +26816,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
             to Running
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition ToolCallsResolvedToBoundary {
@@ -26858,7 +26859,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Running
             emit TurnBoundaryApplied { run_id: self.current_run_id.get("value"), boundary_sequence: self.boundary_count }
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition BoundaryContinueToCancelled {
@@ -26946,7 +26947,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
             to Running
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition ExtractionValidationPassed {
@@ -26976,7 +26977,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
             to Running
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition ExtractionValidationFailedExhausted {
@@ -27098,7 +27099,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
             to Running
-            emit TurnCheckCompaction
+            emit TurnCheckCompaction { run_id: run_id }
         }
 
         transition CancelNow {

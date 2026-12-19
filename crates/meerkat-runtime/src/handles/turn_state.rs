@@ -194,7 +194,11 @@ fn map_generated_turn_effect(
                 run_id: parse_effect_run_id(&run_id, context)?,
             }
         }
-        mm_dsl::MeerkatMachineEffect::TurnCheckCompaction => TurnExecutionEffect::CheckCompaction,
+        mm_dsl::MeerkatMachineEffect::TurnCheckCompaction { run_id } => {
+            TurnExecutionEffect::CheckCompaction {
+                run_id: parse_effect_run_id(&run_id, context)?,
+            }
+        }
         mm_dsl::MeerkatMachineEffect::LlmFailureRecoveryClassified { recovery } => {
             TurnExecutionEffect::LlmFailureRecoveryClassified {
                 recovery: match recovery {
@@ -1589,6 +1593,83 @@ mod tests {
             snapshot.primitive_kind,
             Some(TurnPrimitiveKind::ConversationTurn)
         );
+    }
+
+    #[test]
+    fn only_a_transition_into_calling_grants_a_check_for_its_run() {
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        let run = RunId::new();
+        handle
+            .start_conversation_run(
+                run.clone(),
+                TurnPrimitiveKind::ConversationTurn,
+                meerkat_core::turn_execution_authority::ContentShape::Conversation,
+                false,
+                false,
+                1,
+            )
+            .unwrap();
+        let issue = |input| {
+            let effects = handle.apply_turn_input(input).unwrap();
+            let grants: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    TurnExecutionEffect::CheckCompaction { run_id } => Some(run_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(grants, [&run]);
+            assert_eq!(handle.snapshot().turn_phase, TurnPhase::CallingLlm);
+        };
+
+        issue(TurnExecutionInput::PrimitiveApplied {
+            run_id: run.clone(),
+        });
+        handle
+            .recoverable_failure(run.clone(), retry_schedule(2))
+            .unwrap();
+        issue(TurnExecutionInput::RetryRequested {
+            run_id: run.clone(),
+            retry_attempt: 2,
+        });
+        let (refs, barrier) = oracle_ops();
+        handle
+            .llm_returned_tool_calls(run.clone(), refs.len() as u64)
+            .unwrap();
+        handle
+            .register_pending_ops(run.clone(), refs, barrier)
+            .unwrap();
+        issue(TurnExecutionInput::ToolCallsResolved {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        issue(TurnExecutionInput::BoundaryContinue {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.enter_extraction(run.clone(), 2).unwrap();
+        issue(TurnExecutionInput::ExtractionStart {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.enter_extraction(run.clone(), 2).unwrap();
+        issue(TurnExecutionInput::ExtractionValidationFailed {
+            run_id: run.clone(),
+            error: "missing field".into(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.request_cancel_after_boundary(run.clone()).unwrap();
+        let effects = handle
+            .apply_turn_input(TurnExecutionInput::BoundaryContinue {
+                run_id: run.clone(),
+            })
+            .unwrap();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, TurnExecutionEffect::CheckCompaction { .. }))
+        );
+        assert!(effects.contains(&TurnExecutionEffect::RunCancelled { run_id: run }));
     }
 
     #[test]

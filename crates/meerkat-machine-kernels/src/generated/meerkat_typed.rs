@@ -22050,7 +22050,9 @@ pub mod effects {
         pub reason: TurnCancellationReason,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct TurnCheckCompaction {}
+    pub struct TurnCheckCompaction {
+        pub run_id: RunId,
+    }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RequestCancellationAtBoundary {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22333,8 +22335,6 @@ pub mod effects {
     pub struct IngressNotice {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct SilentIntentApplied {}
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct CheckCompaction {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordTerminalOutcome {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23841,7 +23841,6 @@ pub enum Effect {
     CompletionResolved(effects::CompletionResolved),
     IngressNotice(effects::IngressNotice),
     SilentIntentApplied(effects::SilentIntentApplied),
-    CheckCompaction(effects::CheckCompaction),
     RecordTerminalOutcome(effects::RecordTerminalOutcome),
     RecordRunAssociation(effects::RecordRunAssociation),
     RecordBoundarySequence(effects::RecordBoundarySequence),
@@ -24139,7 +24138,6 @@ pub enum EffectKind {
     CompletionResolved,
     IngressNotice,
     SilentIntentApplied,
-    CheckCompaction,
     RecordTerminalOutcome,
     RecordRunAssociation,
     RecordBoundarySequence,

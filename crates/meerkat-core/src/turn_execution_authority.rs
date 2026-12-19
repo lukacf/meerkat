@@ -553,7 +553,9 @@ pub enum TurnExecutionEffect {
     RunCancelled {
         run_id: RunId,
     },
-    CheckCompaction,
+    CheckCompaction {
+        run_id: RunId,
+    },
     /// P0 Dogma Invariant 1: machine-owned LLM-failure recovery verdict. The
     /// agent loop mirrors this verdict instead of deciding fatal/exhaustion
     /// itself.

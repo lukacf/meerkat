@@ -688,6 +688,7 @@ where
         self.active_transcript_identity = None;
         self.active_turn_request_contexts.clear();
         self.active_turn_request_reasoning = None;
+        self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
         self.pending_resumed_round = None;
@@ -696,6 +697,7 @@ where
     }
 
     fn reset_runtime_terminal_failure_witness(&mut self) {
+        self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.runtime_terminal_failure_witness = None;
     }
@@ -2077,8 +2079,7 @@ where
         // A parked check reads the model boundary projection the request is
         // composed from, so the projection is measured for it here, before
         // the request-only steps below write into the rows.
-        let check_reads_the_boundary =
-            self.pending_compaction_boundary_index.is_some() && self.compactor.is_some();
+        let check_reads_the_boundary = self.compaction_check.pending() && self.compactor.is_some();
         // Operator-instruction rows a fork copied that this model cannot
         // lower where they stand are left out of its request.
         let (mut messages, boundary_measures) =
@@ -2661,16 +2662,8 @@ where
         let saved_run_reasoning_effort = self.run_reasoning_effort.take();
         let saved_run_usage_suspended_run = self.run_usage_suspended_run.take();
         let saved_compaction_cadence = self.compaction_cadence.clone();
-        let saved_pending_compaction_boundary_index = self.pending_compaction_boundary_index.take();
-        let saved_pending_compaction_request_pressure =
-            self.pending_compaction_request_pressure.take();
-        let saved_pending_compaction_request_budget = self.pending_compaction_request_budget.take();
-        // The measures a composition took for the parked check
-        // (`composed_boundary_measures`) are not saved with these three.
-        // This run has no compactor, so each of its compositions measures
-        // nothing and leaves none. Measures an earlier run left there, when
-        // this run composes nothing, serve a later check only while the
-        // session restored below still projects their boundary.
+        // A nested run borrows neither the outer boundary nor its event stream.
+        let saved_compaction_check = std::mem::take(&mut self.compaction_check);
         let saved_post_compaction_pressure_check = self.post_compaction_pressure_check.take();
         let saved_compaction_transaction = self.compaction_transaction.take();
         let saved_in_flight_compaction_stage = self.in_flight_compaction_stage.take();
@@ -2771,9 +2764,7 @@ where
         self.run_reasoning_effort = saved_run_reasoning_effort;
         self.run_usage_suspended_run = saved_run_usage_suspended_run;
         self.compaction_cadence = saved_compaction_cadence;
-        self.pending_compaction_boundary_index = saved_pending_compaction_boundary_index;
-        self.pending_compaction_request_pressure = saved_pending_compaction_request_pressure;
-        self.pending_compaction_request_budget = saved_pending_compaction_request_budget;
+        self.compaction_check = saved_compaction_check;
         self.post_compaction_pressure_check = saved_post_compaction_pressure_check;
         self.compaction_transaction = saved_compaction_transaction;
         self.in_flight_compaction_stage = saved_in_flight_compaction_stage;
@@ -4080,10 +4071,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence: self.compaction_cadence.clone(),
-            pending_compaction_boundary_index: None,
-            pending_compaction_request_pressure: None,
-            pending_compaction_request_budget: None,
-            composed_boundary_measures: None,
+            compaction_check: Default::default(),
             post_compaction_pressure_check: None,
             memory_store: None,
             compaction_commit_coordinator: None,

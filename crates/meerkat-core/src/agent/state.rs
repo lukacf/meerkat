@@ -1,5 +1,6 @@
 //! Agent state machine internals.
 
+use super::compaction_check::{MeasuredCheck, Resolution as CheckResolution};
 use crate::budget::{BudgetDimension, BudgetExceeded, BudgetThresholdCrossing};
 use crate::error::{AgentError, LlmFailureReason, ToolError};
 use crate::event::{
@@ -343,7 +344,6 @@ fn fallback_target_sign_in_required(
 #[derive(Clone, Copy)]
 struct LlmRecoveryContext<'a> {
     run_id: &'a RunId,
-    turn_count: u32,
     assistant_message_id: crate::types::AssistantMessageId,
     event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
     temperature: Option<f32>,
@@ -3899,7 +3899,6 @@ where
 
         let recovery_context = LlmRecoveryContext {
             run_id,
-            turn_count,
             assistant_message_id,
             event_tx,
             temperature,
@@ -4097,33 +4096,22 @@ where
                     self.context_budget_refusal_error(request_context_budget.as_ref());
                 let preflight_error = request_byte_error.or(context_budget_error);
                 if preflight_error.is_some() {
-                    // RetryRequested parked one ordinary machine-authorized
-                    // CheckCompaction boundary. Give that exact boundary the
-                    // current route's pressure once. If a configured compactor
-                    // commits a rewrite, the outer CallingLlm boundary rebuilds
-                    // all request projections from canonical session state. A
-                    // non-triggering or ineffective compactor cannot loop: this
-                    // flag is consumed before the attempt.
-                    if self.compactor.is_some() && self.pending_compaction_boundary_index.is_some()
-                    {
-                        let prior_completed_boundary =
-                            self.compaction_cadence.last_compaction_boundary_index;
-                        let (compaction_pressure, compaction_budget) =
-                            match fallback_unbounded_request.as_deref() {
-                                Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
-                                None => (request_pressure, request_context_budget.clone()),
-                            };
-                        self.pending_compaction_request_pressure = compaction_pressure;
-                        self.pending_compaction_request_budget = compaction_budget;
-                        let transition = TurnExecutionTransition {
-                            prev_phase: TurnPhase::CallingLlm,
-                            next_phase: TurnPhase::CallingLlm,
-                            effects: vec![TurnExecutionEffect::CheckCompaction],
+                    // RetryRequested grants one check. A fallback can measure it
+                    // once, including when a bound shortened the on-wire request.
+                    if let Some(grant) = self.compaction_check.take_for(run_id)? {
+                        let (pressure, budget) = match fallback_unbounded_request.as_deref() {
+                            Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
+                            None => (request_pressure, request_context_budget.clone()),
                         };
-                        self.execute_turn_effects(&transition, turn_count, event_tx)
-                            .await?;
-                        if self.compaction_cadence.last_compaction_boundary_index
-                            != prior_completed_boundary
+                        let check = MeasuredCheck {
+                            turn_count,
+                            event_tx,
+                            grant,
+                            pressure,
+                            budget,
+                            composed: None,
+                        };
+                        if self.execute_compaction_check(check).await? == CheckResolution::Recompose
                         {
                             return Ok(LlmRetryOutcome::RepollAfterCompaction);
                         }
@@ -4800,8 +4788,7 @@ where
                 }
             }
         }
-        self.execute_turn_effects(&recover, context.turn_count, context.event_tx)
-            .await?;
+        self.execute_turn_effects(&recover).await?;
         let _ = crate::event_tap::tap_emit(
             &self.event_tap,
             context.event_tx.as_ref(),
@@ -4820,8 +4807,7 @@ where
             run_id: context.run_id.clone(),
             retry_attempt: retry_schedule.plan.attempt,
         })?;
-        self.execute_turn_effects(&retry, context.turn_count, context.event_tx)
-            .await?;
+        self.execute_turn_effects(&retry).await?;
         Ok(LlmFailureStep::Retry)
     }
 
@@ -5059,16 +5045,11 @@ where
         &mut self,
         effect: &TurnExecutionEffect,
     ) -> Result<(), AgentError> {
-        if matches!(
-            effect,
-            TurnExecutionEffect::RunCompleted { .. }
-                | TurnExecutionEffect::RunFailed { .. }
-                | TurnExecutionEffect::RunCancelled { .. }
-        ) {
-            self.pending_compaction_boundary_index = None;
-            self.pending_compaction_request_pressure = None;
-            self.pending_compaction_request_budget = None;
-            self.composed_boundary_measures = None;
+        if let TurnExecutionEffect::RunCompleted { run_id }
+        | TurnExecutionEffect::RunFailed { run_id, .. }
+        | TurnExecutionEffect::RunCancelled { run_id } = effect
+        {
+            self.compaction_check.withdraw(run_id);
             self.post_compaction_pressure_check = None;
         }
         let Some(handle) = self.turn_state_handle.as_deref() else {
@@ -5088,7 +5069,7 @@ where
             }
             TurnExecutionEffect::RunStarted { .. }
             | TurnExecutionEffect::BoundaryApplied { .. }
-            | TurnExecutionEffect::CheckCompaction
+            | TurnExecutionEffect::CheckCompaction { .. }
             | TurnExecutionEffect::BoundaryCompletionPlanned { .. }
             | TurnExecutionEffect::ExtractionEntered { .. }
             | TurnExecutionEffect::LlmFailureRecoveryClassified { .. }
@@ -5223,7 +5204,7 @@ where
     ///
     /// The caller asks only for an agent whose host has the notice on
     /// (`tells_compaction_is_near`).
-    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
+    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) -> CheckResolution {
         let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
         if !self
             .tool_scope
@@ -5231,7 +5212,7 @@ where
             .iter()
             .any(|tool| tool.name.as_str() == handover_tool)
         {
-            return;
+            return CheckResolution::Unchanged;
         }
         let last_compaction = self.compaction_cadence.last_compaction_boundary_index;
         let told_this_cycle = self.session.messages().iter().rev().any(|message| {
@@ -5240,7 +5221,7 @@ where
             })
         });
         if told_this_cycle {
-            return;
+            return CheckResolution::Unchanged;
         }
         let notice = crate::compact::CompactionNearNotice {
             handover_tool: handover_tool.to_string(),
@@ -5249,26 +5230,20 @@ where
         // A notice that does not encode tells nothing; the check goes on.
         if let Ok(message) = notice.into_notice() {
             self.session.push(message);
+            CheckResolution::Recompose
+        } else {
+            CheckResolution::Unchanged
         }
     }
 
-    /// [`Self::execute_turn_effects_unboxed`], built and boxed in its own
-    /// frame so neither its construction temporaries nor its 12 KB state
-    /// (the compaction check's summary call) sit in the poll frames that
-    /// await it. Debug builds reserve twice an awaited future's size in the
-    /// awaiting frame, at every await, and the run loop awaits this at each
-    /// boundary and through every terminalization (`terminalize_fatal_error`
-    /// and the steps that wrap it): inline, those awaits took the CLI's
-    /// full-tools spawn past its 2 MiB production worker-stack budget
-    /// (`tools_full_with_explicit_auth_binding_can_spawn_within_production_stack_budget`).
+    /// Keep terminalization and the measured compaction executor on separate
+    /// boxed frames. The CLI runs the agent loop on a 2 MiB worker stack.
     #[inline(never)]
     fn execute_turn_effects<'a>(
         &'a mut self,
         transition: &'a TurnExecutionTransition,
-        turn_count: u32,
-        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
     ) -> TurnEffectsFuture<'a> {
-        Box::pin(self.execute_turn_effects_unboxed(transition, turn_count, event_tx))
+        Box::pin(self.execute_turn_effects_unboxed(transition))
     }
 
     /// Consume a host's compaction request at the compaction check being
@@ -5276,15 +5251,9 @@ where
     ///
     /// MeerkatMachine owns the request (`RequestCompaction`) and decides
     /// whether this check consumes it (`ConsumeCompactionRequest`): only the
-    /// current run's check, while its turn calls the model. An agent with no
-    /// turn-state authority or no started run holds no request.
-    fn consume_compaction_request(&self) -> Result<Option<crate::lifecycle::RunId>, AgentError> {
-        let (Some(handle), Some(run_id)) = (
-            self.turn_state_handle.as_deref(),
-            self.runtime_started_run_id.clone(),
-        ) else {
-            return Ok(None);
-        };
+    /// current run's check, while its turn calls the model.
+    fn consume_compaction_request(&self, run_id: &RunId) -> Result<Option<RunId>, AgentError> {
+        let handle = self.runtime_turn_authority()?;
         let consumed = handle
             .consume_compaction_request(run_id.clone())
             .map_err(|err| {
@@ -5292,7 +5261,7 @@ where
                     "runtime turn-state handle rejected ConsumeCompactionRequest: {err}"
                 ))
             })?;
-        Ok(consumed.then_some(run_id))
+        Ok(consumed.then(|| run_id.clone()))
     }
 
     /// Publish that the compaction check which consumed a host's compaction
@@ -5317,8 +5286,8 @@ where
         }
     }
 
-    /// Execute side effects from a transition. Handles CheckCompaction
-    /// effects emitted on CallingLlm entry.
+    /// Park a check only on receipt of the actual CallingLlm entry effect.
+    /// No request measurements are available when the turn changes phase.
     ///
     /// Terminal effects (`RunCompleted`/`RunFailed`/`RunCancelled`) are applied
     /// against the runtime turn-state handle, which owns the canonical
@@ -5329,30 +5298,212 @@ where
     async fn execute_turn_effects_unboxed(
         &mut self,
         transition: &TurnExecutionTransition,
-        // The turn context effects execute within. A compaction reads it for
-        // one fact only: whether it runs before the run's first model
-        // response, where an operator-instruction fold may apply the
-        // recorded target.
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         for effect in &transition.effects {
             self.execute_turn_terminal_effect(effect)?;
             self.end_run_scoped_tool_grants(effect).await;
-            if let TurnExecutionEffect::CheckCompaction = effect {
-                let Some(current_boundary_index) = self.pending_compaction_boundary_index.take()
-                else {
-                    // The machine owns when a compaction check exists, but an
-                    // exact byte decision is not available until the later
-                    // provider-request seam. Park this exact boundary and
-                    // advance/persist cadence once; preflight replays only the
-                    // parked effect after composition and hydration.
-                    let current_boundary_index = self.compaction_cadence.session_boundary_index;
-                    self.pending_compaction_boundary_index = Some(current_boundary_index);
-                    self.compaction_cadence.session_boundary_index = self
-                        .compaction_cadence
-                        .session_boundary_index
-                        .saturating_add(1);
+            self.compaction_check.issued(
+                effect,
+                self.runtime_started_run_id.as_ref(),
+                &mut self.session,
+                &mut self.compaction_cadence,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Build and box the summary-call future in its own frame. Keep the
+    /// request builders small in debug builds as well as optimized ones.
+    #[inline(never)]
+    fn execute_compaction_check<'a>(
+        &'a mut self,
+        check: MeasuredCheck<'a>,
+    ) -> BoxedAgentFuture<'a, Result<CheckResolution, AgentError>> {
+        Box::pin(self.execute_compaction_check_unboxed(check))
+    }
+
+    async fn execute_compaction_check_unboxed(
+        &mut self,
+        check: MeasuredCheck<'_>,
+    ) -> Result<CheckResolution, AgentError> {
+        let MeasuredCheck {
+            grant,
+            turn_count,
+            event_tx,
+            pressure: provider_request_pressure,
+            budget: request_context_budget,
+            composed: composed_boundary_measures,
+        } = check;
+        let current_boundary_index = grant.boundary();
+        let mut resolution = CheckResolution::Unchanged;
+        if let Some(compactor) = self.compactor.clone() {
+            // No checkpoint here. The round's second commit, which
+            // precedes this boundary, moved a HeadCanonical session's
+            // durable head over the run's rewrites and retired its
+            // live graph to the retention. A checkpoint between a
+            // rewrite and the next model response would hold no row
+            // the run wrote after that rewrite; the next round's
+            // first commit, which follows the response, carries the
+            // cursor that names the run.
+            //
+            // The ordinary request measures the row count and weight while
+            // composing the model view. A refusal can append a notice before
+            // the check, so reuse those measurements only while the session
+            // still projects that view. A fallback has its own check and
+            // projects here. Measurements live in the request future and
+            // drop with it. An unused grant can survive the future, but it
+            // carries only the run and its position in the session.
+            let (boundary_measures, model_messages) = match composed_boundary_measures
+                .and_then(|composed| composed.for_session(&self.session))
+            {
+                Some(measures) => {
+                    #[cfg(test)]
+                    self.cross_check_composed_boundary_measures(&measures);
+                    (measures, None)
+                }
+                None => {
+                    let model_messages = self.session.messages_for_model_boundary()?;
+                    (
+                        crate::agent::compact::BoundaryMeasures::of_session(
+                            &self.session,
+                            &model_messages,
+                        ),
+                        Some(model_messages),
+                    )
+                }
+            };
+            // What the model's view is made from as the check begins,
+            // for the comparison a check that compacts makes below.
+            #[cfg(test)]
+            let boundary_at_check_start = self.session.model_boundary_inputs();
+            let last_guarded_boundary = [
+                self.compaction_cadence.last_compaction_boundary_index,
+                self.compaction_cadence
+                    .last_compaction_attempt_boundary_index,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            // Another provider or model (a fallback, a hot swap)
+            // counts with another tokenizer: its count anchors
+            // nothing for this one, and the next answer anchors again.
+            let (active_provider, active_model) = (self.client.provider(), self.client.model());
+            if self
+                .compaction_cadence
+                .last_answered_request
+                .as_ref()
+                .is_some_and(|answered| !answered.counted_by(active_provider, active_model))
+            {
+                self.compaction_cadence.last_answered_request = None;
+            }
+            let answered_request = self
+                .compaction_cadence
+                .last_answered_request
+                .as_ref()
+                .and_then(|answered| {
+                    let rows = usize::try_from(answered.transcript_rows).ok()?;
+                    Some(crate::agent::compact::AnsweredRequestAnchor {
+                        presented_tokens: answered.presented_tokens,
+                        appended_rows: self.session.messages().get(rows..)?,
+                    })
+                });
+            let mut ctx = crate::agent::compact::build_compaction_context_from_measures(
+                &boundary_measures,
+                self.last_input_tokens,
+                answered_request,
+                request_context_budget,
+                provider_request_pressure,
+                last_guarded_boundary,
+                current_boundary_index,
+            );
+            ctx.last_rewrite_history_tokens = self.compaction_cadence.last_rewrite_history_tokens;
+            // The transcript holds content a request could not carry
+            // (a context refusal, or a request that carried the open
+            // run's own results shortened). Only a compaction of the
+            // whole transcript folds it: inside a run a compaction
+            // keeps the run's request and newest round, so the fact
+            // waits for a check whose scope is the whole transcript,
+            // a run's first.
+            ctx.last_context_refusal_boundary_index = self
+                .compaction_cadence
+                .last_context_refusal_boundary_index
+                .filter(|_| {
+                    matches!(
+                        crate::agent::compact::compaction_scope(
+                            self.session.messages(),
+                            Some(grant.run_id()),
+                        ),
+                        Some(crate::agent::compact::CompactionScope::Whole)
+                    )
+                });
+            // A host's compaction request is consumed by this check:
+            // the machine answers whether this check compacts at the
+            // host's request, without asking the compactor's trigger
+            // (its thresholds and cadence). The compaction's own
+            // rules below still hold, and the session's first-ever
+            // check has nothing to compact: a request it consumes
+            // compacts nothing. A check that consumes a request and
+            // compacts nothing publishes `RequestedCompactionSkipped`
+            // with the reason; one that compacts publishes the
+            // ordinary compaction events.
+            let request_consumed_by = self.consume_compaction_request(grant.run_id())?;
+            let compact_on_request = request_consumed_by.is_some() && current_boundary_index > 0;
+            if let Some(run_id) = request_consumed_by.as_ref() {
+                tracing::info!(
+                    ?run_id,
+                    compacts = compact_on_request,
+                    "a compaction request of the session's host was consumed at this check"
+                );
+            }
+            let compacts = compact_on_request || compactor.should_compact(&ctx);
+            // A check that does not compact tells the model, once
+            // per compaction cycle, when a compaction is near: what
+            // it must not lose it can still write down from the
+            // turns it has in front of it. A host that switched the
+            // notice off is asked nothing here: the handover tool
+            // and the carry of what it recorded do not depend on
+            // the notice.
+            if !compacts && self.tells_compaction_is_near && compactor.compaction_is_near(&ctx) {
+                resolution = self.tell_compaction_is_near(current_boundary_index);
+            }
+            if compacts {
+                // A writer past its self-fence window sends no
+                // summarization request either. A host's request
+                // this check consumed goes with a refusal here: the
+                // run stops (or is suspended) at this check, and
+                // nothing is compacted or published for it.
+                self.check_dispatch_fence().await?;
+                // A run in flight keeps its request and its newest
+                // round verbatim: the rows before it are folded
+                // first, then its own completed rounds. When neither
+                // holds anything to fold, the attempt ends here,
+                // before any summary call or CompactionStarted, and
+                // is recorded for cadence like any other attempt.
+                let Some(scope) = crate::agent::compact::compaction_scope(
+                    self.session.messages(),
+                    Some(grant.run_id()),
+                ) else {
+                    tracing::info!(
+                        run_id = ?grant.run_id(),
+                        "compaction skipped: nothing to fold outside the open run's request and newest round"
+                    );
+                    // A host's request this check consumed is
+                    // answered first, so a failed cadence save below
+                    // still reports it: nothing was compacted.
+                    if let Some(run_id) = request_consumed_by {
+                        self.publish_requested_compaction_skipped(
+                            run_id,
+                            crate::event::RequestedCompactionSkipReason::NothingToFold,
+                            event_tx,
+                        )
+                        .await;
+                    }
+                    self.compaction_cadence
+                        .last_compaction_attempt_boundary_index = Some(current_boundary_index);
+                    // A skipped attempt is inside a run, whose request
+                    // and newest round it keeps: a fact that the
+                    // transcript holds content a request could not
+                    // carry waits for the next run's first check.
                     let cadence = self.compaction_cadence.clone();
                     crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence)
                         .map_err(|error| {
@@ -5360,320 +5511,107 @@ where
                                 "failed to persist session compaction cadence metadata: {error}"
                             ))
                         })?;
-                    continue;
+                    return Ok(resolution);
                 };
-                let provider_request_pressure = self.pending_compaction_request_pressure.take();
-                let request_context_budget = self.pending_compaction_request_budget.take();
-                let composed_boundary_measures = self.composed_boundary_measures.take();
-                if let Some(compactor) = self.compactor.clone() {
-                    // No checkpoint here. The round's second commit, which
-                    // precedes this boundary, moved a HeadCanonical session's
-                    // durable head over the run's rewrites and retired its
-                    // live graph to the retention. A checkpoint between a
-                    // rewrite and the next model response would hold no row
-                    // the run wrote after that rewrite; the next round's
-                    // first commit, which follows the response, carries the
-                    // cursor that names the run.
-                    //
-                    // The check reads two things of the session's model
-                    // boundary projection: how many rows it holds and what
-                    // they weigh. The request of this boundary was composed
-                    // from that projection and measured it, so the check
-                    // takes those measures while the session still projects
-                    // the same boundary, and makes no second projection.
-                    // Otherwise it projects here as before.
-                    //
-                    // Two things can stand between a composition and the
-                    // check that takes its measures. Within a run, one
-                    // write of the session: a refused model operation
-                    // appends its notice. And a drop of the run's future: a
-                    // run dropped between its composition and its check, at
-                    // the hydration await for one, leaves its parked check
-                    // and its measures, because a suspension clears neither
-                    // and a cancellation clears them only through the
-                    // terminal effect of a run the turn authority still
-                    // holds. The next run's first check then runs before
-                    // any composition of its own and takes them, and the
-                    // same comparison decides whether they serve it.
-                    //
-                    // A check that finds no measures projects as well: the
-                    // retry loop's, which runs after the boundary's check
-                    // took them. A fallback installs another session only
-                    // there, in its switch, or afterwards, when a switch
-                    // whose run was dropped inside it is settled; the
-                    // measures were taken before either.
-                    //
-                    // The projection itself is needed only by a check that
-                    // compacts, which makes it below.
-                    let (boundary_measures, model_messages) = match composed_boundary_measures
-                        .and_then(|composed| composed.for_session(&self.session))
-                    {
-                        Some(measures) => {
-                            #[cfg(test)]
-                            self.cross_check_composed_boundary_measures(&measures);
-                            (measures, None)
-                        }
-                        None => {
-                            let model_messages = self.session.messages_for_model_boundary()?;
-                            (
-                                crate::agent::compact::BoundaryMeasures::of_session(
-                                    &self.session,
-                                    &model_messages,
-                                ),
-                                Some(model_messages),
-                            )
-                        }
-                    };
-                    // What the model's view is made from as the check begins,
-                    // for the comparison a check that compacts makes below.
-                    #[cfg(test)]
-                    let boundary_at_check_start = self.session.model_boundary_inputs();
-                    let last_guarded_boundary = [
-                        self.compaction_cadence.last_compaction_boundary_index,
-                        self.compaction_cadence
-                            .last_compaction_attempt_boundary_index,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .max();
-                    // Another provider or model (a fallback, a hot swap)
-                    // counts with another tokenizer: its count anchors
-                    // nothing for this one, and the next answer anchors again.
-                    let (active_provider, active_model) =
-                        (self.client.provider(), self.client.model());
-                    if self
-                        .compaction_cadence
-                        .last_answered_request
-                        .as_ref()
-                        .is_some_and(|answered| !answered.counted_by(active_provider, active_model))
-                    {
-                        self.compaction_cadence.last_answered_request = None;
-                    }
-                    let answered_request = self
-                        .compaction_cadence
-                        .last_answered_request
-                        .as_ref()
-                        .and_then(|answered| {
-                            let rows = usize::try_from(answered.transcript_rows).ok()?;
-                            Some(crate::agent::compact::AnsweredRequestAnchor {
-                                presented_tokens: answered.presented_tokens,
-                                appended_rows: self.session.messages().get(rows..)?,
-                            })
-                        });
-                    let mut ctx = crate::agent::compact::build_compaction_context_from_measures(
-                        &boundary_measures,
-                        self.last_input_tokens,
-                        answered_request,
-                        request_context_budget,
-                        provider_request_pressure,
-                        last_guarded_boundary,
-                        current_boundary_index,
-                    );
-                    ctx.last_rewrite_history_tokens =
-                        self.compaction_cadence.last_rewrite_history_tokens;
-                    // The transcript holds content a request could not carry
-                    // (a context refusal, or a request that carried the open
-                    // run's own results shortened). Only a compaction of the
-                    // whole transcript folds it: inside a run a compaction
-                    // keeps the run's request and newest round, so the fact
-                    // waits for a check whose scope is the whole transcript,
-                    // a run's first.
-                    ctx.last_context_refusal_boundary_index = self
-                        .compaction_cadence
-                        .last_context_refusal_boundary_index
-                        .filter(|_| {
-                            matches!(
-                                crate::agent::compact::compaction_scope(
-                                    self.session.messages(),
-                                    self.runtime_started_run_id.as_ref(),
-                                ),
-                                Some(crate::agent::compact::CompactionScope::Whole)
-                            )
-                        });
-                    // A host's compaction request is consumed by this check:
-                    // the machine answers whether this check compacts at the
-                    // host's request, without asking the compactor's trigger
-                    // (its thresholds and cadence). The compaction's own
-                    // rules below still hold, and the session's first-ever
-                    // check has nothing to compact: a request it consumes
-                    // compacts nothing. A check that consumes a request and
-                    // compacts nothing publishes `RequestedCompactionSkipped`
-                    // with the reason; one that compacts publishes the
-                    // ordinary compaction events.
-                    let request_consumed_by = self.consume_compaction_request()?;
-                    let compact_on_request =
-                        request_consumed_by.is_some() && current_boundary_index > 0;
-                    if let Some(run_id) = request_consumed_by.as_ref() {
-                        tracing::info!(
-                            ?run_id,
-                            compacts = compact_on_request,
-                            "a compaction request of the session's host was consumed at this check"
-                        );
-                    }
-                    let compacts = compact_on_request || compactor.should_compact(&ctx);
-                    // A check that does not compact tells the model, once
-                    // per compaction cycle, when a compaction is near: what
-                    // it must not lose it can still write down from the
-                    // turns it has in front of it. A host that switched the
-                    // notice off is asked nothing here: the handover tool
-                    // and the carry of what it recorded do not depend on
-                    // the notice.
-                    if !compacts
-                        && self.tells_compaction_is_near
-                        && compactor.compaction_is_near(&ctx)
-                    {
-                        self.tell_compaction_is_near(current_boundary_index);
-                    }
-                    if compacts {
-                        // A writer past its self-fence window sends no
-                        // summarization request either. A host's request
-                        // this check consumed goes with a refusal here: the
-                        // run stops (or is suspended) at this check, and
-                        // nothing is compacted or published for it.
-                        self.check_dispatch_fence().await?;
-                        // A run in flight keeps its request and its newest
-                        // round verbatim: the rows before it are folded
-                        // first, then its own completed rounds. When neither
-                        // holds anything to fold, the attempt ends here,
-                        // before any summary call or CompactionStarted, and
-                        // is recorded for cadence like any other attempt.
-                        let Some(scope) = crate::agent::compact::compaction_scope(
-                            self.session.messages(),
-                            self.runtime_started_run_id.as_ref(),
-                        ) else {
-                            tracing::info!(
-                                run_id = ?self.runtime_started_run_id,
-                                "compaction skipped: nothing to fold outside the open run's request and newest round"
-                            );
-                            // A host's request this check consumed is
-                            // answered first, so a failed cadence save below
-                            // still reports it: nothing was compacted.
-                            if let Some(run_id) = request_consumed_by {
-                                self.publish_requested_compaction_skipped(
-                                    run_id,
-                                    crate::event::RequestedCompactionSkipReason::NothingToFold,
-                                    event_tx,
-                                )
-                                .await;
-                            }
-                            self.compaction_cadence
-                                .last_compaction_attempt_boundary_index =
-                                Some(current_boundary_index);
-                            // A skipped attempt is inside a run, whose request
-                            // and newest round it keeps: a fact that the
-                            // transcript holds content a request could not
-                            // carry waits for the next run's first check.
-                            let cadence = self.compaction_cadence.clone();
-                            crate::agent::compact::persist_compaction_cadence(
-                                &mut self.session,
-                                &cadence,
-                            )
-                            .map_err(|error| {
-                                AgentError::InternalError(format!(
-                                    "failed to persist session compaction cadence metadata: {error}"
-                                ))
-                            })?;
-                            continue;
-                        };
-                        // The model's view of the transcript as this check
-                        // found it, which the summary is written from. A
-                        // check that took the composition's measures makes
-                        // it here: nothing the projection reads changed
-                        // since the check began (test builds compare), and
-                        // it stands before everything below that changes a
-                        // row (the media externalization does), where the
-                        // check's own projection stood.
-                        let model_messages = match model_messages {
-                            Some(model_messages) => model_messages,
-                            None => {
-                                #[cfg(test)]
-                                assert_eq!(
-                                    self.session.model_boundary_inputs(),
-                                    boundary_at_check_start,
-                                    "a compaction check changed what the model's view is made \
+                // The model's view of the transcript as this check
+                // found it, which the summary is written from. A
+                // check that took the composition's measures makes
+                // it here: nothing the projection reads changed
+                // since the check began (test builds compare), and
+                // it stands before everything below that changes a
+                // row (the media externalization does), where the
+                // check's own projection stood.
+                let model_messages = match model_messages {
+                    Some(model_messages) => model_messages,
+                    None => {
+                        #[cfg(test)]
+                        assert_eq!(
+                            self.session.model_boundary_inputs(),
+                            boundary_at_check_start,
+                            "a compaction check changed what the model's view is made \
                                      from before it projected the transcript it summarizes"
-                                );
-                                self.session.messages_for_model_boundary()?
-                            }
-                        };
-                        self.tool_application_observations.invalidate();
-                        let rollback_state = crate::agent::CompactionRollbackState {
-                            rollback_session: self.session.clone(),
-                            rollback_last_input_tokens: self.last_input_tokens,
-                            rollback_compaction_cadence: self.compaction_cadence.clone(),
-                            rollback_durable_row_floor: self.durable_row_floor,
-                            rollback_durable_boundary_apply_ordinal: self
-                                .transient_turn_context_state
-                                .durable_apply_ordinal(),
-                        };
-                        // Cadence for every failure path below, including a
-                        // runtime handoff refusal: the attempt is recorded
-                        // before the attempt runs and no failure branch rolls
-                        // it back, so the next boundary sees it through
-                        // `last_guarded_boundary` and an ordinary trigger
-                        // cannot retry immediately. This is the same policy as
-                        // `rollback_index_error_preserving_attempt` and
-                        // `abort_uncommitted_compaction_projections`. A
-                        // capacity crossing deliberately bypasses the guard
-                        // (`Compactor::should_compact` owns that rule): a
-                        // session that cannot make progress must keep trying,
-                        // which is how a cleared refusal self-heals.
-                        self.compaction_cadence
-                            .last_compaction_attempt_boundary_index = Some(current_boundary_index);
-                        // A compaction of the whole transcript also answers
-                        // the fact that it holds content a request could not
-                        // carry (a context refusal, or a request that carried
-                        // the open run's results shortened), whether it
-                        // commits or not: it is recorded with the attempt
-                        // index and no failure branch restores it, so one
-                        // refusal or bound costs one attempt and cannot loop.
-                        // An attempt inside a run keeps the run's request and
-                        // newest round, so there the fact waits.
-                        if matches!(scope, crate::agent::compact::CompactionScope::Whole) {
-                            self.compaction_cadence.last_context_refusal_boundary_index = None;
-                        }
-                        // The accumulator serves the parent revision in
-                        // O(delta); it is contractually byte-identical to
-                        // `transcript_messages_digest(self.session.messages())`
-                        // and binds the compaction authority to the exact
-                        // pre-compaction transcript.
-                        // Inline media must reach its persisted (blob-backed)
-                        // form BEFORE the compaction witness binds the exact
-                        // transcript. The rewrite edge records the retained
-                        // rows verbatim, while the later checkpoint externalizes
-                        // only the live rows (`Session::externalize_media`
-                        // leaves audited graph metadata untouched). A row that
-                        // is inline in the edge and blob-backed in the body makes
-                        // the live transcript diverge from the graph-proved
-                        // endpoint, and every later read of the document is
-                        // refused. This is the same in-place scan the checkpoint
-                        // performs, so the checkpoint pass becomes a
-                        // byte-identical no-op for these rows.
-                        // Only rows at or beyond the durable floor: committed
-                        // rows keep the persisted form the store's prefix
-                        // proof pins (see `durable_row_floor`).
-                        let externalize_from =
-                            self.durable_row_floor.min(self.session.messages().len());
-                        let externalized = match self.blob_store.as_ref() {
-                            Some(blob_store) => self
-                                .session
-                                .externalize_media(blob_store.as_ref(), externalize_from)
-                                .await
-                                .map_err(|error| {
-                                    format!("inline media could not be externalized before compaction: {error}")
-                                }),
-                            None => Ok(()),
-                        };
-                        // The operator-instruction fold this rewrite carries.
-                        // It applies the recorded target only before the
-                        // first model response of a run that started fresh
-                        // (not from a run cursor); the session-document
-                        // authority decides.
-                        let instruction_fold_at_run_start =
-                            self.run_started_fresh && turn_count == 0;
-                        let instruction_lowering = self.operator_instruction_lowering();
-                        let instruction_run_id = self.runtime_started_run_id.clone();
-                        let compaction_source = externalized.and_then(|()| {
+                        );
+                        self.session.messages_for_model_boundary()?
+                    }
+                };
+                self.tool_application_observations.invalidate();
+                let rollback_state = crate::agent::CompactionRollbackState {
+                    rollback_session: self.session.clone(),
+                    rollback_last_input_tokens: self.last_input_tokens,
+                    rollback_compaction_cadence: self.compaction_cadence.clone(),
+                    rollback_durable_row_floor: self.durable_row_floor,
+                    rollback_durable_boundary_apply_ordinal: self
+                        .transient_turn_context_state
+                        .durable_apply_ordinal(),
+                };
+                // Cadence for every failure path below, including a
+                // runtime handoff refusal: the attempt is recorded
+                // before the attempt runs and no failure branch rolls
+                // it back, so the next boundary sees it through
+                // `last_guarded_boundary` and an ordinary trigger
+                // cannot retry immediately. This is the same policy as
+                // `rollback_index_error_preserving_attempt` and
+                // `abort_uncommitted_compaction_projections`. A
+                // capacity crossing deliberately bypasses the guard
+                // (`Compactor::should_compact` owns that rule): a
+                // session that cannot make progress must keep trying,
+                // which is how a cleared refusal self-heals.
+                self.compaction_cadence
+                    .last_compaction_attempt_boundary_index = Some(current_boundary_index);
+                // A compaction of the whole transcript also answers
+                // the fact that it holds content a request could not
+                // carry (a context refusal, or a request that carried
+                // the open run's results shortened), whether it
+                // commits or not: it is recorded with the attempt
+                // index and no failure branch restores it, so one
+                // refusal or bound costs one attempt and cannot loop.
+                // An attempt inside a run keeps the run's request and
+                // newest round, so there the fact waits.
+                if matches!(scope, crate::agent::compact::CompactionScope::Whole) {
+                    self.compaction_cadence.last_context_refusal_boundary_index = None;
+                }
+                // The accumulator serves the parent revision in
+                // O(delta); it is contractually byte-identical to
+                // `transcript_messages_digest(self.session.messages())`
+                // and binds the compaction authority to the exact
+                // pre-compaction transcript.
+                // Inline media must reach its persisted (blob-backed)
+                // form BEFORE the compaction witness binds the exact
+                // transcript. The rewrite edge records the retained
+                // rows verbatim, while the later checkpoint externalizes
+                // only the live rows (`Session::externalize_media`
+                // leaves audited graph metadata untouched). A row that
+                // is inline in the edge and blob-backed in the body makes
+                // the live transcript diverge from the graph-proved
+                // endpoint, and every later read of the document is
+                // refused. This is the same in-place scan the checkpoint
+                // performs, so the checkpoint pass becomes a
+                // byte-identical no-op for these rows.
+                // Only rows at or beyond the durable floor: committed
+                // rows keep the persisted form the store's prefix
+                // proof pins (see `durable_row_floor`).
+                let externalize_from = self.durable_row_floor.min(self.session.messages().len());
+                let externalized = match self.blob_store.as_ref() {
+                    Some(blob_store) => self
+                        .session
+                        .externalize_media(blob_store.as_ref(), externalize_from)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "inline media could not be externalized before compaction: {error}"
+                            )
+                        }),
+                    None => Ok(()),
+                };
+                // The operator-instruction fold this rewrite carries.
+                // It applies the recorded target only before the
+                // first model response of a run that started fresh
+                // (not from a run cursor); the session-document
+                // authority decides.
+                let instruction_fold_at_run_start = self.run_started_fresh && turn_count == 0;
+                let instruction_lowering = self.operator_instruction_lowering();
+                let instruction_run_id = Some(grant.run_id().clone());
+                let compaction_source = externalized.and_then(|()| {
                             self.session
                                 .transcript_content_digest()
                                 .and_then(|revision| {
@@ -5725,167 +5663,159 @@ where
                                     )
                                 })
                         });
-                        // The summary request's own operation, so a refusal
-                        // the host observes names what the audit records.
-                        let summary_operation = crate::OperationId::new();
-                        let outcome = match compaction_source {
-                            Ok((
-                                parent_revision,
-                                observation_source,
-                                prefix_messages,
-                                instruction_fold,
-                                activation_retirement,
-                            )) => {
-                                // Compaction of the admitted controller's own
-                                // context is its housekeeping: it runs on the
-                                // retained controller client (still authorized
-                                // per request as Compaction). Any other
-                                // compactor route keeps the session client.
-                                let controller = self.bound_controller_client();
-                                // The summary's source is sized for the client
-                                // that writes it: the controller's registry
-                                // witness, or the active model's, which a model
-                                // fallback replaces.
-                                let summarization_budget = self
-                                    .request_model_profile(controller.is_some())
-                                    .and_then(|model| {
-                                        crate::compact::SummarizationSourceBudget::for_summary_model(
-                                            &model,
-                                            compactor.max_summary_tokens(),
-                                            compactor.compaction_prompt(),
-                                        )
-                                    });
-                                let invocation = crate::agent::compact::CompactionInvocation {
-                                    model_request_counter: self.run_model_request_counter.as_ref(),
-                                    authorization: self.model_request_authorization(
-                                        self.tool_dispatch_context.run_id().cloned(),
-                                        crate::authorization::ModelAuthorizationUse::Compaction,
-                                        summary_operation.clone(),
-                                    ),
-                                    budget: Some(&self.budget),
-                                    model_messages: prefix_messages
-                                        .as_deref()
-                                        .unwrap_or(&model_messages),
-                                    observation_source,
-                                    window: crate::compact::CompactionWindow {
-                                        messages: self.session.messages(),
-                                        last_input_tokens: self.last_input_tokens,
-                                        session_boundary_index: current_boundary_index,
-                                    },
-                                    request_pressure: provider_request_pressure,
-                                    parent_revision,
-                                    summarization_budget,
-                                    // A summary the bound controller writes
-                                    // is not the session's own model
-                                    // request: it does not carry the
-                                    // session's level.
-                                    provider_params: {
-                                        let mut params = self.compaction_provider_params();
-                                        if controller.is_some() {
-                                            without_session_reasoning_effort(&mut params);
-                                        }
-                                        params
-                                    },
-                                    session_reasoning_effort: if controller.is_some() {
-                                        None
-                                    } else {
-                                        self.session_reasoning_effort()
-                                    },
-                                    summary_model: self.request_model_profile(controller.is_some()),
-                                    wait_report: self.refusal_wait_report(
-                                        self.tool_dispatch_context.run_id().cloned(),
-                                        crate::authorization::OperationRefusalSurface::Compaction,
-                                    ),
-                                    scope,
-                                    projection: &model_messages,
-                                    earlier_folded_calls: match (
-                                        scope,
-                                        self.runtime_started_run_id.as_ref(),
-                                    ) {
-                                        (
-                                            crate::agent::compact::CompactionScope::OpenRunRounds {
-                                                ..
-                                            },
-                                            Some(run_id),
-                                        ) => crate::agent::compact::open_run_folded_calls(
-                                            &self.session,
-                                            run_id,
-                                        ),
-                                        _ => crate::agent::compact::FoldedCalls::default(),
-                                    },
-                                    instruction_fold,
-                                    activation_retirement,
-                                };
-                                // The compactor's warnings (a bounded source,
-                                // a rewrite keeping no complete turn) name the
-                                // session they happened in.
-                                let span = tracing::warn_span!(
-                                    "compaction",
-                                    session_id = %self.session.id()
-                                );
-                                let attempt = match controller {
-                                    Some(controller) => {
-                                        crate::agent::compact::run_compaction(
-                                            controller.as_ref(),
-                                            &compactor,
-                                            self.compaction_curator.as_ref(),
-                                            invocation,
-                                            event_tx,
-                                            &self.event_tap,
-                                        )
-                                        .instrument(span)
-                                        .await
-                                    }
-                                    None => {
-                                        crate::agent::compact::run_compaction(
-                                            self.client.as_ref(),
-                                            &compactor,
-                                            self.compaction_curator.as_ref(),
-                                            invocation,
-                                            event_tx,
-                                            &self.event_tap,
-                                        )
-                                        .instrument(span)
-                                        .await
-                                    }
-                                };
-                                // A summary call that came back refused,
-                                // filtered or stopped at the context window,
-                                // with an empty summary, or with a rebuild
-                                // that was rejected is not committed, but it
-                                // was real provider work: charge it whatever
-                                // the result.
-                                // Each summary request that was sent with
-                                // the session's level counts into the run's
-                                // report; its event is already published.
-                                for resolution in &attempt.sent_reasoning_effort {
-                                    crate::agent::request_reasoning_effort::record_sent_reasoning_effort(
-                                        &mut self.run_reasoning_effort,
-                                        resolution,
-                                    );
+                // The summary request's own operation, so a refusal
+                // the host observes names what the audit records.
+                let summary_operation = crate::OperationId::new();
+                let outcome = match compaction_source {
+                    Ok((
+                        parent_revision,
+                        observation_source,
+                        prefix_messages,
+                        instruction_fold,
+                        activation_retirement,
+                    )) => {
+                        // Compaction of the admitted controller's own
+                        // context is its housekeeping: it runs on the
+                        // retained controller client (still authorized
+                        // per request as Compaction). Any other
+                        // compactor route keeps the session client.
+                        let controller = self.bound_controller_client();
+                        // The summary's source is sized for the client
+                        // that writes it: the controller's registry
+                        // witness, or the active model's, which a model
+                        // fallback replaces.
+                        let summarization_budget = self
+                            .request_model_profile(controller.is_some())
+                            .and_then(|model| {
+                                crate::compact::SummarizationSourceBudget::for_summary_model(
+                                    &model,
+                                    compactor.max_summary_tokens(),
+                                    compactor.compaction_prompt(),
+                                )
+                            });
+                        let invocation = crate::agent::compact::CompactionInvocation {
+                            model_request_counter: self.run_model_request_counter.as_ref(),
+                            authorization: self.model_request_authorization(
+                                self.tool_dispatch_context.run_id().cloned(),
+                                crate::authorization::ModelAuthorizationUse::Compaction,
+                                summary_operation.clone(),
+                            ),
+                            budget: Some(&self.budget),
+                            model_messages: prefix_messages.as_deref().unwrap_or(&model_messages),
+                            observation_source,
+                            window: crate::compact::CompactionWindow {
+                                messages: self.session.messages(),
+                                last_input_tokens: self.last_input_tokens,
+                                session_boundary_index: current_boundary_index,
+                            },
+                            request_pressure: provider_request_pressure,
+                            parent_revision,
+                            summarization_budget,
+                            // A summary the bound controller writes
+                            // is not the session's own model
+                            // request: it does not carry the
+                            // session's level.
+                            provider_params: {
+                                let mut params = self.compaction_provider_params();
+                                if controller.is_some() {
+                                    without_session_reasoning_effort(&mut params);
                                 }
-                                if let Some(call) = attempt.uncommitted_call {
-                                    self.charge_compaction_summary_call(
-                                        &call.usage,
-                                        true,
-                                        call.identity_dispute,
-                                        event_tx,
-                                    )
-                                    .await;
-                                }
-                                attempt.result
+                                params
+                            },
+                            session_reasoning_effort: if controller.is_some() {
+                                None
+                            } else {
+                                self.session_reasoning_effort()
+                            },
+                            summary_model: self.request_model_profile(controller.is_some()),
+                            wait_report: self.refusal_wait_report(
+                                self.tool_dispatch_context.run_id().cloned(),
+                                crate::authorization::OperationRefusalSurface::Compaction,
+                            ),
+                            scope,
+                            projection: &model_messages,
+                            earlier_folded_calls: match scope {
+                                crate::agent::compact::CompactionScope::OpenRunRounds {
+                                    ..
+                                } => crate::agent::compact::open_run_folded_calls(
+                                    &self.session,
+                                    grant.run_id(),
+                                ),
+                                _ => crate::agent::compact::FoldedCalls::default(),
+                            },
+                            instruction_fold,
+                            activation_retirement,
+                        };
+                        // The compactor's warnings (a bounded source,
+                        // a rewrite keeping no complete turn) name the
+                        // session they happened in.
+                        let span = tracing::warn_span!(
+                            "compaction",
+                            session_id = %self.session.id()
+                        );
+                        let attempt = match controller {
+                            Some(controller) => {
+                                crate::agent::compact::run_compaction(
+                                    controller.as_ref(),
+                                    &compactor,
+                                    self.compaction_curator.as_ref(),
+                                    invocation,
+                                    event_tx,
+                                    &self.event_tap,
+                                )
+                                .instrument(span)
+                                .await
                             }
-                            Err(error) => {
-                                tracing::warn!(
-                                    error = %error,
-                                    "compaction preconditions failed; skipping compaction"
-                                );
-                                // No rewrite was prepared: the transcript is
-                                // exactly what the caller committed (a partial
-                                // externalization only moved images to their
-                                // persisted form). Publish the typed failure so
-                                // the skip is observable, then continue the turn.
-                                if !crate::event_tap::tap_emit(
+                            None => {
+                                crate::agent::compact::run_compaction(
+                                    self.client.as_ref(),
+                                    &compactor,
+                                    self.compaction_curator.as_ref(),
+                                    invocation,
+                                    event_tx,
+                                    &self.event_tap,
+                                )
+                                .instrument(span)
+                                .await
+                            }
+                        };
+                        // A summary call that came back refused,
+                        // filtered or stopped at the context window,
+                        // with an empty summary, or with a rebuild
+                        // that was rejected is not committed, but it
+                        // was real provider work: charge it whatever
+                        // the result.
+                        // Each summary request that was sent with
+                        // the session's level counts into the run's
+                        // report; its event is already published.
+                        for resolution in &attempt.sent_reasoning_effort {
+                            crate::agent::request_reasoning_effort::record_sent_reasoning_effort(
+                                &mut self.run_reasoning_effort,
+                                resolution,
+                            );
+                        }
+                        if let Some(call) = attempt.uncommitted_call {
+                            self.charge_compaction_summary_call(
+                                &call.usage,
+                                true,
+                                call.identity_dispute,
+                                event_tx,
+                            )
+                            .await;
+                        }
+                        attempt.result
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "compaction preconditions failed; skipping compaction"
+                        );
+                        // No rewrite was prepared: the transcript is
+                        // exactly what the caller committed (a partial
+                        // externalization only moved images to their
+                        // persisted form). Publish the typed failure so
+                        // the skip is observable, then continue the turn.
+                        if !crate::event_tap::tap_emit(
                                     &self.event_tap,
                                     event_tx.as_ref(),
                                     AgentEvent::CompactionFailed {
@@ -5900,33 +5830,32 @@ where
                                         "compaction event stream receiver dropped before precondition CompactionFailed"
                                     );
                                 }
-                                Err(crate::agent::compact::CompactionError::InvalidRebuild(
-                                    error,
-                                ))
-                            }
-                        };
+                        Err(crate::agent::compact::CompactionError::InvalidRebuild(
+                            error,
+                        ))
+                    }
+                };
 
-                        if let Err(crate::agent::compact::CompactionError::LlmFailed(error)) =
-                            &outcome
-                        {
-                            self.observe_compaction_refusal(
-                                error,
-                                summary_operation,
-                                if agent_error_is_policy_stop(error) {
-                                    crate::authorization::OperationRefusalDisposition::RunFailed
-                                } else {
-                                    crate::authorization::OperationRefusalDisposition::CompactionSkipped
-                                },
-                            );
-                        }
-                        if matches!(
-                            &outcome,
-                            Err(crate::agent::compact::CompactionError::LlmFailed(error))
-                                if error.operation_refusal().is_some()
-                        ) {
-                            // A denied optional summary preserves the original
-                            // history and informs the existing controller.
-                            self.session.push(synthetic_notice_block_message(
+                if let Err(crate::agent::compact::CompactionError::LlmFailed(error)) = &outcome {
+                    self.observe_compaction_refusal(
+                        error,
+                        summary_operation,
+                        if agent_error_is_policy_stop(error) {
+                            crate::authorization::OperationRefusalDisposition::RunFailed
+                        } else {
+                            crate::authorization::OperationRefusalDisposition::CompactionSkipped
+                        },
+                    );
+                }
+                if matches!(
+                    &outcome,
+                    Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                        if error.operation_refusal().is_some()
+                ) {
+                    // A denied optional summary preserves the original
+                    // history and informs the existing controller.
+                    resolution = CheckResolution::Recompose;
+                    self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::Generic,
                                 "Context compaction is unavailable under current authorization. Continue using the existing conversation.",
                                 crate::SystemNoticeBlock::RuntimeNotice {
@@ -5936,142 +5865,133 @@ where
                                     content: Vec::new(),
                                 },
                             ));
-                        }
-                        if matches!(&outcome, Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                }
+                if matches!(&outcome, Err(crate::agent::compact::CompactionError::LlmFailed(error))
                             if error.operation_authorization_unavailable())
-                        {
-                            self.session.push(model_operation_unavailable_notice());
-                        }
-                        let outcome = match outcome {
-                            Err(crate::agent::compact::CompactionError::LlmFailed(error))
-                                if agent_error_is_policy_stop(&error) =>
-                            {
-                                return Err(error);
-                            }
-                            outcome => outcome,
-                        };
-                        if let Ok(outcome) = outcome {
-                            // A successful summary call is real provider work
-                            // even when the rebuilt transcript or its memory
-                            // projection is later rejected. Charge it before
-                            // any rewrite/projection branch so no failure path
-                            // can silently refund usage.
-                            self.charge_compaction_summary_call(
-                                &outcome.summary_usage,
-                                matches!(
-                                    outcome.summary_source,
-                                    crate::agent::compact::CompactionSummarySource::ProviderCall { .. }
-                                ),
-                                outcome.summary_usage_identity_dispute.clone(),
-                                event_tx,
-                            )
-                            .await;
-                            // Prepare the transcript rewrite on an isolated
-                            // session value. Its exact TranscriptRewriteCommit
-                            // becomes the identity of any paired memory stage.
-                            let mut compacted_session = self.session.clone();
-                            // The open run's folded-call list goes into the
-                            // same prepared value as the rewrite, so it
-                            // commits, rolls back and persists with it.
-                            if let (Some(calls), Some(run_id)) = (
-                                outcome.folded_run_calls.as_ref(),
-                                self.runtime_started_run_id.as_ref(),
-                            ) && let Err(error) =
-                                crate::agent::compact::persist_open_run_folded_calls(
-                                    &mut compacted_session,
-                                    run_id,
-                                    calls,
-                                )
-                            {
-                                tracing::warn!(
-                                    %error,
-                                    "the open run's folded-call list could not be stored"
-                                );
-                            }
-                            let retention = compactor.transcript_history_retention();
-                            let instruction_fold = outcome.instruction_fold;
-                            let activation_retirement = outcome.activation_retirement;
-                            let prepared_rewrite = compacted_session
-                                .replace_messages_for_compaction_internal(
-                                    outcome.new_messages,
-                                    &outcome.rewrite_authority,
-                                )
-                                .and_then(|commit| {
-                                    if commit.is_some() {
-                                        // The operator-instruction fold's
-                                        // target state (its entry-sequence
-                                        // high-water, the pending bodies it
-                                        // applied) goes with the rewrite
-                                        // that inserted its snapshot.
-                                        if let Some(fold) = instruction_fold.as_ref() {
-                                            compacted_session
-                                                .record_instruction_fold(fold)
-                                                .map_err(|error| {
-                                                    crate::TranscriptEditError::HistoryStateMalformed(
-                                                        error.to_string(),
-                                                    )
-                                                })?;
-                                        }
-                                        // A rewrite that retired activation
-                                        // bodies records the envelope-5
-                                        // marker with it, so a release that
-                                        // cannot read a retired body refuses
-                                        // the document typed.
-                                        if let Some(retirement) = activation_retirement.as_ref() {
-                                            compacted_session
-                                                .record_activation_body_retirement(retirement)
-                                                .map_err(|error| {
-                                                    crate::TranscriptEditError::HistoryStateMalformed(
-                                                        error.to_string(),
-                                                    )
-                                                })?;
-                                        }
-                                        // Bound the graph in the same prepared
-                                        // value: retired bodies never reach a
-                                        // persisted document.
-                                        compacted_session.retire_transcript_history(retention)?;
-                                    }
-                                    Ok(commit)
-                                });
-                            // What the rewrite leaves, in the unit of the
-                            // history trigger: the evidence the next boundary
-                            // judges a crossing by, and what the completion
-                            // reports.
-                            let mut history_tokens_after = None;
-                            let compacted_session = match prepared_rewrite {
-                                Ok(Some(commit)) => {
-                                    history_tokens_after = compacted_session
-                                        .messages_for_model_boundary()
-                                        .ok()
-                                        .and_then(|messages| {
-                                            crate::agent::compact::estimated_history_tokens(
-                                                &messages,
+                {
+                    resolution = CheckResolution::Recompose;
+                    self.session.push(model_operation_unavailable_notice());
+                }
+                let outcome = match outcome {
+                    Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                        if agent_error_is_policy_stop(&error) =>
+                    {
+                        return Err(error);
+                    }
+                    outcome => outcome,
+                };
+                if let Ok(outcome) = outcome {
+                    // A successful summary call is real provider work
+                    // even when the rebuilt transcript or its memory
+                    // projection is later rejected. Charge it before
+                    // any rewrite/projection branch so no failure path
+                    // can silently refund usage.
+                    self.charge_compaction_summary_call(
+                        &outcome.summary_usage,
+                        matches!(
+                            outcome.summary_source,
+                            crate::agent::compact::CompactionSummarySource::ProviderCall { .. }
+                        ),
+                        outcome.summary_usage_identity_dispute.clone(),
+                        event_tx,
+                    )
+                    .await;
+                    // Prepare the transcript rewrite on an isolated
+                    // session value. Its exact TranscriptRewriteCommit
+                    // becomes the identity of any paired memory stage.
+                    let mut compacted_session = self.session.clone();
+                    // The open run's folded-call list goes into the
+                    // same prepared value as the rewrite, so it
+                    // commits, rolls back and persists with it.
+                    if let Some(calls) = outcome.folded_run_calls.as_ref()
+                        && let Err(error) = crate::agent::compact::persist_open_run_folded_calls(
+                            &mut compacted_session,
+                            grant.run_id(),
+                            calls,
+                        )
+                    {
+                        tracing::warn!(
+                            %error,
+                            "the open run's folded-call list could not be stored"
+                        );
+                    }
+                    let retention = compactor.transcript_history_retention();
+                    let instruction_fold = outcome.instruction_fold;
+                    let activation_retirement = outcome.activation_retirement;
+                    let prepared_rewrite = compacted_session
+                        .replace_messages_for_compaction_internal(
+                            outcome.new_messages,
+                            &outcome.rewrite_authority,
+                        )
+                        .and_then(|commit| {
+                            if commit.is_some() {
+                                // The operator-instruction fold's
+                                // target state (its entry-sequence
+                                // high-water, the pending bodies it
+                                // applied) goes with the rewrite
+                                // that inserted its snapshot.
+                                if let Some(fold) = instruction_fold.as_ref() {
+                                    compacted_session.record_instruction_fold(fold).map_err(
+                                        |error| {
+                                            crate::TranscriptEditError::HistoryStateMalformed(
+                                                error.to_string(),
                                             )
-                                        });
-                                    Some((compacted_session, commit))
+                                        },
+                                    )?;
                                 }
-                                Ok(None) => {
-                                    // The transcript is unchanged: it is
-                                    // what this rewrite left. Measured here,
-                                    // not copied from the context, which
-                                    // reports 0 for a transcript it could
-                                    // not measure.
-                                    self.compaction_cadence.last_rewrite_history_tokens =
-                                        compacted_session
-                                            .messages_for_model_boundary()
-                                            .ok()
-                                            .and_then(|messages| {
-                                                crate::agent::compact::estimated_history_tokens(
-                                                    &messages,
-                                                )
-                                            });
-                                    let error =
-                                        crate::agent::compact::CompactionError::InvalidRebuild(
-                                            "compactor produced a no-op transcript rewrite"
-                                                .to_string(),
-                                        );
-                                    tracing::warn!(error = %error, "rejected no-op compaction transcript rewrite");
-                                    if !crate::event_tap::tap_emit(
+                                // A rewrite that retired activation
+                                // bodies records the envelope-5
+                                // marker with it, so a release that
+                                // cannot read a retired body refuses
+                                // the document typed.
+                                if let Some(retirement) = activation_retirement.as_ref() {
+                                    compacted_session
+                                        .record_activation_body_retirement(retirement)
+                                        .map_err(|error| {
+                                            crate::TranscriptEditError::HistoryStateMalformed(
+                                                error.to_string(),
+                                            )
+                                        })?;
+                                }
+                                // Bound the graph in the same prepared
+                                // value: retired bodies never reach a
+                                // persisted document.
+                                compacted_session.retire_transcript_history(retention)?;
+                            }
+                            Ok(commit)
+                        });
+                    // What the rewrite leaves, in the unit of the
+                    // history trigger: the evidence the next boundary
+                    // judges a crossing by, and what the completion
+                    // reports.
+                    let mut history_tokens_after = None;
+                    let compacted_session = match prepared_rewrite {
+                        Ok(Some(commit)) => {
+                            history_tokens_after = compacted_session
+                                .messages_for_model_boundary()
+                                .ok()
+                                .and_then(|messages| {
+                                    crate::agent::compact::estimated_history_tokens(&messages)
+                                });
+                            Some((compacted_session, commit))
+                        }
+                        Ok(None) => {
+                            // The transcript is unchanged: it is
+                            // what this rewrite left. Measured here,
+                            // not copied from the context, which
+                            // reports 0 for a transcript it could
+                            // not measure.
+                            self.compaction_cadence.last_rewrite_history_tokens = compacted_session
+                                .messages_for_model_boundary()
+                                .ok()
+                                .and_then(|messages| {
+                                    crate::agent::compact::estimated_history_tokens(&messages)
+                                });
+                            let error = crate::agent::compact::CompactionError::InvalidRebuild(
+                                "compactor produced a no-op transcript rewrite".to_string(),
+                            );
+                            tracing::warn!(error = %error, "rejected no-op compaction transcript rewrite");
+                            if !crate::event_tap::tap_emit(
                                         &self.event_tap,
                                         event_tx.as_ref(),
                                         AgentEvent::CompactionFailed {
@@ -6086,11 +6006,11 @@ where
                                             "compaction event stream receiver dropped before no-op rewrite CompactionFailed"
                                         );
                                     }
-                                    None
-                                }
-                                Err(error) => {
-                                    tracing::warn!(error = %error, "failed to prepare compaction transcript rewrite");
-                                    if !crate::event_tap::tap_emit(
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "failed to prepare compaction transcript rewrite");
+                            if !crate::event_tap::tap_emit(
                                         &self.event_tap,
                                         event_tx.as_ref(),
                                         AgentEvent::CompactionFailed {
@@ -6105,17 +6025,17 @@ where
                                             "compaction event stream receiver dropped before rewrite CompactionFailed"
                                         );
                                     }
-                                    None
-                                }
-                            };
+                            None
+                        }
+                    };
 
-                            let mut projection_failure = None;
-                            let (rewrite_committed, emit_completed_now) = if let Some((
-                                mut compacted_session,
-                                commit,
-                            )) = compacted_session
-                            {
-                                match self.memory_store.clone() {
+                    let mut projection_failure = None;
+                    let (rewrite_committed, emit_completed_now) = if let Some((
+                        mut compacted_session,
+                        commit,
+                    )) = compacted_session
+                    {
+                        match self.memory_store.clone() {
                                         None => {
                                             self.session = compacted_session;
                                             self.tool_application_observations
@@ -6317,182 +6237,179 @@ where
                                             }
                                         },
                                     }
-                            } else {
-                                (false, false)
-                            };
-                            if let Some(failure) = projection_failure {
-                                let attempted_entries = outcome.discarded.len();
-                                let reason = match &failure {
-                                    CompactionProjectionFailure::Store(error) => {
-                                        tracing::warn!(
-                                            error = %error,
-                                            attempted_entries,
-                                            "memory store rejected compaction projection; preserving original session history"
-                                        );
-                                        crate::event::CompactionFailureReason::memory_indexing_failed(
-                                            attempted_entries,
-                                            error.to_string(),
-                                        )
-                                    }
-                                    CompactionProjectionFailure::HandoffRefused(error) => {
-                                        // The preserved history is the one the
-                                        // turn continues on. Whether the
-                                        // request it composes still fits
-                                        // decides whether this refusal is a
-                                        // cost note or a stuck member, so the
-                                        // verdict reads the same composed
-                                        // budget this boundary handed the
-                                        // trigger.
-                                        let preserved_history = self.preserved_history_fit(
-                                            compactor.as_ref(),
-                                            &model_messages,
-                                            provider_request_pressure,
-                                            ctx.request_context_budget.as_ref(),
-                                        );
-                                        if preserved_history
-                                            == crate::event::CompactionPreservedHistoryFit::OverWindow
-                                        {
-                                            tracing::error!(
-                                                error = %error,
-                                                refusal = ?error.refusal(),
-                                                attempted_entries,
-                                                "runtime refused the durable compaction projection handoff for an over-window session; the preserved history cannot be sent and no compaction can persist until the refusal clears"
-                                            );
-                                        } else {
-                                            tracing::warn!(
-                                                error = %error,
-                                                refusal = ?error.refusal(),
-                                                attempted_entries,
-                                                preserved_history = ?preserved_history,
-                                                "runtime refused the durable compaction projection handoff; preserving original session history"
-                                            );
-                                        }
-                                        crate::event::CompactionFailureReason::projection_handoff_refused(
-                                            error,
-                                            preserved_history,
-                                            attempted_entries,
-                                        )
-                                    }
-                                };
-                                if !crate::event_tap::tap_emit(
-                                    &self.event_tap,
-                                    event_tx.as_ref(),
-                                    AgentEvent::CompactionFailed { reason },
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "compaction event stream receiver dropped before projection-failure CompactionFailed"
-                                    );
-                                }
-                            }
-                            if let Some(projection) = self.in_flight_compaction_stage.as_ref() {
-                                return Err(
-                                    AgentError::session_durable_projection_authority_unknown(
-                                        format!(
-                                            "compaction stage {} remains pending cleanup",
-                                            projection.revision()
-                                        ),
-                                    ),
+                    } else {
+                        (false, false)
+                    };
+                    if let Some(failure) = projection_failure {
+                        let attempted_entries = outcome.discarded.len();
+                        let reason = match &failure {
+                            CompactionProjectionFailure::Store(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    attempted_entries,
+                                    "memory store rejected compaction projection; preserving original session history"
                                 );
+                                crate::event::CompactionFailureReason::memory_indexing_failed(
+                                    attempted_entries,
+                                    error.to_string(),
+                                )
                             }
-                            self.tool_application_observations.refresh(&self.session);
-                            if rewrite_committed {
-                                // The rewrite may have folded the run's own
-                                // completed rounds into a summary (when nothing
-                                // before the run was left to fold): until the
-                                // run writes an assistant message again, a
-                                // provisional tail is not attributable to it.
-                                self.round_commits.note_transcript_rewrite();
-                                // A rewrite that folded away the block of a
-                                // product guidance given at a run start
-                                // returns that guidance to deferred: the
-                                // next fresh run start gives it once more.
-                                self.observe_guidance_folds();
-                                self.last_input_tokens = 0;
-                                // The anchor counted the transcript this
-                                // rewrite replaced; the next answer anchors
-                                // again. A rollback of the rewrite restores
-                                // it with the rest of the cadence.
-                                self.compaction_cadence.last_answered_request = None;
-                                self.post_compaction_pressure_check = provider_request_pressure
-                                    .map(|pressure| {
-                                        crate::ProviderRequestPressure::new(
-                                            pressure.encoded_bytes,
-                                            compactor.request_byte_cap(pressure),
-                                        )
-                                    });
-                                self.compaction_cadence.last_compaction_boundary_index =
-                                    Some(outcome.session_boundary_index);
-                                self.compaction_cadence.last_rewrite_history_tokens =
-                                    history_tokens_after;
-                                if emit_completed_now
-                                    && !crate::event_tap::tap_emit(
-                                        &self.event_tap,
-                                        event_tx.as_ref(),
-                                        AgentEvent::CompactionCompleted {
-                                            summary_tokens: outcome.summary_usage.output_tokens,
-                                            messages_before: outcome.messages_before,
-                                            messages_after: outcome.messages_after,
-                                            summary_source: Some(outcome.summary_source),
-                                            estimated_history_tokens_after: history_tokens_after,
-                                        },
-                                    )
-                                    .await
+                            CompactionProjectionFailure::HandoffRefused(error) => {
+                                // The preserved history is the one the
+                                // turn continues on. Whether the
+                                // request it composes still fits
+                                // decides whether this refusal is a
+                                // cost note or a stuck member, so the
+                                // verdict reads the same composed
+                                // budget this boundary handed the
+                                // trigger.
+                                let preserved_history = self.preserved_history_fit(
+                                    compactor.as_ref(),
+                                    &model_messages,
+                                    provider_request_pressure,
+                                    ctx.request_context_budget.as_ref(),
+                                );
+                                if preserved_history
+                                    == crate::event::CompactionPreservedHistoryFit::OverWindow
                                 {
+                                    tracing::error!(
+                                        error = %error,
+                                        refusal = ?error.refusal(),
+                                        attempted_entries,
+                                        "runtime refused the durable compaction projection handoff for an over-window session; the preserved history cannot be sent and no compaction can persist until the refusal clears"
+                                    );
+                                } else {
                                     tracing::warn!(
-                                        "compaction event stream receiver dropped before CompactionCompleted"
+                                        error = %error,
+                                        refusal = ?error.refusal(),
+                                        attempted_entries,
+                                        preserved_history = ?preserved_history,
+                                        "runtime refused the durable compaction projection handoff; preserving original session history"
                                     );
                                 }
-                                // The snapshot entry the fold inserted is in
-                                // the session's transcript now: observe it
-                                // when the rewrite is committed here (the
-                                // session's instruction read stays the
-                                // authority). A staged rewrite is observed
-                                // when the runtime commits it
-                                // (`finalize_committed_compaction_projections`),
-                                // so a rolled-back fold is never observed.
-                                if emit_completed_now
-                                    && let Some(entry) = instruction_fold
-                                        .as_ref()
-                                        .and_then(crate::session::InstructionFold::snapshot)
-                                        .and_then(|row| row.instruction_entry.as_ref())
-                                {
-                                    let _ = crate::event_tap::tap_emit(
-                                        &self.event_tap,
-                                        event_tx.as_ref(),
-                                        AgentEvent::operator_instructions_applied(
-                                            self.session.id().clone(),
-                                            entry,
-                                        ),
-                                    )
-                                    .await;
-                                }
+                                crate::event::CompactionFailureReason::projection_handoff_refused(
+                                    error,
+                                    preserved_history,
+                                    attempted_entries,
+                                )
                             }
-                        }
-                    } else if let Some(run_id) = request_consumed_by {
-                        // The check consumed a host's request and, before the
-                        // session's first model request, has nothing to
-                        // compact: the request is answered without a
-                        // compaction.
-                        self.publish_requested_compaction_skipped(
-                            run_id,
-                            crate::event::RequestedCompactionSkipReason::FirstModelRequest,
-                            event_tx,
+                        };
+                        if !crate::event_tap::tap_emit(
+                            &self.event_tap,
+                            event_tx.as_ref(),
+                            AgentEvent::CompactionFailed { reason },
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(
+                                "compaction event stream receiver dropped before projection-failure CompactionFailed"
+                            );
+                        }
+                    }
+                    if let Some(projection) = self.in_flight_compaction_stage.as_ref() {
+                        return Err(AgentError::session_durable_projection_authority_unknown(
+                            format!(
+                                "compaction stage {} remains pending cleanup",
+                                projection.revision()
+                            ),
+                        ));
+                    }
+                    self.tool_application_observations.refresh(&self.session);
+                    if rewrite_committed {
+                        // The rewrite may have folded the run's own
+                        // completed rounds into a summary (when nothing
+                        // before the run was left to fold): until the
+                        // run writes an assistant message again, a
+                        // provisional tail is not attributable to it.
+                        self.round_commits.note_transcript_rewrite();
+                        // A rewrite that folded away the block of a
+                        // product guidance given at a run start
+                        // returns that guidance to deferred: the
+                        // next fresh run start gives it once more.
+                        self.observe_guidance_folds();
+                        self.last_input_tokens = 0;
+                        // The anchor counted the transcript this
+                        // rewrite replaced; the next answer anchors
+                        // again. A rollback of the rewrite restores
+                        // it with the rest of the cadence.
+                        self.compaction_cadence.last_answered_request = None;
+                        self.post_compaction_pressure_check =
+                            provider_request_pressure.map(|pressure| {
+                                crate::ProviderRequestPressure::new(
+                                    pressure.encoded_bytes,
+                                    compactor.request_byte_cap(pressure),
+                                )
+                            });
+                        resolution = CheckResolution::Recompose;
+                        self.compaction_cadence.last_compaction_boundary_index =
+                            Some(outcome.session_boundary_index);
+                        self.compaction_cadence.last_rewrite_history_tokens = history_tokens_after;
+                        if emit_completed_now
+                            && !crate::event_tap::tap_emit(
+                                &self.event_tap,
+                                event_tx.as_ref(),
+                                AgentEvent::CompactionCompleted {
+                                    summary_tokens: outcome.summary_usage.output_tokens,
+                                    messages_before: outcome.messages_before,
+                                    messages_after: outcome.messages_after,
+                                    summary_source: Some(outcome.summary_source),
+                                    estimated_history_tokens_after: history_tokens_after,
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "compaction event stream receiver dropped before CompactionCompleted"
+                            );
+                        }
+                        // The snapshot entry the fold inserted is in
+                        // the session's transcript now: observe it
+                        // when the rewrite is committed here (the
+                        // session's instruction read stays the
+                        // authority). A staged rewrite is observed
+                        // when the runtime commits it
+                        // (`finalize_committed_compaction_projections`),
+                        // so a rolled-back fold is never observed.
+                        if emit_completed_now
+                            && let Some(entry) = instruction_fold
+                                .as_ref()
+                                .and_then(crate::session::InstructionFold::snapshot)
+                                .and_then(|row| row.instruction_entry.as_ref())
+                        {
+                            let _ = crate::event_tap::tap_emit(
+                                &self.event_tap,
+                                event_tx.as_ref(),
+                                AgentEvent::operator_instructions_applied(
+                                    self.session.id().clone(),
+                                    entry,
+                                ),
+                            )
+                            .await;
+                        }
                     }
                 }
-                let cadence = self.compaction_cadence.clone();
-                crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence)
-                    .map_err(|error| {
-                        AgentError::InternalError(format!(
-                            "failed to persist session compaction cadence metadata: {error}"
-                        ))
-                    })?;
+            } else if let Some(run_id) = request_consumed_by {
+                // The check consumed a host's request and, before the
+                // session's first model request, has nothing to
+                // compact: the request is answered without a
+                // compaction.
+                self.publish_requested_compaction_skipped(
+                    run_id,
+                    crate::event::RequestedCompactionSkipReason::FirstModelRequest,
+                    event_tx,
+                )
+                .await;
             }
         }
-        Ok(())
+        let cadence = self.compaction_cadence.clone();
+        crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence).map_err(
+            |error| {
+                AgentError::InternalError(format!(
+                    "failed to persist session compaction cadence metadata: {error}"
+                ))
+            },
+        )?;
+        Ok(resolution)
     }
 
     #[cfg(test)]
@@ -7296,22 +7213,17 @@ where
     async fn terminalize_round_failure(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         error: &AgentError,
     ) -> Result<(), AgentError> {
         if error.requires_session_teardown() {
             return Ok(());
         }
-        self.terminalize_fatal_error(run_id, turn_count, event_tx, error)
-            .await
+        self.terminalize_fatal_error(run_id, error).await
     }
 
     async fn terminalize_fatal_error(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         error: &AgentError,
     ) -> Result<(), AgentError> {
         if self.turn_terminal()? {
@@ -7325,8 +7237,7 @@ where
             run_id: run_id.clone(),
             failure,
         })?;
-        self.execute_turn_effects(&transition, turn_count, event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
         if let AgentError::ModelFallbackResumeHeld { target } = error {
             let snapshot = self
                 .execution_snapshot()
@@ -7362,8 +7273,6 @@ where
     async fn terminalize_deferred_tool_failure(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         failure: &crate::session::DeferredToolBatchFailure,
     ) -> Result<AgentError, AgentError> {
         let error = match &failure.kind {
@@ -7374,8 +7283,7 @@ where
                 failure.to_agent_error()
             }
         };
-        self.terminalize_fatal_error(run_id, turn_count, event_tx, &error)
-            .await?;
+        self.terminalize_fatal_error(run_id, &error).await?;
         self.session
             .complete_deferred_callback_failure(failure)
             .map_err(|error| {
@@ -7398,8 +7306,7 @@ where
             run_id: run_id.clone(),
             error: reason.clone(),
         })?;
-        self.execute_turn_effects(&transition, turn_count, event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
 
         let extraction_error = crate::types::ExtractionError {
             last_output: self
@@ -7441,15 +7348,13 @@ where
         &mut self,
         result: &mut RunResult,
         run_id: &RunId,
-        turn_count: u32,
         event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         if self.run_completed_hooks_applied {
             return Ok(());
         }
         if let Err(error) = self.run_completed_hooks(result, event_tx.as_ref()).await {
-            self.terminalize_fatal_error(run_id, turn_count, event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(run_id, &error).await?;
             return Err(error);
         }
         Ok(())
@@ -7515,7 +7420,7 @@ where
                 schema_warnings: None,
                 skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
             };
-            self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
+            self.run_completed_hooks_before_terminal(&mut result, run_id, event_tx)
                 .await?;
             // A hook can itself enqueue cancellation.
             self.observe_cancel_after_boundary_request(run_id)?;
@@ -7600,8 +7505,7 @@ where
         let end = self
             .complete_terminal_boundary(run_id, turn_count, tool_call_count, event_tx, plan)
             .await?;
-        self.execute_turn_effects(&end.transition, turn_count, event_tx)
-            .await?;
+        self.execute_turn_effects(&end.transition).await?;
         let Some(result) = end.completed else {
             self.save_session_best_effort(run_id).await?;
             return self.build_result(turn_count + 1, tool_call_count).await;
@@ -7682,8 +7586,7 @@ where
             .drain_turn_boundary(declaring_turn, event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(run_id, declaring_turn, event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(run_id, &error).await?;
             return Err(error);
         }
         // A cancel dispatched while the boundary hooks ran is observed before
@@ -8053,8 +7956,7 @@ where
         let run_start_reasoning_effort = match judged {
             Ok(resolution) => resolution,
             Err(error) => {
-                self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(&run_id, &error).await?;
                 return Err(error);
             }
         };
@@ -8090,7 +7992,7 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::PrimitiveApplied {
             run_id: run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+        self.execute_turn_effects(&t).await?;
 
         // A run resumed after the commit of a round whose tools declared no
         // action ends as it declared, before any model boundary of its own:
@@ -8158,7 +8060,7 @@ where
             && let Some(failure) = deferred_tool_failure.take()
         {
             return Err(self
-                .terminalize_deferred_tool_failure(&run_id, turn_count, &event_tx, &failure)
+                .terminalize_deferred_tool_failure(&run_id, &failure)
                 .await?);
         }
 
@@ -8172,8 +8074,7 @@ where
                     turn_count: u64::from(turn_count),
                     max_turns: u64::from(max_turns),
                 })?;
-                self.execute_turn_effects(&transition, turn_count, &event_tx)
-                    .await?;
+                self.execute_turn_effects(&transition).await?;
                 return self.build_result(turn_count, tool_call_count).await;
             }
 
@@ -8201,8 +8102,7 @@ where
                         run_id: run_id.clone(),
                         exceeded,
                     })?;
-                self.execute_turn_effects(&transition, turn_count, &event_tx)
-                    .await?;
+                self.execute_turn_effects(&transition).await?;
                 return self.build_result(turn_count, tool_call_count).await;
             }
 
@@ -8250,8 +8150,7 @@ where
                         let error = AgentError::InternalError(
                             "WaitingForOps entered without registered pending_op_refs".to_string(),
                         );
-                        self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                            .await?;
+                        self.terminalize_fatal_error(&run_id, &error).await?;
                         return Err(error);
                     }
                     let barrier_ids = self.turn_barrier_operation_ids()?;
@@ -8266,10 +8165,7 @@ where
                                     "barrier ops registered without ops_lifecycle registry"
                                         .to_string(),
                                 );
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -8279,10 +8175,7 @@ where
                                 let error = AgentError::InternalError(format!(
                                     "ops lifecycle wait_all failed: {e}"
                                 ));
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -8296,10 +8189,7 @@ where
                                      ops barrier satisfaction feedback"
                                         .to_string(),
                                 );
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -8317,8 +8207,7 @@ where
                             let error = AgentError::InternalError(format!(
                                 "generated ops_barrier_satisfaction feedback rejected: {err}"
                             ));
-                            self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                                .await?;
+                            self.terminalize_fatal_error(&run_id, &error).await?;
                             return Err(error);
                         }
                     }
@@ -8328,17 +8217,14 @@ where
                     })?;
                     if let Some(failure) = deferred_tool_failure.take() {
                         return Err(self
-                            .terminalize_deferred_tool_failure(
-                                &run_id, turn_count, &event_tx, &failure,
-                            )
+                            .terminalize_deferred_tool_failure(&run_id, &failure)
                             .await?);
                     }
                     if let Err(error) = self
                         .drain_turn_boundary(turn_count, event_tx.as_ref())
                         .await
                     {
-                        self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                            .await?;
+                        self.terminalize_fatal_error(&run_id, &error).await?;
                         return Err(error);
                     }
                     // A cancel dispatched while the boundary hooks ran is
@@ -8359,7 +8245,7 @@ where
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                     turn_count += 1;
                 }
                 TurnPhase::DrainingBoundary | TurnPhase::Extracting => {
@@ -8369,8 +8255,7 @@ where
                     let error = AgentError::InternalError(
                         "turn loop resumed without its boundary or extraction result".into(),
                     );
-                    self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(&run_id, &error).await?;
                     return Err(error);
                 }
                 TurnPhase::Cancelling => {
@@ -8378,7 +8263,7 @@ where
                     let t = self.apply_turn_input(TurnExecutionInput::CancellationObserved {
                         run_id: run_id.clone(),
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                     return self.build_result(turn_count, tool_call_count).await;
                 }
                 TurnPhase::ErrorRecovery => {
@@ -8388,7 +8273,7 @@ where
                         run_id: run_id.clone(),
                         retry_attempt,
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                 }
                 TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Cancelled => {
                     return self.build_result(turn_count, tool_call_count).await;
@@ -9335,7 +9220,7 @@ where
                 if crate::session::DeferredHookInfrastructureFailure::from_agent_error(&error)
                     .is_none()
                 {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                    self.terminalize_fatal_error(ctx.run_id, &error)
                         .await?;
                     return Err(error);
                 }
@@ -9376,8 +9261,7 @@ where
             && let Err(error) = self.apply_session_effects(&other_effects, Some(ctx.run_id))
         {
             self.session.push(consent_attempt_notice(&decided, &result));
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let produced_output = !result.is_error
@@ -9393,8 +9277,7 @@ where
             let appended = match self.apply_session_effects(&assistant_effects, Some(ctx.run_id)) {
                 Ok(appended) => appended,
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             };
@@ -10001,13 +9884,11 @@ where
                         return Ok(CallingLlmGate::Repoll);
                     }
                     let error = failure.fatal;
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             }
@@ -10199,17 +10080,11 @@ where
             // can no longer split the write from its witness.
             emit_phase_event!(self, ctx, event);
         }
-        let request_messages = match composed {
-            Ok((messages, boundary_measures)) => {
-                // What the parked compaction check reads of the projection
-                // this request was composed from. The check takes it, and
-                // projects for itself when the session no longer projects
-                // that boundary.
-                self.composed_boundary_measures = boundary_measures;
-                messages
-            }
+        // Boundary measures live only for this composition. The caller either
+        // moves them into the granted check or drops them with this request.
+        let (request_messages, boundary_measures) = match composed {
+            Ok(request) => request,
             Err(error) => {
-                self.composed_boundary_measures = None;
                 return self
                     .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
                     .await;
@@ -10394,12 +10269,8 @@ where
             }
         }
 
-        if self.pending_compaction_boundary_index.is_some() {
-            let prior_completed_boundary = self.compaction_cadence.last_compaction_boundary_index;
-            let prior_message_count = self.session.messages().len();
-            // The check measures the request as composed, before a bound
-            // shortened it for this request only.
-            let (compaction_pressure, compaction_budget) = match unbounded_request.as_deref() {
+        if let Some(grant) = self.compaction_check.take_for(ctx.run_id)? {
+            let (pressure, budget) = match unbounded_request.as_deref() {
                 Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
                 None => (
                     request_pressure,
@@ -10410,29 +10281,22 @@ where
                         .flatten(),
                 ),
             };
-            self.pending_compaction_request_pressure = compaction_pressure;
-            self.pending_compaction_request_budget = compaction_budget;
-            let transition = TurnExecutionTransition {
-                prev_phase: TurnPhase::CallingLlm,
-                next_phase: TurnPhase::CallingLlm,
-                effects: vec![TurnExecutionEffect::CheckCompaction],
+            let check = MeasuredCheck {
+                turn_count: ctx.turn_count,
+                event_tx: ctx.event_tx,
+                grant,
+                pressure,
+                budget,
+                composed: boundary_measures,
             };
-            if let Err(error) = self
-                .execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await
-            {
-                return self
-                    .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
-                    .await;
-            }
-            if self.compaction_cadence.last_compaction_boundary_index != prior_completed_boundary
-                || self.session.messages().len() != prior_message_count
-            {
-                // The request composed above belongs to the old transcript.
-                // Re-enter the boundary so system overlays, blobs,
-                // tools, provider parameters, and provider JSON are all
-                // recomposed from the committed rewrite or local refusal notice.
-                return Ok(CallingLlmGate::Repoll);
+            match self.execute_compaction_check(check).await {
+                Ok(CheckResolution::Unchanged) => {}
+                Ok(CheckResolution::Recompose) => return Ok(CallingLlmGate::Repoll),
+                Err(error) => {
+                    return self
+                        .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
+                        .await;
+                }
             }
         }
 
@@ -10597,8 +10461,7 @@ where
                 run_id: ctx.run_id.clone(),
                 exceeded,
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             return Ok(CallingLlmGate::Done(
                 self.build_result(ctx.turn_count, ctx.tool_call_count).await,
             ));
@@ -10608,8 +10471,7 @@ where
                 .complete_calling_llm_failure(ctx, &error, admitted_sign_in)
                 .await;
         }
-        self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-            .await?;
+        self.terminalize_fatal_error(ctx.run_id, &error).await?;
         Err(error)
     }
 
@@ -10670,8 +10532,7 @@ where
             run_id: ctx.run_id.clone(),
             failure,
         })?;
-        self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
@@ -11311,8 +11172,7 @@ where
                 run_id: ctx.run_id.clone(),
                 exceeded,
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             return Ok(CallingLlmGate::Done(
                 self.build_result(ctx.turn_count, ctx.tool_call_count).await,
             ));
@@ -11327,8 +11187,7 @@ where
             // Usage above is intentionally retained, but no empty assistant
             // message is committed: the typed failure and recovery hint are
             // the only truthful user-visible outcome.
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // The provider's own account of a refusal or filter travels with the
@@ -11377,8 +11236,7 @@ where
                 // terminal never escapes as the raw error.
                 return self.complete_calling_llm_failure(ctx, &error, None).await;
             }
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let assistant_msg = self.stamp_assistant_message_identity(
@@ -11414,8 +11272,7 @@ where
                     .await,
                 ));
             }
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // Credited only once PostLlm accepts the response below: rejected
@@ -11527,13 +11384,11 @@ where
                         return Ok(CallingLlmGate::Repoll);
                     }
                     let error = failure.fatal;
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             }
@@ -11627,8 +11482,7 @@ where
         {
             Ok(tool_calls) => tool_calls,
             Err(error) => {
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
         };
@@ -11686,16 +11540,14 @@ where
             && refused_arguments.is_empty()
             && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
         {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
         // A writer past its self-fence window admits no tool: a pause since
         // the commit (or since a resumed round's adopted tail) wrote nothing
         // the store's own fence check would refuse.
         if let Err(error) = self.check_dispatch_fence().await {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
 
@@ -11766,8 +11618,7 @@ where
         // A fence refusal fails the round before its results are collected
         // or committed, as the fence check before the round does.
         if let Some(error) = fence.and_then(|fence| fence.take_refusal()) {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
         if !refused_tool_calls.is_empty() {
@@ -12025,8 +11876,7 @@ where
                     continue;
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             };
@@ -12079,8 +11929,7 @@ where
                 // Other precheck failures retain their existing typed fatal
                 // path; this does not reclassify infrastructure or hook errors.
                 let error = AgentError::tool(error);
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
 
@@ -12127,8 +11976,7 @@ where
                 failure: Box::new(failure),
                 settlement_failures,
             };
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let mut tool_results = Vec::with_capacity(dispatch_results.len());
@@ -12291,8 +12139,7 @@ where
                 let error = AgentError::ConfigError(
                     "video blocks are not supported in tool results".to_string(),
                 );
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
 
@@ -12350,12 +12197,7 @@ where
                     let Some(failure) =
                         crate::session::DeferredHookInfrastructureFailure::from_agent_error(&error)
                     else {
-                        self.terminalize_fatal_error(
-                            ctx.run_id,
-                            ctx.turn_count,
-                            ctx.event_tx,
-                            &error,
-                        )
+                        self.terminalize_fatal_error(ctx.run_id, &error)
                         .await?;
                         return Err(error);
                     };
@@ -12483,8 +12325,7 @@ where
                 "live bridge tools may not create asynchronous operations or callback continuations"
                     .to_string(),
             );
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let barrier_operation_ids = pending_op_refs
@@ -12521,8 +12362,7 @@ where
                 let error = AgentError::InternalError(
                     "callback staging lost its pending callback witnesses".to_string(),
                 );
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
             let mut effects = pre_tool_effects.clone();
@@ -12553,8 +12393,7 @@ where
                 let error = AgentError::InternalError(format!(
                     "failed to stage mixed callback tool batch: {error}"
                 ));
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
             self.session = staged_session;
@@ -12592,8 +12431,7 @@ where
                         .push(Message::tool_results(tool_results.clone()));
                     self.tool_application_observations.refresh(&self.session);
                 }
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
         }
@@ -12617,8 +12455,7 @@ where
                         .push(Message::tool_results(tool_results.clone()));
                     self.tool_application_observations.refresh(&self.session);
                 }
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
         }
@@ -12647,8 +12484,7 @@ where
             match self.apply_session_effects(&post_tool_effects, Some(ctx.run_id)) {
                 Ok(events) => events,
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             }
@@ -12700,8 +12536,7 @@ where
         if !callback_batch_pending {
             if let Err(error) = Box::pin(self.commit_round_results(ctx, pending_ops_by_call)).await
             {
-                self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_round_failure(ctx.run_id, &error).await?;
                 return Err(error);
             }
             self.round_commits.round = self.round_commits.round.saturating_add(1);
@@ -12723,8 +12558,7 @@ where
             let transition = self.apply_turn_input(TurnExecutionInput::CallbackPending {
                 run_id: ctx.run_id.clone(),
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             self.run_usage_suspended_run = Some(crate::agent::SuspendedRunUsage {
                 run_id: ctx.run_id.clone(),
                 baseline: self.run_usage_baseline.clone(),
@@ -12756,20 +12590,14 @@ where
         })?;
         if let Some(failure) = ctx.deferred_tool_failure.take() {
             return Err(self
-                .terminalize_deferred_tool_failure(
-                    ctx.run_id,
-                    ctx.turn_count,
-                    ctx.event_tx,
-                    &failure,
-                )
+                .terminalize_deferred_tool_failure(ctx.run_id, &failure)
                 .await?);
         }
         if let Err(error) = self
             .drain_turn_boundary(ctx.turn_count, ctx.event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // A cancel dispatched while the boundary hooks ran is observed before
@@ -12792,8 +12620,7 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
             run_id: ctx.run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&t).await?;
         Ok(CallingLlmStep::NextTurn)
     }
 
@@ -12816,8 +12643,7 @@ where
                 },
                 TurnExecutionEffect::RunCancelled { run_id: ended },
             ] if applied == ctx.run_id && ended == ctx.run_id => {
-                self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                    .await?;
+                self.execute_turn_effects(&transition).await?;
                 self.save_session_best_effort(ctx.run_id).await?;
                 Ok(Some(CallingLlmStep::Done(
                     self.build_result(ctx.turn_count + 1, ctx.tool_call_count)
@@ -12943,8 +12769,7 @@ where
                     // Authority decided to retry — push retry prompt
                     self.session
                         .push(Message::User(UserMessage::text(retry_prompt)));
-                    self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                        .await?;
+                    self.execute_turn_effects(&t).await?;
                     return Ok(CallingLlmStep::NextTurn);
                 }
 
@@ -12952,8 +12777,7 @@ where
                 // main run already completed; extraction is a
                 // post-run outcome and must not terminalize the
                 // run as failed.
-                self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                    .await?;
+                self.execute_turn_effects(&t).await?;
                 let extraction_error = crate::types::ExtractionError {
                     last_output: self
                         .extraction_state
@@ -13036,8 +12860,7 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::ExtractionValidationPassed {
             run_id: ctx.run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&t).await?;
         self.commit_model_routing_handoff_and_save_session(ctx.run_id)
             .await?;
         if let Some(structured_output) = result.structured_output.clone() {
@@ -13093,8 +12916,7 @@ where
             .drain_turn_boundary(ctx.turn_count, ctx.event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
@@ -13142,13 +12964,8 @@ where
                 schema_warnings: None,
                 skill_diagnostics: None,
             };
-            self.run_completed_hooks_before_terminal(
-                &mut result,
-                ctx.run_id,
-                ctx.turn_count,
-                ctx.event_tx,
-            )
-            .await?;
+            self.run_completed_hooks_before_terminal(&mut result, ctx.run_id, ctx.event_tx)
+                .await?;
             if let Some(end) = self.enter_extraction_at_boundary(ctx).await? {
                 return Ok(end);
             }
@@ -13218,8 +13035,7 @@ where
             let t = self.apply_turn_input(TurnExecutionInput::ExtractionStart {
                 run_id: ctx.run_id.clone(),
             })?;
-            self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&t).await?;
             return Ok(CallingLlmStep::NextTurn);
         }
 
@@ -13245,8 +13061,7 @@ where
                 }
             );
         }
-        self.execute_turn_effects(&end.transition, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&end.transition).await?;
         let Some(result) = end.completed else {
             self.save_session_best_effort(ctx.run_id).await?;
             return Ok(CallingLlmStep::Done(

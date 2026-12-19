@@ -32939,7 +32939,7 @@ meerkat_PrimitiveAppliedConversation(arg_run_id) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "PrimitiveAppliedConversation"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "PrimitiveAppliedConversation"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "PrimitiveAppliedConversation", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33154,7 +33154,7 @@ meerkat_ToolCallsResolvedToCalling(arg_run_id) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "ToolCallsResolvedToCalling"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "ToolCallsResolvedToCalling"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ToolCallsResolvedToCalling", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33229,7 +33229,7 @@ meerkat_BoundaryContinueToCalling(arg_run_id) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnBoundaryApplied", payload |-> [boundary_sequence |-> (meerkat_boundary_count + 1), run_id |-> (IF "value" \in DOMAIN meerkat_current_run_id THEN meerkat_current_run_id["value"] ELSE None)], effect_id |-> (model_step_count + 1), source_transition |-> "BoundaryContinueToCalling"], [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "BoundaryContinueToCalling"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnBoundaryApplied", payload |-> [boundary_sequence |-> (meerkat_boundary_count + 1), run_id |-> (IF "value" \in DOMAIN meerkat_current_run_id THEN meerkat_current_run_id["value"] ELSE None)], effect_id |-> (model_step_count + 1), source_transition |-> "BoundaryContinueToCalling"], [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "BoundaryContinueToCalling"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "BoundaryContinueToCalling", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33365,7 +33365,7 @@ meerkat_ExtractionStart(arg_run_id) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "ExtractionStart"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "ExtractionStart"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ExtractionStart", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33416,7 +33416,7 @@ meerkat_ExtractionValidationFailedRetry(arg_run_id, arg_error) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "ExtractionValidationFailedRetry"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "ExtractionValidationFailedRetry"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "ExtractionValidationFailedRetry", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1
@@ -33565,7 +33565,7 @@ meerkat_RetryRequested(arg_run_id, arg_retry_attempt) ==
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "RetryRequested"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "meerkat", variant |-> "TurnCheckCompaction", payload |-> [run_id |-> packet.payload.run_id], effect_id |-> (model_step_count + 1), source_transition |-> "RetryRequested"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "meerkat", transition |-> "RetryRequested", actor |-> "meerkat_kernel", step |-> (model_step_count + 1), from_phase |-> meerkat_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_a3e39ead332f410b
        /\ model_step_count' = model_step_count + 1

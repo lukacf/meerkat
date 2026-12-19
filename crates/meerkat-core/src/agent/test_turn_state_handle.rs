@@ -574,7 +574,9 @@ fn map_generated_effect(
             run_id: effect_run_id(&effect, "run_id", context)?,
         }
     } else if effect.variant == effect_id("TurnCheckCompaction") {
-        TurnExecutionEffect::CheckCompaction
+        TurnExecutionEffect::CheckCompaction {
+            run_id: effect_run_id(&effect, "run_id", context)?,
+        }
     } else if effect.variant == effect_id("LlmFailureRecoveryClassified") {
         let recovery = effect_enum_variant(&effect, "recovery", "LlmFailureRecoveryKind", context)?;
         TurnExecutionEffect::LlmFailureRecoveryClassified {

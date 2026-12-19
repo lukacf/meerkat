@@ -334,6 +334,17 @@ pub struct CompositionCoverageManifest {
     pub invariant_coverage: Vec<SemanticCoverageEntry>,
 }
 
+// Paths exercised in only_a_transition_into_calling_grants_a_check_for_its_run.
+// A new path must earn its coverage before the manifest can claim it.
+const TURN_COMPACTION_TRANSITIONS: &[&str] = &[
+    "PrimitiveAppliedConversation",
+    "ToolCallsResolvedToCalling",
+    "BoundaryContinueToCalling",
+    "ExtractionStart",
+    "ExtractionValidationFailedRetry",
+    "RetryRequested",
+];
+
 pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
     vec![
         machine_manifest_from_schema(
@@ -629,6 +640,15 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 machine_anchor(
+                    "meerkat_turn_compaction_grant",
+                    "MeerkatMachine",
+                    "crates/meerkat-core/src/agent/compaction_check.rs",
+                    "Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.",
+                    CoverageClaims::none()
+                        .transitions(TURN_COMPACTION_TRANSITIONS)
+                        .effects(&["TurnCheckCompaction"]),
+                ),
+                machine_anchor(
                     "meerkat_turn_boundary_cancellation",
                     "MeerkatMachine",
                     "crates/meerkat-core/src/agent/state.rs",
@@ -794,11 +814,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     CoverageClaims::none().transitions(&["Reset"]),
                 ),
                 scenario(
-                    "recycle_and_compaction",
-                    "recycle from idle or retired, initiate recycle, check compaction, and re-enter ready runtime ownership without preserving stale completed records",
+                    "compaction_at_model_request",
+                    "enter a model call from the primitive, recovery, tool resolution, boundary continuation, extraction or extraction retry. Each issues one check for its run. A cancelled boundary issues none.",
+                    CoverageClaims::none()
+                        .transitions(TURN_COMPACTION_TRANSITIONS)
+                        .effects(&["TurnCheckCompaction"]),
+                ),
+                scenario(
+                    "retire_and_recycle",
+                    "retire a runtime, finish any bound run and recycle from idle, attached or retired without preserving stale completed records",
                     CoverageClaims::none()
                         .transitions(&["RunCompleted"])
-                        .effects(&["RuntimeRetired", "InitiateRecycle", "CheckCompaction"]),
+                        .effects(&["RuntimeRetired", "InitiateRecycle"]),
                 ),
                 scenario(
                     "model_routing_and_image_operation",
@@ -10993,6 +11020,53 @@ mod tests {
         );
         assert!(unclaimed.anchor_ids.is_empty());
         assert!(unclaimed.scenario_ids.is_empty());
+    }
+
+    #[test]
+    fn compaction_coverage_follows_every_model_call_entry_and_only_those_entries() {
+        use crate::{Expr, Update};
+
+        let machine = dsl_meerkat_machine();
+        let mut issuers = std::collections::BTreeSet::new();
+        for arm in &machine.transitions {
+            let enters_call = arm.updates.iter().any(|update| {
+                matches!(
+                    update,
+                    Update::Assign {
+                        field,
+                        expr: Expr::NamedVariant { enum_name, variant }
+                    } if field.as_str() == "turn_phase"
+                        && enum_name.as_str() == "TurnPhase"
+                        && variant.as_str() == "CallingLlm"
+                )
+            });
+            let mut checks = arm
+                .emit
+                .iter()
+                .filter(|emit| emit.variant.as_str() == "TurnCheckCompaction");
+            let check = checks.next();
+            assert_eq!(check.is_some(), enters_call, "{}", arm.name.as_str());
+            if let Some(check) = check {
+                assert!(
+                    checks.next().is_none(),
+                    "multiple checks on {}",
+                    arm.name.as_str()
+                );
+                assert!(
+                    check.fields.iter().any(|(field, value)| {
+                        field.as_str() == "run_id"
+                            && matches!(value, Expr::Binding(id) if id == "run_id")
+                    }),
+                    "check must name the issuing run on {}",
+                    arm.name.as_str()
+                );
+                issuers.insert(arm.name.as_str());
+            }
+        }
+        assert_eq!(
+            issuers,
+            TURN_COMPACTION_TRANSITIONS.iter().copied().collect()
+        );
     }
 
     #[test]

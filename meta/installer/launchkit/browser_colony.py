@@ -1,0 +1,439 @@
+"""Local Forge browser actions for one approved team and its native host."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+from dataclasses import dataclass
+import json
+import re
+import sqlite3
+from threading import Event
+import time
+from uuid import UUID, uuid4
+
+from fastapi import HTTPException, Request
+
+from .blueprint import parse_blueprint_json
+from .colony_client import ColonyClient, ColonyError, ColonyPlan
+from .local_team import SelectedTeam, selected_team
+from .projects import DraftConflict
+
+
+# Forge admits only these browser actions. The native operators validate the
+# values, resolve the selected reads and make all authorization decisions.
+_INACTIVE = ("idle", "failed", "stopped", "unconfirmed")
+_ACTIONS = {
+    "plan": set(),
+    "setup": {"review_id", "command"},
+    "deploy": {"review_id"},
+    "cancel": {"review_id"},
+    "control": {"instance", "command"},
+    "stop": {"instance"},
+}
+_COMMANDS = {
+    "setup": {
+        "finder_preview": {"model", "mode", "need"},
+        "finder_query": {"review_id", "confirm"},
+        "registry": {"keyword", "confirm"},
+        "discover": {"url", "confirm"},
+        "inspect": {"url", "operation"},
+        "prepare": {"bindings"},
+        "skip": set(),
+        "authorize": {"review_id", "destination_sha256", "confirm"},
+        "account": {"server", "command", "confirm"},
+    },
+    "control": {
+        "controls": set(),
+        "review": {"operation", "identity", "tool"},
+        "daily": {"time", "timezone", "flow"},
+        "unschedule": {"id"},
+        "delivery": {"run_id", "step", "resource", "member", "purpose"},
+        "publish": {"run_id", "step", "resource", "member", "purpose"},
+        "confirm": {"review_id"},
+        "cancel": {"review_id"},
+        "console": set(),
+    },
+}
+
+
+def _uuid(value):
+    return isinstance(value, str) and str(UUID(value)) == value
+
+
+def _command(action, command, origin):
+    if not isinstance(command, dict):
+        raise ValueError
+    name = command.get("action")
+    fields = _COMMANDS[action].get(name)
+    if fields is None:
+        raise ValueError
+    if name == "daily" and "params_json" in command:
+        fields = fields | {"params_json"}
+    if set(command) != fields | {"action"}:
+        raise ValueError
+    for key in fields:
+        if not isinstance(command[key], list if key == "bindings" else str):
+            raise ValueError
+    if name == "console":
+        command["origin"] = origin
+
+
+async def _selection(request, *, settings=False):
+    if request.method == "GET":
+        query = request.query_params
+        if not query and not settings:
+            return {}
+        if (len(query.multi_items()) != 2 or set(query) != {"version", "sha256"}
+                or not re.fullmatch("[1-9][0-9]{0,18}", query["version"])):
+            raise ValueError
+        data = {"version": int(query["version"]), "sha256": query["sha256"]}
+    else:
+        types = request.headers.getlist("content-type")
+        if (request.method != "POST" or request.query_params or len(types) != 1
+                or types[0].split(";")[0].strip().lower() != "application/json"):
+            raise ValueError
+        raw = await request.body()
+        if len(raw) > (32_768 if settings else 1_000_000):
+            raise ValueError
+        data = parse_blueprint_json(raw)
+    if (type(data.get("version")) is not int or not 0 < data["version"] < 2**63
+            or not isinstance(data.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", data["sha256"])):
+        raise ValueError
+    return data
+
+
+async def _parse(request, origin):
+    data = await _selection(request)
+    if request.method == "POST":
+        action = data.get("action")
+        if action not in _ACTIONS or set(data) != {"action", "version", "sha256"} | _ACTIONS[action]:
+            raise ValueError
+        for key in ("review_id", "instance"):
+            if key in data and not _uuid(data[key]):
+                raise ValueError
+        if "command" in data:
+            _command(action, data["command"], origin)
+            # Also reject invalid Unicode and non-finite numbers in nested bindings.
+            json.dumps(data["command"], ensure_ascii=False, allow_nan=False).encode()
+    return data
+
+
+def _launches(store, identity):
+    # A launch ID is only for finding an earlier deployment after an edit or
+    # restart. Never reconstruct status, settings or approvals from this index.
+    path = (store.root / "guided-setups.sqlite3").absolute()
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_colony_launches'").fetchone():
+            return {}
+        rows = db.execute("SELECT version, digest, launch FROM guide_colony_launches "
+                          "WHERE guide_id=? ORDER BY rowid DESC", (identity,))
+        launches = {}
+        for version, digest, launch in rows:
+            launches.setdefault((version, digest), []).append(launch)
+        return launches
+
+
+def _record(store, team, launch):
+    # Commit before dispatch so a lost browser response or Forge shutdown
+    # cannot orphan a detached host. Never keep this transaction over I/O.
+    with store._database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        state = store._admission_state(db, team.identity)
+        if selected_team(state, team.identity, team.version, team.digest) != team:
+            raise DraftConflict("Review the current saved team again.")
+        db.execute("CREATE TABLE IF NOT EXISTS guide_colony_launches "
+                   "(guide_id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, launch TEXT PRIMARY KEY)")
+        row = db.execute("INSERT INTO guide_colony_launches SELECT id, version, ?, ? FROM guided_setups "
+                         "WHERE id=? AND version=?", (team.digest, launch, team.identity, team.version))
+        if not row.rowcount:
+            raise DraftConflict("Review the current saved team again.")
+
+
+def _record_stop(store, launch, instance):
+    # Store only an exact native acknowledgement. A lost response leaves the
+    # same uncertainty after Forge restarts, even if the socket disappeared.
+    with store._database() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS guide_colony_stops "
+                   "(launch TEXT PRIMARY KEY, instance TEXT NOT NULL)")
+        db.execute("INSERT INTO guide_colony_stops VALUES(?,?)", (launch, instance))
+
+
+def _confirmed_stop(store, launch):
+    path = (store.root / "guided-setups.sqlite3").absolute()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_colony_stops'").fetchone():
+            return False
+        row = db.execute("SELECT instance FROM guide_colony_stops WHERE launch=?", (launch,)).fetchone()
+        return row is not None and _uuid(row[0])
+
+
+def _select(store, identity, version, digest):
+    with store.build_admission(identity) as state:
+        return selected_team(state, identity, version, digest)
+
+
+@dataclass
+class _Review:
+    team: SelectedTeam
+    review_id: str
+    plan: ColonyPlan
+
+    def view(self):
+        return {"status": "review", "review_id": self.review_id,
+                "team": self.team.content.decode(), "services": self.plan.services}
+
+
+@dataclass
+class _Starting:
+    launch: str
+    exited: Event
+    deadline: float
+
+    def pending(self):
+        return not self.exited.is_set() and time.monotonic() < self.deadline
+
+
+class BrowserColony:
+    def __init__(self, client: ColonyClient):
+        self._client = client
+        self._lock = asyncio.Lock()
+        self._reviews: dict[str, _Review] = {}
+        self._starting: dict[str, _Starting] = {}
+        self._stopping: dict[str, asyncio.Task] = {}
+        self._failed_stops: set[str] = set()
+
+    async def close(self):
+        async with self._lock:
+            stops = list(self._stopping.values())
+            for task in stops:
+                task.cancel()
+            await asyncio.gather(*stops, *(review.plan.close() for review in self._reviews.values()),
+                                 return_exceptions=True)
+            self._reviews.clear()
+
+    async def _stop(self, store, digest, launch, instance):
+        try:
+            result = await self._client.control(digest, {"action": "stop"}, instance)
+            if result != {"status": "stopped", "instance": instance}:
+                self._failed_stops.add(instance)
+                return
+            await asyncio.to_thread(_record_stop, store, launch, instance)
+            self._failed_stops.discard(instance)
+        except (ColonyError, OSError, sqlite3.Error):
+            self._failed_stops.add(instance)
+        finally:
+            self._stopping.pop(launch, None)
+
+    async def _status(self, store, digest, launches, *, include_launch=False):
+        if any(launch in self._stopping for launch in launches):
+            return {"status": "stopping"}
+        start = self._starting.get(digest)
+        try:
+            host = await self._client.control(digest, {"action": "status"})
+        except ColonyError:
+            if start and start.launch in launches and start.pending():
+                return {"status": "starting"}
+            return {"status": "unavailable"}
+        state = host.get("status")
+        if state == "absent":
+            if start and start.pending():
+                return {"status": "starting" if start.launch in launches else "unavailable"}
+            if start and start.launch in launches:
+                return {"status": "failed", "detail": "The host did not confirm startup. Check again before retrying."}
+            if not launches:
+                return {"status": "idle"}
+            # Launches are newest first. A previous clean stop says nothing
+            # about a later start, even for exactly the same team bytes.
+            if await asyncio.to_thread(_confirmed_stop, store, launches[0]):
+                return {"status": "stopped"}
+            return {"status": "unconfirmed", "detail": "No host is responding. Forge could not confirm a clean "
+                    "shutdown. Check again or review the team before restarting."}
+        if (state not in ("running", "stopping") or host.get("launch") not in launches
+                or (start and start.pending() and host["launch"] != start.launch)
+                or not _uuid(host.get("instance"))):
+            return {"status": "unavailable"}
+        self._starting.pop(digest, None)
+        result = {"status": state, "instance": host["instance"]}
+        if include_launch:
+            result["launch"] = host["launch"]
+        if state == "running" and host["instance"] in self._failed_stops:
+            result["detail"] = "The stop was not confirmed. This colony is still running. You can try stopping it again."
+        return result
+
+    async def _running(self, store, digest, launches, instance):
+        if not launches:
+            raise DraftConflict("This saved team has no matching deployment.")
+        status = await self._status(store, digest, launches, include_launch=True)
+        if status["status"] != "running" or status["instance"] != instance:
+            raise DraftConflict("Check the current running colony before continuing.")
+        return status["launch"]
+
+    async def saved_providers(self, root, request):
+        from .colony_browser_session import guard_colony_request
+        from .colony_providers import list_saved, removal_selection, remove_saved
+        from .meta_host_startup import _joined_filesystem
+
+        try:
+            selection = removal_selection(request, await request.body() if request.method == "POST" else b"")
+        except (ValueError, TypeError, RecursionError):
+            raise HTTPException(422, "Choose one saved colony provider key to remove.") from None
+        async with self._lock:
+            if guard_colony_request(request) is not None:
+                raise HTTPException(403, "Reopen Forge to manage your saved colony keys.")
+            try:
+                if selection:
+                    _, cancelled = await _joined_filesystem(remove_saved, root, **selection)
+                    # Discard setup processes that may retain the removed key.
+                    # Deployed hosts have their own environment and lifecycle.
+                    matching = [identity for identity, review in self._reviews.items()
+                                if review.team.digest == selection["sha256"]]
+                    plans = [self._reviews.pop(identity).plan for identity in matching]
+                    await asyncio.gather(*(plan.close() for plan in plans))
+                    if cancelled:
+                        raise asyncio.CancelledError
+                return {"saved": await asyncio.to_thread(list_saved, root)}
+            except (OSError, ValueError, TypeError, RecursionError):
+                raise HTTPException(409, "Could not confirm the saved colony keys. Refresh before trying again.") from None
+
+    async def providers(self, store, identity, data):
+        async with self._lock:
+            version, digest = data["version"], data["sha256"]
+            team = await asyncio.to_thread(_select, store, identity, version, digest)
+            if "provider" not in data:
+                settings = await self._client.providers(team)
+            else:
+                if any(review.team.digest == digest and not review.plan.closed for review in self._reviews.values()):
+                    raise DraftConflict("Close the startup review before changing provider settings.")
+                history = await asyncio.to_thread(_launches, store, identity)
+                status = await self._status(store, digest, history.get((version, digest), []))
+                if status["status"] not in _INACTIVE:
+                    raise DraftConflict("Stop this colony before changing its model settings.")
+                team = await asyncio.to_thread(_select, store, identity, version, digest)
+                if "api_key" in data:
+                    settings = await self._client.save_provider(team, data["provider"], data["api_key"])
+                else:
+                    settings = await self._client.remove_provider(team, data["provider"])
+            return {"version": version, "sha256": digest, "host_configured": settings["host_configured"],
+                    "providers": [{key: row[key] for key in ("provider", "configured", "editable", "source")}
+                                  for row in settings["providers"]]}
+
+    async def request(self, store, identity, data):
+        if not data:
+            history = await asyncio.to_thread(_launches, store, identity)
+            return {"deployments": [{"version": version, "sha256": digest} for version, digest in history]}
+        version, digest = data["version"], data["sha256"]
+        if data.get("action") == "control":
+            # The native host fences each instance and serializes decisions.
+            # Do not hold the startup lock while an operator completes a login.
+            history = await asyncio.to_thread(_launches, store, identity)
+            await self._running(store, digest, history.get((version, digest), []), data["instance"])
+            return await self._client.control(digest, data["command"], data["instance"])
+        async with self._lock:
+            history = await asyncio.to_thread(_launches, store, identity)
+            launches = history.get((version, digest), [])
+            answer = await self._act(store, identity, version, digest, launches, data)
+            return {"version": version, "sha256": digest, **answer}
+
+    async def _act(self, store, identity, version, digest, launches, data):
+        action = data.get("action")
+        review = self._reviews.get(identity)
+        if review and review.plan.closed:
+            self._reviews.pop(identity)
+            review = None
+
+        # A previous launch can still be managed after this Guide changes.
+        # No previous revision can enter setup or authorize another launch.
+        if action == "stop":
+            instance = data["instance"]
+            launch = await self._running(store, digest, launches, instance)
+            # The host may need minutes to drain. The page polls for actual
+            # completion and never treats this acknowledgement as a stop.
+            self._stopping[launch] = asyncio.create_task(self._stop(store, digest, launch, instance))
+            return {"status": "stopping"}
+
+        if not action and launches and (not review or review.team.version != version):
+            return await self._status(store, digest, launches)
+
+        team = await asyncio.to_thread(_select, store, identity, version, digest)
+        if not action:
+            if review and review.team == team:
+                return review.view()
+            return await self._status(store, digest, launches)
+        if action == "plan":
+            if review and review.team == team:
+                return review.view()
+            status = await self._status(store, digest, launches)
+            if status["status"] not in _INACTIVE:
+                raise DraftConflict("Check the existing host before starting a new review.")
+            if review:
+                await review.plan.close()
+            plan = await self._client.plan(team)
+            review = _Review(team, str(uuid4()), plan)
+            self._reviews[identity] = review
+            return review.view()
+
+        if not review or review.team != team or review.review_id != data["review_id"]:
+            raise DraftConflict("This startup review expired. Review the saved team again.")
+        if action == "cancel":
+            self._reviews.pop(identity)
+            await review.plan.close()
+            return {"status": "idle"}
+        if action == "setup":
+            reply = await review.plan.setup(data["command"])
+            return {**review.view(), "result": reply["result"]}
+
+        # A second Guide can compile to the same team. Its operator may have
+        # started that host while this review was open.
+        if (await self._status(store, digest, launches))["status"] not in _INACTIVE:
+            raise DraftConflict("Check the existing host before deploying.")
+        launch = str(uuid4())
+
+        async def before_launch():
+            await asyncio.to_thread(_record, store, team, launch)
+
+        exited = await review.plan.deploy(launch, before_launch=before_launch)
+        self._reviews.pop(identity)
+        self._starting[digest] = _Starting(launch, exited, time.monotonic() + 300)
+        return {"status": "starting"}
+
+
+async def handle(request: Request, identity: str, store, browser: BrowserColony, origin: str):
+    """Called only after the server authenticates the local browser and origin."""
+    try:
+        store.identity(identity)
+        data = await _parse(request, origin)
+    except (ValueError, TypeError, RecursionError):
+        raise HTTPException(422, "Expected one saved team selection and a supported colony action.") from None
+    try:
+        return await browser.request(store, identity, data)
+    except (DraftConflict, ColonyError) as error:
+        raise HTTPException(409, str(error)) from None
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, "Check the saved team and local colony status before continuing.") from None
+
+
+async def providers(request: Request, identity: str, store, browser: BrowserColony):
+    """Keep private model settings out of Guide state and operator commands."""
+    try:
+        store.identity(identity)
+        data = await _selection(request, settings=True)
+        if request.method == "POST":
+            fields = set(data) - {"version", "sha256", "provider"}
+            if data.get("provider") not in ("openai", "anthropic", "gemini"):
+                raise ValueError
+            if fields == {"api_key"}:
+                if not isinstance(data["api_key"], str) or not data["api_key"].strip():
+                    raise ValueError
+            elif fields != {"remove"} or data["remove"] is not True:
+                raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise HTTPException(422, "Select the saved team and one supported provider setting.") from None
+    try:
+        return await browser.providers(store, identity, data)
+    except (DraftConflict, ColonyError) as error:
+        raise HTTPException(409, str(error)) from None
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, "Check this team's local model settings before continuing.") from None

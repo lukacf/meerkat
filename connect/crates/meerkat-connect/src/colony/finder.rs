@@ -44,6 +44,9 @@ pub(super) enum Search {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Settings {
     pub model: String,
+    // Browser requests use the reviewed profile's exact provider. An
+    // operator-supplied terminal model still uses Core's normal resolution.
+    pub provider: Option<meerkat_core::Provider>,
     pub search: Search,
 }
 
@@ -52,7 +55,7 @@ pub(super) struct Found {
     pub inspection: Option<Box<PublicInspection>>,
 }
 
-// Only the terminal confirmation below constructs this request. Keep the
+// Only the local operator can confirm a public question. Keep the
 // approved model and search route bound to it across the stdio channel.
 pub(super) struct ConfirmedNeed {
     need: String,
@@ -98,18 +101,36 @@ fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Sea
 }
 
 impl Finder<'_> {
+    /// For one browser-confirmed public question. This cannot share an
+    /// inventory or schema, submit a registry request or authorize a read.
+    #[cfg(unix)]
+    pub(super) async fn ask_public(&self, need: String, keywords: bool) -> Result<Answer> {
+        ReadLead::prompt(&need, self.settings.search == Search::Core)
+            .ok_or("Expected a public description of 1–256 bytes")?;
+        let task = if keywords {
+            Task::Keywords
+        } else {
+            Task::Select {
+                inventory: None,
+                approved_search: self.settings.search,
+            }
+        };
+        self.query(ConfirmedNeed {
+            need,
+            settings: self.settings.clone(),
+            task,
+        })
+        .await
+    }
+
     pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Answer> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
         }
         let (inventory, approved_search) = match request.task {
             Task::Keywords => {
-                let terms = Box::pin(agent::keywords(
-                    self.config,
-                    &self.settings.model,
-                    &request.need,
-                ))
-                .await?;
+                let terms =
+                    Box::pin(agent::keywords(self.config, self.settings, &request.need)).await?;
                 return Ok(Answer::Keywords(terms));
             }
             Task::Select {
@@ -123,7 +144,7 @@ impl Finder<'_> {
                     .ok_or("Missing inspected definition")?;
                 let args = Box::pin(agent::draft(
                     self.config,
-                    &self.settings.model,
+                    self.settings,
                     &found.lead.operation,
                     inspection.input_schema(),
                     &request.need,
@@ -399,7 +420,7 @@ pub(super) fn describe(lead: &ReadLead) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn model_selection_stays_in_the_terminal() {
+    fn model_selection_requires_a_single_visible_id() {
         assert!(model_id("provider/model-1.2").is_ok());
         for bad in ["", "-a", "a b", "a\nb", "a\u{202e}", &"a".repeat(257)] {
             assert!(model_id(bad).is_err());
@@ -409,6 +430,7 @@ mod tests {
     #[tokio::test]
     async fn keyword_request_does_not_consent_to_search_or_follow_a_changed_route() {
         let settings = Settings {
+            provider: None,
             model: "provider/model".into(),
             search: Search::Exa,
         };
@@ -444,6 +466,7 @@ mod tests {
     fn list_only_requires_an_inventory_and_never_changes_host_defaults() {
         for search in [Search::Core, Search::Exa, Search::Off] {
             let settings = Settings {
+                provider: None,
                 model: "provider/model".into(),
                 search,
             };
@@ -482,6 +505,7 @@ mod tests {
     #[tokio::test]
     async fn exa_needs_explicit_consent_for_the_selected_description_and_route() {
         let settings = Settings {
+            provider: None,
             model: "provider/model".into(),
             search: Search::Exa,
         };

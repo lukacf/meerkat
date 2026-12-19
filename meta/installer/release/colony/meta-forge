@@ -6,6 +6,7 @@ if [ -L "$0" ] || [ -L "$root/launch.py" ] || [ ! -f "$root/launch.py" ]; then
     echo "Run meta-forge from an intact, unpacked colony bundle." >&2
     exit 1
 fi
+if [ "$#" -eq 0 ]; then set -- serve --colony; fi
 python=${PYTHON_BIN:-$(command -v python3.12 || command -v python3 || true)}
 case "$python" in
     /*) exec "$python" -I -B -S "$root/launch.py" "$@" ;;

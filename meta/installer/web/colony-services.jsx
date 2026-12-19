@@ -1,0 +1,386 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
+  prepareReads, reviewGroups, scopeKey,
+} from "./colony-services.mjs";
+import { Action, Field } from "./colony-services-fields.jsx";
+import { ColonyFinder } from "./colony-finder.jsx";
+
+function Arguments({ rows = [], change }) {
+  const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
+  return <>
+    <h4>Fixed public arguments</h4>
+    <p>Members and models can see these values. Keep secrets, account details and private data out.
+      Leave this empty only if the operation needs no arguments.</p>
+    {rows.map(({ name, type, value }, index) => <div key={index} className="portable-daily-fields">
+      <Field label="Name" value={name} maxLength={64} onChange={name => edit(index, { name })} />
+      <Field label="Type" value={type} onChange={type => edit(index, { type, value: "" })}>
+        <option value="identifier">Identifier</option>
+        <option value="integer">Whole number</option>
+        <option value="boolean">Boolean</option>
+      </Field>
+      <Field label="Value" value={value} onChange={value => edit(index, { value })}>
+        {type === "boolean" && <>
+          <option value="">Choose…</option><option>true</option><option>false</option>
+        </>}
+      </Field>
+      <Action aria-label={`Remove argument ${index + 1}`} onClick={() => change(rows.filter((_, i) => i !== index))}>Remove</Action>
+    </div>)}
+    {rows.length < 16 && <Action onClick={() => change([...rows, { name: "", type: "identifier", value: "" }])}>
+      Add argument
+    </Action>}
+  </>;
+}
+
+function Registry({ run, select }) {
+  const [keyword, setKeyword] = useState("");
+  const [listings, setListings] = useState(null);
+  return <details>
+    <summary>Find a public server</summary>
+    <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
+    <Field label="Public keyword" value={keyword} maxLength={80} onChange={term => { setKeyword(term); setListings(null); }} />
+    <Action disabled={!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,79}$/.test(keyword)} onClick={() => {
+      setListings(null);
+      run({ action: "registry", keyword, confirm: "search" }, result => setListings(result.listings));
+    }}>Search public registry{keyword && ` for “${keyword}”`}</Action>
+    {listings && <p>{listings.length
+      ? "Unverified results. Check the publisher and endpoint independently before connecting."
+      : "No eligible servers on this page. Try another keyword."}</p>}
+    {listings?.map(({ name, version, endpoint, website }, i) => <div key={i}>
+      <p><bdi>{name}</bdi> · <bdi>{version}</bdi> · <code>{endpoint}</code></p>
+      {website && <p>Website · <bdi>{website}</bdi></p>}
+      <Action onClick={() => select(endpoint)}>Use this address</Action>
+    </div>)}
+  </details>;
+}
+
+function PublicRead({ draft, change, inventory, discover, run, selectUrl }) {
+  const { url, profile, operation, inspection } = draft;
+  const domain = endpointHost(url);
+  const confirm = `inspect ${domain}`;
+  const listed = inventory?.url === url && inventory?.operations;
+  return <>
+    {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
+      <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
+      <Registry run={run} select={selectUrl} />
+      <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
+    </>}
+    <p>Verify the provider independently. Use an address without credentials, query or fragment.</p>
+    {domain && !inspection && <>
+      <p>Connect will contact <code>{url}</code> without an account to list tools. It won’t run them.</p>
+      <Field label={`Type ${confirm} to allow this connection`} value={draft.permission}
+        onChange={permission => change({ permission })} />
+      <Action disabled={draft.permission !== confirm} onClick={() => {
+        change({ permission: "" });
+        discover({ action: "discover", url, confirm });
+      }}>
+        List tools at {domain}
+      </Action>
+      {listed && <>{!listed.length || (profile && !listed.includes(operation))
+        ? <p role="alert">No matching tools. Verify the endpoint or choose a different source.</p>
+        : <>
+          {!profile && <Field label="Operation reported by the server" value={operation}
+            onChange={operation => change({ operation })}>
+            <option value="">Choose an operation…</option>
+            {listed.map(name => <option key={name}>{name}</option>)}
+          </Field>}
+          <Action disabled={!listed.includes(operation)} onClick={() => run({ action: "inspect", url, operation }, result => {
+            if (result.url !== url || result.operation !== operation ||
+              (profile && result.definition_sha256 !== profile.definition_sha256))
+              throw new Error("The tool definition does not match the selection. Choose a different source.");
+            change({ inspection: result, permission: "" });
+          })}>Review tool definition</Action>
+        </>}
+      </>}
+    </>}
+    {inspection && <>
+      <h4>{operation}</h4>
+      <p>Untrusted provider description and input schema</p>
+      <pre>{JSON.stringify({ description: inspection.description, audience: inspection.audience, input_schema: inspection.input_schema }, null, 2)}</pre>
+      <p>Definition SHA-256 <code>{inspection.definition_sha256}</code></p>
+      <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [] })}>Choose again</Action>
+    </>}
+  </>;
+}
+
+function Source({ scope, services, draft, replace, optional, ...actions }) {
+  const { kind, hosted } = draft;
+  const change = patch => replace({ ...draft, confirmed: false, ...patch });
+  const choose = source => {
+    const [type, index] = source.split(":");
+    if (type === "hosted") replace({ source, kind: type, ...services.hosted[index] });
+    else if (type === "profile") {
+      const profile = services.profiles[index];
+      replace({ source, kind: "public", profile, url: profile.endpoint, operation: profile.operation });
+    } else replace({ source, kind: type });
+  };
+  return <section className="portable-workflows" aria-label={`${scope.member} · ${scope.resource}`}>
+    <h4>{scope.member} · {scope.resource}</h4>
+    <p>{scope.operation} · {scope.purpose}</p>
+    <Field label="Source" value={draft.source} onChange={choose}>
+      <option value="">{optional ? "Leave unconfigured" : "Choose a source…"}</option>
+      {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
+        <option key={i} value={`hosted:${i}`}>{identity.publisher}/{identity.name} {identity.version} · {strategy}</option>)}
+      <option value="oauth">MCP service with sign-in</option>
+      {services.allow_public && services.profiles?.map(({ endpoint, operation }, i) =>
+        <option key={i} value={`profile:${i}`}>{operation} · {endpoint}</option>)}
+      {services.allow_public && <option value="public">Public MCP service or registry</option>}
+      <option value="text">Fixed excerpt</option>
+      {!optional && services.allow_report && <option value="report">Local JSON report</option>}
+    </Field>
+    {kind === "text" && <>
+      <p>This text never refreshes. Omit secrets.</p>
+      <Field label="One-line excerpt" value={draft.text} onChange={text => change({ text })} />
+    </>}
+    {kind === "report" && <>
+      <p>Every fresh version is readable. Choose a trusted private JSON file up to 64 KiB with permissions
+        0600 in your own private directory with permissions 0700.</p>
+      <Field label="Absolute path on the host" value={draft.path} onChange={path => change({ path })} />
+      <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
+    </>}
+    {kind === "public" && <PublicRead {...actions} draft={draft} change={change}
+      selectUrl={url => replace({ kind, source: "public", url })} />}
+    {(kind === "oauth" || kind === "hosted") && <>
+      {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
+        <p>Use a verified address without credentials, query or fragment.</p>
+        <Field label="HTTPS MCP endpoint" value={draft.url} maxLength={2048} onChange={url => change({ url })} />
+      </>}
+      <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => change({ operation })} />
+      <p>{optional ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
+      <Field label="Verified account subject ID" value={draft.account} onChange={account => change({ account })} />
+    </>}
+    {(kind === "oauth" || kind === "hosted" || draft.inspection) && <>
+      <Arguments rows={draft.args} change={args => change({ args })} />
+      <p><label><input type="checkbox" checked={!!draft.confirmed}
+        onChange={event => change({ confirmed: event.target.checked })} />
+        I verified that this operation is read-only and these arguments limit all results to <strong>{scope.resource}</strong>.
+      </label></p>
+    </>}
+  </section>;
+}
+
+function Review({ prepared, services, edit, run }) {
+  const [confirm, setConfirm] = useState("");
+  const { review, destination_sha256 } = prepared;
+  const { project } = review;
+  const adding = prepared.epoch != null;
+  const confirmation = approvalText(prepared);
+  const { required, optional } = reviewGroups(review);
+  const omitted = (services.optional ?? []).filter(scope => !optional.some(row => row.tool === scope.tool));
+  const heading = useRef(null);
+  useEffect(() => { heading.current.focus(); }, []);
+  return <section aria-label="Service access review">
+    <h4 ref={heading} tabIndex={-1}>{adding ? "Review additional services" : "Review service access"} · {project}</h4>
+    {adding ? <>
+      <p>Apply these sources to the stopped team at revision <code>{prepared.epoch}</code>.
+        The team stays stopped. You decide when to deploy and grant access.</p>
+      <p role="alert">Existing daily schedules cannot run on the updated team.
+        After deployment, remove the old schedules and review each one again.</p>
+    </> : <p>Approval saves these choices on this computer for future starts, even if you cancel deployment.
+      Check each account, operation and resource now. Replacing an approved source requires a separate project.</p>}
+    {required.length > 0 && <>
+      <h4>Available at startup</h4>
+      <p>These members and their models can read the results from the first turn throughout deployment without another approval.</p>
+      <ReviewedSources rows={required} services={services} />
+    </>}
+    {optional.length > 0 && <>
+      <h4>Optional sources</h4>
+      <p>These reads stay off until you grant access separately after deployment.</p>
+      <ReviewedSources rows={optional} services={services} />
+    </>}
+    {omitted.length > 0 && <p>Left unconfigured · {omitted.map(row => row.member + " / " + row.resource).join(", ")}</p>}
+    <details><summary>{adding ? "Complete service update" : "Complete destination file"}</summary>
+      <pre>{JSON.stringify(review, null, 2)}</pre>
+    </details>
+    <p>{adding ? "Update" : "Destination"} SHA-256 <code>{destination_sha256}</code></p>
+    <Field label={`Type ${confirmation} to approve this service setup`} value={confirm} onChange={setConfirm} />
+    <div className="portable-export-actions">
+      <Action onClick={edit}>Edit sources</Action>
+      <Action primary disabled={confirm !== confirmation} onClick={() => run(approvalCommand(prepared, confirm))}>
+        {adding ? "Apply additional services" : "Approve service setup"}
+      </Action>
+    </div>
+  </section>;
+}
+
+function ReviewedSources({ rows, services }) {
+  return rows.map(row => <div className="portable-workflows" key={row.tool}>
+    <strong>{row.member} · {row.resource}</strong>
+    <p>{row.operation} · {row.purpose} · Tool <code>{row.tool}</code></p>
+    {row.data && <><p>Fixed excerpt</p><pre>{row.data.text}</pre></>}
+    {row.path && <p>Live report · <code>{row.path}</code> · Maximum age {row.max_age_seconds} seconds</p>}
+    {row.server && <>
+      <p>{row.server} · {row.url ?? hostedSource(services, row.hosted).endpoint} · {row.raw_operation}</p>
+      <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>
+      {row.public_definition_sha256 && <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>}
+      <p>Fixed public arguments</p><pre>{JSON.stringify(row.public_arguments, null, 2)}</pre>
+    </>}
+  </div>);
+}
+
+const phases = {
+  authorized: "Signed in",
+  reauth_required: "Sign in again",
+  authorization_required: "Sign-in required",
+  unknown: "Account status unknown",
+};
+
+function Account({ server, services, run }) {
+  const [confirm, setConfirm] = useState("");
+  const phase = services.accounts[server];
+  const scope = services.account_targets?.[server];
+  const send = command => {
+    setConfirm("");
+    run({ action: "account", server, command, confirm: command === "status" ? server : confirm });
+  };
+  return <section className="portable-workflows" aria-label={server}>
+    <h4>{server} · {phases[phase] || phases.unknown}</h4>
+    {scope && <p><code>{scope.origin}</code> · {scope.member} · {scope.resource} · {scope.operation} · {scope.purpose}</p>}
+    <Field label={`Type ${server} to sign in or out`} value={confirm} onChange={setConfirm} />
+    <div className="portable-export-actions">
+      <Action onClick={() => send("status")}>Check account</Action>
+      {phase !== "authorized" && <Action primary disabled={confirm !== server} onClick={() => send("login")}>Sign in</Action>}
+      {phase !== "authorization_required" && <Action disabled={confirm !== server} onClick={() => send("logout")}>Sign out</Action>}
+    </div>
+  </section>;
+}
+
+// The parent keys the initial setup by review ID. A new host revision
+// invalidates drafts and confirmations for the previous stopped team.
+export function ColonyServices(props) {
+  return <ServiceEditor key={props.services.addition?.epoch ?? "initial"} {...props} />;
+}
+
+function ServiceEditor({ services, request, busy, onReady }) {
+  const [drafts, setDrafts] = useState({});
+  const [inventory, setInventory] = useState(null);
+  const [prepared, setPrepared] = useState(null);
+  const [finderId, setFinderId] = useState(null);
+  const [editing, setEditing] = useState(!!services.addition?.pending);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
+  const alert = useRef(null);
+  const { authorized, destination_sha256, interrupted, additions_sha256 = [] } = services;
+  const valid = matchesOptionalReads(services);
+  const addition = valid && services.addition;
+  const adding = !!(authorized && addition && (editing || addition.pending || addition.retry_sha256));
+  const choices = adding ? { ...services, required: [], optional: addition.missing } : services;
+  const { required, optional = [] } = choices;
+  const skip = !required.length && !optional.some(row => drafts[scopeKey(row)]?.kind);
+  const ready = valid && authorized === true && services.ready === true && !adding && !uncertain && !checking;
+  useEffect(() => { onReady(ready); }, [ready, onReady]);
+  useEffect(() => { if (error) alert.current?.focus(); }, [error]);
+
+  async function run(command, accept) {
+    if (busy || checking) return;
+    setError("");
+    setNotice("");
+    setChecking(true);
+    // Every setup action consumes the planner's previous Finder question.
+    setFinderId(null);
+    if (["inspect", "discover"].includes(command.action)) setInventory(null);
+    try {
+      const result = await request(command);
+      accept?.(result);
+      if (command.action === "finder_preview") setFinderId(result?.finder?.review_id);
+      if (command.action === "authorize" || command.action === "skip") {
+        setPrepared(null);
+        setInventory(null);
+        setDrafts({});
+        setEditing(false);
+      }
+      if (command.action === "account") {
+        setUncertain(false);
+        setNotice(result?.message ?? "");
+      }
+    } catch (failure) {
+      if (command.action === "account") setUncertain(true);
+      if (command.action === "authorize") setPrepared(null);
+      setError(failure.message || "The host could not confirm this action. Check the setup again.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  function prepare() {
+    try {
+      if (skip && !interrupted && !adding) return run({ action: "skip" });
+      const draftsInOrder = [...required, ...optional].map(scope => drafts[scopeKey(scope)] ?? {});
+      const command = prepareReads(choices, draftsInOrder);
+      run(command, result => setPrepared(checkPreview(result, choices, command.bindings)));
+    } catch (failure) { setError(failure.message); }
+  }
+
+  function source(scope, optional) {
+    const key = scopeKey(scope);
+    return <Source key={key} scope={scope} services={services} optional={optional}
+      draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
+      discover={command => run(command, result => setInventory({ ...result, key }))}
+      replace={draft => {
+        setError("");
+        setDrafts(current => ({ ...current, [key]: draft }));
+      }} />;
+  }
+
+  if (!valid) return <p role="alert">The proposed services don’t match this team’s optional reads.
+    Cancel setup and reopen the current saved plan.</p>;
+  return <section className="colony-services" aria-label="Service setup">
+    <fieldset disabled={busy || checking}>
+      {(!authorized || adding) && !prepared && <>
+        {adding && addition.retry_sha256 && <p role="alert">A service update was interrupted.
+          Re-enter the same sources and approve them again to recover update SHA-256 <code>{addition.retry_sha256}</code>.</p>}
+        {adding && addition.pending && !Object.keys(drafts).length && !addition.retry_sha256 &&
+          <p role="status">An earlier review is pending. Enter the sources again or discard the update.</p>}
+        {interrupted && <p role="alert">The last setup stopped before the host saved its selection.
+          Re-enter and approve the same choices to continue.</p>}
+        {!interrupted && !addition?.retry_sha256 && (required.length > 0 || optional.length > 0) &&
+          <ColonyFinder services={choices} run={run} finderId={finderId} />}
+        {required.length > 0 && <>
+          <h3>Required services</h3>
+          <p>Choose one source for each startup read. You’ll review the exact settings before approving access.</p>
+          {required.map(scope => source(scope, false))}
+        </>}
+        {optional.length > 0 && <>
+          <h3>{adding ? "Additional optional services" : "Optional services"}</h3>
+          <p>Choose sources for reads you may grant later. Each needs a separate approval after deployment.
+            You can add skipped sources while the colony is stopped.</p>
+          {optional.map(scope => source(scope, true))}
+        </>}
+        <Action primary disabled={skip && (interrupted || adding)} onClick={prepare}>
+          {adding ? "Review additional services" : skip && !interrupted ? "Continue without optional sources" : "Review service access"}
+        </Action>
+      </>}
+      {(!authorized || adding) && prepared && <Review prepared={prepared} services={choices} edit={() => {
+        setPrepared(null);
+        setError("");
+      }} run={run} />}
+      {adding && !addition.retry_sha256 &&
+        <Action onClick={() => run({ action: "skip" })}>Discard service update</Action>}
+      {authorized && !adding && <>
+        <h3>Service setup</h3>
+        {destination_sha256 && <p>Approved destination SHA-256 <code>{destination_sha256}</code></p>}
+        {additions_sha256.map(hash => <p key={hash}>Approved update SHA-256 <code>{hash}</code></p>)}
+        {!destination_sha256 && !additions_sha256.length && <p>No optional sources configured.</p>}
+        {optional.length > 0 && (destination_sha256 || additions_sha256.length > 0) &&
+          <p>After deployment, sign in to optional services as needed and review a separate grant for each read.</p>}
+        {addition?.missing.length > 0 && <>
+          <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>
+          <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
+        </>}
+        {services.servers.length > 0 && <>
+          <p>The host handles sign-in. Follow the provider’s prompts in your browser.</p>
+          <p>Wrong account or operation? Cancel setup and ask the Guide to copy the plan
+            with a new project ID. You can then review fresh sources. The original project keeps its data.</p>
+        </>}
+        {services.servers.map(server => <Account key={server} server={server} services={services} run={run} />)}
+        {ready && <p role="status">Access setup is complete. The host checks live operations when you deploy.</p>}
+        {uncertain && <p>Check the account again before deploying.</p>}
+      </>}
+    </fieldset>
+    {checking && <p role="status">Waiting for the host…</p>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p ref={alert} role="alert" tabIndex={-1}>{error}</p>}
+  </section>;
+}

@@ -312,12 +312,10 @@ closure. A peer message alone cannot transfer ownership. For a fixed local
 workflow, use the workflow's own step handoff and identify any follow-up
 that still needs a person. Never promise order tools on a read-only team.
 For a local portable team with a reviewed workflow, explain how it keeps
-running when relevant. After confirming a daily start, the operator can
-type /background and confirm in the local Mac or Linux terminal. Reopening
-that team offers to stop the host and review results. This does not start
-it again after a reboot. For a supervisor the operator can use /service
-NEW_FILE instead. Saving a profile alone starts nothing. Never claim a
-service is installed or a release is published from an interview.
+running when relevant. Scheduling requires separate operator review.
+A background process can continue after the operator leaves. It does
+not restart after a reboot. Never claim a service is installed or a
+release is published from an interview.
 Before using options:[], check whether context-derived choices could advance
 this decision. If so, offer selectable options and keep free text for unknown
 names or details. One detail needing a written answer does not make the entire
@@ -596,22 +594,16 @@ a logical resource name and a purpose. Keep the full service inventory and
 any unfinished application work in the brief.
 For recurring work, ask where fresh evidence comes from, how old it may
 be and what to do when it is missing. On the local Unix team host, Connect
-can read a changing private JSON report with /report during startup setup.
+can read a changing private JSON report configured during startup review.
 Only suggest it if the operator can supply the report and approves sharing
 future updates with that member's model. Use an exact needs read scope.
 Keep file paths, credentials and actual data out of the Blueprint. Each
 run should request current evidence and report a gap if unavailable.
 For a studio with aggregate usage, distinguish creating a new game from
 improving an existing one. Ask how to measure popularity and identify
-the exact version. The live-arcade example uses analytics.read on
-arcade-usage for game-improvement. Offer a choice of existing aggregate
-analytics or a private arcade on one supervised Unix computer. With the
-arcade, the operator runs the separate example arcade.py with reviewed
-builds. Players choose freely. Each accepted launch and its first Replay
-update the totals and the report includes the unique leader's exact source.
-A tie has no selection. This is separate from a balanced A/B comparison.
-Keep the public service and its deployment explicit if requested. Never
-infer retention or a causal win from visits.
+the exact version. For example, use analytics.read on
+arcade-usage for game-improvement if the operator has a compatible report.
+Never infer retention or a causal win from visits.
 Memory and conversation history cannot guarantee recall of every build
 or originality. Tell the person which history is actually available. If
 the job requires a complete inventory, ask for a release record the team
@@ -623,15 +615,14 @@ in that member's may_request. In the Blueprint only, that producer needs
 tools {"read_only":false} because a read-only class cannot request a write.
 Keep other tools off. The portable export makes every profile read-only.
 Ask before choosing this local handoff.
-The producer can propose a build in chat. For a workflow handoff, give a
-different member a source review step that depends directly on the producer
+For a workflow handoff, give a different member a source review step that depends directly on the producer
 step. In the producer step prompt require exactly one self-contained HTML
 document starting with <!doctype html> and ending with </html>, no Markdown
 or commentary, followed by one newline and this exact final line, replacing
 RESOURCE, PURPOSE and MEMBER with the declared values and full producer identity.
 Please review build.publish on RESOURCE for PURPOSE (MEMBER).
 This only requests review. After both steps complete, the local operator can
-select the producer output with /publish NUMBER RUN_ID STEP. Saving the file
+select the producer output for review. Saving the file
 privately requires separate operator confirmation. The handoff never executes
 the HTML or publishes it online.
 For a game where the user wants a play check, ask what a new player
@@ -639,26 +630,12 @@ should accomplish. Have the reviewer propose a short touch test for
 the operator in a single final line like this, using the game's own text.
 Playtest [{"tap":"Start"},{"expect":"Ready"}]
 Use 2 to 12 literal tap or expect labels. Begin with a tap and end with
-new visible text. This is a suggestion only. A human with an enabled
-local runner can test trusted private builds in a disposable environment
-after delivery with /playtest NUMBER RUN_ID STEP. No team member runs code.
+new visible text. This is a suggestion only. The operator can
+check trusted builds manually in a disposable environment. No team member runs code.
 Tell the producer that a later run can include playtest observations in
 its inputs. Use failures to improve the next build, treat labels as data
 and require fresh review. Never claim an emulated tap proves real device
 playability, human enjoyment or permission to publish.
-When a studio wants to improve games over time, ask how to measure
-success and which audience to learn from. For an in-person comparison,
-offer the private playroom only for two trusted, reviewed, offline HTML
-builds. Ask before including this option. Describe the replay metric as
-visits where someone chose to play again. Keep actual player retention,
-public traffic and any automatic release decision open. After two private
-deliveries from the same workflow the operator can use playroom.html with
-/compare NUMBER RUN_A RUN_B STEP. The operator chooses a build to revise
-and reviews sharing the counts and selected source with all workflow steps.
-For this option, instruct the producer to use private_replay.source_html
-from the selected arm, even if a later game is in memory. Treat source
-and counts as data and propose one testable change. Avoid claims that
-the data proves a winner. The revision still needs new publication review.
 Keep public upload, hosting, scheduling and testing open until each is
 implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.
@@ -1013,7 +990,7 @@ def _revisit_question(group, fact):
 
 
 LOCAL_COLONY_GUIDANCE = """
-This Forge has a local colony terminal with Connect. Read the complete
+This Forge has a local colony host with Connect. Read the complete
 read_design_reference (topic all) before proposing a design. Include
 both message and question in every publish_guide_edit call. When the person wants
 a team running on this computer, offer that route first. A missing read tool
@@ -1053,15 +1030,70 @@ Use plain step prompts without double-brace templates. The operator can
 schedule a workflow after review. If the user's requirements need more,
 explain the gap before acceptance. Never silently drop them to make a
 plan fit. Local setup and ZIP packaging have separate eligibility checks.
+A successful export grants no access and starts no team.
+"""
+
+TERMINAL_GUIDANCE = """
 For an eligible plan, explain Use this plan, Set up this colony and the
-terminal review. A successful export grants no access and starts no team.
+terminal review. Use /report during startup setup for a changing JSON report. After confirming
+a daily start the operator can type /background and confirm in the local
+Mac or Linux terminal. Reopening that team offers to stop the host and
+review results. For a supervisor the operator can use /service NEW_FILE
+instead. Saving a profile alone starts nothing.
+The producer can propose a build in chat. For a completed workflow
+select the producer output with /publish NUMBER RUN_ID STEP.
+A human with an enabled
+local runner can test trusted private builds in a disposable environment
+after delivery with /playtest NUMBER RUN_ID STEP. No team member runs code.
+When a studio wants to improve games over time, ask how to measure
+success and which audience to learn from. For an in-person comparison,
+offer the private playroom only for two trusted, reviewed, offline HTML
+builds. Ask before including this option. Describe the replay metric as
+visits where someone chose to play again. Keep actual player retention,
+public traffic and any automatic release decision open. After two private
+deliveries from the same workflow the operator can use playroom.html with
+/compare NUMBER RUN_A RUN_B STEP. The operator chooses a build to revise
+and reviews sharing the counts and selected source with all workflow steps.
+For this option, instruct the producer to use private_replay.source_html
+from the selected arm, even if a later game is in memory. Treat source
+and counts as data and propose one testable change. Avoid claims that
+the data proves a winner. The revision still needs new publication review.
+For a studio with aggregate usage, distinguish creating a new game from
+improving an existing one. Ask how to measure popularity and identify
+the exact version. The live-arcade example uses analytics.read on
+arcade-usage for game-improvement. Offer a choice of existing aggregate
+analytics or a private arcade on one supervised Unix computer. With the
+arcade, the operator runs the separate example arcade.py with reviewed
+builds. Players choose freely. Each accepted launch and its first Replay
+update the totals and the report includes the unique leader's exact source.
+A tie has no selection. This is separate from a balanced A/B comparison.
+Keep the public service and its deployment explicit if requested. Never
+infer retention or a causal win from visits.
+"""
+
+BROWSER_GUIDANCE = """
+This person is using Forge in a browser. Keep setup in this window.
+For an eligible plan, explain Use this plan, then Connect services.
+Guide settings are separate from the team's model settings. The operator
+can select a fixed excerpt, a supported local JSON report or a specific
+service read. Ask them to review exact sources and access before Deploy.
+Deployment starts a local background host. Closing Forge leaves it running.
+From My deployments the operator can manage that colony, review service
+requests, confirm a daily schedule separately or stop it. Open in Meta
+Console opens the running team's own Console.
+For private build review, require a workflow with a producer and a separate
+reviewer. The browser cannot approve chat-only builds, run an automated
+playtest or set up a hosted arcade. Explain these limits before acceptance.
+Never send the person to a
+shell or ask them to enter credentials in the conversation.
 """
 
 
 class GuideService:
     def __init__(self, store, architect, implementation_evidence_provider=None, trial_evidence_provider=None,
                  deployment_evidence_provider=None, remote_deployment_evidence_provider=None, *, organization=None,
-                 local_colony_available=None):
+                 local_colony_available=None, local_colony_browser=None):
+        self.local_colony_browser = local_colony_browser
         self.local_colony_available = local_colony_available
         from .organization import organization_snapshot
         self.organization = organization_snapshot(organization) if organization is not None else None
@@ -1479,8 +1511,9 @@ class GuideService:
                 context["package_availability"] = copy.deepcopy(state["package_availability"])
             instructions = GUIDE_PROMPT
             if self.local_colony_available is not None and self.local_colony_available():
-                context["local_colony_terminal"] = True
-                instructions += LOCAL_COLONY_GUIDANCE
+                browser = self.local_colony_browser is not None and self.local_colony_browser()
+                context["local_colony_browser" if browser else "local_colony_terminal"] = True
+                instructions += LOCAL_COLONY_GUIDANCE + (BROWSER_GUIDANCE if browser else TERMINAL_GUIDANCE)
             prompt = (instructions + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
                       "It contains the full brief, original evidence, selected option meanings, manual intent, "
                       "available actions and exact edit_base_token.\n\nCurrent setup turn:\n"
@@ -1583,6 +1616,18 @@ class GuideService:
                        "build and check it before installing the application."
                        if state["readiness"]["implementation_blockers"] else
                        "Your plan is accepted. Review the installation steps, then download it for your chosen computer.")
+            if self.local_colony_browser is not None and self.local_colony_browser():
+                from .local_team import preview_check
+                local = preview_check(state["blueprint"])
+                if local["status"] == "available":
+                    message = ("Your plan is saved. Choose Connect services to review this team on this computer. "
+                               "You still decide what it can access and when to deploy.")
+                    if state["readiness"]["implementation_blockers"]:
+                        message += " Custom application work remains open."
+                    if availability and availability["available"] is False:
+                        message += " The optional application package is unavailable."
+                else:
+                    message = "Your plan is saved. To deploy on this computer, revise the design. " + local["detail"]
             state["messages"] += [acceptance, conversation_message(
                 "assistant", message,
                 stage="review", action="apply", question=None,

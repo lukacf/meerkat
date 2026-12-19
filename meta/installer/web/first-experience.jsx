@@ -59,7 +59,7 @@ export function isForgeOpening(state, plan, { pending = false, busy = false, loa
   return hasForgeOpeningContext(state, plan, { pending }) && !busy && !loading && !state.operation;
 }
 
-export function ForgeWelcomeIntro() {
+export function ForgeWelcomeIntro({ colony = false }) {
   const previewId = useId(), preview = useRef(null), previewButton = useRef(null), heading = useRef(null);
   const motion = useIllustrationMotion();
   return <div className="setup-welcome-intro">
@@ -69,7 +69,7 @@ export function ForgeWelcomeIntro() {
         onClick={() => preview.current?.showModal()}>
         <span aria-hidden="true"><OrbitalIllustration mini still={motion.paused} /></span><span>View</span>
       </button>
-      <div className="forge-welcome-mobile-caption"><ForgeWelcomeOrientation /><span>Start with what you need.</span></div>
+      <div className="forge-welcome-mobile-caption"><ForgeWelcomeOrientation colony={colony} /><span>Start with what you need.</span></div>
     </div>
     <span className="forge-welcome-purpose"><i aria-hidden="true" />YOUR FORGE GUIDE</span>
     <h1 ref={heading} tabIndex={-1}>What would you like to get done?</h1>
@@ -102,7 +102,11 @@ export function ForgeWelcomeNext({ needsConnection = false, choicesOnly = false 
   </div>;
 }
 
-export function ForgeWelcomeOrientation({ phase = "idea" }) {
+export function ForgeWelcomeOrientation({ phase = "idea", colony = false }) {
+  if (colony) return <ol className="forge-welcome-orientation colony-journey" aria-label="Colony setup steps">
+    {[["idea", "Describe"], ["shape", "Refine"], ["services", "Connect services"], ["deploy", "Deploy"], ["console", "Meta Console"]]
+      .map(([step, label]) => <li key={step} aria-current={phase === step ? "step" : undefined}>{label}</li>)}
+  </ol>;
   return <ol className="forge-welcome-orientation" aria-label="From idea to your own agent team">
     <li aria-current={phase === "idea" ? "step" : undefined}>Idea</li>
     <li aria-current={phase === "shape" ? "step" : undefined}>Shape</li>

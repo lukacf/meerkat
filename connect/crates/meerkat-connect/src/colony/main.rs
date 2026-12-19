@@ -2,6 +2,12 @@
 //! destination files. Never expose this stream to an agent or the network.
 #[cfg(unix)]
 mod background;
+#[cfg(unix)]
+mod browser;
+#[cfg(unix)]
+mod browser_commands;
+#[cfg(unix)]
+mod console;
 mod daily;
 mod draft;
 mod finder;
@@ -17,7 +23,12 @@ mod reload;
 mod report;
 mod runner;
 mod service;
+#[cfg(unix)]
+mod startup_review;
 mod stdio;
+#[cfg(unix)]
+#[path = "../unique_json.rs"]
+mod unique_json;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use meerkat_connect::{
@@ -170,6 +181,8 @@ enum Mode<'a> {
         #[cfg(unix)] Option<&'a background::Control>,
         #[cfg(not(unix))] std::marker::PhantomData<&'a ()>,
     ),
+    #[cfg(unix)]
+    Browser(uuid::Uuid),
     Direct,
     Guided,
 }
@@ -452,6 +465,10 @@ async fn run_team(
         Ok(resolver)
     };
     let result = match (options.apply_reads_at, expected) {
+        #[cfg(unix)]
+        (None, choice) if matches!(mode, Mode::Browser(_)) => {
+            Box::pin(inputs.open_reviewed(root, choice, resolver)).await
+        }
         (None, Some(selection)) => {
             Box::pin(inputs.resume_selected(root, selection, resolver)).await
         }
@@ -494,12 +511,23 @@ async fn run_team(
     let mut prepared = local.prepared;
     let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
+    #[cfg(unix)]
+    let browser = match mode {
+        Mode::Browser(launch) => Some(background::Control::bind(
+            root,
+            &approved,
+            launch,
+            selected.generation,
+        )?),
+        _ => None,
+    };
     let inputs = reload::Inputs {
         selection: &selected,
         unattended: matches!(mode, Mode::Service(_)),
         #[cfg(unix)]
         background: match mode {
             Mode::Service(control) => control,
+            Mode::Browser(_) => browser.as_ref(),
             _ => None,
         },
         options,
@@ -508,15 +536,30 @@ async fn run_team(
         additions: &additions,
         config,
     };
-    let change = Box::pin(serve(
+    let session = Box::pin(serve(
         prepared,
         accounts,
         guided,
         &inputs,
         &local.generation_dir,
         &local.destination,
-    ))
-    .await?;
+    ));
+    #[cfg(unix)]
+    let change = if let Some(control) = browser.as_ref() {
+        let change = control.observe_browser_shutdown(session).await?;
+        if change.is_some() {
+            return Err("Unexpected change during browser shutdown".into());
+        }
+        change
+    } else {
+        session.await?
+    };
+    #[cfg(not(unix))]
+    let change = session.await?;
+    #[cfg(unix)]
+    if let Some(control) = browser {
+        control.finish().await;
+    }
     Ok(change.map(|change| (change, selected)))
 }
 
@@ -600,6 +643,12 @@ async fn serve(
     if let Some(owner) = &accounts {
         Box::pin(owner.verify_startup(guided)).await?;
     }
+    #[cfg(unix)]
+    let builder = if inputs.browser() {
+        builder.access_controller(console::access()?)
+    } else {
+        builder
+    };
     let runtime = Arc::new(Box::pin(builder.build()).await?);
     let result = loop {
         let change = match Box::pin(stdio::serve(
@@ -635,7 +684,7 @@ async fn serve(
     if !report.cleanup_completed() {
         return Err("incomplete Meta shutdown".into());
     }
-    if change.is_some() || inputs.unattended {
+    if change.is_some() || inputs.unattended || inputs.browser() {
         use meerkat_mobkit::MobTerminalShutdownOutcome;
         if !matches!(&report.mob_terminal_shutdown, MobTerminalShutdownOutcome::Completed(r) if r.is_clean())
             || task.wait().await != meerkat_mob::MobActorTaskWait::Returned
@@ -679,7 +728,15 @@ async fn main() -> Result<()> {
         clap::Command::new("background")
             .about("Check or stop the background host of one local team"),
     ));
+    #[cfg(unix)]
+    let cli = browser::commands(cli);
     let matches = cli.get_matches();
+    #[cfg(unix)]
+    if let Some((name @ ("browser-plan" | "browser-host" | "browser-control"), args)) =
+        matches.subcommand()
+    {
+        return Box::pin(browser::run(name, args)).await;
+    }
     #[cfg(unix)]
     if let Some(args) = matches.subcommand_matches("background") {
         return background::Inspect::from_arg_matches(args)?.run().await;

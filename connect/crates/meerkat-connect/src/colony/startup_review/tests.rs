@@ -1,0 +1,535 @@
+use super::*;
+
+const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
+const PROJECT: &str = "launch-brief";
+
+fn prepare() -> Action {
+    Action::Prepare {
+        bindings: vec![
+            Binding::Text {
+                text: "private excerpt".into(),
+            },
+            Binding::Skip {},
+        ],
+    }
+}
+
+fn authorize(preview: &Value) -> Action {
+    serde_json::from_value(json!({
+        "action":"authorize", "review_id":preview["review_id"],
+        "destination_sha256":preview["destination_sha256"], "confirm":preview["review"]["project"]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn authorization_is_single_use_and_only_exact_bytes_recover() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("state");
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, &root).await?;
+    assert!(!review.ready());
+    let old = review.act(&team, TEAM, &config, &root, prepare()).await?;
+    let latest = review.act(&team, TEAM, &config, &root, prepare()).await?;
+    assert_eq!(old["destination_sha256"], latest["destination_sha256"]);
+    assert_ne!(old["review_id"], latest["review_id"]);
+    assert!(
+        review
+            .act(&team, TEAM, &config, &root, authorize(&old))
+            .await
+            .is_err()
+    );
+    assert!(
+        review
+            .act(&team, TEAM, &config, &root, authorize(&latest))
+            .await
+            .is_err()
+    );
+    for (field, wrong) in [
+        (
+            "destination_sha256",
+            json!(ContentDigest::of_bytes(b"changed")),
+        ),
+        ("review", json!({"project":"other"})),
+    ] {
+        let mut preview = review.act(&team, TEAM, &config, &root, prepare()).await?;
+        preview[field] = wrong;
+        assert!(
+            review
+                .act(&team, TEAM, &config, &root, authorize(&preview))
+                .await
+                .is_err()
+        );
+    }
+    let preview = review.act(&team, TEAM, &config, &root, prepare()).await?;
+    assert!(!root.exists());
+    let row = &preview["review"]["snapshots"][0];
+    assert_eq!(row["tool"], "launch_channel");
+    assert_eq!(row["member"], "researcher:main");
+    assert_eq!(row["operator_reviewed"], false);
+    assert_eq!(row["data"]["text"], "private excerpt");
+    assert!(
+        !review
+            .view(&team, &config)?
+            .to_string()
+            .contains("private excerpt")
+    );
+    review
+        .act(&team, TEAM, &config, &root, authorize(&preview))
+        .await?;
+    assert!(review.ready());
+    assert!(
+        review
+            .act(&team, TEAM, &config, &root, authorize(&preview))
+            .await
+            .is_err()
+    );
+    let file = root.join("startup.json");
+    assert_eq!(fs::read(&file)?, draft::document_bytes(&preview["review"])?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+    }
+    let restored = Review::open(&team, TEAM, &config, &root).await?;
+    assert!(restored.ready());
+    assert_eq!(restored.destination_sha256(), review.destination_sha256());
+    let prior = &review.observed.as_ref().unwrap().0;
+    restored.verify_selection(Some(prior), &[])?;
+    assert!(restored.verify_selection(None, &[]).is_err());
+    let mut changed = prior.clone();
+    changed.generation = Uuid::new_v4();
+    assert!(restored.verify_selection(Some(&changed), &[]).is_err());
+    assert!(
+        restored
+            .verify_selection(
+                Some(prior),
+                &[ContentDigest::of_bytes(b"other").to_string()]
+            )
+            .is_err()
+    );
+    fs::write(&file, b"changed")?;
+    assert!(Review::open(&team, TEAM, &config, &root).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_files_and_uninspected_or_unconfirmed_inputs_never_start_setup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, root).await?;
+    for request in [
+        json!({"action":"discover","url":"https://example.org/mcp","confirm":"inspect example.net"}),
+        json!({"action":"discover","url":"https://example.org/mcp?q=demo","confirm":"inspect example.org"}),
+        json!({"action":"registry","keyword":"example","confirm":"no"}),
+        json!({"action":"inspect","url":"https://example.org/mcp","operation":"read"}),
+        json!({"action":"skip"}),
+        json!({"action":"prepare","bindings":[]}),
+        json!({"action":"prepare","bindings":[{"kind":"skip"},{"kind":"text","text":"not required"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"text","text":"first\nsecond"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"public","url":"https://example.org/mcp",
+            "operation":"read","definition_sha256":ContentDigest::of_bytes(b"unchecked"),
+            "public_arguments":{}, "confirm":"read"},{"kind":"skip"}]}),
+        json!({"action":"prepare","bindings":[{"kind":"oauth","url":"https://example.org/mcp",
+            "operation":"read","account":"subject","public_arguments":{}, "confirm":"no"},{"kind":"skip"}]}),
+        json!({"action":"account","server":"connect-1","command":"login","confirm":"connect-1"}),
+    ] {
+        assert!(
+            review
+                .act(&team, TEAM, &config, root, serde_json::from_value(request)?)
+                .await
+                .is_err()
+        );
+    }
+    let proposal = review.act(&team, TEAM, &config, root, prepare()).await?;
+    let path = root.join("startup.json");
+    fs::write(&path, b"unreviewed")?;
+    fs::write(root.join("existing"), b"other state")?;
+    assert!(
+        review
+            .act(&team, TEAM, &config, root, authorize(&proposal))
+            .await
+            .is_err()
+    );
+    assert!(Review::open(&team, TEAM, &config, root).await.is_err());
+    assert!(!review.ready());
+    Ok(())
+}
+
+#[test]
+fn reject_browser_scope_substitution_and_unknown_secret_fields() {
+    for binding in [
+        json!({"kind":"text","text":"one","member":"other"}),
+        json!({"kind":"text","text":"one","operator_reviewed":true}),
+        json!({"kind":"oauth","url":"https://example.org/mcp","operation":"read",
+            "account":"subject","public_arguments":{}, "confirm":"read","password":"forbidden"}),
+        json!({"kind":"oauth","url":"https://example.org/mcp","operation":"read",
+            "account":"subject","public_arguments":{"id":9007199254740992_u64}, "confirm":"read"}),
+    ] {
+        assert!(
+            serde_json::from_value::<Action>(
+                json!({"action":"prepare","bindings":[binding,{"kind":"skip"}]})
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_access_is_bound_to_the_exact_authorized_startup_server() -> Result<()> {
+    let bytes = include_bytes!("../../../tests/fixtures/portable/paired.json");
+    let team = PortableTeam::parse("launch-desk", bytes)?;
+    let config = Config::default();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut review = Review::open(&team, bytes, &config, root).await?;
+    let action = serde_json::from_value(json!({"action":"prepare","bindings":[
+        {"kind":"oauth","url":"https://calendar.example.invalid/mcp","operation":"get_date",
+         "account":"verified-subject","public_arguments":{"event":42},"confirm":"read"},
+        {"kind":"text","text":"Thursday"}
+    ]}))?;
+    let preview = review.act(&team, bytes, &config, root, action).await?;
+    let route = &preview["review"]["startup_http_reads"][0];
+    assert_eq!(route["member"], "editor:main");
+    assert_eq!(route["public_arguments"], json!({"event":42}));
+    assert_eq!(preview["review"]["snapshots"][0]["member"], "research:main");
+    review
+        .act(&team, bytes, &config, root, authorize(&preview))
+        .await?;
+    let view = review.view(&team, &config)?;
+    assert!(view["authorized"] == true && !review.ready());
+    assert_eq!(view["servers"], json!(["connect-1"]));
+    assert_eq!(
+        view["account_targets"]["connect-1"]["origin"],
+        "https://calendar.example.invalid"
+    );
+    assert_eq!(view["accounts"]["connect-1"], "authorization_required");
+    assert!(!view.to_string().contains("verified-subject"));
+    for (server, confirm) in [("connect-2", "connect-2"), ("connect-1", "connect-2")] {
+        let action = Action::Account {
+            server: Id::new(server)?,
+            command: Command::Login,
+            confirm: confirm.into(),
+        };
+        assert!(
+            review
+                .act(&team, bytes, &config, root, action)
+                .await
+                .is_err()
+        );
+    }
+    let status = Action::Account {
+        server: Id::new("connect-1")?,
+        command: Command::Status,
+        confirm: "connect-1".into(),
+    };
+    let result = review.act(&team, bytes, &config, root, status).await?;
+    assert_eq!(result["message"], "Account sign-in required.");
+    assert!(!review.ready());
+    Ok(())
+}
+
+#[tokio::test]
+async fn optional_only_team_can_skip_or_configure_without_granting() -> Result<()> {
+    let mut source: Value = serde_json::from_slice(TEAM)?;
+    source["requirements"]["needs"] = json!([]);
+    let bytes = serde_json::to_vec(&source)?;
+    let team = PortableTeam::parse(PROJECT, &bytes)?;
+    let config = Config::default();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("private");
+    let mut review = Review::open(&team, &bytes, &config, &root).await?;
+    assert!(!review.ready());
+    assert!(review.destination_sha256().is_none());
+    let view = review.view(&team, &config)?;
+    assert_eq!(view["required"], json!([]));
+    assert_eq!(view["optional"][0]["resource"], "project-documents");
+    let skip = serde_json::from_value(json!({"action":"skip"}))?;
+    review.act(&team, &bytes, &config, &root, skip).await?;
+    assert!(review.ready());
+    assert!(!root.exists());
+
+    let mut review = Review::open(&team, &bytes, &config, &root).await?;
+    let optional = |binding| Action::Prepare {
+        bindings: vec![binding],
+    };
+    let report = Binding::Report {
+        path: "/private/report".into(),
+        max_age_seconds: 30,
+    };
+    assert!(
+        review
+            .act(&team, &bytes, &config, &root, optional(report))
+            .await
+            .is_err()
+    );
+    let text = Binding::Text {
+        text: "optional evidence".into(),
+    };
+    let preview = review
+        .act(&team, &bytes, &config, &root, optional(text))
+        .await?;
+    assert_eq!(preview["review"]["snapshots"][0]["operator_reviewed"], true);
+    let route = serde_json::from_value(
+        json!({"kind":"oauth","url":"https://docs.example.invalid/mcp",
+        "operation":"read","account":"subject","public_arguments":{}, "confirm":"read"}),
+    )?;
+    let preview = review
+        .act(&team, &bytes, &config, &root, optional(route))
+        .await?;
+    assert!(preview["review"].get("startup_http_reads").is_none());
+    assert_eq!(
+        preview["review"]["http_reads"][0]["resource"],
+        "project-documents"
+    );
+    review
+        .act(&team, &bytes, &config, &root, authorize(&preview))
+        .await?;
+    let restored = Review::open(&team, &bytes, &config, &root).await?;
+    assert_eq!(restored.view(&team, &config)?["servers"], json!([]));
+    assert!(restored.ready() && restored.destination_sha256().is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hosted_pins_and_report_paths_are_validated_offline() -> Result<()> {
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut review = Review::open(&team, TEAM, &config, root).await?;
+    let view = review.view(&team, &config)?;
+    let mut binding = json!({
+        "kind":"hosted", "hosted":view["hosted"][0]["hosted"],
+        "operation":"get_history", "public_arguments":{}, "account":"subject", "confirm":"read"
+    });
+    let prepare_binding = |binding: &Value| {
+        serde_json::from_value::<Action>(
+            json!({"action":"prepare","bindings":[binding,{"kind":"skip"}]}),
+        )
+    };
+    let preview = review
+        .act(&team, TEAM, &config, root, prepare_binding(&binding)?)
+        .await?;
+    assert_eq!(
+        preview["review"]["startup_http_reads"][0]["hosted"],
+        binding["hosted"]
+    );
+    binding["hosted"]["library_digest"] = json!(ContentDigest::of_bytes(b"changed"));
+    assert!(
+        review
+            .act(&team, TEAM, &config, root, prepare_binding(&binding)?)
+            .await
+            .is_err()
+    );
+    let mut report =
+        json!({"kind":"report","path":"/private/never-read.json","max_age_seconds":120});
+    let preview = review
+        .act(&team, TEAM, &config, root, prepare_binding(&report)?)
+        .await?;
+    assert_eq!(
+        preview["review"]["startup_reports"][0]["path"],
+        report["path"]
+    );
+    report["path"] = json!("/private/../other");
+    assert!(
+        review
+            .act(&team, TEAM, &config, root, prepare_binding(&report)?)
+            .await
+            .is_err()
+    );
+    assert!(root.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_setup_requires_exact_fresh_review_without_disclosing_the_orphan() -> Result<()>
+{
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let config = Config::default();
+    let mut review = Review::open(&team, TEAM, &config, root).await?;
+    let preview = review.act(&team, TEAM, &config, root, prepare()).await?;
+    let file = root.join("startup.json");
+    let bytes = draft::document_bytes(&preview["review"])?;
+    draft::save_private(&file, &bytes)?;
+    let mut restored = Review::open(&team, TEAM, &config, root).await?;
+    let view = restored.view(&team, &config)?;
+    assert_eq!(view["interrupted"], true);
+    assert!(!view.to_string().contains("private excerpt"));
+    assert!(!restored.ready());
+    assert!(
+        restored
+            .act(&team, TEAM, &config, root, authorize(&preview))
+            .await
+            .is_err()
+    );
+    let wrong = Action::Prepare {
+        bindings: vec![
+            Binding::Text {
+                text: "different".into(),
+            },
+            Binding::Skip {},
+        ],
+    };
+    let revised = restored.act(&team, TEAM, &config, root, wrong).await?;
+    assert!(
+        restored
+            .act(&team, TEAM, &config, root, authorize(&revised))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&file)?, bytes);
+    let new = restored.act(&team, TEAM, &config, root, prepare()).await?;
+    restored
+        .act(&team, TEAM, &config, root, authorize(&new))
+        .await?;
+    assert!(restored.ready());
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_discovery_obeys_the_destination_host_before_touching_any_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let mut config = Config::default();
+    config.confinement.all = Some(meerkat_core::LaunchConfinement::TrustedHost);
+    let mut review = Review::open(&team, TEAM, &config, dir.path()).await?;
+    let view = review.view(&team, &config)?;
+    assert_eq!(view["allow_public"], false);
+    assert_eq!(view["profiles"], json!([]));
+    for action in [
+        Action::Registry {
+            keyword: "invalid keyword".into(),
+            confirm: "search".into(),
+        },
+        Action::Discover {
+            url: "https://example.invalid/mcp".into(),
+            confirm: "cancel".into(),
+        },
+        Action::Inspect {
+            url: "https://example.invalid/mcp".into(),
+            operation: Id::new("get")?,
+        },
+    ] {
+        let error = review
+            .act(&team, TEAM, &config, dir.path(), action)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("disabled by the destination host")
+        );
+    }
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let project = "browser-stopped-update";
+    let mut source: Value =
+        serde_json::from_str(&std::str::from_utf8(TEAM)?.replace(PROJECT, project))?;
+    source["requirements"]["needs"] = json!([]);
+    let bytes = serde_json::to_vec(&source)?;
+    let team = PortableTeam::parse(project, &bytes)?;
+    let config = Config::default();
+    let mut initial = Review::open(&team, &bytes, &config, root).await?;
+    initial
+        .act(&team, &bytes, &config, root, Action::Skip {})
+        .await?;
+    let files = initial.files(root)?;
+    let host = initial.deployment(project, &bytes, &config, &files, None)?;
+    let local = Box::pin(host.open_reviewed(root, None, |_| panic!("unexpected account"))).await?;
+    let runtime = Box::pin(local.prepared.builder.build()).await?;
+    assert!(Review::open(&team, &bytes, &config, root).await.is_err());
+    assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    drop(runtime);
+
+    let mut stopped = Review::open(&team, &bytes, &config, root).await?;
+    let mut stale = Review::open(&team, &bytes, &config, root).await?;
+    let view = stopped.view(&team, &config)?;
+    let addition = &view["addition"];
+    assert_eq!(addition["missing"].as_array().unwrap().len(), 1);
+    assert_eq!(addition["missing"][0]["resource"], "project-documents");
+    assert!(addition["retry_sha256"].is_null());
+    let choose = || Action::Prepare {
+        bindings: vec![Binding::Text {
+            text: "optional evidence".into(),
+        }],
+    };
+    let confirm = |preview: &Value| Action::Authorize {
+        review_id: serde_json::from_value(preview["review_id"].clone()).unwrap(),
+        destination_sha256: serde_json::from_value(preview["destination_sha256"].clone()).unwrap(),
+        confirm: format!("apply {}", preview["epoch"].as_str().unwrap()),
+    };
+    let preview = stopped.act(&team, &bytes, &config, root, choose()).await?;
+    assert_eq!(preview["epoch"], addition["epoch"]);
+    assert_eq!(preview["review"]["snapshots"][0]["operator_reviewed"], true);
+    assert!(!stopped.ready());
+    assert!(
+        stopped
+            .act(&team, &bytes, &config, root, authorize(&preview))
+            .await
+            .is_err()
+    );
+    assert!(
+        stopped
+            .act(&team, &bytes, &config, root, confirm(&preview))
+            .await
+            .is_err()
+    );
+    assert!(!root.join("reads").exists());
+    stopped.act(&team, &bytes, &config, root, choose()).await?;
+    stopped
+        .act(&team, &bytes, &config, root, Action::Skip {})
+        .await?;
+    assert!(stopped.ready());
+
+    let preview = stopped.act(&team, &bytes, &config, root, choose()).await?;
+    let old = stale.act(&team, &bytes, &config, root, choose()).await?;
+    stopped
+        .act(&team, &bytes, &config, root, confirm(&preview))
+        .await?;
+    assert!(
+        stale
+            .act(&team, &bytes, &config, root, confirm(&old))
+            .await
+            .is_err()
+    );
+    assert!(!stale.ready());
+    let current = stopped.view(&team, &config)?;
+    assert_eq!(
+        current["additions_sha256"],
+        json!([preview["destination_sha256"]])
+    );
+    assert!(current["addition"].is_null());
+    assert!(
+        stopped
+            .act(&team, &bytes, &config, root, choose())
+            .await
+            .is_err()
+    );
+    assert!(!root.join("startup.json").exists());
+    let files = stopped.files(root)?;
+    let deployment = stopped.deployment(project, &bytes, &config, &files, None)?;
+    let next = Box::pin(deployment.open_reviewed(root, Some(&local.selection), |_| {
+        panic!("unexpected account")
+    }))
+    .await?;
+    assert_eq!(next.prepared.optional_reads.len(), 1);
+    assert!(next.prepared.unconfigured_reads.is_empty());
+    assert!(next.update.is_none());
+    Ok(())
+}

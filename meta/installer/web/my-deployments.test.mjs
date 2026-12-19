@@ -42,8 +42,12 @@ test('bounded enumeration stops queued work and suppresses late results after vi
 const require = createRequire(import.meta.url), React = require('react'), { act } = React;
 const { JSDOM } = createRequire(resolve(fileURLToPath(new URL('.', import.meta.url)), '../../console/package.json'))('jsdom');
 const { MyDeployments } = await loadTestModule('my-deployments.jsx', { loader: { '.css': 'empty' } });
-async function mounted(read, verify) {
+async function mounted(read, verify, browserColony = false) {
   const dom = new JSDOM('<button id="opener">My deployments</button><div id="root"></div>', { url: 'http://offline.test/' });
+  if (browserColony) {
+    dom.reconfigure({ url: 'http://127.0.0.1:4010/' });
+    dom.window.sessionStorage.setItem('forge.colony.session', 'z'.repeat(43));
+  }
   dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const calls = [], opened = [];
@@ -62,7 +66,7 @@ async function mounted(read, verify) {
   const click = async text => { assert.ok(button(text), text); await act(async () => { button(text).click(); await settle(); }); };
   function Harness() {
     const [open, setOpen] = React.useState(true);
-    return open ? React.createElement(MyDeployments, { Icon: () => null, onClose: () => setOpen(false),
+    return open ? React.createElement(MyDeployments, { browserColony, Icon: () => null, onClose: () => setOpen(false),
       onOpenSetup: id => opened.push(id) }) : null;
   }
   try {
@@ -203,4 +207,71 @@ test('receipt-read authentication failures remain authoritative while ordinary p
     return null;
   });
   assert.equal(denied[0].unknown, true);
+});
+
+test('an earlier colony revision can be managed without deploying the latest guide', async () => {
+  const previous = { version: 2, sha256: 'a'.repeat(64) };
+  const base = `/api/guide/${setup.id}`;
+  const commands = [];
+  await mounted(async (url, options) => {
+    if (url.startsWith('/api/guide/list')) return { setups: [setup] };
+    if (url === base) return { id: setup.id, version: 7 };
+    if (url === base + '/colony' && !options.body) return { deployments: [previous] };
+    if (url === base + '/colony?' + new URLSearchParams(previous))
+      return { ...previous, status: 'running', instance: 'old' };
+    if (options.body) {
+      commands.push(JSON.parse(options.body));
+      return { reads: [], schedules: [], workflows: {} };
+    }
+    return null;
+  }, async ({ document, click, button, settle }) => {
+    assert.match(document.body.textContent, /Local colony · Revision 2/);
+    await click('Open and manage');
+    assert.equal(commands.length, 0);
+    await click('Manage colony');
+    await act(settle);
+    assert.ok(button('Open in Meta Console'));
+    assert.ok(!button('Deploy'));
+    assert.deepEqual(commands, [{ ...previous, instance: 'old', action: 'control', command: { action: 'controls' } }]);
+    await click('Close review');
+    assert.ok(button('Manage colony'));
+  }, true);
+});
+
+test('a saved colony key without a deployment is removable only after explicit review of its current revision', async () => {
+  const record = { provider: 'anthropic', sha256: '1'.repeat(64), revision: '2'.repeat(64) };
+  const commands = [];
+  await mounted(async (url, options) => {
+    if (url.startsWith('/api/guide/list')) return { setups: [] };
+    assert.equal(url, '/api/colony/saved-providers');
+    assert.equal(options.headers['X-Forge-Colony'], 'z'.repeat(43));
+    assert.equal(options.credentials, 'omit');
+    if (options.body) {
+      commands.push(JSON.parse(options.body));
+      if (commands.length === 1) throw new Error('private-canary');
+      return { saved: [] };
+    }
+    return { saved: [{ ...record, api_key: 'private-canary' }] };
+  }, async ({ document, click, button }) => {
+    await click('Check saved keys');
+    assert.match(document.body.textContent, /Anthropic/);
+    assert.ok(document.body.textContent.includes(record.sha256));
+    assert.doesNotMatch(document.body.textContent, /private-canary|222222222/);
+    await click('Remove saved key');
+    assert.match(document.body.textContent, /keep their current key until stopped/);
+    await click('Keep key');
+    assert.deepEqual(commands, []);
+    await click('Remove saved key');
+    await click('Confirm removal');
+    assert.match(document.body.textContent, /Removal was not confirmed/);
+    assert.doesNotMatch(document.body.textContent, /private-canary/);
+    assert.ok(!button('Confirm removal'));
+    assert.deepEqual(commands, [{ ...record, remove: true }]);
+    record.revision = '3'.repeat(64);
+    await click('Check saved keys');
+    await click('Remove saved key');
+    await click('Confirm removal');
+    assert.deepEqual(commands[1], { ...record, remove: true });
+    assert.match(document.body.textContent, /No saved colony keys/);
+  }, true);
 });

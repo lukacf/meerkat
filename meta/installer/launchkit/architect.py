@@ -1150,7 +1150,8 @@ class ArchitectService:
             checks = [{"label": "Selected runtime source support", "status": "not-evaluated",
                 "scope": "unselected_runtime_preview",
                 "detail": "Blueprint authoring is valid. This preview has no selected runtime and cannot establish package support. Read the current guided_setup.package_availability source-authoring requirements; the host rechecks the exact saved candidate and selected artifacts before Build."}]
-        if self.guide_context and self.guide_context.get("local_colony_terminal") is True:
+        if self.guide_context and any(self.guide_context.get(mode) is True for mode in
+                                      ("local_colony_terminal", "local_colony_browser")):
             from .local_team import preview_check
             checks = [*checks, preview_check(candidate)]
         return candidate.model_dump(mode="json"), {"valid": True, "checks": checks,

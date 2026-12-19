@@ -94,7 +94,7 @@ function BuildPublications({ requests, flows }) {
   </section>;
 }
 
-function WorkflowSharing({ plan, localSetup }) {
+function WorkflowSharing({ plan, localSetup, browser }) {
   if (!plan.flows?.length) return null;
   return <section className="portable-workflows" aria-label="Workflow data sharing">
     <h3>Workflow data sharing</h3>
@@ -117,11 +117,11 @@ function WorkflowSharing({ plan, localSetup }) {
             <details><summary>Step instructions</summary><p>{step.prompt}</p></details>
           </li>)}
         </ul>
-        <details>
+        {!browser && <details>
           <summary>Run {flow.name} {localSetup ? "in the terminal" : "on the example host"}</summary>
           <p>After startup, enter <code>/run {flow.id}</code> for one run with empty inputs.
             Use <code>/status RUN_ID</code> with the ID it returns to check the result.</p>
-        </details>
+        </details>}
       </div>;
     })}
   </section>;
@@ -154,7 +154,7 @@ function LocalReadSetup({ needs, optional, finder }) {
   </>;
 }
 
-export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, children }) {
+export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, browser = false, children }) {
   const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
   const { project } = team.requirements;
   const publications = team.schema_version === 2
@@ -165,8 +165,9 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
   return (
     <section aria-label="Portable team definition" className="portable-team-review">
       {localSetup ? <>
-        <p>You can run this team on your computer. Custom apps are separate.
-          Check the full instructions here or in the terminal before approving startup.</p>
+        {browser ? <p>Review the members and their instructions before starting this team on your computer.
+          Custom applications are separate.</p> : <p>You can run this team on your computer. Custom apps are separate.
+          Check the full instructions here or in the terminal before approving startup.</p>}
         <ul aria-label="Colony members" className="local-colony-members">
           {team.roster.map(member => <li key={member.identity}>
             <strong>{member.display_name || member.identity}</strong>
@@ -175,7 +176,17 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
             {member.labels?.role && <p>{member.labels.role}</p>}
           </li>)}
         </ul>
-        {(needs || optional) && <LocalReadSetup needs={needs} optional={optional} finder={localFinder} />}
+        {browser && <>
+          {team.edges?.length > 0 && <details>
+            <summary>Who can message whom</summary>
+            <ul>{team.edges.map(({ a, b }) => <li key={JSON.stringify([a, b])}>{a} ↔ {b}</li>)}</ul>
+          </details>}
+          <details>
+            <summary>Member instructions and model settings</summary>
+            <pre>{team.definition_toml}</pre>
+          </details>
+        </>}
+        {!browser && (needs || optional) && <LocalReadSetup needs={needs} optional={optional} finder={localFinder} />}
       </> : <>
         <div className="subheading">
           <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
@@ -183,8 +194,8 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
         <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
       </>}
       {(needs || optional) && <MemberReads plan={plan} />}
-      {publications.length > 0 && <BuildPublications requests={publications} flows={plan.flows} />}
-      <WorkflowSharing plan={plan} localSetup={localSetup} />
+      {publications.length > 0 && <BuildPublications requests={publications} flows={browser ? null : plan.flows} />}
+      <WorkflowSharing plan={plan} localSetup={localSetup} browser={browser} />
       {!localSetup && requirements.length > 0 && (
         <details>
           <summary>Prepare the destination host</summary>
@@ -215,7 +226,7 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
       )}
       <details>
         <summary>Inspect {plan.project.slug}.team.json</summary>
-        {localSetup && <p>Check the SHA-256 shown in the terminal against this value.
+        {localSetup && <p>{browser ? "Team SHA-256" : "Check the SHA-256 shown in the terminal against this value."}
           <code className="portable-team-pin">{validation.portable_team_sha256}</code></p>}
         <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
       </details>
@@ -235,7 +246,7 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
             onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} />
         </label>
       </>}
-      {plan.flows?.length > 0 && <details>
+      {!browser && plan.flows?.length > 0 && <details>
         <summary>Run once or every day</summary>
         <p>At the destination operator prompt, use <code>/flows</code> to check the steps.
           Choose a workflow and replace the example time and time zone before confirming a daily run.</p>

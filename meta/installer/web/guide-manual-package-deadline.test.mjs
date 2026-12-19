@@ -47,10 +47,11 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
+  const browser = scenario?.startsWith('browser');
   const unsupportedColony = scenario === 'terminal-unsupported';
-  const plainColony = scenario === 'terminal-plain' || unsupportedColony;
+  const plainColony = scenario === 'terminal-plain' || scenario === 'browser-plain' || unsupportedColony;
   const localFinder = scenario === 'terminal-finder';
-  const localSetup = plainColony || localFinder;
+  const localSetup = plainColony || localFinder || browser;
   const terminal = scenario?.startsWith('terminal');
   const offers = [];
   const checkedApplication = kind === 'checked-application' || portable;
@@ -146,6 +147,7 @@ async function manualExportRecovery(kind, scenario = null) {
     validation.local_team_unavailable = 'Every member without a build.publish request must declare read_only.';
   } else if (terminal || serviceHold) validation.local_team_terminal = true;
   if (localFinder || scenario === 'terminal-daily') validation.local_team_finder = 'exa';
+  if (browser) validation.local_team_browser = true;
   if (scenario === 'valid') validation.local_team_terminal = 'true';
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
@@ -156,6 +158,11 @@ async function manualExportRecovery(kind, scenario = null) {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://offline.test/', pretendToBeVisual: true });
+  const session = 'x'.repeat(43);
+  if (browser) {
+    dom.reconfigure({ url: 'http://127.0.0.1:4000/' });
+    dom.window.sessionStorage.setItem('forge.colony.session', session);
+  }
   if (localSetup) {
     // JSDOM has no modal dialog methods. Chromium covers the native modal.
     dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -175,6 +182,16 @@ async function manualExportRecovery(kind, scenario = null) {
       read.started = true; return pending;
     } };
   }
+  const selection = { version: a.version, sha256: validation.portable_team_sha256 };
+  const colony = `/api/guide/${a.id}/colony`;
+  const commands = [];
+  const scope = { ...need, member: 'lead:main', tool: 'issues' };
+  const review = { ...selection, status: 'review', review_id: 'review-1', team: validation.portable_team,
+    services: { required: plainColony ? [] : [scope], servers: [], ready: plainColony, authorized: plainColony } };
+  const destination = 'c'.repeat(64), settings = [];
+  const modelSettings = configured => Response.json({ ...selection, host_configured: plainColony,
+    providers: plainColony ? [] : [{ provider: 'openai', source: configured ? 'saved' : null, editable: true, configured }] });
+  let host = { ...selection, status: 'idle' };
   const replacements = { window: dom.window, document, navigator: dom.window.navigator, HTMLElement: dom.window.HTMLElement,
     requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
     cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window), IS_REACT_ACT_ENVIRONMENT: true,
@@ -188,6 +205,41 @@ async function manualExportRecovery(kind, scenario = null) {
     clearTimeout(token) { if (!deadlines.delete(token)) realClearTimeout(token); },
     async fetch(url, options = {}) {
       const method = options.method || 'GET'; calls.push({ url, method });
+      if (browser && url.startsWith(colony)) {
+        assert.equal(options.headers['X-Forge-Colony'], session);
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'error');
+        if (url === colony + '/providers?' + new URLSearchParams(selection))
+          return modelSettings(false);
+        if (url === colony + '/providers') {
+          const data = JSON.parse(options.body);
+          settings.push(data);
+          return modelSettings(!data.remove);
+        }
+        if (method === 'GET') {
+          assert.equal(url, colony + '?' + new URLSearchParams(selection));
+          return Response.json(host);
+        }
+        const body = JSON.parse(options.body);
+        commands.push(body);
+        switch (body.action) {
+          case 'plan': return Response.json(host = review);
+          case 'cancel': return Response.json(host = { ...selection, status: 'idle' });
+          case 'setup':
+            if (body.command.action === 'prepare') return Response.json({ ...review, result: {
+              destination_sha256: destination, review_id: 'sources', review: { project: 'workshop-a',
+                snapshots: [{ ...scope, operator_reviewed: false, data: { text: 'One fixed excerpt' } }] },
+            } });
+            return Response.json({ ...review, services: { ...review.services, ready: true, authorized: true,
+              destination_sha256: destination }, result: {} });
+          case 'deploy':
+            host = { ...selection, status: 'running', instance: 'host-1' };
+            throw new Error('Lost deployment response');
+          case 'control': return Response.json({ reads: [], schedules: [], workflows: {} });
+          case 'stop': return Response.json(host = { ...selection, status: 'unconfirmed', detail: 'No host is responding.' });
+        }
+        assert.fail('Unexpected operation');
+      }
       if (terminal && url === `/api/guide/${a.id}/local-team`) {
         return new Promise(resolve => offers.push({ options, resolve }));
       }
@@ -275,8 +327,80 @@ async function manualExportRecovery(kind, scenario = null) {
     const { createRoot } = require('react-dom/client');
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, architect: { available: true, status: 'ready' } } })); await settle(); });
+      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, local_team_browser: browser === true, architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
+    if (browser) {
+      assert.deepEqual(commands, []);
+      await click(named('Connect services'));
+      await observeRead(0);
+      await finish(held[0]);
+      const modal = document.querySelector('dialog[aria-label="Set up this colony"]');
+      assert.ok(modal);
+      assert.deepEqual(commands, [], 'No startup plan before provider settings review');
+      if (!plainColony) {
+        const key = modal.querySelector('input[type="password"]');
+        await setField(key, 'fixture-key');
+        assert.equal(named('Review team and services').disabled, true);
+        await click(named('Save key'));
+        assert.equal(key.value, '');
+        assert.deepEqual(settings, [{ ...selection, provider: 'openai', api_key: 'fixture-key' }]);
+        assert.doesNotMatch(JSON.stringify([...values.values(), ...Object.values(dom.window.sessionStorage)]), /fixture-key/);
+        await click(named('Remove key'));
+        assert.equal(settings.length, 1);
+        await click(named('Confirm removal'));
+        assert.deepEqual(settings.at(-1), { ...selection, provider: 'openai', remove: true });
+      }
+      await click(named('Review team and services'));
+      assert.match(modal.textContent, /shares the full output/);
+      assert.doesNotMatch(modal.textContent, /terminal|\/daily|\/run |\/status|Save team JSON/i);
+      assert.deepEqual(commands, [{ ...selection, action: 'plan' }]);
+      if (!plainColony) {
+        assert.equal(named('Deploy').disabled, true, 'Required services block startup');
+        await setField(modal.querySelector('.colony-services select'), 'text');
+        await setField(modal.querySelector('.colony-services input'), 'One fixed excerpt');
+        await click(named('Review service access'));
+        assert.deepEqual(commands.at(-1), { ...selection, action: 'setup', review_id: 'review-1',
+          command: { action: 'prepare', bindings: [{ kind: 'text', text: 'One fixed excerpt' }] } });
+        assert.equal(named('Deploy').disabled, true, 'Preparing sources does not grant access');
+        await setField(modal.querySelector('.colony-services input'), 'workshop-a');
+        await click(named('Approve service setup'));
+        assert.deepEqual(commands.at(-1), { ...selection, action: 'setup', review_id: 'review-1',
+          command: { action: 'authorize', review_id: 'sources', destination_sha256: destination, confirm: 'workshop-a' } });
+        assert.equal(named('Deploy').disabled, false, 'Deployment is a separate decision');
+        await click(named('Cancel setup'));
+        assert.ok(!document.querySelector('dialog'));
+        assert.deepEqual(commands.at(-1), { ...selection, action: 'cancel', review_id: 'review-1' });
+        return;
+      }
+      assert.equal(named('Deploy').disabled, false);
+      await click(named('Deploy'));
+      assert.deepEqual(commands.at(-1), { ...selection, action: 'deploy', review_id: 'review-1' });
+      assert.match(modal.textContent, /could not confirm/);
+      await click(named('Check status'));
+      await act(settle);
+      assert.deepEqual(commands.at(-1), { ...selection, action: 'control', command: { action: 'controls' }, instance: 'host-1' });
+      assert.equal(commands.filter(c => c.action === 'deploy').length, 1);
+      assert.equal(named('Open in Meta Console').disabled, false);
+      await click(named('Stop colony'));
+      assert.equal(commands.at(-1).action, 'control');
+      await click(named('Confirm stop'));
+      assert.deepEqual(commands.at(-1), { ...selection, action: 'stop', instance: 'host-1' });
+      assert.match(modal.textContent, /did not confirm shutdown/);
+      assert.doesNotMatch(modal.textContent, /This colony is stopped/);
+      assert.equal(named('Review team and services').disabled, false);
+      host = { ...selection, status: 'running', instance: 'host-1', detail: 'Shutdown failed. Try again.' };
+      await click(named('Check status'));
+      assert.match(modal.textContent, /Shutdown failed/);
+      assert.equal(commands.filter(c => c.action === 'stop').length, 1);
+      await click(named('Stop colony'));
+      await click(named('Confirm stop'));
+      host = { ...selection, status: 'stopped' };
+      await click(named('Check status'));
+      assert.match(modal.textContent, /This colony is stopped/);
+      assert.equal(downloads.length, 0);
+      assert.equal(composer().value, noteA);
+      return;
+    }
     if (localSetup) {
       const button = named('Set up this colony');
       assert.equal(button.disabled, false);
@@ -570,6 +694,8 @@ async function manualExportRecovery(kind, scenario = null) {
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
+  ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
+  ['browser-service', 'requires startup services and allows canceling the review before deploy'],
   ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],
   ['terminal-plain', 'offers local setup even without a missing tool or a pending package'],
   ['terminal-finder', 'displays the validated local finder without forwarding it to the terminal'],

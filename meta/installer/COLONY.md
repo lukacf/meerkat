@@ -1,4 +1,7 @@
-# Run Forge and Connect from the 0.9.28 source tree
+# Run Forge and Connect from source
+
+The browser workflow targets 0.9.29. For 0.9.28, use the
+[0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
 [Connect](#give-one-agent-a-missing-tool) to find tools for one agent,
@@ -14,12 +17,13 @@ toolchain and rustup or curl. Forge also needs Python 3.11+ with `venv`
 and `pip`, Node.js 20+ and npm. Local Node connectors such as the Excel
 writer require Node.js 22.2+. Allow time and disk space for a Rust build.
 
-For a released tag, use a clean Git checkout. The launcher reads the Git
+For a released tag, set `VERSION` to the release number without its leading
+`v` and use a clean Git checkout. The launcher reads the Git
 revision, so a downloaded source ZIP is insufficient. If you already have
 the release checkout, start at `make install-build-deps` in its root.
 
 ```sh
-git clone --branch v0.9.28 --single-branch https://github.com/lukacf/meerkat.git
+git clone --branch "v${VERSION:?}" --single-branch https://github.com/lukacf/meerkat.git
 cd meerkat
 make install-build-deps
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -29,7 +33,7 @@ This installs the [pinned Rust toolchain](../../rust-toolchain.toml).
 Run the remaining shell commands from this directory. Keep the checkout
 clean and use private directories outside it for configuration and state.
 
-For live use, set `MODEL_CONFIG` to the absolute path of a trusted
+For the standalone commands below, set `MODEL_CONFIG` to the absolute path of a trusted
 [Meerkat model configuration](../../docs/guides/auth.mdx) and `MODEL`
 to a tool-capable model ID on that route. The colony uses the providers
 and models in its reviewed team file. Make sure the configuration serves
@@ -38,24 +42,100 @@ results to a provider. Keep account secrets out of prompts and exports.
 
 ## Start a colony with Forge
 
+Install the browser launcher once from the checkout root on a private
+desktop computer.
+
 ```sh
-./meta/installer/meta-forge serve --colony --prepare-only
-./meta/installer/meta-forge serve --colony --colony-config "$MODEL_CONFIG"
+./meta/installer/meta-forge serve --colony --install-shortcut
 ```
 
-The first command prepares the Python environment, web UI, Guide gateway,
-colony host and Connect CLI without starting a team. The second opens the operator
-terminal. Leave it open. Choose the Guide's provider in the browser at
-the printed local address. The Guide has its own model settings.
-The team does not inherit keys saved in the Guide.
-Forge withholds provider keys from the shell by default. If your route
-requires them, review [provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
-before adding `--inherit-provider-env` to the second command.
+This prepares the Python environment and web UI, builds the Guide gateway,
+colony host and Connect CLI, and installs **Meerkat Forge** in the Linux
+applications menu or in `~/Applications` on macOS. Keep the checkout,
+its Python environment and the private Forge home in place. The shortcut
+checks the original Git revision and native programs each time it starts
+Forge. Install it again after changing the checkout.
+
+Open **Meerkat Forge**. It opens a private browser tab. If you close the tab,
+open **Meerkat Forge** again to reconnect to the running instance for that
+home. A bookmark of the local address does not grant access to colony controls.
+
+1. **Describe** the outcome you want. For example, “Each day, have a
+   researcher draft a briefing from a project update and an editor check
+   the facts.” Choose a Guide provider in the browser when prompted.
+2. **Refine** the plan. Check the members, instructions, workflows and
+   shared data. Choose **Use this plan** when ready.
+3. **Connect services**. Set up model access for this team separately
+   from the Guide. Choose **Review team and services**. If a member needs
+   a source, check its recipient, operation, arguments and scope. Review
+   and approve the service setup and complete any sign-in prompts.
+   Optional sources need a separate grant after deployment.
+4. **Deploy** after checking the team and its requested access. This
+   authorizes the host to start the colony in the background. Wait for
+   Forge to confirm that the colony is running.
+5. **Open in Meta Console** to talk to the team and follow its work.
+
+In Forge, use **My deployments** and **Manage colony** to review access
+or set a daily schedule. Select a workflow, time and time zone, review
+the inputs and recipients, then confirm and check the next run. Closing
+the tab leaves the colony running. **Stop colony** asks for confirmation.
+A stopped host cannot run scheduled work.
+
+### Finding a service
+
+Choose **Help me find a service** for a missing read. Describe the public
+service you need, omitting private data, account IDs and credentials. Pick
+a team model and a research method. **Review Finder request** shows what
+you would send. You can ask for keywords first, then decide whether to
+search the public registry. Check the suggested service against its
+publisher before choosing it. Sending a research request grants no access.
+
+Before approving a required source, verify the exact operation, resource,
+account and arguments. These choices stay with this deployment. To change
+a required binding after approval, use a separate project with a new name
+and review its setup from the beginning. The old project keeps its state.
+If you skipped an optional source, stop the current team, return to its
+saved plan and choose **Connect services**, **Review team and services**,
+then **Add optional services**. Review the updated team before deploying
+again. Remove and replace any schedules for the earlier team revision.
+
+### Returning to your colony
+
+**Quit Forge** closes the setup application. A running colony continues
+until stopped or the computer shuts down. Reopen Forge and use
+**My deployments** to check the host and return to Meta Console.
+After a reboot, review and start the team again. If a stop is unconfirmed,
+check the host status before trying to start another copy.
+
+To remove a locally saved model key, choose **Check saved keys** under
+**My deployments**. Match the provider and team fingerprint, then confirm
+removal. A running team keeps its current settings until you stop it.
+
+For a private game build, use a workflow with a producer and an independent
+reviewer. Check the completed run, source and review before deciding whether
+to save the file privately. Chat alone cannot authorize a build. Forge
+does not run the HTML, playtest it or publish it online.
+
+### Other launch options
+
+Run `./meta/installer/meta-forge` to start the browser without installing a
+shortcut. For build-only use, `serve --colony --prepare-only` still prints
+the three program paths. Use `serve --colony --terminal` for foreground
+team review, including the `open PROJECT` confirmation and `/quit`.
+The `--find-reads MODEL` option also selects the terminal.
+
+To supply a native model configuration for the team, append
+`--colony-config "$MODEL_CONFIG"` to the installation or launch command.
+The colony never inherits keys saved for the Guide. Forge withholds shell
+provider keys by default. For manual launches only, review
+[provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
+before enabling `--inherit-provider-env`.
 
 On Linux, if you already have a native model binding, you can skip browser
 key setup. Set `XDG_CONFIG_HOME` to your existing private credential directory
 and append `--guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide`
-to the launch command. Use your provider, model and realm:binding names.
+to the installation or launch command. Use your provider, model and
+realm:binding names.
 Both paths must be absolute. Use a private config file (0600) and private
 directories (0700) owned by you, without links. Restart Forge after changing
 the file. Forge uses this binding for its own agents and for sample trial
@@ -68,24 +148,6 @@ older Guide, restart it under the original operating-system account with
 its original state directory (on Linux, `XDG_STATE_HOME` or the default
 under `HOME`). Changing only `--home` cannot recover missing identities.
 The Guide checks each member before reporting ready.
-
-1. Describe an outcome. Try “Make a private browser game each day.
-   Have a second agent check the game before I review it. Run the team
-   on this computer.”
-2. Review the members, instructions, tool requests and what the agents
-   will share. Choose **Use this plan**, **Set up this colony**, then
-   **Open on this computer**. The terminal displays the exact team.
-   Type the displayed `open PROJECT` line to proceed, or press Enter
-   to cancel. Review required data sources separately.
-3. Use `/flows` to find the workflow ID. For a workflow with no required
-   inputs, type `/run FLOW_ID` using that ID. Inspect each result with
-   `/status RUN_ID STEP_ID`. A private HTML save needs a separate
-   decision. Treat generated code as untrusted.
-4. Check `/handover` for the roster, tool visibility and schedule. Use
-   `/quit` to leave the foreground team. For unattended work, [schedule
-   a workflow](../../connect/crates/meerkat-connect/examples/portable_team/README.md#set-a-daily-time)
-   and confirm `/background` before closing Forge. Wait for **Background
-   team ready**. Scheduling alone cannot keep a stopped host running.
 
 This local path supports fixed teams, scoped reads and reviewed private
 deliveries. It does not publish a website. Check the destination and

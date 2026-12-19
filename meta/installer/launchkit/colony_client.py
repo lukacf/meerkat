@@ -1,0 +1,287 @@
+"""Forge's private transport to the native colony planner and running host."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import contextmanager, suppress
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import subprocess
+from threading import Event, Thread
+import time
+from uuid import UUID
+
+from .colony_providers import ColonyProviders
+from .local_team import SelectedTeam, retained_file
+from .meta_host_startup import ExactFile, _joined_filesystem, _json
+
+
+REQUEST_LIMIT = 1 << 20
+RESPONSE_LIMIT = 4 << 20
+COMMAND_TIMEOUT = 315
+# Include an active command (300 s), scheduler drain (900 s), Meta shutdown
+# (377 s), and the native connection and acknowledgement deadlines.
+CONTROL_TIMEOUT = {"status": 15, "stop": 28 * 60}
+
+
+class ColonyError(RuntimeError):
+    """A safe message for the local operator. Never include subprocess diagnostics."""
+
+
+@contextmanager
+def _transport():
+    try:
+        yield
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        raise ColonyError("Could not confirm the local colony response. Check its status before retrying.") from None
+
+
+def _uuid(value: str):
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError
+
+
+def _request(value: dict) -> bytes:
+    data = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode() + b"\n"
+    if len(data) > REQUEST_LIMIT:
+        raise ValueError
+    return data
+
+
+async def _response(process: asyncio.subprocess.Process) -> dict:
+    line = await process.stdout.readline()
+    if not line.endswith(b"\n") or len(line) > RESPONSE_LIMIT + 1:
+        raise ValueError
+    result = _json(line.decode())
+    if not isinstance(result, dict):
+        raise ValueError
+    return result
+
+
+async def _plan_response(process: asyncio.subprocess.Process, fields: set[str]) -> dict:
+    reply = await _response(process)
+    # Only this exact native envelope contains an operator-safe explanation.
+    if set(reply) == {"error"} and isinstance(reply["error"], str) and reply["error"]:
+        raise ColonyError(reply["error"])
+    if set(reply) != fields or not all(isinstance(item, dict) for item in reply.values()):
+        raise ValueError
+    return reply
+
+
+async def _finish(process: asyncio.subprocess.Process):
+    if await process.stdout.read(1) or await process.wait():
+        raise ValueError
+
+
+async def _close(process: asyncio.subprocess.Process):
+    process.stdin.close()
+    try:
+        await asyncio.wait_for(process.wait(), 2)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        # An oversized response can pause the stdout transport and its exit notification.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(2):
+                while await process.stdout.read(65536):
+                    pass
+                await process.wait()
+
+
+def _detach(args, env, receipt: bytes) -> Event:
+    # An asyncio subprocess transport can kill its live child at loop shutdown.
+    # A daemon waiter reaps the host if it exits while Forge is still running.
+    host = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    exited = Event()
+
+    def reap():
+        host.wait()
+        exited.set()
+
+    try:
+        with host.stdin, selectors.DefaultSelector() as selector:
+            os.set_blocking(host.stdin.fileno(), False)
+            selector.register(host.stdin, selectors.EVENT_WRITE)
+            deadline = time.monotonic() + 10
+            pending = memoryview(receipt)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError
+                pending = pending[os.write(host.stdin.fileno(), pending):]
+        Thread(target=reap, daemon=True).start()
+        return exited
+    except BaseException:
+        host.kill()
+        host.wait(timeout=2)
+        raise
+
+
+class ColonyClient:
+    def __init__(self, root: Path, operator: Path | ExactFile, config: Path | None, *,
+                 colony_env: dict[str, str]):
+        self._root = root.absolute()
+        self._operator = operator
+        self._config = config
+        self._env = dict(colony_env)
+
+    def _destination(self, digest: str) -> list:
+        home = Path(self._env.get("HOME", ""))
+        if not home.is_absolute() or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError
+        state = home / ".local/state/meerkat/portable-teams" / digest
+        return ["--state-dir", state, "--approved-sha256", digest]
+
+    async def _executable(self) -> Path:
+        if isinstance(self._operator, ExactFile):
+            await asyncio.to_thread(self._operator.verify, executable=True)
+            return self._operator.path
+        return self._operator
+
+    async def _pipe(self, action: str, args: list, env: dict[str, str]):
+        return await asyncio.create_subprocess_exec(
+            await self._executable(), action, *args, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=RESPONSE_LIMIT)
+
+    def _selection(self, team: SelectedTeam) -> tuple[dict, dict[str, str]]:
+        if self._config is not None:
+            return {"host_configured": True, "providers": []}, self._env
+        return ColonyProviders(self._root, team, self._env).selection()
+
+    async def providers(self, team: SelectedTeam) -> dict:
+        with _transport():
+            status, _ = await asyncio.to_thread(self._selection, team)
+            return status
+
+    async def _change(self, team: SelectedTeam, provider: str, **change) -> dict:
+        if self._config is not None:
+            raise ColonyError("The launcher supplied model settings for this host.")
+        with _transport():
+            settings = ColonyProviders(self._root, team, self._env)
+            # Join the write even on cancellation, before the API releases its startup lock.
+            result, cancelled = await _joined_filesystem(settings.change, provider, **change)
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
+
+    async def save_provider(self, team: SelectedTeam, provider: str, api_key: str) -> dict:
+        return await self._change(team, provider, api_key=api_key)
+
+    async def remove_provider(self, team: SelectedTeam, provider: str) -> dict:
+        return await self._change(team, provider, remove=True)
+
+    async def plan(self, team: SelectedTeam) -> ColonyPlan:
+        with _transport():
+            destination = self._destination(team.digest)
+            if hashlib.sha256(team.content).hexdigest() != team.digest:
+                raise ValueError
+            path = await asyncio.to_thread(retained_file, self._root, team)
+            args = ["--team", path, "--project", team.project, *destination]
+            if self._config is not None:
+                args.extend(["--meerkat-config", self._config])
+            _, env = await asyncio.to_thread(self._selection, team)
+            process = await self._pipe("browser-plan", args, env)
+            try:
+                async with asyncio.timeout(COMMAND_TIMEOUT):
+                    response = await _plan_response(process, {"services"})
+                    return ColonyPlan(self, process, args, response["services"], team, env)
+            except BaseException:
+                await _close(process)
+                raise
+
+    async def control(self, digest: str, command: dict, instance: str | None = None) -> dict:
+        with _transport():
+            request = {"command": command}
+            if not isinstance(command, dict) or not isinstance(command.get("action"), str):
+                raise ValueError
+            if instance is not None:
+                _uuid(instance)
+                request["instance"] = instance
+            elif command != {"action": "status"}:
+                raise ValueError
+            data = _request(request)
+            process = await self._pipe("browser-control", self._destination(digest), self._env)
+            try:
+                async with asyncio.timeout(CONTROL_TIMEOUT.get(command["action"], COMMAND_TIMEOUT)):
+                    process.stdin.write(data)
+                    await process.stdin.drain()
+                    process.stdin.close()
+                    response = await _response(process)
+                    await _finish(process)
+                    return response
+            finally:
+                await _close(process)
+
+
+class ColonyPlan:
+    """Serialize each request with its reply. A broken exchange retires this planner."""
+
+    def __init__(self, client, process, args, services, team, env):
+        self._client = client
+        self._team = team
+        self._env = env
+        self._process = process
+        self._args = args
+        self._lock = asyncio.Lock()
+        self.services = services
+
+    @property
+    def closed(self) -> bool:
+        return self._process.returncode is not None or self._process.stdin.is_closing()
+
+    async def close(self):
+        await _close(self._process)
+
+    async def _exchange(self, request: dict, fields: set[str]) -> dict:
+        if self.closed:
+            raise ColonyError("Review this team again to restart setup.")
+        data = _request(request)
+        try:
+            async with asyncio.timeout(COMMAND_TIMEOUT):
+                self._process.stdin.write(data)
+                await self._process.stdin.drain()
+                reply = await _plan_response(self._process, fields)
+                if "receipt" in reply:
+                    self._process.stdin.close()
+                    await _finish(self._process)
+                return reply
+        except ColonyError:
+            raise
+        except BaseException:
+            await self.close()
+            raise
+
+    async def setup(self, command: dict) -> dict:
+        async with self._lock:
+            with _transport():
+                if not isinstance(command, dict):
+                    raise ValueError
+                reply = await self._exchange({"action": "setup", "command": command}, {"services", "result"})
+                self.services = reply["services"]
+                return reply
+
+    async def deploy(self, launch: str, *, before_launch: Callable[[], Awaitable[None]] | None = None) -> Event:
+        """Return an exit signal. Only a status reply identifying this launch confirms startup."""
+        async with self._lock:
+            with _transport():
+                _uuid(launch)
+                reply = await self._exchange({"action": "deploy", "launch": launch}, {"receipt"})
+                args = [await self._client._executable(), "browser-host", *self._args]
+                receipt = _request(reply["receipt"])
+                # Pin the exact reviewed environment through the handoff. A second
+                # Forge may have changed its private settings during setup.
+                _, current = await asyncio.to_thread(self._client._selection, self._team)
+                if current != self._env:
+                    raise ColonyError("Destination model settings changed. Review this team again.")
+            if before_launch is not None:
+                await before_launch()
+            with _transport():
+                exited, cancelled = await _joined_filesystem(_detach, args, self._env, receipt)
+                if cancelled:
+                    raise asyncio.CancelledError
+                return exited

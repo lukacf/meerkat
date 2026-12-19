@@ -7,6 +7,7 @@
 //! Meta's claim protects one generation, not a switch between generations.
 
 mod additions;
+pub use additions::AdditionReview;
 
 use super::{
     PortableTeam,
@@ -64,6 +65,7 @@ pub enum Start<'a> {
 enum Launch<'a> {
     Prepare(Start<'a>),
     Resume(&'a TeamSelection),
+    Reviewed(Option<&'a TeamSelection>),
 }
 
 /// A host can downcast a startup error to show a review or a resume action.
@@ -194,6 +196,31 @@ pub async fn pinned_additions(
     Ok(Some((selected, pins)))
 }
 
+/// Recognize a first activation interrupted after directory creation.
+/// The project must already exist and contain at most the expected destination.
+/// An empty selector is acceptable only under the same checks as a fresh
+/// activation. No state is created and this observation never grants approval.
+pub async fn awaiting_first_selection(
+    root: &Path,
+    project: &str,
+    team: &ContentDigest,
+    base: Option<&ContentDigest>,
+) -> Result<bool> {
+    let project_dir = project_directory(root, project);
+    if !project_dir.symlink_metadata()?.is_dir() {
+        return Err("invalid project directory".into());
+    }
+    let mut entries = project_dir.read_dir()?;
+    if let Some(entry) = entries.next().transpose()?
+        && (entry.path() != destination_directory(root, project, base)
+            || !entry.file_type()?.is_dir()
+            || entries.next().is_some())
+    {
+        return Err("expected only the reviewed destination".into());
+    }
+    Ok(pinned_additions(root, project, team, base).await?.is_none())
+}
+
 /// Recover a previously selected base pin for a single-destination operator.
 /// A file in the workspace alone cannot supply this approval. If another
 /// destination exists, require an independent choice of base from the host.
@@ -283,6 +310,23 @@ impl<'a> LocalDeployment<'a> {
         })
     }
 
+    fn prefix_definition(
+        &self,
+        count: usize,
+        preview: Option<Arc<dyn McpAuthResolver>>,
+    ) -> Result<meerkat_mob::MobDefinition> {
+        let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
+        let sources = DestinationReads::parse_with_public_reads(
+            &base_team,
+            self.base.map(|f| f.bytes),
+            self.additions[..count].iter().map(|f| f.bytes),
+            |_, _| false,
+            self.reports.clone(),
+        )?;
+        let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
+        Ok(base_team.prepare_meta(Some(reads))?.definition)
+    }
+
     /// Validate account setup targets before acquiring any persistent state.
     pub fn startup_servers(&self) -> &std::collections::BTreeSet<crate::embedded::Id> {
         self.records.startup_servers()
@@ -319,6 +363,24 @@ impl<'a> LocalDeployment<'a> {
             .await
     }
 
+    /// Open the exact generation observed during interactive deployment.
+    /// A reviewed base may already be selected before Meta has run once.
+    /// A fresh review (None) refuses a choice made since that review.
+    /// Existing additions still require a committed definition.
+    pub async fn open_reviewed(
+        self,
+        root: &Path,
+        observed: Option<&TeamSelection>,
+        resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
+    ) -> Result<LocalTeam> {
+        let launch = if self.additions.is_empty() {
+            Launch::Reviewed(observed)
+        } else {
+            Launch::Resume(observed.ok_or(SelectionError::Conflict)?)
+        };
+        self.prepare_inner(root, launch, resolver).await
+    }
+
     /// Reopen only a committed Meta definition with the observed selection
     /// and exact ordered additions. Even without additions the first build
     /// must have committed. No activation, pin write or update is attempted.
@@ -340,7 +402,10 @@ impl<'a> LocalDeployment<'a> {
         mut resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
     ) -> Result<LocalTeam> {
         let resume = matches!(launch, Launch::Resume(_));
+        let existing = resume || matches!(launch, Launch::Reviewed(Some(_)));
+        let fresh = matches!(launch, Launch::Reviewed(None));
         let (apply_at, expected) = match launch {
+            Launch::Reviewed(expected) => (None, expected),
             Launch::Resume(expected) => (None, Some(expected)),
             Launch::Prepare(Start::Open) => (None, None),
             Launch::Prepare(Start::Append { epoch, expected }) => {
@@ -365,7 +430,7 @@ impl<'a> LocalDeployment<'a> {
         dirs.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-        let store = if resume {
+        let store = if existing {
             selected_store(&directory)?.ok_or(SelectionError::Conflict)?
         } else if apply_at.is_some() {
             self.open_selection_store(root)?
@@ -382,7 +447,7 @@ impl<'a> LocalDeployment<'a> {
             })
         };
         let selected = match selector.current().await? {
-            None if resume => return Err(SelectionError::Conflict.into()),
+            None if existing => return Err(SelectionError::Conflict.into()),
             None if apply_at.is_some() => return Err("no existing team selection to update".into()),
             None => {
                 require_fresh_destination(&directory)?;
@@ -390,6 +455,7 @@ impl<'a> LocalDeployment<'a> {
                     .activate(None, self.team.digest, self.team.bytes, ready)
                     .await?
             }
+            Some(_) if fresh => return Err(SelectionError::Conflict.into()),
             Some(current) => current,
         };
         if expected.is_some_and(|prior| prior != &selected) {
@@ -436,18 +502,7 @@ impl<'a> LocalDeployment<'a> {
             additions::existing(&store, selected.generation, &digests).await?;
         }
         drop(checked);
-        let previous = |count: usize| -> Result<_> {
-            let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
-            let sources = DestinationReads::parse_with_public_reads(
-                &base_team,
-                self.base.map(|f| f.bytes),
-                self.additions[..count].iter().map(|f| f.bytes),
-                |_, _| false,
-                self.reports.clone(),
-            )?;
-            let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
-            Ok(base_team.prepare_meta(Some(reads))?.definition)
-        };
+        let previous = |count: usize| self.prefix_definition(count, preview);
         let auth = http.then(|| resolver(Some(&state))).transpose()?;
         let reads = self.records.host_reads(auth)?.allow_unconfigured_optional();
         let mut prepared = team.prepare_on(builder, Some(reads))?;
@@ -594,7 +649,16 @@ mod tests {
         let resume = || deployment().resume_selected(root, &selected, no_http);
         assert!(Box::pin(resume()).await.is_err());
 
-        let first = Box::pin(deployment().prepare(root, Start::Open, no_http))
+        let mut stale = selected.clone();
+        stale.generation = uuid::Uuid::new_v4();
+        for choice in [None, Some(&stale)] {
+            assert!(
+                Box::pin(deployment().open_reviewed(root, choice, no_http))
+                    .await
+                    .is_err()
+            );
+        }
+        let first = Box::pin(deployment().open_reviewed(root, Some(&selected), no_http))
             .await
             .unwrap();
         assert_eq!(first.selection, selected);

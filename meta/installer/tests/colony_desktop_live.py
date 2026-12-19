@@ -17,6 +17,7 @@ import time
 
 
 async def serve(home: Path, port: int):
+    (home / "started").touch()
     from launchkit.colony_browser_session import reopen_colony_browser
     if reopen_colony_browser(home):
         return
@@ -27,12 +28,15 @@ async def serve(home: Path, port: int):
     # No launch or team commands are involved in opening the workbench.
     server = asyncio.create_task(serve_forge(home / "unused-host", None, port,
                                             browser_mode=True, colony_env={}))
+    (home / "imported").touch()
     previous = None
     try:
         for event in ("opened", "reopened"):
             deadline = time.monotonic() + 40
             while home.exists() and not server.done() and time.monotonic() < deadline:
                 owner = getattr(app.state, "colony_browser", None)
+                if owner and owner._page and not (home / "issued").exists():
+                    (home / "issued").touch()
                 if owner and owner._session and owner._session != previous:
                     # Only a successful browser exchange rotates this value.
                     # Keep it in the server process and signal just the event.
@@ -55,7 +59,9 @@ def wait_for(path, seconds):
     deadline = time.monotonic() + seconds
     while not path.exists():
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Desktop check did not reach {path.name}")
+            stages = ["started", "imported", "issued", "opened", "reopened", "stopped"]
+            seen = [stage for stage in stages if (path.parent / stage).exists()]
+            raise RuntimeError(f"Desktop check did not reach {path.name}. Observed {seen}")
         time.sleep(.2)
     print(f"Forge {path.name}", flush=True)
 

@@ -33,9 +33,11 @@ def test_click_launches_exact_arguments_without_a_terminal(installation, tmp_pat
     script = tmp_path / "launch probe.py"
     script.write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
+        'if sys.argv[2] == "darwin": assert os.getsid(0) == os.getpid()\n'
         'Path(sys.argv[1]).write_text(json.dumps([os.environ["META_FORGE_HOME"], '
-        'os.environ["XDG_CONFIG_HOME"], sys.argv[2:]]))\n')
-    command = [sys.executable, "-I", "-B", "-S", str(script), str(record), "serve", "--colony", "--home", str(home)]
+        'os.environ["XDG_CONFIG_HOME"], sys.argv[3:]]))\n')
+    command = [sys.executable, "-I", "-B", "-S", str(script), str(record), system,
+               "serve", "--colony", "--home", str(home)]
     path = install_shortcut(installation, command, home)
     assert install_shortcut(installation, command, home) == path
     if system == "linux":

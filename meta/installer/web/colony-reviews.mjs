@@ -122,6 +122,9 @@ function matchesSelection(details, command, controls) {
 }
 
 export function checkedReview(value, command, controls) {
+  if (command.action === "run_once" && typeof value?.error === "string") {
+    throw new Error("The host could not prepare this run. Check the workflow and use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Nothing was confirmed.");
+  }
   if (!text(value?.review_id) || !text(value.summary) || !text(value.details?.deployment) ||
       !matchesSelection(value.details, command, controls)) {
     throw new Error("The host did not provide a complete review for this selection. Nothing was confirmed.");

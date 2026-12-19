@@ -453,6 +453,8 @@ function oneTimeOffer({ flow, params_json = "{}" }, review_id = "run-review") {
 
 test("one-time run binds every input, step, recipient and dependency to this workflow", () => {
   const command = { action: "run_once", flow: "briefing" };
+  assert.throws(() => checkedReview({ error: "private detail" }, command, controls),
+    error => error.message.includes("unique keys") && !error.message.includes("private detail"));
   const offer = oneTimeOffer(command);
   const [first, second] = offer.details.steps;
   assert.equal(checkedReview(offer, command, controls), offer);

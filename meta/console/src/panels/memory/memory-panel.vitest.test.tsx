@@ -461,6 +461,20 @@ describe("Memory panel v2", () => {
     expect(text(view, "memory-detail-injection:1").startsWith("Given to Shipping during a turn")).toBe(true);
   });
 
+  it("keeps the injection history when lifetime counts cannot be read", async () => {
+    const view = renderPanel({ detail: {
+      realm: "ops",
+      record: { ...tip, body: "Body.", usage: { status: "unreadable" } } as MemoryFullRecord,
+      chain: [tip],
+      injections: [{ record_id: tip.id, identity: "billing", surface: "turn", at_ms: NOW - HOUR }],
+    } });
+    await act(async () => undefined);
+    const life = text(view, "memory-detail-life");
+    expect(life).toContain("given to agents 1 · Recall and usefulness counts unavailable");
+    expect(life).not.toContain("recalled 0");
+    expect(text(view, "memory-detail-injection:0")).toContain("Given to Billing");
+  });
+
   it("reads 50+ given when the record read carries the server's 50 ledger rows", async () => {
     const injections = Array.from({ length: 50 }, (_, index) => ({
       record_id: tip.id,

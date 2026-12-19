@@ -196,7 +196,11 @@ async fn a_candidate_launchs_open_of_a_realm_changes_nothing_in_it() -> Result<(
     // injection leaves in the ledger: neither is written, neither fails its
     // caller, and each is counted for the realm's census line.
     candidate
-        .mark_usage(std::slice::from_ref(&kept), UsageEvent::ExplicitRecall)
+        .mark_usage(
+            "team",
+            std::slice::from_ref(&kept),
+            UsageEvent::ExplicitRecall,
+        )
         .await?;
     candidate
         .log_injections(

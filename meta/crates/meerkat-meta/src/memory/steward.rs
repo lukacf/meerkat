@@ -2923,16 +2923,21 @@ impl StewardEngine {
                 .iter()
                 .filter(|entry| entry.record_id == record.id)
                 .count();
+            let lifetime = match &record.usage {
+                super::records::RecordUsage::Counts(stats) => format!(
+                    "lifetime injected {}, explicit recalls {}, judged useful {}",
+                    stats.injected_count, stats.explicit_recall_count, stats.judged_useful_count,
+                ),
+                super::records::RecordUsage::Unavailable { .. } => {
+                    "lifetime usage unavailable".to_string()
+                }
+            };
             sample_text.push_str(&format!(
-                "- {} [{}] '{}': turn-injected {} time(s) recently; lifetime injected {}, \
-                 explicit recalls {}, judged useful {}\n",
+                "- {} [{}] '{}': turn-injected {} time(s) recently; {lifetime}\n",
                 record.id,
                 record.kind.as_str(),
                 compact_whitespace(&record.title),
                 injections,
-                record.usage.injected_count,
-                record.usage.explicit_recall_count,
-                record.usage.judged_useful_count,
             ));
         }
         // Bounded evidence windows around the most recent TURN injections
@@ -6840,7 +6845,10 @@ mod tests {
             .await
             .expect("read")
             .remove(0);
-        assert_eq!(a_record.usage.judged_useful_count, 1);
+        assert_eq!(
+            a_record.usage.counts().expect("usage").judged_useful_count,
+            1
+        );
         assert_eq!(run.verdicts.usage_load_bearing, 1);
 
         // Harvest: promoted to mob scope with lineage; source + stale note
@@ -11970,7 +11978,8 @@ mod tests {
             let run = completed_dream(&fixture.engine).await;
             assert_eq!(run.verdicts.usage_load_bearing, 3, "{:?}", run.skips);
             for (id, _) in &records {
-                let usage = record_of(&fixture, id).await.usage;
+                let record = record_of(&fixture, id).await;
+                let usage = record.usage.counts().expect("usage");
                 let changed = *id == "mem-own" || limit == StewardWriteScopes::All;
                 assert_eq!(usage.judged_useful_count, u64::from(changed));
                 assert_eq!(usage.last_useful_at_ms.is_some(), changed);
@@ -11987,7 +11996,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].usage, crate::memory::records::UsageStats::default());
+            assert_eq!(
+                rows[0].usage,
+                crate::memory::records::UsageStats::default().into()
+            );
             assert!(
                 !fixture
                     .store

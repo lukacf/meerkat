@@ -1652,6 +1652,37 @@ fn partial_archive_failure_reports_archive_failed_with_completed_archives_visibl
     );
 }
 
+#[test]
+fn adopt_root_cannot_archive_a_copy_with_an_unreadable_store_tree() {
+    let temp = TempDir::new().unwrap();
+    let root_a = temp.path().join("root-a");
+    let root_b = temp.path().join("root-b");
+    write_manifest(&root_a, "team");
+    let other = write_manifest(&root_b, "team");
+    let blocked = other.root.join("blobs");
+    std::fs::write(&blocked, b"unexpected store layout").unwrap();
+    let output = run_rkat(
+        &temp,
+        &[
+            "storage",
+            "migrate",
+            "--apply",
+            "--json",
+            "--root",
+            root_a.to_str().unwrap(),
+            "--root",
+            root_b.to_str().unwrap(),
+            "--adopt-root",
+            root_a.to_str().unwrap(),
+        ],
+    );
+    let report = parse_json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report:#}");
+    assert_eq!(report["split_brain"][0]["resolution"]["kind"], "refused");
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"unexpected store layout");
+    assert!(root_a.join("team").is_dir());
+}
+
 #[cfg(unix)]
 #[test]
 fn adopt_root_refuses_when_the_comparison_is_inconclusive() {

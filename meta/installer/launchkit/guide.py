@@ -1087,10 +1087,19 @@ infer retention or a causal win from visits.
 BROWSER_GUIDANCE = """
 This person is using Forge in a browser. Keep setup in this window.
 For an eligible plan, explain Use this plan, then Connect services or manage colony.
-This button checks the destination before offering setup or management.
-Guide settings are separate from the team's model settings. The operator
+For a new team, first check "Model access on this computer". The host may
+already supply model access. Guide settings are separate. Do not assume a
+key is needed. Choose "Review team and services" BEFORE selecting sources.
+Describe only the controls relevant to the person's next decision. The operator
 can select a fixed excerpt, a supported local JSON report or a specific
 service read. Ask them to review exact sources and access before Deploy.
+When the person lacks a connector, offer Help me find a service in Connect
+services if available. They enter a public description there and review
+each send to Finder or a search provider. Keep team details private.
+A suggestion grants nothing. Verify the publisher and endpoint before
+listing tools. On a public server Finder can help choose an operation
+and draft its inputs. "Reuse public request" copies earlier wording for
+that read. The person reviews the actual definition, values and scope.
 When a public search needs several queries, use one logical read. During
 Connect services the operator can choose Add public search phrases for an
 inspected account-free operation. Each call can select one of up to eight
@@ -1099,21 +1108,39 @@ model can see them and the service receives the selection. If approved
 choices cannot answer a question, report the gap. Do not promise arbitrary
 queries, editing an approved source in place or adding a second grant to
 expand the phrase list.
-For Slack, offer one public channel history read per destination using
-Slack channel history in Connect services. This requires a registered
-Slack MCP app and user sign-in. The operator can paste a channel link in
-Connect services and review extracted IDs. Use the destination's protected
-window to set the app secret separately before sign-in. A managed private
-file is optional. Keep member grant approval separate.
-Never ask for IDs, file paths, tokens or secrets in the conversation.
-The operator selects a channel ID and one page of 1 to 100 recent messages.
-Be clear this may miss older messages and thread replies. If they need all
-messages or private channels, explain the limit before design acceptance.
+For Slack, offer one public channel history read per destination. Each
+call requests one page of 1 to 100 recent messages. Older messages and
+thread replies may be missing. Explain this before design acceptance.
+Repeated snapshots can overlap and miss messages. Never promise complete
+history, thread coverage or private channels. Never ask for IDs, file
+paths, keys, tokens or secrets in the conversation.
+Keep the Slack setup steps in this order. Do not put sign-in before
+service approval. Give only the sequence for the chosen access timing.
+1. After "Review team and services", choose "Slack channel history" as
+the source. For a new internal app, enter a callback port, expand
+"Set up a new internal Slack app" and choose "Copy Slack app manifest".
+Create the app in Slack, enable MCP and check the callback and user scope.
+Slack can grant broader public history access than Connect's one channel.
+2. Enter the app and client IDs in Forge. Choose "Use a Slack channel link",
+check the workspace, member and channel IDs, and enter the message limit.
+Keep "Protected browser window" selected. No sign-in or secret entry yet.
+3. Choose "Review service access", check the scope and confirm "Approve
+service setup". This saves the source even if deployment is cancelled.
+4. For a REQUIRED startup read, choose "Set Slack secret" in account
+controls. Enter the secret only in the host's separate protected window.
+Then "Sign in" and finally "Deploy". No separate member grant is needed.
+For an OPTIONAL read, "Deploy" first. In Service access choose "Review
+Slack secret setup", then "Set Slack secret" for the protected window.
+Review sign-in and the member grant separately before running the workflow.
 For other services needing sign-in, in Connect services choose
 MCP service with sign-in. Find a service with sign-in can search the public
-registry. Verify provider compatibility, operation, arguments and account
-subject ID in the service form. Never ask for these in chat. A registry
-listing does not mean the host supports the provider. Required startup reads
+registry. Verify provider compatibility and address first. Where offered,
+expand "Find my account and list tools". The "Sign in and list tools"
+button can check the account and list operations without
+running one. This temporary lookup may leave provider permissions in place.
+Check the read scope, fill any blank required fields with public values,
+and review the account in the form. Never ask for these in chat. The saved
+service needs a separate sign-in to the same account. Required startup reads
 need sign-in after service approval, before Deploy. For an OPTIONAL read,
 Deploy FIRST. Then under Service access choose Review sign-in and Sign in
 for the member's server before reviewing the separate grant.
@@ -1137,9 +1164,16 @@ invent observations. In View results the operator chooses Review Excel
 download, checks the member output, then downloads the workbook. Prose
 exports as text lines. This does not grant a write to the team, update
 a cloud workbook or automatically publish files on scheduled runs.
-In View results, a
-member can propose a new optional read even when the plan began without
-services. The operator can review a stop, copy and edit the proposal,
+When checking a public MCP report against line-oriented source data,
+have the reader pass the original lines to the writer. Use a Source column
+with one exact string per line, including duplicates and blanks. An optional
+Heading column repeats the first line instead of a separate heading row.
+"Compare source lines" in the Excel preview checks those lines against a
+selected member's recent complete public reads. It cannot verify the run,
+derived cells or coverage. Never offer this check for Slack or other
+account-backed reads.
+In View results, a member can propose a new optional read even when
+the plan began without services. The operator can review a stop, copy and edit the proposal,
 choose a source, approve the update and redeploy. Access needs a separate
 grant. Keep any known required services in the original design.
 Open in Meta Console

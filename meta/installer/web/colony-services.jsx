@@ -307,7 +307,13 @@ function SlackRead({ draft, change, optional, scope }) {
       <option value="browser">Protected browser window</option>
       <option value="file">Private file on the host</option>
     </Field>
-    {draft.browser_prompt ? <SlackPrompt /> : <>
+    {draft.browser_prompt ? <>
+      <p>Choose the channel and message limit first. Review and approve the source before entering a secret.</p>
+      {optional
+        ? <p>After deployment, open Service access and choose <strong>Review Slack secret setup</strong>.</p>
+        : <p>After approval, set the secret and sign in before choosing <strong>Deploy</strong>.</p>}
+      <SlackPrompt />
+    </> : <>
       <p>Supply the client secret in a private file on the host with permissions 0600 in a 0700 folder.
         Never paste a secret or token here. The host reads the file when needed for sign-in or reload.</p>
       <Field label="Absolute path to the client secret file" value={draft.secret_file} autoCapitalize="none"

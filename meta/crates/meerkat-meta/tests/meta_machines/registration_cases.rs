@@ -277,9 +277,13 @@ fn registration_rows_only_install_an_issued_state_and_revision() {
         ".maintain_child(",
         ".lost_member(",
         "cascade: registration::Cascade",
-        "cascade.child(found.as_ref(),",
-        "plan.cascade()?",
-        "if let Some(change) = plan.change",
+        "role_children_of(db, cascade.template())",
+        "cascade.child(&child, found.as_ref())",
+        "plan.into_cascade()?",
+        "if let Some(change) = plan.change()",
+        "registration::retirement(&record)?",
+        "registration::child_held(",
+        "registration::child_state(&child, found.as_ref())?",
         ".source_gone(",
         ".require_current(",
         ".prune(",
@@ -325,5 +329,37 @@ fn the_read_side_preserves_the_membership_used_for_recovery() {
         );
         let effect = step(&mut owner, I::MemberGone { before: true });
         assert_eq!(phase.retains_registration(), effect == E::EndMember);
+    }
+}
+
+#[test]
+fn the_same_declaration_cannot_install_again_after_retention() {
+    for managed in [true, false] {
+        for matching in [true, false] {
+            for installed in [true, false] {
+                let mut owner = Owner::new();
+                let request = || I::ReconcileMissing {
+                    managed,
+                    matching,
+                    installed,
+                };
+                let preserve = managed && matching && installed;
+                assert_eq!(
+                    Owner::holds_installation(managed, matching, installed),
+                    preserve
+                );
+                let instruction = if preserve {
+                    E::KeepAbsent
+                } else {
+                    E::ProposePut
+                };
+                assert_eq!(step(&mut owner, request()), instruction);
+                assert_eq!(owner.state().registration_phase, Phase::Vacant);
+                assert_eq!(owner.state().revision, 0);
+                assert_eq!(step(&mut owner, I::Subscribe), E::Created);
+                assert!(owner.apply(request()).is_err());
+                assert_eq!(owner.state().revision, 1);
+            }
+        }
     }
 }

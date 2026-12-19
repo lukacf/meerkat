@@ -284,6 +284,12 @@ subscription that ended when its member or mobs left. A missing end reason
 is a storage fault. The reconciler leaves the declaration available for a
 retry after repair.
 
+Retention may remove a retired subscription once all of its work is settled.
+The installation mark stays with the declaration or role template. Replaying
+the same declaration, including at a higher overall revision, leaves a cancelled
+subscription suppressed. Changing that record or its template permits a new
+installation. A pending declaration can still retry after retention.
+
 When a mob ends, a subscription that still names other mobs keeps its
 outstanding work. Losing its last mob ends the subscription. A template
 losing its host cancels its children. Starting a source again after it

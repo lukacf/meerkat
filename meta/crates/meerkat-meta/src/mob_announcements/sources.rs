@@ -1213,8 +1213,8 @@ impl AnnouncementSource {
         let mut source = Self {
             mob_id,
             source_id,
-            generation: decision.generation,
-            revision: decision.revision,
+            generation: decision.generation(),
+            revision: decision.revision(),
             identity: config.identity,
             connection: config.connection,
             observation: config.observation,

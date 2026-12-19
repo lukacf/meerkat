@@ -26,6 +26,7 @@ machine! {
         terminal []
         phase RegistrationPhase { Vacant, Active, Paused, Cancelled, Ended, EditActive, EditPaused }
         input RegistrationInput {
+            ReconcileMissing { managed: bool, matching: bool, installed: bool },
             Subscribe,
             Declare,
             Collect,
@@ -47,6 +48,8 @@ machine! {
             ParentCancel,
         }
         effect RegistrationEffect {
+            KeepAbsent,
+            ProposePut,
             Created,
             Stale,
             Current,
@@ -67,6 +70,8 @@ machine! {
             Trim,
             Child { issue: bool, retain_pause: bool, forget: bool },
         }
+        disposition KeepAbsent => local seam OwnerRealizationOnly,
+        disposition ProposePut => local seam OwnerRealizationOnly,
         disposition Created => local seam OwnerRealizationOnly,
         disposition Stale => local seam SurfaceResultAlignment,
         disposition Current => local seam SurfaceResultAlignment,
@@ -93,6 +98,12 @@ machine! {
             phase == Phase::Active || phase == Phase::Paused
         }
 
+        // The installation belongs to one declaration. Retention may
+        // discard a retired row, but cannot undo that installation.
+        helper installed_here(managed: bool, matching: bool, installed: bool) -> bool {
+            managed && matching && installed
+        }
+
         invariant one_kind { !self.template || !self.source }
         invariant source_generation { self.source == (self.generation > 0) }
         invariant revision_witness { (self.revision == 0) == (self.registration_phase == Phase::Vacant) }
@@ -101,6 +112,21 @@ machine! {
 
         // A fresh put never reopens a member. Only templates and sources
         // can start a new incarnation under the same name.
+        transition PreserveInstallation {
+            on input ReconcileMissing { managed, matching, installed }
+            guard { self.registration_phase == Phase::Vacant }
+            guard { installed_here(managed, matching, installed) }
+            to Vacant
+            emit KeepAbsent
+        }
+        transition ProposeInstallation {
+            on input ReconcileMissing { managed, matching, installed }
+            guard { self.registration_phase == Phase::Vacant }
+            guard { !installed_here(managed, matching, installed) }
+            to Vacant
+            emit ProposePut
+        }
+
         transition Subscribe {
             on input Subscribe
             guard { self.registration_phase == Phase::Vacant }
@@ -487,6 +513,10 @@ impl RegistrationPhase {
 pub(super) type Owner = AnnouncementRegistrationMachineAuthority;
 
 impl Owner {
+    pub(super) fn holds_installation(managed: bool, matching: bool, installed: bool) -> bool {
+        Self::installed_here(&managed, &matching, &installed)
+    }
+
     /// Each accepted command issues exactly one instruction. Only this
     /// module imports the generated mutator in production.
     pub(super) fn step(&mut self, input: RegistrationInput) -> Option<RegistrationEffect> {

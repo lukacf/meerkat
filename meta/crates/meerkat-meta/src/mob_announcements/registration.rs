@@ -4,11 +4,12 @@
 
 mod machine;
 use super::{
-    declarations::RoleTemplate,
+    declarations::{DeclarationStatus, RoleTemplate},
     sources::{AnnouncementSource, SourceChange, SourceState},
+    store::{DeclarationMark, RoleChild, RoleChildStatus},
     types::{
         AnnouncementStoreError as Error, Result, Subscription, SubscriptionChange, SubscriptionEnd,
-        SubscriptionState,
+        SubscriptionId, SubscriptionState,
     },
 };
 pub(super) use machine::RegistrationEffect as Effect;
@@ -21,14 +22,26 @@ pub(super) fn inconsistent() -> Error {
     Error::Storage("inconsistent announcement registration or disposition".into())
 }
 
+#[must_use]
 pub(super) struct Decision {
-    pub effect: Effect,
+    effect: Effect,
     phase: Phase,
-    pub revision: u64,
-    pub generation: u64,
+    revision: u64,
+    generation: u64,
+    template: Option<SubscriptionId>,
 }
 
 impl Decision {
+    pub fn effect(&self) -> &Effect {
+        &self.effect
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn subscription_state(&self) -> Result<SubscriptionState> {
         Ok(match self.phase {
             Phase::Active => SubscriptionState::Active,
@@ -41,13 +54,17 @@ impl Decision {
 
     /// Only the parent effect can authorize a cascade. The original host
     /// request cannot be used as a command to a child.
-    pub fn cascade(&self) -> Result<Cascade> {
-        Ok(Cascade(match self.effect {
+    pub fn into_cascade(self) -> Result<Cascade> {
+        let change = match self.effect {
             Effect::Paused { cascade: true } => SubscriptionChange::Pause,
             Effect::Renewed { cascade: true } => SubscriptionChange::Resume,
             Effect::Cancel { cascade: true } => SubscriptionChange::Cancel,
             _ => return Err(inconsistent()),
-        }))
+        };
+        Ok(Cascade {
+            template: self.template.ok_or_else(inconsistent)?,
+            change,
+        })
     }
 
     pub fn source_state(&self) -> Result<SourceState> {
@@ -170,6 +187,10 @@ impl Row<'_> {
             phase: state.registration_phase,
             revision: state.revision,
             generation: state.generation,
+            template: match self {
+                Self::Template(Some(template)) => Some(template.id.clone()),
+                _ => None,
+            },
         })
     }
 
@@ -261,19 +282,46 @@ impl Row<'_> {
     }
 }
 
+/// Verify the member and the registration together. Neither the child
+/// link alone nor a decoded terminal phase proves an end.
+fn child_owner(child: &RoleChild, row: Option<&Subscription>) -> Result<Owner> {
+    if row.is_some_and(|s| s.id != child.subscription_id || s.member != child.member) {
+        return Err(inconsistent());
+    }
+    Row::Member(row).owner()
+}
+
+pub(super) fn child_state(
+    child: &RoleChild,
+    row: Option<&Subscription>,
+) -> Result<Option<SubscriptionState>> {
+    child_owner(child, row)?;
+    Ok(row.map(|member| member.state))
+}
+
 /// A template's instruction for its children. Each member still decides
 /// whether to accept it using its own pause provenance and checkpoint.
-pub(super) struct Cascade(SubscriptionChange);
+pub(super) struct Cascade {
+    template: SubscriptionId,
+    change: SubscriptionChange,
+}
 
 impl Cascade {
-    pub fn child(&self, row: Option<&Subscription>, held: bool) -> Result<Child> {
-        let input = match self.0 {
+    pub fn template(&self) -> &SubscriptionId {
+        &self.template
+    }
+
+    pub fn child(&self, child: &RoleChild, row: Option<&Subscription>) -> Result<Child> {
+        if self.template != child.template_id {
+            return Err(inconsistent());
+        }
+        let held = child.paused_by_template;
+        let input = match self.change {
             SubscriptionChange::Pause => Input::ParentPause { held },
             SubscriptionChange::Resume => Input::ParentResume { held },
             SubscriptionChange::Cancel => Input::ParentCancel,
         };
-        match Row::Member(row)
-            .owner()?
+        match child_owner(child, row)?
             .step(input)
             .ok_or_else(inconsistent)?
         {
@@ -282,7 +330,7 @@ impl Cascade {
                 retain_pause,
                 forget,
             } => Ok(Child {
-                change: issue.then_some(self.0),
+                change: issue.then_some(self.change),
                 retain_pause,
                 forget,
             }),
@@ -291,10 +339,84 @@ impl Cascade {
     }
 }
 
+#[must_use]
 pub(super) struct Child {
-    pub change: Option<SubscriptionChange>,
-    pub retain_pause: bool,
-    pub forget: bool,
+    change: Option<SubscriptionChange>,
+    retain_pause: bool,
+    forget: bool,
+}
+
+impl Child {
+    pub fn change(&self) -> Option<SubscriptionChange> {
+        self.change
+    }
+    pub fn retain_pause(&self) -> bool {
+        self.retain_pause
+    }
+    pub fn forget(&self) -> bool {
+        self.forget
+    }
+}
+
+/// The durable declaration mark and the role-child link record which
+/// installation has already taken place. Neither a changed declaration
+/// nor a pending proposal attests to that installation.
+pub(super) struct Installation {
+    managed: bool,
+    matching: bool,
+    installed: bool,
+}
+
+impl Installation {
+    pub fn declared(before: Option<&DeclarationMark>, digest: &str) -> Self {
+        Self {
+            managed: before.is_some_and(|mark| mark.managed),
+            matching: before.is_some_and(|mark| mark.digest == digest),
+            installed: before.is_some_and(|mark| {
+                matches!(
+                    mark.status,
+                    DeclarationStatus::Applied | DeclarationStatus::Suppressed
+                )
+            }),
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        Owner::holds_installation(self.managed, self.matching, self.installed)
+    }
+
+    /// The caller has observed an empty slot. An unavailable read
+    /// must never reach this command. A proposal still has to pass
+    /// Subscribe against the row in the write transaction.
+    pub fn keep_absent(&self) -> Result<bool> {
+        match Owner::new().step(Input::ReconcileMissing {
+            managed: self.managed,
+            matching: self.matching,
+            installed: self.installed,
+        }) {
+            Some(Effect::KeepAbsent) => Ok(true),
+            Some(Effect::ProposePut) => Ok(false),
+            _ => Err(inconsistent()),
+        }
+    }
+}
+
+/// A pending child has yet to install this template's selection. Replacing
+/// the template explicitly resets or removes a suppressed link.
+pub(super) fn child_held(child: &RoleChild, state: Option<SubscriptionState>) -> Result<bool> {
+    let installation = Installation {
+        managed: true,
+        matching: true,
+        installed: match child.status {
+            RoleChildStatus::Pending => false,
+            RoleChildStatus::Applied | RoleChildStatus::Left | RoleChildStatus::Suppressed => true,
+        },
+    };
+    match state {
+        None => installation.keep_absent(),
+        Some(state) if !state.is_live() => Ok(installation.held()),
+        Some(_) => Ok(child.status == RoleChildStatus::Suppressed),
+    }
 }
 
 /// Interest in a sealed batch is a projection of its registrations.

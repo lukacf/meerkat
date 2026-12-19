@@ -85,6 +85,10 @@ pub trait AnnouncementStore: Send + Sync {
         now_ms: u64,
     ) -> Result<SubscriptionChangeOutcome>;
 
+    /// A failed read is an error. A previously installed subscription
+    /// may be reported absent only after confirmed retirement and pruning.
+    /// The installation mark survives physical removal. A reconciler can
+    /// then distinguish that absence from an unfulfilled request.
     async fn subscription(&self, id: &SubscriptionId) -> Result<Option<Subscription>>;
 
     /// End every live subscription of `member` for `end`, a final fact the

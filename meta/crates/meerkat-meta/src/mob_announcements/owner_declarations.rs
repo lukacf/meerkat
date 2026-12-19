@@ -142,20 +142,6 @@ fn declared_digests(
     Ok(digests)
 }
 
-/// Whether the reconciler made the record of `before` and applied, or held,
-/// the declaration of `digest`: only then does an operator's cancel or end
-/// hold. A pending mark of the digest is a refused attempt, tried again.
-fn held_at(before: Option<&DeclarationMark>, digest: &str) -> bool {
-    before.is_some_and(|mark| {
-        mark.managed
-            && mark.digest == digest
-            && matches!(
-                mark.status,
-                DeclarationStatus::Applied | DeclarationStatus::Suppressed
-            )
-    })
-}
-
 /// A call a holder of the declarations gate waits on, as a stop names it.
 /// It is also the call's site: at most one call of a site runs at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1092,7 +1078,7 @@ impl AnnouncementService {
         end: Retirement<'_>,
     ) -> Result<(), AnnouncementError> {
         let managed = before.is_some_and(|mark| mark.managed);
-        if held_at(before, &base.digest) {
+        if registration::Installation::declared(before, &base.digest).held() {
             return self
                 .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                 .await;
@@ -1201,7 +1187,7 @@ impl AnnouncementService {
             return self.mark_put(before, base, put, managed, after_put).await;
         }
         // Ended by an operator: held while its declaration is unchanged.
-        if held_at(before, &digest) {
+        if registration::Installation::declared(before, &digest).held() {
             return self
                 .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                 .await;
@@ -1246,6 +1232,11 @@ impl AnnouncementService {
             Some(async move { self.after_subscription_put(&mobs).await })
         };
         let Some(found) = self.subscription(&declared.subscription_id).await? else {
+            if registration::Installation::declared(before, &digest).keep_absent()? {
+                return self
+                    .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
+                    .await;
+            }
             let Some(request) = declared.put(own, None) else {
                 return Ok(());
             };
@@ -1335,7 +1326,7 @@ impl AnnouncementService {
         if !Registration::Template(Some(&template)).is_live()? {
             // Cancelled: held while its declaration is unchanged; declared
             // anew or changed, it starts again at its next revision.
-            if held_at(before, &digest) {
+            if registration::Installation::declared(before, &digest).held() {
                 return self
                     .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                     .await;

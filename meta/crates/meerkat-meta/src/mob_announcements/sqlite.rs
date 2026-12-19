@@ -1120,8 +1120,8 @@ fn create_subscription(
         member: request.member.clone(),
         selector: request.selector.clone(),
         state: registration.subscription_state()?,
-        revision: registration.revision,
-        selector_revision: registration.revision,
+        revision: registration.revision(),
+        selector_revision: registration.revision(),
         frontier,
         ended_mobs: BTreeSet::new(),
         ended: None,
@@ -1211,7 +1211,7 @@ fn put_subscription_in(
     }
     let existing = load_subscription(db, &request.id)?;
     let plan = Registration::Member(existing.as_ref()).put(request.expected_revision, false)?;
-    let subscription = match plan.effect {
+    let subscription = match *plan.effect() {
         RegistrationEffect::Created => {
             // Subscriptions and role templates share an id space.
             if load_role_template(db, &request.id)?.is_some() {
@@ -1228,7 +1228,7 @@ fn put_subscription_in(
             }
             // The new selector applies from the current head of every mob it
             // names; what the old one captured stays owed.
-            let revision = plan.revision;
+            let revision = plan.revision();
             let heads = log_heads(db)?;
             let updated = Subscription {
                 selector: request.selector.clone(),
@@ -1332,12 +1332,12 @@ fn change_subscription_in(
     let mut subscription =
         load_subscription(db, id)?.ok_or(AnnouncementStoreError::UnknownSubscription)?;
     let plan = Registration::Member(Some(&subscription)).change(expected_revision, change)?;
-    if plan.effect != RegistrationEffect::Unchanged {
+    if *plan.effect() != RegistrationEffect::Unchanged {
         subscription.state = plan.subscription_state()?;
-        subscription.revision = plan.revision;
+        subscription.revision = plan.revision();
         subscription.updated_at_ms = now_ms;
         write_subscription(db, &subscription)?;
-        match plan.effect {
+        match *plan.effect() {
             RegistrationEffect::Paused { cascade: false } => {}
             RegistrationEffect::Renewed { cascade: false } => {
                 request_flush(db, &subscription.member, now_ms)?
@@ -1372,12 +1372,12 @@ fn end_subscription(
     now_ms: u64,
     plan: RegistrationDecision,
 ) -> Result<()> {
-    if plan.effect != RegistrationEffect::EndMember {
+    if *plan.effect() != RegistrationEffect::EndMember {
         return Err(registration::inconsistent());
     }
     subscription.state = plan.subscription_state()?;
     subscription.ended = Some(end);
-    subscription.revision = plan.revision;
+    subscription.revision = plan.revision();
     subscription.updated_at_ms = now_ms;
     write_subscription(db, subscription)?;
     db.execute(
@@ -1416,7 +1416,7 @@ fn end_member_in(
             continue;
         };
         let plan = Registration::Member(Some(&subscription)).lost_member(true)?;
-        if plan.effect == RegistrationEffect::Unchanged {
+        if *plan.effect() == RegistrationEffect::Unchanged {
             continue;
         }
         end_subscription(db, &mut subscription, end.clone(), now_ms, plan)?;
@@ -1450,7 +1450,7 @@ fn end_member_before_in(
             .member_mob_cursor
             .is_none_or(|made_at| made_at < cursor);
         let plan = Registration::Member(Some(&subscription)).lost_member(before)?;
-        if plan.effect != RegistrationEffect::Unchanged {
+        if *plan.effect() != RegistrationEffect::Unchanged {
             end_subscription(db, &mut subscription, end.clone(), now_ms, plan)?;
             ended.push(id);
         }
@@ -1716,7 +1716,7 @@ fn drop_ended_mobs_in(
             dropped.len() == subscription.selector.mobs.len(),
             false,
         )?;
-        match plan.effect {
+        match *plan.effect() {
             RegistrationEffect::Unchanged => continue,
             RegistrationEffect::EndMember => {
                 // Preserve the selector it ended with.
@@ -1735,7 +1735,7 @@ fn drop_ended_mobs_in(
                     subscription.frontier.remove(mob_id);
                 }
                 subscription.ended_mobs.extend(dropped);
-                subscription.revision = plan.revision;
+                subscription.revision = plan.revision();
                 subscription.selector_revision = subscription.revision;
                 subscription.updated_at_ms = now_ms;
                 write_subscription(db, &subscription)?;
@@ -1877,13 +1877,13 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
     )? {
         let mut source: AnnouncementSource = decode(&record)?;
         let plan = Registration::Source(Some(&source)).source_gone()?;
-        match plan.effect {
+        match *plan.effect() {
             RegistrationEffect::Unchanged => continue,
             RegistrationEffect::EndSource => {}
             _ => return Err(registration::inconsistent()),
         }
         source.state = plan.source_state()?;
-        source.revision = plan.revision;
+        source.revision = plan.revision();
         source.updated_at_ms = now_ms;
         source.refresh_status();
         write_source(db, &source)?;
@@ -1967,20 +1967,20 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
             template.mobs.len() == 1,
             of_the_mob,
         )?;
-        if plan.effect == RegistrationEffect::Unchanged {
+        if *plan.effect() == RegistrationEffect::Unchanged {
             continue;
         }
         if !of_the_mob {
             template.mobs.remove(mob_id);
         }
-        template.revision = plan.revision;
+        template.revision = plan.revision();
         template.state = plan.subscription_state()?;
         template.updated_at_ms = now_ms;
         write_role_template(db, &template)?;
-        match plan.effect {
+        match *plan.effect() {
             RegistrationEffect::Trim => {}
             RegistrationEffect::Cancel { cascade: true } => {
-                for child in cascade_role_template(db, &template, plan.cascade()?, now_ms)? {
+                for child in cascade_role_template(db, plan.into_cascade()?, now_ms)? {
                     subscriptions.insert(child.id);
                 }
                 remove_declaration_mark_in(
@@ -3004,7 +3004,7 @@ fn prune_in(db: &Connection, now_ms: u64, retention_ms: u64, limit: usize) -> Re
     let ended_ids = {
         let mut statement = db
             .prepare(
-                "SELECT s.id FROM member_subscriptions s
+                "SELECT s.id, s.state, s.updated_at_ms, s.record FROM member_subscriptions s
                  WHERE s.state IN ('cancelled', 'ended') AND s.updated_at_ms <= ?1
                    AND NOT EXISTS (SELECT 1 FROM owed_announcements o
                      WHERE o.subscription_id = s.id AND o.settlement IS NULL)
@@ -3015,22 +3015,33 @@ fn prune_in(db: &Connection, now_ms: u64, retention_ms: u64, limit: usize) -> Re
                  ORDER BY s.updated_at_ms, s.id LIMIT ?2",
             )
             .map_err(storage)?;
-        let rows = statement
-            .query_map(params![cutoff, int(budget.saturating_add(1))?], |row| {
-                row.get::<_, String>(0)
-            })
+        let mut rows = statement
+            .query(params![cutoff, int(budget.saturating_add(1))?])
             .map_err(storage)?;
         let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row.map_err(storage)?);
+        while let Some(row) = rows.next().map_err(storage)? {
+            if ids.len() == limit.max(1) {
+                report.more = true;
+                break;
+            }
+            // The index nominates candidates only. An absent row can be
+            // observed by a reconciler after this commit, so removal needs
+            // the owner's retirement receipt for this exact registration.
+            let record: Subscription = decode(&row.get::<_, String>(3).map_err(storage)?)?;
+            let end = registration::retirement(&record)?.ok_or_else(registration::inconsistent)?;
+            if row.get_ref(0).map_err(storage)?.as_str().map_err(storage)? != record.id.as_str()
+                || row.get_ref(1).map_err(storage)?.as_str().map_err(storage)?
+                    != end.state().as_str()
+                || row.get::<_, i64>(2).map_err(storage)? != int(record.updated_at_ms)?
+            {
+                return Err(registration::inconsistent());
+            }
+            ids.push(record.id);
         }
         ids
     };
     for id in &ended_ids {
-        if report.subscriptions >= budget {
-            report.more = true;
-            break;
-        }
+        let id = id.as_str();
         for table in [
             "member_subscription_topics",
             "member_subscription_mobs",
@@ -3980,7 +3991,7 @@ fn put_source_in(
     let existing = load_source(db, &request.mob_id, &request.source_id)?;
     let plan = Registration::Source(existing.as_ref())
         .put(request.expected_revision, request.new_generation)?;
-    let source = match plan.effect {
+    let source = match *plan.effect() {
         RegistrationEffect::Created => AnnouncementSource::begin(
             request.mob_id.clone(),
             request.source_id.clone(),
@@ -3994,7 +4005,7 @@ fn put_source_in(
                 return Err(AnnouncementStoreError::IdentityImmutable);
             }
             existing.reconfigure(config);
-            existing.revision = plan.revision;
+            existing.revision = plan.revision();
             existing.updated_at_ms = now_ms;
             existing.refresh_status();
             existing
@@ -4052,8 +4063,8 @@ fn change_source_in(
     let mut source =
         load_source(db, mob_id, source_id)?.ok_or(AnnouncementStoreError::UnknownSource)?;
     let plan = Registration::Source(Some(&source)).change_source(expected_revision, change)?;
-    if plan.effect != RegistrationEffect::Unchanged {
-        match plan.effect {
+    if *plan.effect() != RegistrationEffect::Unchanged {
+        match *plan.effect() {
             RegistrationEffect::Paused { cascade: false }
             | RegistrationEffect::Renewed { cascade: false }
             | RegistrationEffect::EndSource => {}
@@ -4061,7 +4072,7 @@ fn change_source_in(
             _ => return Err(registration::inconsistent()),
         }
         source.state = plan.source_state()?;
-        source.revision = plan.revision;
+        source.revision = plan.revision();
         source.updated_at_ms = now_ms;
         source.refresh_status();
         write_source(db, &source)?;
@@ -7950,33 +7961,66 @@ fn write_role_template(db: &Connection, template: &RoleTemplate) -> Result<()> {
     Ok(())
 }
 
-/// A template's children, each with its subscription's state now (`None`:
-/// no subscription has its id).
+/// One projection for role capture, template replacement and the periodic
+/// sweep. Read the link and its registration in the same snapshot. A sweep
+/// can observe an empty slot only for the child the link actually names.
+fn visit_role_children(
+    db: &Connection,
+    template: Option<&SubscriptionId>,
+    mut visit: impl FnMut(RoleChild, Option<SubscriptionState>) -> Result<()>,
+) -> Result<()> {
+    macro_rules! links {
+        ($scope:literal) => {
+            concat!(
+                "SELECT c.template_id, c.member, c.subscription_id, c.record, s.record
+                 FROM announcement_role_children c
+                 LEFT JOIN member_subscriptions s ON s.id = c.subscription_id ",
+                $scope
+            )
+        };
+    }
+    let sql = if template.is_some() {
+        links!("WHERE c.template_id = ?1")
+    } else {
+        links!("ORDER BY c.template_id, c.member")
+    };
+    let mut statement = db.prepare_cached(sql).map_err(storage)?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(
+            template.map(SubscriptionId::as_str),
+        ))
+        .map_err(storage)?;
+    while let Some(row) = rows.next().map_err(storage)? {
+        let field = |i: usize| row.get_ref(i).map_err(storage)?.as_str().map_err(storage);
+        let child: RoleChild = decode(field(3)?)?;
+        if field(0)? != child.template_id.as_str()
+            || field(1)? != child.member.key()
+            || field(2)? != child.subscription_id.as_str()
+        {
+            return Err(registration::inconsistent());
+        }
+        let found = row
+            .get_ref(4)
+            .map_err(storage)?
+            .as_str_or_null()
+            .map_err(storage)?
+            .map(decode::<Subscription>)
+            .transpose()?;
+        let state = registration::child_state(&child, found.as_ref())?;
+        visit(child, state)?;
+    }
+    Ok(())
+}
+
 fn role_children_of(
     db: &Connection,
     template: &SubscriptionId,
 ) -> Result<BTreeMap<Member, (RoleChild, Option<SubscriptionState>)>> {
-    let mut statement = db
-        .prepare_cached(
-            "SELECT c.record, s.record FROM announcement_role_children c
-             LEFT JOIN member_subscriptions s ON s.id = c.subscription_id
-             WHERE c.template_id = ?1",
-        )
-        .map_err(storage)?;
-    let rows = statement
-        .query_map(params![template.as_str()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })
-        .map_err(storage)?;
     let mut children = BTreeMap::new();
-    for row in rows {
-        let (child, subscription) = row.map_err(storage)?;
-        let child: RoleChild = decode(&child)?;
-        let state = subscription
-            .map(|record| decode::<Subscription>(&record).map(|found| found.state))
-            .transpose()?;
+    visit_role_children(db, Some(template), |child, state| {
         children.insert(child.member.clone(), (child, state));
-    }
+        Ok(())
+    })?;
     Ok(children)
 }
 
@@ -8114,7 +8158,7 @@ fn make_role_child_in(
             within_child_limits(db, &request)?;
         }
         let plan = Registration::Member(None).put(None, false)?;
-        if plan.effect != RegistrationEffect::Created {
+        if *plan.effect() != RegistrationEffect::Created {
             return Err(registration::inconsistent());
         }
         create_subscription(db, &request, facts, now_ms, &plan)
@@ -8140,16 +8184,16 @@ fn repoint_subscription(
         found.selector != *selector,
         found.delivery != delivery,
     )?;
-    let moved = match plan.effect {
+    let moved = match *plan.effect() {
         RegistrationEffect::Unchanged => return Ok(()),
         RegistrationEffect::Repoint { reset_frontier } => reset_frontier,
         _ => return Err(registration::inconsistent()),
     };
-    found.revision = plan.revision;
+    found.revision = plan.revision();
     found.delivery = delivery;
     if moved {
         let heads = log_heads(db)?;
-        found.selector_revision = plan.revision;
+        found.selector_revision = plan.revision();
         found.frontier = selector
             .mobs
             .iter()
@@ -8295,10 +8339,7 @@ fn expand_template_in(
         let state = existing.and_then(|(_, state)| *state);
         if let Some(child) = before {
             // A child an operator cancelled, or an end ended, is held.
-            let ended = state.is_some_and(|state| !state.is_live());
-            if child.status == RoleChildStatus::Suppressed
-                || (ended && child.status != RoleChildStatus::Pending)
-            {
+            if registration::child_held(child, state)? {
                 if child.status != RoleChildStatus::Suppressed {
                     write_role_child(
                         db,
@@ -8450,19 +8491,21 @@ fn reconcile_role_children_in(
             }
         }
     }
-    for child in all_role_children(db)? {
-        if matches!(
-            child.status,
-            RoleChildStatus::Applied | RoleChildStatus::Left
-        ) && !load_subscription(db, &child.subscription_id)?
-            .is_some_and(|found| found.state.is_live())
-        {
-            write_role_child(
-                db,
-                &child_at(&child, RoleChildStatus::Suppressed, None, now_ms),
-                now_ms,
-            )?;
+    // Finish the read before changing any link. Keep only the rows
+    // whose installation the registration owner says must stay absent.
+    let mut suppressed = Vec::new();
+    visit_role_children(db, None, |child, state| {
+        if child.status != RoleChildStatus::Suppressed && registration::child_held(&child, state)? {
+            suppressed.push(child);
         }
+        Ok(())
+    })?;
+    for child in suppressed {
+        write_role_child(
+            db,
+            &child_at(&child, RoleChildStatus::Suppressed, None, now_ms),
+            now_ms,
+        )?;
     }
     Ok(())
 }
@@ -8559,7 +8602,7 @@ fn put_role_template_in(
             subscription_id: request.id.clone(),
         });
     }
-    let created_at_ms = match plan.effect {
+    let created_at_ms = match *plan.effect() {
         RegistrationEffect::Created => now_ms,
         RegistrationEffect::Configured => {
             existing
@@ -8575,12 +8618,12 @@ fn put_role_template_in(
         topics: request.topics.clone(),
         mobs: request.mobs.clone(),
         state: plan.subscription_state()?,
-        revision: plan.revision,
+        revision: plan.revision(),
         created_at_ms,
         updated_at_ms: now_ms,
         delivery: request.delivery,
     };
-    if plan.effect == RegistrationEffect::Configured {
+    if *plan.effect() == RegistrationEffect::Configured {
         readmit_role_children_in(db, &template, children, facts, now_ms)?;
     }
     write_role_template(db, &template)?;
@@ -8616,18 +8659,22 @@ fn readmit_role_children_in(
                 };
                 record_made(db, &child, Some(&child), made, now_ms)?;
             }
-            RoleChildStatus::Suppressed => match load_subscription(db, &child.subscription_id)? {
-                Some(found) => {
-                    let refusal =
-                        registration::retirement(&found)?.map(|end| refusal_of(&end.refusal()));
-                    write_role_child(
-                        db,
-                        &child_at(&child, RoleChildStatus::Pending, refusal, now_ms),
-                        now_ms,
-                    )?;
+            // The replacement can arrive before a sweep marked the
+            // previous installation suppressed.
+            _ if registration::child_held(&child, state)? => {
+                match load_subscription(db, &child.subscription_id)? {
+                    Some(found) => {
+                        let refusal =
+                            registration::retirement(&found)?.map(|end| refusal_of(&end.refusal()));
+                        write_role_child(
+                            db,
+                            &child_at(&child, RoleChildStatus::Pending, refusal, now_ms),
+                            now_ms,
+                        )?;
+                    }
+                    None => delete_role_child(db, &child, now_ms)?,
                 }
-                None => delete_role_child(db, &child, now_ms)?,
-            },
+            }
             _ => {}
         }
     }
@@ -8643,17 +8690,16 @@ fn readmit_role_children_in(
 /// stand after it.
 fn cascade_role_template(
     db: &Connection,
-    template: &RoleTemplate,
     cascade: registration::Cascade,
     now_ms: u64,
 ) -> Result<Vec<Subscription>> {
     let mut changed = Vec::new();
-    for (child, _) in role_children_of(db, &template.id)?.into_values() {
+    for (child, _) in role_children_of(db, cascade.template())?.into_values() {
         let found = load_subscription(db, &child.subscription_id)?;
-        let plan = cascade.child(found.as_ref(), child.paused_by_template)?;
+        let plan = cascade.child(&child, found.as_ref())?;
         if let Some(found) = found {
-            let paused_by_template = plan.retain_pause;
-            if paused_by_template != child.paused_by_template && !plan.forget {
+            let paused_by_template = plan.retain_pause();
+            if paused_by_template != child.paused_by_template && !plan.forget() {
                 write_role_child(
                     db,
                     &RoleChild {
@@ -8663,7 +8709,7 @@ fn cascade_role_template(
                     now_ms,
                 )?;
             }
-            let current = if let Some(change) = plan.change {
+            let current = if let Some(change) = plan.change() {
                 let step = match change {
                     SubscriptionChange::Pause => "role-child-pause",
                     SubscriptionChange::Resume => "role-child-resume",
@@ -8677,7 +8723,7 @@ fn cascade_role_template(
             };
             changed.push(current);
         }
-        if plan.forget {
+        if plan.forget() {
             delete_role_child(db, &child, now_ms)?;
         }
     }
@@ -8708,18 +8754,17 @@ fn change_role_template_in(
     let mut template =
         load_role_template(db, id)?.ok_or(AnnouncementStoreError::UnknownSubscription)?;
     let plan = Registration::Template(Some(&template)).change(expected_revision, change)?;
-    let children = if plan.effect == RegistrationEffect::Unchanged {
+    let children = if *plan.effect() == RegistrationEffect::Unchanged {
         role_children_of(db, id)?
             .into_values()
             .filter_map(|(child, _)| load_subscription(db, &child.subscription_id).transpose())
             .collect::<Result<Vec<_>>>()?
     } else {
-        let cascade = plan.cascade()?;
         template.state = plan.subscription_state()?;
-        template.revision = plan.revision;
+        template.revision = plan.revision();
         template.updated_at_ms = now_ms;
         write_role_template(db, &template)?;
-        cascade_role_template(db, &template, cascade, now_ms)?
+        cascade_role_template(db, plan.into_cascade()?, now_ms)?
     };
     let mut unresolved_batches = Vec::new();
     for child in &children {

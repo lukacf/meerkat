@@ -1409,6 +1409,43 @@ fn prune_reports_a_misplaced_realm_before_applying_any_part_of_the_plan() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_requires_an_unambiguous_inventory_of_each_optional_directory() {
+    for name in ["memory", "sessions_jsonl", "mobs"] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("realms");
+        let realm = write_manifest(&root, "alpha");
+        let backup = realm.root.join("sessions.sqlite3.pre-0.0.1-1700000000");
+        std::fs::write(&backup, b"preserve").unwrap();
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::os::unix::fs::symlink(&empty, realm.root.join(name)).unwrap();
+        for apply in [false, true] {
+            let mut args = vec![
+                "--realm",
+                "alpha",
+                "storage",
+                "prune",
+                "--older-than-days",
+                "0",
+                "--json",
+                "--root",
+                root.to_str().unwrap(),
+            ];
+            if apply {
+                args.push("--apply");
+            }
+            let output = run_rkat(&temp, &args);
+            assert!(!output.status.success(), "{name} apply={apply}");
+            let report = parse_json(&output);
+            assert!(report["errors"].to_string().contains(name), "{report:#}");
+            assert_eq!(report["artifacts"], serde_json::json!([]));
+            assert_eq!(std::fs::read(&backup).unwrap(), b"preserve");
+        }
+    }
+}
+
 #[test]
 fn prune_realm_filter_deletes_only_that_realms_artifacts() {
     let temp = TempDir::new().unwrap();

@@ -516,18 +516,18 @@ export function IdentityResultNotice({
       </Notice>
     );
   }
-  const { outcome } = result;
+  const { outcome, receiptAfterIncompleteFollow } = result;
   const words = outcomeWords(change, outcome, name);
   const pending = outcome.outcome === "pending_decision";
   // A change that could not follow every schedule of its agent: the same
   // request sent again follows the rest.
-  const followAgain = schedulesOweRetry(outcome) && onRetry;
+  const followAgain = (receiptAfterIncompleteFollow || schedulesOweRetry(outcome)) && onRetry;
   const scheduleIds = "agents" in outcome
     ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId)
     : [];
   return (
     <Notice
-      tone={VERDICT_TONE[words.tone]}
+      tone={receiptAfterIncompleteFollow ? "warn" : VERDICT_TONE[words.tone]}
       role="status"
       testId="identity-notice"
       className="identity-notice"
@@ -541,6 +541,9 @@ export function IdentityResultNotice({
     >
       <span data-outcome={outcome.outcome} className="identity-notice__title">{words.title}</span>
       {words.lines.map((line, index) => <span key={index} className="identity-notice__line">{line}</span>)}
+      {receiptAfterIncompleteFollow ? (
+        <span className="identity-notice__line">The retry was refused. Try again to finish changing its schedules.</span>
+      ) : null}
       {outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index) => (
         <span className="identity-notice__line" key={index} data-testid="identity-notice-saved">{line}</span>
       )) : null}

@@ -2300,13 +2300,15 @@ pub fn enumerate_maintenance_artifacts_filtered(
                 continue;
             }
             realm.checked_manifest()?;
-            for scan_dir in [
-                realm.dir.clone(),
-                realm.dir.join("memory"),
-                realm.dir.join("sessions_jsonl"),
-                realm.dir.join("mobs"),
-            ] {
-                push_artifacts_in(&scan_dir, false, None, &mut artifacts)?;
+            push_artifacts_in(&realm.dir, false, None, &mut artifacts)?;
+            // Match the inventory rules for optional realm subdirectories.
+            // A missing directory contributes nothing. A non-directory or
+            // link makes the whole plan incomplete, including on preview.
+            for name in ["memory", "sessions_jsonl", "mobs"] {
+                let dir = realm.dir.join(name);
+                if present(&dir, EntryKind::Directory)? {
+                    push_artifacts_in(&dir, false, None, &mut artifacts)?;
+                }
             }
         }
     }

@@ -1439,13 +1439,18 @@ impl ScheduleService {
     }
 
     pub async fn get(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        self.store
-            .get_schedule(schedule_id)
-            .await?
-            .ok_or_else(|| ScheduleStoreError::ScheduleNotFound {
+        let schedule = self.store.get_schedule(schedule_id).await?.ok_or_else(|| {
+            ScheduleStoreError::ScheduleNotFound {
                 schedule_id: schedule_id.clone(),
-            })
-            .map_err(Into::into)
+            }
+        })?;
+        if &schedule.schedule_id != schedule_id {
+            return Err(ScheduleStoreError::Internal(
+                "schedule store returned a different schedule".into(),
+            )
+            .into());
+        }
+        Ok(schedule)
     }
 
     pub async fn list(&self) -> Result<Vec<Schedule>, ScheduleDomainError> {
@@ -3156,6 +3161,8 @@ mod tests {
     struct AtomicMutationProbeStore {
         inner: Arc<dyn ScheduleStore>,
         rewrite_read: Option<fn(&mut [Occurrence])>,
+        substitute_schedule_id: Option<ScheduleId>,
+        schedule_reads: AtomicUsize,
         atomic_calls: AtomicUsize,
         standalone_schedule_commits: AtomicUsize,
         /// Every schedule a write handed this store, in order.
@@ -3167,6 +3174,8 @@ mod tests {
             Self {
                 inner: Arc::new(MemoryScheduleStore::new()),
                 rewrite_read: None,
+                substitute_schedule_id: None,
+                schedule_reads: AtomicUsize::new(0),
                 atomic_calls: AtomicUsize::new(0),
                 standalone_schedule_commits: AtomicUsize::new(0),
                 written_schedules: std::sync::Mutex::new(Vec::new()),
@@ -3237,6 +3246,8 @@ mod tests {
             &self,
             schedule_id: &ScheduleId,
         ) -> Result<Option<Schedule>, ScheduleStoreError> {
+            self.schedule_reads.fetch_add(1, Ordering::SeqCst);
+            let schedule_id = self.substitute_schedule_id.as_ref().unwrap_or(schedule_id);
             self.inner.get_schedule(schedule_id).await
         }
 
@@ -3519,6 +3530,43 @@ mod tests {
             plain_prompt_action(),
         )
         .target
+    }
+
+    #[tokio::test]
+    async fn a_different_schedule_with_the_same_target_is_refused_without_writes_or_retries()
+    -> Result<(), ScheduleDomainError> {
+        let mut probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let request =
+            || identity_create_request(MOB_MEMBER_FIXTURE_IDENTITY, plain_prompt_action());
+        let selected = base.create(request()).await?;
+        let other = base.create(request()).await?;
+        assert_ne!(selected.schedule_id, other.schedule_id);
+        assert_eq!(selected.target, other.target);
+        assert_eq!(selected.config.labels, other.config.labels);
+
+        probe.substitute_schedule_id = Some(other.schedule_id.clone());
+        let probe = Arc::new(probe);
+        let service = ScheduleService::new(probe.clone());
+        for result in [
+            service.get(&selected.schedule_id).await,
+            service
+                .selected_by_target(&selected)
+                .pause_for_target()
+                .await
+                .map(|(schedule, _)| schedule),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Internal(_)))
+            ));
+        }
+        assert_eq!(probe.schedule_reads.load(Ordering::SeqCst), 2);
+        assert!(probe.written(&selected.schedule_id).is_empty());
+        assert!(probe.written(&other.schedule_id).is_empty());
+        assert_eq!(base.get(&selected.schedule_id).await?, selected);
+        assert_eq!(base.get(&other.schedule_id).await?, other);
+        Ok(())
     }
 
     #[tokio::test]

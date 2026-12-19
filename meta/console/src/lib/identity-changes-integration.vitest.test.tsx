@@ -1918,6 +1918,52 @@ describe("long-term agents in the console", () => {
     expect(await record("warden")).toContain("As its profile says");
   }, 60_000);
 
+  it.each(["completed", "superseded"])("keeps the schedule retry across a receipt until the archive is %s", async (next) => {
+    const family = createScriptedIdentityFamily();
+    family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
+    family.setSchedules("scout", [
+      { schedule_id: "sched-01", name: "Morning report" },
+      { schedule_id: "sched-02", name: "Weekly digest" },
+    ]);
+    const { view } = await openRoster(family);
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:archive"));
+    const confirm = await find(view, "identity-confirm:scout:archive");
+    family.failSchedulesAfter("scout", 1);
+    fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));
+    const words = () => noticeWords(view.getByTestId("identity-notice"));
+    const retry = await find(view, "identity-retry");
+    expect(words()).toContain("Morning report");
+    expect(words()).toContain("Not every schedule could be changed.");
+
+    family.scriptNext("meta/identity/archive", { refuse: { kind: "changes_held" } });
+    fireEvent.click(retry);
+    await waitFor(() => expect(words()).toContain("The retry was refused. Try again to finish changing its schedules."));
+    const [first] = calls(family, "meta/identity/archive");
+    expect(calls(family, "meta/identity/operation")).toEqual([{ request_id: first!.request_id }]);
+    expect(words()).toContain("Scout is archived");
+    expect(words()).not.toContain("Morning report");
+    expect(family.schedulesOf("scout")[1].state).toBe("active");
+
+    if (next === "superseded") {
+      const digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+      expect(family.handle("meta/identity/unarchive", {
+        request_id: "another-change", name: "scout", expected_spec_digest: digest,
+      }).result.outcome).toBe("done");
+    }
+    fireEvent.click(view.getByTestId("identity-retry"));
+    await gone(view, "identity-retry");
+    expect(calls(family, "meta/identity/archive")).toEqual([first, first, first]);
+    expect(words()).not.toContain("The retry was refused.");
+    if (next === "superseded") {
+      expect(words()).not.toContain("schedule");
+      expect(family.schedulesOf("scout")[0].state).toBe("active");
+    } else {
+      expect(words()).toContain("Morning report, Weekly digest");
+      expect(family.schedulesOf("scout")[1].state).toBe("paused_for_target");
+    }
+  });
+
   it("an_archive_an_unarchive_and_a_removal_say_what_became_of_the_agents_schedules", async () => {
     const family = createScriptedIdentityFamily();
     family.seed({ name: "scout", display_name: "Scout", profile: "worker" });

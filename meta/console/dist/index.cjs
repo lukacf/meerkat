@@ -94772,15 +94772,15 @@ function IdentityResultNotice({
       }
     );
   }
-  const { outcome } = result;
+  const { outcome, receiptAfterIncompleteFollow } = result;
   const words4 = outcomeWords2(change, outcome, name2);
   const pending = outcome.outcome === "pending_decision";
-  const followAgain = schedulesOweRetry(outcome) && onRetry;
+  const followAgain = (receiptAfterIncompleteFollow || schedulesOweRetry(outcome)) && onRetry;
   const scheduleIds = "agents" in outcome ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId) : [];
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
     Notice,
     {
-      tone: VERDICT_TONE[words4.tone],
+      tone: receiptAfterIncompleteFollow ? "warn" : VERDICT_TONE[words4.tone],
       role: "status",
       testId: "identity-notice",
       className: "identity-notice",
@@ -94788,6 +94788,7 @@ function IdentityResultNotice({
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words4.title }),
         words4.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
+        receiptAfterIncompleteFollow ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", children: "The retry was refused. Try again to finish changing its schedules." }) : null,
         outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
         outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
         pending ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
@@ -97027,7 +97028,7 @@ function useIdentityChanges({
   const pendingRef = import_react109.default.useRef(pending);
   pendingRef.current = pending;
   const aboutRef = import_react109.default.useRef(/* @__PURE__ */ new Map());
-  const sentRef = import_react109.default.useRef(/* @__PURE__ */ new Set());
+  const sentRef = import_react109.default.useRef(/* @__PURE__ */ new Map());
   const api = import_react109.default.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
@@ -97058,7 +97059,7 @@ function useIdentityChanges({
       const about = agentOf(request);
       if (about) aboutRef.current.set(requestId, about);
       const sentAgain = sentRef.current.has(requestId);
-      sentRef.current.add(requestId);
+      if (!sentAgain) sentRef.current.set(requestId, "sent");
       const waits = (outcome2) => {
         setPending((current) => [
           ...current.filter((entry) => entry.requestId !== requestId),
@@ -97066,9 +97067,14 @@ function useIdentityChanges({
         ]);
         return { kind: "outcome", outcome: outcome2 };
       };
-      const made = (outcome2) => {
+      const made = (outcome2, source) => {
         setPending((current) => current.filter((entry) => entry.requestId !== requestId));
         changed();
+        if (source === "change") {
+          sentRef.current.set(requestId, schedulesOweRetry(outcome2) ? "schedules_incomplete" : "sent");
+        } else if (sentRef.current.get(requestId) === "schedules_incomplete") {
+          return { kind: "outcome", outcome: outcome2, receiptAfterIncompleteFollow: true };
+        }
         return { kind: "outcome", outcome: outcome2 };
       };
       try {
@@ -97085,7 +97091,7 @@ function useIdentityChanges({
             answered = false;
           }
           if (read2?.outcome === "pending_decision") return waits(read2);
-          if (read2?.outcome === "done" || read2?.outcome === "pending_preparation") return made(read2);
+          if (read2?.outcome === "done" || read2?.outcome === "pending_preparation") return made(read2, "receipt");
           const shown = answered ? void 0 : pendingRef.current.find((entry) => entry.requestId === requestId);
           if (shown) return { kind: "outcome", outcome: { outcome: "pending_decision", operationId: "", decisionId: shown.decisionId, deadlineMs: shown.deadlineMs } };
         }
@@ -97098,7 +97104,7 @@ function useIdentityChanges({
       }
       if (outcome.outcome === "refused") return { kind: "refused", refusal: outcome.refusal };
       if (outcome.outcome === "pending_decision") return waits(outcome);
-      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome);
+      if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") return made(outcome, "change");
       setPending((current) => current.filter((entry) => entry.requestId !== requestId));
       changed();
       return { kind: "outcome", outcome };
@@ -123883,7 +123889,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ad2dd43fadfa".trim() : "";
+  const named = true ? "fbf4b3994b12".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

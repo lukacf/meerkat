@@ -1968,7 +1968,8 @@ impl ChatToolBuffers {
     /// Validate every synthesized identity before publishing any complete
     /// call. Emit calls in the provider's index order, even when interleaved.
     fn finish(self, reason: StopReason) -> Result<Vec<CompletedChatToolCall>, LlmError> {
-        let mut completed = Vec::with_capacity(self.calls.len());
+        let expected = self.calls.len();
+        let mut completed = Vec::with_capacity(expected);
         for (index, call) in self.calls {
             let deferred = call.id.is_none();
             let id = call.id.unwrap_or_else(|| format!("tool_call_{index}"));
@@ -1995,6 +1996,14 @@ impl ChatToolBuffers {
                     deferred_delta: delta,
                 });
             }
+        }
+        // An explicit tool finish promises at least one call. A buffer
+        // without a name yields None, so check the whole batch before
+        // publishing even the calls that did complete.
+        if reason == StopReason::ToolUse && (expected == 0 || completed.len() != expected) {
+            return Err(LlmError::IncompleteResponse {
+                message: "chat stream finished with an empty or incomplete tool call batch".into(),
+            });
         }
         Ok(completed)
     }
@@ -2063,16 +2072,14 @@ fn chat_finish_reason_stop(finish_reason: &str) -> Result<StopReason, LlmError> 
 /// The tool call one buffer holds once the response has finished with
 /// `stop_reason`, if that finish completes it.
 ///
-/// `tool_calls` completes every buffered call, as it always did: arguments
-/// that do not parse are a typed fault there.
+/// An explicit `tool_calls` finish requires every buffered call to complete.
+/// Malformed arguments fail here. The batch check rejects missing names.
 ///
 /// A natural stop completes exactly the calls `tool_calls` would complete: a
 /// call with a name whose arguments parse, and a call with a name and no
 /// argument byte, whose arguments are the empty object as there (the
 /// response is whole, so that is a call of a tool without parameters). A
-/// call `tool_calls` would fail, one whose arguments do not parse, is left
-/// out of the response and fails nothing, as every buffered call was under a
-/// natural stop before.
+/// call with no name or malformed arguments is left out on a natural stop.
 ///
 /// Every other finish completes nothing, as before. A response cut by
 /// `length` or a stop sequence hands on no call, whole or not, and a
@@ -5392,6 +5399,38 @@ mod tests {
             handed_tool_calls(&chat_stream_adapter_result(&implicit).await),
             [("tool_call_0".into(), "list".into(), json!({})),]
         );
+    }
+
+    #[tokio::test]
+    async fn chat_tool_calls_finish_rejects_an_empty_or_incomplete_batch() {
+        use serde_json::json;
+        for payload in [
+            chat_tool_frames(&[]),
+            chat_tool_frames(&[json!([{"index":0,"id":"a","function":{"arguments":"{}"}}])]),
+            chat_tool_frames(&[
+                json!([{"index":0,"id":"a","function":{"name":"list","arguments":"{}"}}]),
+                json!([{"index":1,"id":"b","function":{"arguments":"{}"}}]),
+            ]),
+            chat_tool_frames(&[
+                json!([{"index":0,"id":"a","function":{"arguments":"{}"}}]),
+                json!([{"index":1,"id":"b","function":{"name":"list","arguments":"{}"}}]),
+            ]),
+        ] {
+            let events = collect_chat_stream_events(&payload).await;
+            assert_eq!(done_count(&events), 1);
+            assert!(matches!(
+                observed_done_outcome(&events),
+                Some(LlmDoneOutcome::Error {
+                    error: LlmError::IncompleteResponse { .. }
+                })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+                "{events:?}"
+            );
+        }
     }
 
     #[tokio::test]

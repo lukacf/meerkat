@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
-import { publicResultLimit, validRegistryLead } from "./colony-services.mjs";
+import { publicResultLimit, validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
+import { RegistryPackage } from "./colony-package.jsx";
 import { ReadNames, Registry } from "./colony-services.jsx";
 import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
@@ -168,7 +169,11 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
     {onPrepareRead && lookup && <fieldset disabled={disabled} className="colony-running-registry">
-      {lead ? <>
+      {lead?.archive_url ? <>
+        <p>Kept for setup · Unverified MCPB package</p>
+        <RegistryPackage item={lead} />
+        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove package</button>
+      </> : lead ? <>
         <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
         <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove address</button>
       </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
@@ -611,7 +616,7 @@ export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepa
 function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackground, previous, clearReturnRun }) {
   const [copied, setCopied] = useState(null);
   const [controls, setControls] = useState(null);
-  // Refresh closes the results. Keep only chosen addresses in this deployment,
+  // Refresh closes the results. Keep only chosen listings in this deployment,
   // keyed to the same validated read and (for suggestions) run and step.
   const [kept, setKept] = useState(() => new Map());
   function keep(key, item, runId) {
@@ -681,6 +686,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           return;
         }
         if (!Array.isArray(reply.listings) || reply.listings.length > 20 || !reply.listings.every(validRegistryLead)
+            || (reply.packages !== undefined && (!Array.isArray(reply.packages) || reply.packages.length > 20 ||
+              !reply.packages.every(validRegistryPackage)))
             || (reply.next_after !== undefined && (typeof reply.next_after !== "string" || !/^[0-9a-f]{64}$/.test(reply.next_after)))) throw new Error();
         selection(reply);
         return;

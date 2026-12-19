@@ -2417,6 +2417,54 @@ test("the stop preview counts stale schedules and displays only the earliest rep
 });
 
 const runningLead = { name: "com.example.maps/maps", version: "1.0", endpoint: "https://maps.example.com/mcp" };
+const runningPackage = { name: runningLead.name, version: runningLead.version,
+  archive_url: "https://releases.example.org/maps.mcpb", archive_sha256: "3".repeat(64) };
+
+test("running registry shows packages and servers with one charge per page and keeps only the chosen release", async t => {
+  const selections = [];
+  const first = { action: "registry", keyword: "maps", confirm: "search" };
+  const after = "a".repeat(64);
+  const changed = { ...runningPackage, archive_sha256: "4".repeat(64) };
+  const { calls, click, text, edit, document, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [missing], registry_remaining: 2 };
+    return command.after ? { registry_remaining: 0, listings: [runningLead], packages: [runningPackage, changed] }
+      : { registry_remaining: 1, listings: [], packages: [runningPackage], next_after: after };
+  }, false, scope => selections.push(scope));
+  await edit(".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  assert.doesNotMatch(text(), /No new eligible/);
+  assert.ok(text().includes(runningPackage.archive_url) && !button("Keep for setup"));
+  await click("Load more");
+  assert.ok(button("Search public registry for “maps”").disabled);
+  assert.ok(text().includes(runningLead.endpoint) && button("Keep for setup"));
+  const packages = [...document.querySelectorAll("button")].filter(b => b.textContent === "Keep package for setup");
+  assert.equal(packages.length, 2);
+  await act(async () => packages[1].click());
+  assert.deepEqual(selections, []);
+  assert.ok(text().includes(changed.archive_sha256) && !text().includes(runningPackage.archive_sha256));
+  await click("Refresh");
+  await click("Review stop for setup");
+  await click("Remove package");
+  await click("Review stop for setup");
+  assert.deepEqual(selections, [{ ...missing, registryLead: changed }, missing]);
+  assert.deepEqual(calls, [{ action: "controls" }, first, { ...first, after }, { action: "controls" }]);
+});
+
+test("running registry rejects malformed package pages without offering a package for setup", async t => {
+  let packages;
+  const { click, text, edit, button } = await mount(t, command => command.action === "controls"
+    ? { ...runs, missing_reads: [missing], registry_remaining: 8 }
+    : { registry_remaining: 7, listings: [], packages }, false, () => assert.fail("unexpected stop"));
+  for (packages of [null, {}, Array(21).fill(runningPackage), [{ ...runningPackage, pin: runningPackage.archive_sha256 }],
+    [{ ...runningPackage, archive_url: "https://releases.example.org/private-canary.mcpb?secret" }]]) {
+    await edit(".colony-running-registry input", "maps");
+    await click("Search public registry for “maps”");
+    assert.match(text(), /could not confirm the public search/);
+    assert.doesNotMatch(text(), /private-canary/);
+    assert.ok(!button("Keep package for setup"));
+    await click("Refresh");
+  }
+});
 
 test("a running search keeps the chosen public listing local to the originating read", async t => {
   const selections = [];

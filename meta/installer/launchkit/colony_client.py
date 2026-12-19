@@ -98,15 +98,29 @@ async def _close(process: asyncio.subprocess.Process):
             await process.wait()
 
 
-def _detach(args, env, receipt: bytes) -> Event:
+class LaunchExit(Event):
+    """Exit evidence from one detached child. Never expose its output to Forge."""
+    returncode: int | None = None
+
+    def detail(self) -> str:
+        # Only pre-runtime rejections have a specific meaning (browser::LaunchFailure).
+        return {
+            41: "The host rejected the launch receipt. Review this team again before deploying.",
+            42: "The host could not reopen this team or its model settings. Check the saved team and model access.",
+            43: "The host could not reopen the reviewed service setup. Review the team and its saved sources again.",
+            44: "The team or host inputs changed after review. Review the current team and services before deploying.",
+        }.get(self.returncode, "The host exited before Forge confirmed startup. Check status before retrying.")
+
+
+def _detach(args, env, receipt: bytes) -> LaunchExit:
     # An asyncio subprocess transport can kill its live child at loop shutdown.
     # A daemon waiter reaps the host if it exits while Forge is still running.
     host = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
-    exited = Event()
+    exited = LaunchExit()
 
     def reap():
-        host.wait()
+        exited.returncode = host.wait()
         exited.set()
 
     try:
@@ -303,7 +317,7 @@ class ColonyPlan:
                 self.services = reply["services"]
                 return reply
 
-    async def deploy(self, launch: str, *, before_launch: Callable[[], Awaitable[None]] | None = None) -> Event:
+    async def deploy(self, launch: str, *, before_launch: Callable[[], Awaitable[None]] | None = None) -> LaunchExit:
         """Return an exit signal. Only a status reply identifying this launch confirms startup."""
         async with self._lock:
             with _transport():

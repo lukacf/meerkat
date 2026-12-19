@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -15,7 +14,7 @@ import httpx
 import pytest
 
 from launchkit import browser_colony
-from launchkit.colony_client import ColonyError
+from launchkit.colony_client import ColonyError, LaunchExit
 from launchkit.guide_store import GuideStore
 from launchkit.portable_team import export_team
 
@@ -31,7 +30,7 @@ async def api(tmp_path):
     content = export_team(state["blueprint"])
     selection = {"version": 1, "sha256": hashlib.sha256(content).hexdigest()}
 
-    exited = Event()
+    exited = LaunchExit()
 
     async def launch(identifier, *, before_launch):
         await before_launch()
@@ -838,6 +837,34 @@ async def test_startup_waits_for_host_and_rechecks_after_early_exit(api):
     assert (await api.get()).json()["status"] == "failed"
     api.client.control.return_value = host
     assert (await api.get()).json()["status"] == "running"
+
+
+async def test_late_host_still_owns_its_launch_after_poll_deadline(api):
+    host = await _deploy(api)
+    start = api.app.state.browser._starting[api.selection["sha256"]]
+    start.deadline = 0
+    status = (await api.get()).json()
+    assert status["status"] == "unavailable" and "still running" in status["detail"]
+    assert (await api.post("plan")).status_code == 409
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+    assert not api.app.state.browser._starting
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    (41, "launch receipt"), (42, "model settings"), (43, "service setup"),
+    (44, "changed after review"), (-9, "exited"), (1, "exited"), (0, "exited"),
+])
+async def test_launch_hints_require_an_exited_process_and_absent_host(api, code, message):
+    host = await _deploy(api)
+    api.exited.returncode = code
+    assert (await api.get()).json()["status"] == "starting"
+    api.exited.set()
+    status = (await api.get()).json()
+    assert status["status"] == "failed" and message in status["detail"]
+    api.client.control.return_value = host
+    confirmed = (await api.get()).json()
+    assert confirmed["status"] == "running" and "detail" not in confirmed
 
 
 async def test_deploy_cannot_replace_a_host_that_started_during_review(api):

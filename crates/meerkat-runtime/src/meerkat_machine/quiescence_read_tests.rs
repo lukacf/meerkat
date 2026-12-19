@@ -1614,13 +1614,25 @@ async fn the_counter_moves_at_r4_the_restore_after_a_claim_that_grants_no_regist
 }
 
 /// R5 (session_management.rs `normalize_missing_live_session_materialization`):
-/// a normalization that fails restores the state it started from. The
-/// normalization checks the session's shape under the map, lets the map go
-/// and waits for the driver; the row holds the driver across that wait and
-/// starts a run meanwhile, so the normalization's second look at the shape,
-/// under its own hold of the authority, refuses and restores.
+/// normalization first checks the actor claim and the session under the
+/// map, then drops the map to wait for the driver. Either can change.
 #[tokio::test]
 async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normalization() {
+    check_missing_live_restore(WhileWaiting::StartRun).await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_materialization_claim_cannot_reset_an_idle_session_at_r5() {
+    check_missing_live_restore(WhileWaiting::WithdrawClaim).await;
+}
+
+#[derive(Clone, Copy)]
+enum WhileWaiting {
+    StartRun,
+    WithdrawClaim,
+}
+
+async fn check_missing_live_restore(change: WhileWaiting) {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, _comms) = registered_with_drain(&machine).await;
     let parts = entry_parts(&machine, &session_id).await;
@@ -1649,33 +1661,41 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
         .expect("the session's mutation gate");
 
     let mut driver = parts.driver.lock().await;
-    let normalization = tokio::spawn({
-        let machine = Arc::clone(&machine);
-        let session_id = session_id.clone();
-        async move {
-            machine
-                .normalize_missing_live_session_materialization(
-                    &session_id,
-                    &epoch,
-                    claim_id,
-                    &claim_state,
-                    &mutation_guard,
-                )
-                .await
-        }
-    });
-    // Let the normalization pass its first check (the idle shape, under the
-    // map) and reach its wait for the driver this row holds.
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    // No yield between observing the unlocked map and polling through to
+    // the held driver. This places the change after the first admission.
+    assert!(machine.sessions.try_write().is_ok());
+    let mut normalization = std::pin::pin!(tokio::task::unconstrained(
+        machine.normalize_missing_live_session_materialization(
+            &session_id,
+            &epoch,
+            claim_id,
+            &claim_state,
+            &mutation_guard,
+        )
+    ));
     assert!(
-        !normalization.is_finished(),
-        "the normalization waits for the driver"
+        std::future::Future::poll(
+            normalization.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending()
     );
-    let begun = super::driver::machine_begin_run(&mut driver, RunId::new())
-        .expect("the idle session starts a run");
-    assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+    assert!(machine.sessions.try_write().is_ok());
+    match change {
+        WhileWaiting::StartRun => {
+            let begun = super::driver::machine_begin_run(&mut driver, RunId::new())
+                .expect("the idle session starts a run");
+            assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+        }
+        WhileWaiting::WithdrawClaim => {
+            assert!(
+                claim_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abort(claim_id)
+            );
+        }
+    }
     let state_before = parts
         .authority
         .lock()
@@ -1687,17 +1707,22 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
 
     let normalized = tokio::time::timeout(ROW_BOUND, normalization)
         .await
-        .expect("the normalization answers")
-        .expect("the normalization task ends");
-    assert!(
-        matches!(
-            normalized,
-            Err(RuntimeDriverError::NotReady {
-                state: RuntimeState::Running
-            })
+        .expect("the normalization answers");
+    match change {
+        WhileWaiting::StartRun => assert!(
+            matches!(
+                normalized,
+                Err(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Running
+                })
+            ),
+            "the second session check refuses a running session: {normalized:?}"
         ),
-        "the second look at the shape refuses a running session: {normalized:?}"
-    );
+        WhileWaiting::WithdrawClaim => assert!(
+            matches!(normalized, Err(RuntimeDriverError::StaleAuthority { .. })),
+            "the second slot check refuses a withdrawn claim: {normalized:?}"
+        ),
+    }
     assert_eq!(
         parts.counter.load(),
         before + 1,

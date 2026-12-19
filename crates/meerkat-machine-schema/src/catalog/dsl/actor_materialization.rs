@@ -48,6 +48,7 @@ macro_rules! actor_materialization_dsl {
                     Bind { requested: Option<ClaimId>, attached: bool, cleanup: bool },
                     Recover { id: ClaimId },
                     Stage { id: ClaimId },
+                    CheckMissingLive { id: ClaimId, session: MeerkatPhase, registration: RegistrationPhase, has_run: bool, stop_deferred: bool },
                     OfferRevival { id: ClaimId },
                     Begin { id: ClaimId, revival: bool, session: MeerkatPhase, registration: RegistrationPhase },
                     BeginDirect { id: ClaimId, generation: u64, revival: bool, session: MeerkatPhase, registration: RegistrationPhase },
@@ -72,6 +73,7 @@ macro_rules! actor_materialization_dsl {
                     Observe,
                     RevivalOffered { id: ClaimId },
                     Build { id: ClaimId },
+                    MissingLiveChecked { ready: bool },
                     RevivalChecked { needs_reset: bool },
                     Cleanup { id: ClaimId, rollback: bool },
                     CleanupPending { id: ClaimId, rollback: bool },
@@ -80,8 +82,8 @@ macro_rules! actor_materialization_dsl {
 
                 // The exact preparation can offer one revival. Its non-clone
                 // handoff returns via Begin, or the preparation aborts.
-                // RevivalChecked is a synchronous classification. The session
-                // owner alone can perform a reset.
+                // MissingLiveChecked and RevivalChecked classify fresh reads
+                // under both locks. The session owner alone performs a reset.
                 // Build returns through Created / BuildLost under the same id.
                 // Abort supersedes that permit. Cleanup closes on the original
                 // entry via CleanupFinished or registration removal. Discard /
@@ -93,6 +95,7 @@ macro_rules! actor_materialization_dsl {
                 disposition Direct => local seam SurfaceResultAlignment,
                 disposition Observe => local seam SurfaceResultAlignment,
                 disposition RevivalOffered => local seam SurfaceResultAlignment,
+                disposition MissingLiveChecked => local seam SurfaceResultAlignment,
                 disposition RevivalChecked => local seam SurfaceResultAlignment,
                 disposition Build => local seam OwnerRealizationPlusFeedback,
                 disposition Cleanup => local seam OwnerRealizationPlusFeedback,
@@ -234,6 +237,20 @@ macro_rules! actor_materialization_dsl {
                     on input Stage { id }
                     guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id) }
                     to Staged
+                }
+                // A missing executor can be normalized only for the exact
+                // ordinary preparation. Neither the preflight nor the second
+                // observation changes or stores the session's state.
+                transition CheckMissingLive {
+                    on input CheckMissingLive { id, session, registration, has_run, stop_deferred }
+                    guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id)
+                        && !self.recovery && !self.revival }
+                    to Prepared
+                    emit MissingLiveChecked {
+                        ready: permits_build(session, registration, false)
+                            && (session == MeerkatPhase::Idle || session == MeerkatPhase::Attached)
+                            && !has_run && !stop_deferred
+                    }
                 }
                 transition OfferRevival {
                     per_phase [Prepared, Staged]

@@ -5168,7 +5168,42 @@ impl MeerkatMachine {
         expected_claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
         _mutation_guard: &crate::tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), RuntimeDriverError> {
-        let (driver, dsl_authority, quiescence, pending_lifecycle_persist) = {
+        use crate::actor_materialization::MissingLiveStep;
+
+        // Lock order matches actor build and publication. A successful check
+        // is usable only under the current session and claim locks.
+        let check = |authority: &dsl::MeerkatMachineAuthority,
+                     gate: &crate::handles::HandleTeardownGate| {
+            let not_ready = || RuntimeDriverError::NotReady {
+                state: dsl_authority::runtime_phase_from_authority(authority),
+            };
+            let read = crate::read_materialization_registration(
+                session_id,
+                expected_epoch,
+                gate,
+                authority,
+            )
+            .map_err(|_| not_ready())?;
+            let mut claim = expected_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = authority.state();
+            match claim.check_missing_live(
+                materialization_claim_id,
+                read,
+                session.current_run_id.is_some(),
+                session.runtime_stop_deferred,
+            ) {
+                Some(MissingLiveStep::Normalize) => Ok(claim),
+                Some(MissingLiveStep::NotReady) => Err(not_ready()),
+                None => Err(RuntimeDriverError::StaleAuthority {
+                    reason: format!(
+                        "missing-live materialization for session {session_id} no longer owns its exact prepared claim"
+                    ),
+                }),
+            }
+        };
+        let (driver, dsl_authority, quiescence, pending_lifecycle_persist, teardown_gate) = {
             let mut sessions = self.sessions.write().await;
             let entry = sessions
                 .get_mut(session_id)
@@ -5184,19 +5219,6 @@ impl MeerkatMachine {
                     ),
                 });
             }
-            {
-                let claim = entry
-                    .materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !claim.is_prepared(materialization_claim_id) {
-                    return Err(RuntimeDriverError::StaleAuthority {
-                        reason: format!(
-                            "missing-live materialization for session {session_id} no longer owns its exact prepared claim"
-                        ),
-                    });
-                }
-            }
             if let Some(error) = entry.dsl_mutation_blocked_by_unregister(session_id) {
                 return Err(error);
             }
@@ -5205,24 +5227,7 @@ impl MeerkatMachine {
                     .dsl_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let state = authority.state();
-                let expected_session_id = dsl::SessionId::from_domain(session_id);
-                if state.session_id.as_ref() != Some(&expected_session_id)
-                    || !matches!(
-                        state.lifecycle_phase,
-                        dsl::MeerkatPhase::Idle | dsl::MeerkatPhase::Attached
-                    )
-                    || !matches!(
-                        state.registration_phase,
-                        dsl::RegistrationPhase::Queuing | dsl::RegistrationPhase::Active
-                    )
-                    || state.current_run_id.is_some()
-                    || state.runtime_stop_deferred
-                {
-                    return Err(RuntimeDriverError::NotReady {
-                        state: dsl_authority::runtime_phase_from_authority(&authority),
-                    });
-                }
+                drop(check(&authority, &entry.handle_teardown_gate)?);
             }
             if entry.runtime_stop_cleanup_coordinator.is_some() {
                 // A completed exact stop receipt has no live owner and may be
@@ -5251,6 +5256,7 @@ impl MeerkatMachine {
                 Arc::clone(&entry.dsl_authority),
                 entry.quiescence.clone(),
                 Arc::clone(&entry.pending_revival_lifecycle_persist),
+                Arc::clone(&entry.handle_teardown_gate),
             )
         };
 
@@ -5265,25 +5271,10 @@ impl MeerkatMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_snapshot = authority.snapshot();
         let normalize_result = (|| -> Result<(), RuntimeDriverError> {
-            let state = authority.state();
+            // The first observation cannot cross the driver wait. Hold this
+            // claim through both synchronous session transitions.
+            let _claim = check(&authority, &teardown_gate)?;
             let expected_session_id = dsl::SessionId::from_domain(session_id);
-            let admissible_shape = state.session_id.as_ref() == Some(&expected_session_id)
-                && matches!(
-                    state.lifecycle_phase,
-                    dsl::MeerkatPhase::Idle | dsl::MeerkatPhase::Attached
-                )
-                && matches!(
-                    state.registration_phase,
-                    dsl::RegistrationPhase::Queuing | dsl::RegistrationPhase::Active
-                )
-                && state.current_run_id.is_none()
-                && !state.runtime_stop_deferred;
-            if !admissible_shape {
-                return Err(RuntimeDriverError::NotReady {
-                    state: dsl_authority::runtime_phase_from_authority(&authority),
-                });
-            }
-
             let exited = Self::stage_runtime_owner_dsl_transition_on_locked_authority(
                 &mut authority,
                 &quiescence,

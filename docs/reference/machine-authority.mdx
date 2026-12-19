@@ -95,6 +95,12 @@ A restart recovers the session through `MeerkatMachine` and creates a new
 slot. The session, registration and executor lifecycle stay in
 `MeerkatMachine`.
 
+When a missing executor needs normalization, the caller shows the exact
+prepared claim and the session's current state to `CheckMissingLive`.
+It repeats this check after waiting for the driver. The session and claim
+locks span both session transitions. Withdrawing the claim or starting a
+run during the wait prevents the reset.
+
 For archived sessions the same slot issues the one-time revival offer.
 The builder and the post-build lease each present a fresh read of the
 session and registration phases. A lost revival builder can only clean

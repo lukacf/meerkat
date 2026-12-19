@@ -31,6 +31,12 @@ pub(crate) enum RevivalStep {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MissingLiveStep {
+    Normalize,
+    NotReady,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CleanupPlan {
     RollbackRegistration,
     ReleaseHandles,
@@ -177,6 +183,30 @@ impl RuntimeActorMaterializationClaimState {
         })
     }
 
+    pub(crate) fn check_missing_live(
+        &mut self,
+        id: ClaimId,
+        read: RegistrationRead,
+        has_run: bool,
+        stop_deferred: bool,
+    ) -> Option<MissingLiveStep> {
+        let step = self
+            .owner
+            .apply(ClaimInput::CheckMissingLive {
+                id,
+                session: read.session,
+                registration: read.registration,
+                has_run,
+                stop_deferred,
+            })
+            .ok()?;
+        match step.effects() {
+            [ClaimEffect::MissingLiveChecked { ready: true }] => Some(MissingLiveStep::Normalize),
+            [ClaimEffect::MissingLiveChecked { ready: false }] => Some(MissingLiveStep::NotReady),
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_revival(
         &mut self,
         id: ClaimId,
@@ -296,6 +326,7 @@ impl RuntimeActorMaterializationClaimState {
         self.owns(id) && self.owner.unserved()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_prepared(&self, id: ClaimId) -> bool {
         self.owns(id) && self.owner.state().lifecycle_phase == ClaimPhase::Prepared
     }
@@ -428,6 +459,17 @@ mod tests {
                             registration,
                         },
                     ]);
+                    for has_run in [false, true] {
+                        for stop_deferred in [false, true] {
+                            events.push(CheckMissingLive {
+                                id,
+                                session,
+                                registration,
+                                has_run,
+                                stop_deferred,
+                            });
+                        }
+                    }
                     for generation in 0..=2 {
                         for revival in [false, true] {
                             events.push(BeginDirect {
@@ -499,6 +541,7 @@ mod tests {
                         | ClaimInput::Recover { id }
                         | ClaimInput::BeginDirect { id, .. }
                         | ClaimInput::Stage { id }
+                        | ClaimInput::CheckMissingLive { id, .. }
                         | ClaimInput::OfferRevival { id }
                         | ClaimInput::CheckRevival { id, .. }
                         | ClaimInput::Begin { id, .. }
@@ -619,6 +662,28 @@ mod tests {
                         assert_eq!(step.effects(), &[ClaimEffect::RevivalOffered { id: *id }]);
                         assert!(!before.revival && after.revival);
                     }
+                    ClaimInput::CheckMissingLive {
+                        session,
+                        registration,
+                        has_run,
+                        stop_deferred,
+                        ..
+                    } => {
+                        assert_eq!(before, after);
+                        assert_eq!(before.phase(), ClaimPhase::Prepared);
+                        assert!(!before.revival && !before.recovery);
+                        assert_eq!(
+                            step.effects(),
+                            &[ClaimEffect::MissingLiveChecked {
+                                ready: matches!(
+                                    session,
+                                    MeerkatPhase::Idle | MeerkatPhase::Attached
+                                ) && !matches!(registration, RegistrationPhase::Draining)
+                                    && !has_run
+                                    && !stop_deferred
+                            }]
+                        );
+                    }
                     ClaimInput::CheckRevival { session, .. } => {
                         assert_eq!(before, after);
                         assert_eq!(
@@ -682,6 +747,30 @@ mod tests {
                 .variants
                 .len()
         );
+    }
+
+    #[test]
+    fn missing_live_observations_do_not_survive_withdrawal_or_issue_a_build() {
+        let id = ClaimId(uuid::Uuid::from_u128(1));
+        let other = ClaimId(uuid::Uuid::from_u128(2));
+        let mut slot = Slot::new();
+        let _binding = slot.bind(Some(id), false, false).unwrap();
+        assert_eq!(slot.check_missing_live(other, IDLE, false, false), None);
+        assert_eq!(
+            slot.check_missing_live(id, IDLE, false, false),
+            Some(MissingLiveStep::Normalize)
+        );
+        assert_eq!(
+            slot.check_missing_live(id, IDLE, true, false),
+            Some(MissingLiveStep::NotReady)
+        );
+        assert_eq!(
+            slot.check_missing_live(id, IDLE, false, true),
+            Some(MissingLiveStep::NotReady)
+        );
+        assert!(slot.is_prepared(id));
+        assert!(slot.abort(id));
+        assert_eq!(slot.check_missing_live(id, IDLE, false, false), None);
     }
 
     #[test]

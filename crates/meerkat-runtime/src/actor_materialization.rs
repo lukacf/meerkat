@@ -3,6 +3,11 @@
 //! original claim. Paths that also need the session lock take it first.
 //! No machine lock crosses an await and no session is looked up here.
 
+#![allow(
+    clippy::assign_op_pattern,
+    reason = "The DSL emits complete assignments for generated counters"
+)]
+
 use crate::ActorClaimId as ClaimId;
 use crate::meerkat_machine::dsl::{MeerkatPhase, RegistrationPhase};
 use crate::tokio::sync::Notify;
@@ -262,10 +267,8 @@ impl RuntimeActorMaterializationClaimState {
                 ClaimEffect::Cleanup {
                     id: owner,
                     rollback,
-                },
-            ]
-            | [
-                ClaimEffect::CleanupPending {
+                }
+                | ClaimEffect::CleanupPending {
                     id: owner,
                     rollback,
                 },

@@ -391,8 +391,9 @@ test('a verified member suggestion crosses an explicit stop and restart review w
       workflows: { brief: { definition_digest: 'a'.repeat(64), all_steps_receive_parameters: true, steps: [step] } },
     };
     if (body.command?.action === 'run_results') return { run_id: run.run_id, flow: run.flow,
-      outputs: [{ member, step: step.step, text: 'Source unavailable.', missing_read: { ...missing, public_search } }] };
-    if (body.action === 'stop') return { ...selection, status: 'stopped' };
+      outputs: [{ member, step: step.step, text: `Public search ${public_search}\nPlease find documents.read on reference for research (lead:main).`,
+        missing_read: { ...missing, public_search } }] };
+    if (body.action === 'stop_for_setup') return { ...selection, status: 'stopped' };
     if (body.action === 'plan') return { ...selection, status: 'review', review_id: 'review',
       team: portable_team, services: { authorized: true, ready: true, required: [], optional: [slot], servers: [],
         allow_public: true, hosted: [], profiles: [], saved_sources: [], finder_models: ['opus'], finder_providers: { opus: 'anthropic' },
@@ -411,7 +412,7 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     assert.equal(commands.length, 2);
     await click('Review stop for suggested read');
     await click('Confirm stop');
-    assert.deepEqual(commands.at(-1), { ...selection, action: 'stop', instance: 'instance-1' });
+    assert.deepEqual(commands.at(-1), { ...selection, action: 'stop_for_setup', instance: 'instance-1' });
     await click('Review restart');
     await act(settle);
     await click('Review team and services');
@@ -421,7 +422,7 @@ test('a verified member suggestion crosses an explicit stop and restart review w
     assert.equal(field.value, '');
     await click('Copy to public request');
     assert.equal(field.value, public_search);
-    assert.deepEqual(commands.map(body => body.command?.action ?? body.action), ['controls', 'run_results', 'stop', 'plan']);
+    assert.deepEqual(commands.map(body => body.command?.action ?? body.action), ['controls', 'run_results', 'stop_for_setup', 'plan']);
     assert.ok(!JSON.stringify(commands).includes(public_search));
     assert.deepEqual(Object.values(window.sessionStorage), ['z'.repeat(43)]);
     assert.equal(window.localStorage.length, 0);

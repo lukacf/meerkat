@@ -310,10 +310,10 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
         busy={busy} setup={setup} requestedRead={requestedRead} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
         : status?.status === "running"
           ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
-            onConsole={openConsole} canPrepare={!management || review.currentVersion === version}
+            onConsole={openConsole} canPrepare={!status.setup_pending && (!management || review.currentVersion === version)}
             onStop={read => {
               setRequestedRead(read);
-              update({ action: "stop", instance });
+              update({ action: read ? "stop_for_setup" : "stop", instance });
             }} />
           : status ? <>
             {status.status !== "idle" && <h3 role="status">{messages[status.status]}</h3>}

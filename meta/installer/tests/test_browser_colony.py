@@ -231,6 +231,8 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
     assert (await api.http.post(other["id"], json={**api.selection, "action": "stop",
                                                    "instance": host["instance"]})).status_code == 409
     assert (await api.post("plan")).status_code == 409
+    assert (await api.post("stop_for_setup", instance=host["instance"])).status_code == 409
+    assert not api.app.state.browser._stopping
     assert (await api.post("control", instance=str(uuid4()), command={"action": "console"})).status_code == 409
 
     output = {"run_id": str(uuid4()), "step": "edit", "resource": "brief", "member": "editor", "purpose": "share"}
@@ -291,6 +293,8 @@ async def test_deployment_view_retains_an_open_setup_for_the_same_team(api):
     assert (await api.http.get(api.state["id"], params=query)).json() == {
         **api.selection, "status": "running", "instance": host["instance"], "setup_pending": True}
     assert (await api.get()).json() == review
+    assert (await api.post("stop_for_setup", instance=host["instance"])).status_code == 409
+    assert not api.app.state.browser._stopping
     api.plan.close.assert_not_called()
     api.plan.setup.assert_not_called()
     assert (await api.post("cancel", review_id=review["review_id"])).json()["status"] == "idle"
@@ -349,7 +353,8 @@ async def test_deployment_view_is_only_for_an_exact_management_get(api, authenti
     api.client.plan.assert_not_called()
 
 
-async def test_stop_waits_for_native_status_without_holding_browser_request(api):
+@pytest.mark.parametrize("action", ["stop", "stop_for_setup"])
+async def test_stop_waits_for_native_status_without_holding_browser_request(api, action):
     host = await _deploy(api)
     stop = asyncio.Event()
     stopped = asyncio.Event()
@@ -364,7 +369,8 @@ async def test_stop_waits_for_native_status_without_holding_browser_request(api)
         return {"status": "stopped", "instance": instance}
 
     api.client.control.side_effect = control
-    response = await asyncio.wait_for(api.post("stop", instance=host["instance"]), 2)
+    assert (await api.post(action, instance=host["instance"], public_search="sensitive")).status_code == 422
+    response = await asyncio.wait_for(api.post(action, instance=host["instance"]), 2)
     assert response.json() == {**api.selection, "status": "stopping"}
     assert (await api.get()).json()["status"] == "stopping"
     assert (await api.post("stop", instance=host["instance"])).status_code == 409

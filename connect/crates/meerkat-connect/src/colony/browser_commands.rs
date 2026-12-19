@@ -41,6 +41,9 @@ pub(super) enum Request {
     RecentPublicReads {
         identity: String,
     },
+    PublicReadFingerprints {
+        identity: String,
+    },
     RunStatus {
         run_id: meerkat_mob::RunId,
     },
@@ -201,7 +204,11 @@ impl Commands {
         match request {
             Request::RecentPublicReads { identity } => {
                 host.check()?;
-                Box::pin(receipts::recent(host, &identity)).await
+                Box::pin(receipts::recent(host, &identity, false)).await
+            }
+            Request::PublicReadFingerprints { identity } => {
+                host.check()?;
+                Box::pin(receipts::recent(host, &identity, true)).await
             }
             Request::RunStatus { run_id } => {
                 host.check()?;

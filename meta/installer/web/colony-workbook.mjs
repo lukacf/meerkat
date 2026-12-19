@@ -41,6 +41,34 @@ export function reviewWorkbook(text) {
   return result && { ...result, rows: lines.length, structured: false };
 }
 
+// Match Connect's verify-source.mjs. Only explicit Source cells can reproduce
+// a snapshot. The prose fallback also has a Source column, but it is synthetic.
+export function workbookSourceText(report) {
+  if (report?.structured !== true || !Array.isArray(report.table) || !Array.isArray(report.totals) ||
+      !Number.isInteger(report.rows) || report.rows < 1 || report.rows > 1000 ||
+      report.table.length !== 1 + report.rows + (report.totals.length ? 1 : 0)) return null;
+  const headers = report.table[0];
+  if (!Array.isArray(headers)) return null;
+  const source = headers.indexOf("Source");
+  const heading = headers.indexOf("Heading");
+  if (source < 0) return null;
+  const rows = report.table.slice(1, 1 + report.rows);
+  // Workbook cells allow CR and LF. A source line must occupy exactly one row.
+  const line = value => typeof value === "string" && !/[\r\n]/.test(value);
+  if (!workbookTable({ headers, rows }) || !headers.every(line)) return null;
+  const lines = [];
+  if (heading >= 0) {
+    const title = rows[0][heading];
+    if (!line(title) || !rows.every(row => row[heading] === title)) return null;
+    lines.push(title);
+  }
+  for (const row of rows) {
+    if (!line(row[source])) return null;
+    lines.push(row[source]);
+  }
+  return lines.join("\n");
+}
+
 export function downloadWorkbook({ table }) {
   const bytes = workbook(table, "Report");
   const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });

@@ -599,10 +599,7 @@ impl MeerkatMachine {
                     .claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .exact_claim_is(
-                        lease.claim_id,
-                        &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-                    );
+                    .is_built(lease.claim_id);
             if !exact_claim {
                 return Err(RuntimeDriverError::StaleAuthority {
                     reason: format!(
@@ -1352,7 +1349,7 @@ impl MeerkatMachine {
                                 "runtime reset lookup changed logical session from {session_id} to {locked_session_id} while holding the current mutation gate"
                             )));
                         }
-                        let (claim_outstanding, mutation_gate, publication_handle) = {
+                        let (unclaimed, mutation_gate, publication_handle) = {
                             let sessions = self.sessions.read().await;
                             let entry = sessions.get(&session_id).ok_or_else(|| {
                                 RuntimeControlPlaneError::NotFound(runtime_id.clone())
@@ -1362,13 +1359,12 @@ impl MeerkatMachine {
                                     .materialization_claim_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .current
-                                    .is_some(),
+                                    .is_unclaimed(),
                                 entry.mutation_gate.clone(),
                                 entry.publication_handle(),
                             )
                         };
-                        if claim_outstanding {
+                        if !unclaimed {
                             return Err(RuntimeControlPlaneError::Internal(format!(
                                 "runtime reset for session {session_id} requires the exact prepared materialization lease while an actor/attachment claim is outstanding"
                             )));

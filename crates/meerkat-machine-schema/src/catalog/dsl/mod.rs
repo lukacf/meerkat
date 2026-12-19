@@ -32,6 +32,7 @@ impl<T: Clone + Default> OptionValueExt<T> for Option<&T> {
     }
 }
 
+pub mod actor_materialization;
 pub mod approval_lifecycle;
 pub mod auth_machine;
 pub mod detached_job;
@@ -1419,6 +1420,27 @@ pub fn dsl_session_persistence_version_authority_machine_production_schema() -> 
         dsl_session_persistence_version_authority_machine(),
         SESSION_PERSISTENCE_VERSION_AUTHORITY_PRODUCTION_RUST_CRATE,
         SESSION_PERSISTENCE_VERSION_AUTHORITY_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// A registration-scoped handoff, outside the durable machine registry.
+/// Its private runtime expansion is checked against this catalog schema.
+pub fn actor_materialization_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![NamedTypeBinding::type_path(
+            "ClaimId",
+            "crate::catalog::dsl::actor_materialization::ClaimId",
+        )],
+        Vec::new(),
+    )
+}
+
+pub fn actor_materialization_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        actor_materialization_schema_metadata()
+            .attach_to(actor_materialization::ActorMaterializationState::schema()),
+        "meerkat-runtime",
+        "actor_materialization",
     )
 }
 

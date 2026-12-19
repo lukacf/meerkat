@@ -79,7 +79,25 @@ mechanically by the Mob composition facade, and every launch, evidence, or
 closure outcome returns through a typed machine input before the binding
 advances.
 
-Two scoped authorities sit outside the canonical registry.
+Three scoped authorities sit outside the canonical registry.
+
+`ActorMaterialization` owns the process-local handoff of one registration's
+actor slot. The catalog declaration in
+`crates/meerkat-machine-schema/src/catalog/dsl/actor_materialization.rs`
+expands privately in `meerkat-runtime::actor_materialization`. A builder
+returns its exact claim through `Created` or `BuildLost`. A cancelled
+reservation returns through cleanup of provisional handles or removal of
+the registration it inserted. An attached recovery borrows the slot and
+cannot roll back the registration. Attachment advances the generation that
+cloneable bindings present. Removing the registration ends the handoff.
+A restart recovers the session through `MeerkatMachine` and creates a new
+slot. The session, registration and executor lifecycle stay in
+`MeerkatMachine`.
+
+The runtime checks production and catalog schema equality and explores
+the generated transitions to a fixed point with two claimants and two
+successive attachment changes. The model covers stale feedback,
+cancellation, return of the borrowed slot and the end of rollback.
 
 `SessionPersistenceVersionAuthority` owns admission of released session
 envelope and metadata schema versions. Its catalog DSL lives at

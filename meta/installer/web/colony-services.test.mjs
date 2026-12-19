@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
-import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows } from "./colony-services.mjs";
+import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows,
+  validRegistryLead } from "./colony-services.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -685,6 +686,99 @@ const proposedRead = { identity: localRead.member, operation: localRead.operatio
 // Actual stopped host projection with no unresolved declared reads.
 const noSlots = { ...emptyTeam, addition: null, extend_epoch: epoch };
 const copyRead = "Copy to new read";
+
+const registryLead = { name: "com.example/maps", version: "1.0.0",
+  endpoint: "https://maps.example.com/mcp", website: "https://maps.example.com/docs" };
+
+test("a registry lead requires a canonical directory listing and same-origin website", () => {
+  const { website, ...listing } = registryLead;
+  assert.ok(validRegistryLead(listing) && validRegistryLead(registryLead));
+  for (const item of [null, [], {}, "maps", ...[
+    { confirm: "read" }, { name: "com.example/maps/other" }, { name: "com.example/hidden\u202e" },
+    { name: "com.unrelated/maps" }, { version: "a".repeat(81) }, { version: 1 }, { website: null },
+    { website: listing.endpoint }, { website: "https://elsewhere.example.com/" }, { website: website + "#why" },
+    { endpoint: "https://aexample.com/mcp" }, { endpoint: "https://maps.example.com:3000/mcp" },
+    { endpoint: "https://user@maps.example.com/mcp" }, { endpoint: "https://maps.example.com/./mcp" },
+    { endpoint: "https://maps.example.com/mcp?key" }, { endpoint: "http://maps.example.com/mcp" },
+    { name: "internal.maps/maps", endpoint: "https://maps.internal/mcp", website: "https://maps.internal/" },
+  ].map(patch => ({ ...registryLead, ...patch }))]) assert.equal(validRegistryLead(item), false);
+});
+
+test("the registry address stays with the selected missing read and requires explicit copying and inspection", async t => {
+  const { render, click, edit, button, document, calls, window } = await mount(t);
+  await render(stoppedFinder, { ...memberHint, registryLead });
+  assert.ok(!document.body.textContent.includes(registryLead.endpoint));
+  await click("Add optional services");
+  const selected = document.querySelector("mark").closest("section");
+  assert.equal(selected.ariaLabel, "writer:main · traffic");
+  assert.ok(button("Use this address").closest("section") === selected);
+  assert.match(selected.textContent, /Unverified registry lead.*com.example\/maps · 1.0.0.*maps.example.com\/docs/);
+  assert.ok(!selected.querySelector("a"));
+  assert.equal(selected.querySelector("select").value, "");
+  await click("Help me find a service");
+  const finder = document.querySelector('[aria-label="Connect Finder"]');
+  assert.equal(finder.querySelector("pre").textContent, memberHint.public_search);
+  await edit("Public request", "Keep this Finder draft");
+  await edit("Source", "text", 1);
+  await edit("Fixed excerpt", "Keep this excerpt");
+  assert.ok(!button("Use this address"));
+  await edit("Source", "public", 1);
+  await edit("Public keyword", "roads");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(!button("Use this address"));
+  await edit("Public HTTPS MCP endpoint", "");
+  await click("Use this address");
+  assert.ok(!button("Use this address"));
+  assert.deepEqual([...document.querySelectorAll("select")].slice(-2).map(field => field.value), ["", "public"]);
+  assert.deepEqual([...selected.querySelectorAll("input")].map(field => field.value), ["roads", registryLead.endpoint, ""]);
+  assert.equal(finder.querySelector("input").value, "Keep this Finder draft");
+  assert.ok(button("List tools at maps.example.com").disabled);
+  await click("Review additional services");
+  assert.deepEqual(calls, []);
+  await edit("Type inspect maps.example.com to allow this connection", "inspect maps.example.com");
+  await click("List tools at maps.example.com", { url: registryLead.endpoint, operations: [operation] });
+  assert.deepEqual(calls, [{ action: "discover", url: registryLead.endpoint, confirm: "inspect maps.example.com" }]);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("a malformed lead or a mismatched, interrupted or unavailable public read offers no address", async t => {
+  const { render, click, button, document, calls } = await mount(t, stoppedFinder);
+  await click("Add optional services");
+  for (const [patch, hint] of [
+    [{}, { registryLead: { ...registryLead, operation } }], [{}, { purpose: "different" }], [{}, { tool: "traffic" }],
+    [{ allow_public: false }, {}], [{ interrupted: true }, {}],
+    [{ addition: { ...stoppedFinder.addition, pending: true } }, {}],
+    [{ addition: { ...stoppedFinder.addition, missing: [skipped] } }, {}],
+  ]) {
+    await render({ ...stoppedFinder, ...patch }, { ...memberHint, registryLead, ...hint });
+    assert.ok(!button("Use this address"));
+    assert.ok(!document.body.textContent.includes(registryLead.endpoint));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("only the copied proposal at the same host revision can show its original registry lead", async t => {
+  const { render, click, button, document, calls } = await mount(t);
+  const hint = { ...proposedRead, registryLead };
+  await render(extending, hint);
+  assert.ok(!button("Use this address"));
+  for (const [addition, lead] of [
+    [{ epoch: "10" }, registryLead], [{ extension: { ...extension, purpose: "different" } }, registryLead],
+    [{}, { ...registryLead, version: "2" }], [{}, registryLead],
+  ]) {
+    await render(noSlots, hint);
+    await click(copyRead);
+    assert.ok(!document.body.textContent.includes(registryLead.endpoint));
+    await click("Choose a source", {});
+    await render({ ...extending, addition: { ...extending.addition, ...addition } }, { ...hint, registryLead: lead });
+    assert.equal(!!button("Use this address"), !Object.keys(addition).length && lead === registryLead);
+  }
+  await click("Use this address");
+  assert.ok(button("List tools at maps.example.com").disabled);
+  await click("Help me find a service");
+  assert.ok(button(copySearch));
+  assert.deepEqual(calls, Array(4).fill({ action: "extend_read", ...localRead }));
+});
 
 test("a member proposal takes two explicit copies and keeps Finder out of the local read command", async t => {
   const { render, click, edit, button, document, calls, ready, window } = await mount(t, noSlots);

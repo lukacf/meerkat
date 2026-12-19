@@ -3,6 +3,7 @@ import { providerNames } from "./colony-session.mjs";
 import { PortableTeamReview } from "./capability-requirements.jsx";
 import { ColonyServices } from "./colony-services.jsx";
 import { ColonyReviews } from "./colony-reviews.jsx";
+import { stopActivity } from "./colony-reviews.mjs";
 import { colonyRequest, checkColonyStatus, checkColonyProviders, openColonyConsole, reviewRestart } from "./colony-setup.mjs";
 import { ForgeWelcomeOrientation } from "./first-experience.jsx";
 import "./colony-setup.css";
@@ -110,7 +111,29 @@ function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead
   </>;
 }
 
-function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop, canPrepare }) {
+function StopActivity({ controls }) {
+  const activity = stopActivity(controls);
+  if (!activity) return <p role="alert">Workflow activity and schedules are unavailable. Check the colony before stopping.</p>;
+  const { pending, running, saved, outdated, next, known } = activity;
+  return <section aria-label="Activity at last refresh">
+    <h4>At the last refresh</h4>
+    {known || pending > 0 || running > 0
+      ? <p role={pending || running ? "alert" : undefined}>
+          <strong>{known ? "Workflow runs" : "Visible workflow runs"} · {running} running · {pending} pending</strong>
+          {(pending > 0 || running > 0) && " · Stopping may interrupt this work."}
+        </p>
+      : null}
+    {!known && <p role="alert">The host could not confirm the full workflow count. Other work may be in progress.</p>}
+    <p>Saved schedules · {saved}
+      {outdated > 0 && <> · {outdated} for a different team definition</>}</p>
+    {next && <p>Earliest reported run for this team · <bdi>{next.flow || "Unknown workflow"}</bdi>
+      {" · "}<time dateTime={next.at}>{next.at}</time></p>}
+    <p>New work can start after this check. Choose Keep running, cancel any open review and choose Refresh to check again.
+      Check individual agent activity in Meta Console.</p>
+  </section>;
+}
+
+function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop, canPrepare, returnRun, clearReturnRun }) {
   const [stop, setStop] = useState(null);
   const question = useRef(null);
   useLayoutEffect(() => {
@@ -128,13 +151,21 @@ function RunningColony({ instance, teamSha256, detail, control, busy, onConsole,
       </button>
     </section>
     <ColonyReviews deploymentId={instance} teamSha256={teamSha256} request={control} busy={busy || !!stop}
-      onPrepareRead={canPrepare ? read => setStop({ read }) : undefined} />
+      returnRun={returnRun} clearReturnRun={clearReturnRun} onPrepareRead={canPrepare ? (read, source) => setStop({ read, source }) : undefined}
+      renderBackground={controls => <Background controls={controls} stop={stop} setStop={setStop}
+        question={question} busy={busy} onStop={onStop} />} />
+  </>;
+}
+
+function Background({ controls, stop, setStop, question, busy, onStop }) {
+  return (
     <section className="colony-decision">
       <h3>Background operation</h3>
       <p>Closing this window leaves the colony running on this computer.</p>
       {stop ? <>
         <div ref={question} tabIndex={-1} role="group" aria-label="Review colony stop">
           <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
+          <StopActivity controls={controls} />
           {stop.read && <>
             <p>{stop.read.proposal ? "Untrusted proposal for a new optional read" : "Set up"}{" "}
               <strong>{stop.read.operation}</strong> on <strong>{stop.read.resource}</strong> for {stop.read.identity}
@@ -143,18 +174,19 @@ function RunningColony({ instance, teamSha256, detail, control, busy, onConsole,
               ? <p>This read is outside the team’s plan. After stopping, review the team and choose Copy to new read
                   to check the proposal. Adding the read requires a separate review for this deployment.</p>
               : <p>After stopping, review the team and choose Add optional services.</p>}
+            {stop.read.registryLead && <p>Unverified address kept for setup · <code>{stop.read.registryLead.endpoint}</code>.
+              You can review it after stopping. The service has not been contacted by this search.</p>}
             <p>The suggestion stays in this window. Nothing is sent to Finder or granted by stopping.</p>
-            <p>Check for unfinished work before stopping. If you add a service, replace the old daily schedules
-              after deployment.</p>
+            <p>If you add a service, replace the old daily schedules after deployment.</p>
           </>}
         </div>
         <div className="portable-export-actions">
           <button type="button" className="setup-action" disabled={busy} onClick={() => setStop(null)}>Keep running</button>
-          <button type="button" className="setup-action" disabled={busy} onClick={() => onStop(stop.read)}>Confirm stop</button>
+          <button type="button" className="setup-action" disabled={busy} onClick={() => onStop(stop.read, stop.source)}>Confirm stop</button>
         </div>
       </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setStop({})}>Stop colony</button>}
     </section>
-  </>;
+  );
 }
 
 const messages = {
@@ -175,6 +207,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
   // Keep only a local suggestion for this selected team. The host receives
   // the ordinary stop request and must confirm every subsequent decision.
   const [requestedRead, setRequestedRead] = useState(review.requestedRead);
+  const [returnRun, setReturnRun] = useState(review.returnRun);
   const [status, setStatus] = useState(null);
   const [providers, setProviders] = useState(null);
   const [operation, setOperation] = useState(null);
@@ -281,7 +314,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
     setError("");
     try {
       const checked = await reviewRestart(guideId, version, file.portable_team_sha256, controller.signal);
-      if (current() && !controller.signal.aborted) onRestart({ ...checked, requestedRead });
+      if (current() && !controller.signal.aborted) onRestart({ ...checked, requestedRead, returnRun });
     } catch (failure) {
       if (current() && failure.name !== "AbortError")
         setError("Forge could not verify this deployment against the saved team. Refresh the deployment records or open the latest setup.");
@@ -317,8 +350,9 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
         : status?.status === "running"
           ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
             onConsole={openConsole} canPrepare={!status.setup_pending && (!management || review.currentVersion === version)}
-            onStop={read => {
+            returnRun={returnRun} clearReturnRun={() => setReturnRun(null)} onStop={(read, source) => {
               setRequestedRead(read);
+              setReturnRun(source);
               update({ action: read ? "stop_for_setup" : "stop", instance });
             }} />
           : status ? <>

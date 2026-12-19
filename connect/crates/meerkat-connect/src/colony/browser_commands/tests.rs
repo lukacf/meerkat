@@ -14,6 +14,17 @@ fn read(member: &str) -> Read {
 }
 
 #[test]
+fn login_receipt_distinguishes_a_refused_account_from_an_uncertain_result() {
+    let mismatch = crate::http::ACCOUNT_MISMATCH;
+    assert_eq!(login_receipt(Err(mismatch)), Ok(mismatch));
+    assert_eq!(login_receipt(Err(UNCONFIRMED)), Err(UNCONFIRMED));
+    assert_eq!(
+        login_receipt(Ok("signed in")),
+        Ok("Account authorized. Check member grants separately.")
+    );
+}
+
+#[test]
 fn only_typed_selections_and_decisions_enter_the_host() {
     let review =
         json!({"action":"review","operation":"grant","identity":"research:main","tool":"minutes"});
@@ -22,12 +33,15 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     let results = json!({"action":"run_results","run_id":Uuid::new_v4()});
     for valid in [
         &results,
+        &json!({"action":"run_inputs","run_id":Uuid::new_v4(),"flow":"briefing","definition_digest":format!("sha256:{}", "a".repeat(64))}),
         &json!({"action":"run_status","run_id":Uuid::new_v4()}),
         &review,
+        &json!({"action":"review","operation":"verify_inputs","identity":"research:main","tool":"minutes"}),
         &decision,
         &daily,
         &json!({"action":"run_once","flow":"briefing"}),
         &json!({"action":"controls"}),
+        &json!({"action":"registry","keyword":"docs","confirm":"search"}),
         &json!({"action":"recent_public_reads","identity":"research:main"}),
         &json!({"action":"public_read_fingerprints","identity":"research:main"}),
     ] {
@@ -62,6 +76,11 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
         json!({"action":"confirm"}),
         json!({"action":"run_results","run_id":"unknown"}),
+        json!({"action":"run_inputs","run_id":Uuid::new_v4(),"flow":"briefing","definition_digest":format!("sha256:{}", "a".repeat(64)),"params_json":"{}"}),
+        json!({"action":"run_inputs","run_id":Uuid::new_v4(),"flow":"briefing"}),
+        json!({"action":"run_inputs","run_id":Uuid::new_v4(),"definition_digest":format!("sha256:{}", "a".repeat(64))}),
+        json!({"action":"run_inputs","run_id":FIRST.to_uppercase(),"flow":"briefing","definition_digest":format!("sha256:{}", "a".repeat(64))}),
+        json!({"action":"run_inputs","run_id":Uuid::nil(),"flow":"briefing","definition_digest":format!("sha256:{}", "a".repeat(64))}),
         json!({"action":"run_status"}),
         json!({"action":"run_status","run_id":"unknown"}),
         json!({"action":"run_status","run_id":Uuid::new_v4(),"flow":"briefing"}),
@@ -74,6 +93,69 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     ] {
         assert!(serde_json::from_value::<Request>(invalid).is_err());
     }
+}
+
+#[test]
+fn registry_requests_require_a_keyword_confirmation_and_exact_optional_digest() {
+    let digest = crate::ContentDigest::of_bytes(b"page");
+    let mut request =
+        json!({"action":"registry","keyword":"docs","confirm":"search","after":digest});
+    assert!(matches!(
+        serde_json::from_value::<Request>(request.clone()),
+        Ok(Request::Registry(Search { after: Some(after), .. })) if after == digest
+    ));
+    for field in ["keyword", "confirm"] {
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<Request>(missing).is_err());
+    }
+    for field in ["cursor", "url", "registry_remaining"] {
+        let mut extra = request.clone();
+        extra[field] = json!("other");
+        assert!(serde_json::from_value::<Request>(extra).is_err());
+    }
+    for invalid in [
+        Value::Null,
+        json!(""),
+        json!("opaque"),
+        json!("A".repeat(64)),
+    ] {
+        request["after"] = invalid;
+        assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+    }
+}
+
+#[test]
+fn registry_requires_host_permission_and_preserves_any_pending_review() {
+    let mut commands = Commands::default();
+    assert!(commands.registry(&Review::default()).is_none());
+    let (mut review, _, _) = crate::release_run::tests::fixture();
+    review.allow_public = true;
+    assert_eq!(commands.registry(&review).unwrap().remaining(), 8);
+    let offer = commands.offer(
+        Request::RunOnce {
+            flow: "prototype".into(),
+            params_json: "{}".into(),
+        },
+        run_once_plan(&review, "prototype", "{}").unwrap(),
+    );
+    assert!(commands.registry(&review).is_none());
+    let id = serde_json::from_value(offer["review_id"].clone()).unwrap();
+    assert!(commands.take(id).is_ok());
+    assert_eq!(commands.registry(&review).unwrap().remaining(), 8);
+    commands.offer(
+        Request::RunOnce {
+            flow: "prototype".into(),
+            params_json: "{}".into(),
+        },
+        run_once_plan(&review, "prototype", "{}").unwrap(),
+    );
+    let abandoned = commands.pending.as_mut().unwrap();
+    abandoned.offered -= REVIEW_TTL;
+    let id = abandoned.id;
+    assert_eq!(commands.registry(&review).unwrap().remaining(), 8);
+    assert_eq!(commands.pending.as_ref().unwrap().id, id);
+    assert!(commands.take(id).is_err());
 }
 
 const FIRST: &str = "e73692cf-7570-4307-8687-d9be8a888940";
@@ -808,4 +890,36 @@ fn grant_window_is_reviewed_and_comes_only_from_the_selected_operation() {
             .is_err()
     );
     assert!(commands.take(id).is_err());
+}
+
+#[test]
+fn input_review_requires_a_known_signed_in_optional_account() {
+    use meerkat::HostMcpAuthPhase::*;
+    for (phase, optional, offered) in [
+        (Authorized, true, true),
+        (Authorized, false, false),
+        (AuthorizationRequired, true, false),
+        (ReauthRequired, true, false),
+    ] {
+        let mut view = json!({});
+        show_account(&mut view, &phase, optional);
+        assert_eq!(view["account_phase"], json!(phase));
+        assert_eq!(
+            view.get("can_verify_inputs"),
+            offered.then_some(&Value::Bool(true))
+        );
+    }
+    for field in [
+        "server",
+        "public_arguments",
+        "grant_window",
+        "url",
+        "raw_operation",
+        "account",
+        "account_phase",
+        "can_verify_inputs",
+    ] {
+        let request = json!({"action":"review","operation":"verify_inputs","identity":"research:main","tool":"minutes", (field):"override"});
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
 }

@@ -1,19 +1,22 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
-import { publicResultLimit } from "./colony-services.mjs";
+import { publicResultLimit, validRegistryLead } from "./colony-services.mjs";
+import { Registry } from "./colony-services.jsx";
 import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
-  checkedPublicReads, checkedReview, checkedRunResults, checkedRunStatus, dailyReview, grantWindows, publicationOptions,
+  checkedPublicReads, checkedReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
   replacementAvailable, replacementDraft, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
   account: "Review account status", login: "Review sign-in", logout: "Review sign-out",
+  verify_inputs: "Review service input check",
   set_slack: "Review Slack secret setup", reload_slack: "Review Slack secret reload",
 };
 const decisions = {
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
+  verify_inputs: "Check service inputs",
   set_slack: "Set Slack secret", reload_slack: "Reload Slack secret",
   run_once: "Run once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
@@ -59,13 +62,20 @@ function ReadAccess({ row, disabled, review, windows }) {
     </div>)}
     {server && active.length === 1 && gated && complete &&
       <p>If access takes effect on the next build, wait until the member is idle before rebuilding.</p>}
+    {operations.includes("account") && <p>Local account · <strong>{accountPhases[row.account_phase] ?? "Status unavailable"}</strong>
+      {operations.includes("verify_inputs") ? " · Optionally check the saved operation and arguments before use."
+        : !row.account_phase ? " · Review account status to check sign-in."
+        : row.account_phase !== "authorized" && operations.includes("login") ? " · Choose Review sign-in before using this service." : ""}
+    </p>}
     {operations.includes("set_slack") &&
       <p>Set the Slack app’s client secret before signing in. The host opens a separate protected browser window for entry.</p>}
-    {server && !operations.includes("login") && !operations.includes("set_slack") &&
+    {server && !row.public_read && !operations.includes("login") && !operations.includes("set_slack") &&
       <p role="alert">The host could not confirm the Slack client setup. Choose Refresh to check again.</p>}
     {operations.includes("reload_slack") && <p>{row.slack_prompt
       ? "To replace the Slack client secret, enter the new value in the host’s separate browser window."
       : "Reloading replaces the Slack client secret from the approved private file on this computer."}</p>}
+    {operations.includes("account") && row.account_phase !== "authorized" && operations.includes("grant") &&
+      <p>The grant starts on approval, even if sign-in is still pending.</p>}
     <div className="portable-export-actions">
       {operations.filter(action => action !== "revoke").map(action => <button key={action} type="button" className="setup-action"
         disabled={disabled} onClick={() => review({ action: "review", operation: action, identity, tool })}>
@@ -120,8 +130,20 @@ function SetupNotice({ canPrepare }) {
     {canPrepare && " The next step opens the stop review only."}</p>;
 }
 
-function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup" }) {
+const RunningRegistry = React.createContext(null);
+
+function registryCount(n) {
+  return Number.isInteger(n) && n >= 0 && n <= 8;
+}
+
+function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
+  const lookup = React.useContext(RunningRegistry);
+  const [search, setSearch] = useState({});
+  const supported = !!lookup;
+  useEffect(() => { if (!supported) setSearch({}); }, [supported]);
   const { identity, operation, resource, purpose, public_search } = scope;
+  const key = JSON.stringify([kind, origin, identity, operation, resource, purpose, public_search]);
+  const lead = lookup?.kept.get(key)?.item;
   const proposed = kind === "proposal";
   const suggested = kind !== "setup";
   return <>
@@ -133,8 +155,16 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup" }) {
       <p>Check for private details before sharing. Nothing has been sent to Finder.</p>
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
+    {onPrepareRead && lookup && <fieldset disabled={disabled} className="colony-running-registry">
+      {lead ? <>
+        <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
+        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove address</button>
+      </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
+        update={registry => setSearch({ scope, registry })} select={item => lookup.keep(key, item, origin?.[0])}
+        run={lookup.run} remaining={lookup.remaining} />}
+    </fieldset>}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
-      onClick={() => onPrepareRead(proposed ? { ...scope, proposal: true } : scope)}>
+      onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && { registryLead: lead }) })}>
       {proposed ? "Review stop for proposed read" : suggested ? "Review stop for suggested read" : "Review stop for setup"}
     </button>}
   </>;
@@ -157,22 +187,31 @@ function WorkflowAccessNotice({ steps, reads, daily }) {
   const inactive = relevant.filter(row => accessOperations(row).includes("grant"));
   if (!inactive.length) return null;
   return <p>The host reports no active direct grant for {inactive.map(row =>
-    row.identity + " · " + row.tool).join(", ")}. If this run needs one, choose <strong>Review 10-minute grant</strong> under Service access first.</p>;
+    row.identity + " · " + row.tool).join(", ")}. If this run needs one, check sign-in where required and
+    choose <strong>Review 10-minute grant</strong> under Service access first.</p>;
 }
 
-function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, replacement, setReplacement }) {
+function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, replacement, setReplacement, copied, setCopied }) {
   const [zones] = useState(() => daily ? [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     "UTC", ...(replacement ? [replacement.timezone] : []), ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
   const [manual, setManual] = useState({ flow: flows[0], format: "text", drafts: {}, timezone: zones[0], time: "" });
   // A replacement belongs to the running deployment. Keep the latest edits
   // across controls refreshes that temporarily unmount this form.
-  const { flow, format, drafts, timezone, time } = replacement ?? manual;
-  const update = patch => (replacement ? setReplacement : setManual)(current => ({ ...current, ...patch }));
+  const { flow, format, drafts, timezone, time } = replacement ?? copied ?? manual;
+  const update = patch => (replacement ? setReplacement : copied ? setCopied : setManual)(current => ({ ...current, ...patch }));
   const inputs = drafts[format] ?? "";
   const heading = useRef(null);
-  useEffect(() => { heading.current?.focus(); }, [replacement?.id]);
+  useEffect(() => { heading.current?.focus(); }, [replacement?.id, copied?.run_id]);
   const command = daily ? dailyReview({ flow, time, timezone, inputs, format }) : runOnceReview(flow, format, inputs);
   return <>
+    {copied && <>
+      <h4 ref={heading} tabIndex={-1}>New run from {copied.flow}</h4>
+      <p>Inputs copied from <code>{copied.run_id}</code>. Check the values and recipients below.
+        A new run repeats all steps and may repeat earlier effects. No access is copied.</p>
+      <button type="button" className="setup-action" disabled={disabled} onClick={() => setCopied(null)}>
+        Discard copied inputs
+      </button>
+    </>}
     {replacement && <>
       <h4 ref={heading} tabIndex={-1}>Replacement for {flow}</h4>
       <p>Check the previous time, time zone and inputs. Review and save this schedule to start future runs.</p>
@@ -181,7 +220,7 @@ function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false
       </button>
     </>}
     <div className="portable-daily-fields">
-      <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled || !!replacement} value={flow}
+      <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled || !!replacement || !!copied} value={flow}
         onChange={event => update({ flow: event.target.value, drafts: {} })}>
         {flows.map(id => <option key={id}>{id}</option>)}
       </select></label>
@@ -219,17 +258,14 @@ function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false
 // Compare two host observations only. The browser clock cannot decide
 // whether access is active, whether a tool is needed or whether a run can start.
 function ScheduledReads({ row, workflows, reads }) {
-  if (!row.current || !row.flow || !Object.hasOwn(workflows, row.flow)) return null;
+  if (row.phase !== "active" || !row.current || !row.flow || !Object.hasOwn(workflows, row.flow)) return null;
   const members = new Set(workflows[row.flow].steps.map(step => step.member));
   const relevant = reads?.filter(read => members.has(read.identity));
   if (!relevant) return <p>Refresh to check optional reads for this schedule.</p>;
   if (!relevant.length) return null;
-  const due = row.next_due_at_utc;
+  const due = nextRunAt(row);
+  if (!due) return <p>Next run time unavailable. Check optional reads under Service access.</p>;
   const next = Date.parse(due);
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(due) ||
-      !Number.isFinite(next) || !new Date(next).toISOString().startsWith(due.slice(0, 19))) {
-    return <p>Next run time unavailable. Check optional reads under Service access.</p>;
-  }
   const warnings = relevant.flatMap(({ identity, tool, complete, gated, active }) => {
     const key = JSON.stringify([identity, tool]);
     const label = <>{identity} · <code>{tool}</code></>;
@@ -257,14 +293,14 @@ function ScheduleList({ schedules, workflows, reads, disabled, review }) {
     {row.time && row.timezone && <> · Daily at {row.time} ({row.timezone})</>}
     <p>Schedule ID · <code>{row.id}</code></p>
     {!row.current ? <p role="alert">This schedule does not match the running colony. Remove it before scheduling again.</p>
-      : row.next_due_at_utc && <p>Next run · <time dateTime={row.next_due_at_utc}>{row.next_due_at_utc}</time></p>}
+      : nextRunAt(row) && <p>Next run · <time dateTime={row.next_due_at_utc}>{row.next_due_at_utc}</time></p>}
     <ScheduledReads row={row} reads={reads} workflows={workflows} />
     <button type="button" className="setup-action" disabled={disabled}
       onClick={() => review({ action: "unschedule", id: row.id })}>Review removal</button>
   </li>)}</ul>;
 }
 
-function RunOutput({ output, disabled, onPrepareRead, history, inputs }) {
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs }) {
   return <div>
     <h4>{output.step} · {output.member}</h4>
     {output.text.trim() ? <>
@@ -274,13 +310,13 @@ function RunOutput({ output, disabled, onPrepareRead, history, inputs }) {
     </> : <p>No text returned for this step.</p>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
-      <ReadSetup scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
+      <ReadSetup origin={[runId, output.step]} scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
     </section>}
     {output.proposed_read && <section aria-label="Proposed service read">
       <h4>Untrusted member proposal · New optional read</h4>
       <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
         The host must check the proposed scope.</p>
-      <ReadSetup scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
+      <ReadSetup origin={[runId, output.step]} scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
     </section>}
   </div>;
 }
@@ -289,7 +325,7 @@ function RunTime({ value }) {
   return <time dateTime={value}>{new Date(value).toLocaleString(undefined, { timeZoneName: "short" })}</time>;
 }
 
-function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead }) {
+function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead, copy }) {
   const [query, setQuery] = useState("");
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
@@ -302,6 +338,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
   function row(run) {
     const failed = run.steps.filter(step => step.status === "failed");
     const open = results?.run_id === run.run_id;
+    const source = open && runSource(run, controls);
     return <li key={run.run_id}>
       <strong>{run.flow}</strong> · <strong>{run.status}</strong>
       <p>Created <RunTime value={run.created_at} />
@@ -321,11 +358,14 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
             {open ? "Hide results" : "View results"}
           </button>
         : run.status === "completed" && <p>Step results are unavailable.</p>}
+      {source && copy && <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => copy(source)}>Copy inputs to new run</button>}
       {open && results.outputs.map(output => {
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
-        return <RunOutput key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} history={history} disabled={disabled} onPrepareRead={onPrepareRead} />;
+        return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
+          inputs={inputs} history={history} disabled={disabled}
+          onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;
   }
@@ -485,7 +525,10 @@ function Decision({ pending, disabled, decide, replacement }) {
       {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
       <PublicSearchDetails read={pending.details.read.public_read} />
     </>}
-    {duration && <GrantNotice duration={duration} />}
+    {pending.operation === "verify_inputs" && <p>The host will list tools on <code>{pending.details.read.server}</code> with
+      your signed-in account to check the saved operation and arguments. It won’t run the operation or grant access.
+      A match does not guarantee the tool will be available later.</p>}
+    {pending.operation === "grant" && <GrantNotice duration={duration ?? "10 minutes"} />}
     {pending.operation === "revoke" && <>
       <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>
       <p>This revokes only the selected grant. Other grants may still allow this read.</p>
@@ -526,13 +569,30 @@ function Decision({ pending, disabled, decide, replacement }) {
   </section>;
 }
 
-export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepareRead }) {
+export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepareRead, renderBackground, returnRun, clearReturnRun }) {
   return <RunningControls key={JSON.stringify([deploymentId, teamSha256])}
-    teamSha256={teamSha256} request={request} busy={busy} onPrepareRead={onPrepareRead} />;
+    teamSha256={teamSha256} request={request} busy={busy} onPrepareRead={onPrepareRead} renderBackground={renderBackground}
+    previous={returnRun} clearReturnRun={clearReturnRun} />;
 }
 
-function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
+function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackground, previous, clearReturnRun }) {
+  const [copied, setCopied] = useState(null);
   const [controls, setControls] = useState(null);
+  // Refresh closes the results. Keep only chosen addresses in this deployment,
+  // keyed to the same validated read and (for suggestions) run and step.
+  const [kept, setKept] = useState(() => new Map());
+  function keep(key, item, runId) {
+    setKept(current => {
+      const next = new Map(current);
+      if (item) next.set(key, { item, runId });
+      else next.delete(key);
+      return next;
+    });
+  }
+  function hideResults() {
+    setKept(current => new Map([...current].filter(([, row]) => !row.runId)));
+    setResults(null);
+  }
   const [pending, setPending] = useState(null);
   const [replacement, setReplacement] = useState(null);
   const [found, setFound] = useState(null);
@@ -552,23 +612,46 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   const flows = workflows.filter(flow => !controls.schedules.some(row => row.flow === flow));
   const workflowKey = ids => JSON.stringify(ids.map(id => [id, controls.workflows[id].definition_digest]));
 
+  function copy({ run_id, flow, definition_digest, steps }) {
+    perform({ action: "run_inputs", run_id, flow, definition_digest }, { run_id, flow, definition_digest, steps });
+  }
+
   async function perform(command, selection) {
     const { action } = command;
     const decision = action === "confirm" || action === "cancel";
+    let receivedDecision = false;
     const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
     locked.current = true;
     // A comparison is scoped to the open preview. Preserve its run (including
     // a run found by ID) and return only the validated receipt projection.
     const comparing = action === "public_read_fingerprints";
-    if (!comparing) {
-      if (action !== "run_results") setFound(null);
+    if (!comparing && action !== "registry") {
+      if (!["controls", "run_results", "run_status"].includes(action)) setKept(new Map());
+      if (action === "run_results") {
+        setKept(current => new Map([...current].filter(([, row]) => !row.runId || row.runId === command.run_id)));
+      } else setFound(null);
       setResults(null);
     }
     setObservation(null);
     setError("");
     setMessage("");
     try {
+      if (action === "registry") {
+        setProgress("Searching the public MCP Registry…");
+        const reply = await request(command);
+        if (!panel.current) return;
+        if (!registryCount(reply?.registry_remaining)) throw new Error();
+        setControls(current => ({ ...current, registry_remaining: reply.registry_remaining }));
+        if (reply.registry_failed === true) {
+          setError("The registry search failed. Check the keyword before trying again.");
+          return;
+        }
+        if (!Array.isArray(reply.listings) || reply.listings.length > 20 || !reply.listings.every(validRegistryLead)
+            || (reply.next_after !== undefined && (typeof reply.next_after !== "string" || !/^[0-9a-f]{64}$/.test(reply.next_after)))) throw new Error();
+        selection(reply);
+        return;
+      }
       if (comparing || action === "recent_public_reads") {
         setProgress("Checking recent public reads…");
         const reply = await request(command);
@@ -577,6 +660,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
           if (comparing) return result;
           setObservation({ result });
         }
+        return;
+      }
+      if (action === "run_inputs") {
+        setProgress("Checking the previous run with the host…");
+        const reply = await request(command);
+        if (panel.current) setCopied(checkedRunInputs(reply, selection, controls));
         return;
       }
       if (action === "run_status") {
@@ -605,6 +694,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         return;
       }
       if (decision) {
+        if (action === "confirm" && pending.operation === "run_once") {
+          setCopied(null);
+          clearReturnRun?.();
+        }
         // Consume the review before submitting it, even if the reply is lost.
         setPending(null);
         if (action === "confirm") setControls(null);
@@ -612,6 +705,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
           setProgress("Complete Slack secret entry in the host’s separate browser window. Waiting for the host…");
         else if (action === "confirm" && pending.operation === "login")
           setProgress("Complete sign-in in your browser. Waiting for the host…");
+        else if (action === "confirm" && pending.operation === "verify_inputs")
+          setProgress("Checking service inputs with the host…");
         else setProgress("Sending your decision…");
         const result = await request(command);
         if (!panel.current) return;
@@ -625,6 +720,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
           setReplacement({ ...source, format: "json", drafts: { json: params_json } });
         }
         if (action === "confirm" && pending.operation === "daily") setReplacement(null);
+        receivedDecision = true;
         setMessage(result.message);
       } else if (action !== "controls") {
         setProgress("Preparing the host review…");
@@ -652,21 +748,45 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
         setReplacement(null);
         setError("The calendar or workflow changed. Check the current schedules before creating a replacement.");
       }
+      if (copied && !sameRunWorkflow(copied, next)) {
+        setCopied(null);
+        setError("The workflow changed. Check the current recipients before starting a new run.");
+      }
+      if (!registryCount(next.registry_remaining)) setKept(new Map());
       setControls(next);
     } catch (failure) {
+      if (action === "registry") {
+        setKept(new Map());
+        setControls(current => current && { ...current, registry_remaining: undefined });
+        setError("The host could not confirm the public search. Refresh to check available searches.");
+        return;
+      }
       if (comparing || action === "recent_public_reads") {
         // Never display unverified response details, including error bodies.
         if (panel.current && !comparing) setObservation({ result: null });
         return;
       }
+      if (action === "run_inputs") {
+        setError("Could not verify the previous inputs for this workflow. Check the run or enter new inputs.");
+        return;
+      }
       const detail = failure?.code === "read_timeout"
         ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
-      if (decision || action === "controls") setControls(null);
-      if (action === "review" && command.operation === "revoke") {
-        // The host may have observed a different grant list. Retire just
-        // that snapshot until a fresh controls response replaces it.
+      if (decision || action === "controls") {
+        setKept(new Map());
+        setControls(null);
+      }
+      if (action === "review" && (command.operation === "revoke" || accountOperations.includes(command.operation))) {
+        // The host may have observed a different account or grant list.
+        // Keep the calendar available while the operator refreshes access.
         setControls(current => current && { ...current, reads: null, missing_reads: undefined });
-        setError(`${detail} Choose Refresh to check the current grants before changing access.`);
+        setError(command.operation === "revoke"
+          ? `${detail} Choose Refresh to check the current grants before changing access.`
+          : `${detail} Choose Refresh to check the current account before trying again.`);
+      } else if (action === "confirm" && pending.operation === "login") {
+        setError(receivedDecision
+          ? "The account status could not be refreshed. Choose Refresh to check it again."
+          : `${detail} Sign-in may have finished. Choose Refresh to check the account before signing in again.`);
       } else if (action === "confirm" && pending.operation === "publish") {
         const { run_id, step } = pending.details.workflow;
         setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
@@ -689,7 +809,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
   }, [busy]);
 
   const heading = workflows.length ? "Workflows, schedules and access" : "Schedules and access";
-  return <section ref={panel} className="portable-team-review" aria-label={heading}>
+  const reviews = <section ref={panel} className="portable-team-review" aria-label={heading}>
     <div className="requirement-heading">
       <h3>{heading}</h3>
       {!pending && <button type="button" disabled={disabled} className="setup-action"
@@ -704,12 +824,22 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
       {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
         <h3>Run a workflow once</h3>
         <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
-        <WorkflowForm key={workflowKey(workflows)} flows={workflows}
+        {previous && !copied && <div>
+          <h4>After service setup · {previous.flow}</h4>
+          <p>The original run <code>{previous.run_id}</code> has ended. Check the member’s access before starting a new run.</p>
+          {sameRunWorkflow(previous, controls)
+            ? <button type="button" className="setup-action" disabled={editingDisabled}
+                onClick={() => copy(previous)}>Copy inputs to new run</button>
+            : <p>The workflow changed. Enter new inputs and review the recipients.</p>}
+          <button type="button" className="setup-action" disabled={editingDisabled}
+            onClick={clearReturnRun}>Dismiss previous run</button>
+        </div>}
+        <WorkflowForm key={workflowKey(workflows)} flows={workflows} copied={copied} setCopied={setCopied}
           workflows={controls.workflows} reads={controls.reads} disabled={editingDisabled} review={perform} />
       </section>}
-      <RecentRuns controls={controls} disabled={editingDisabled} perform={perform} onPrepareRead={onPrepareRead}
-        found={found} clear={() => { setFound(null); setResults(null); }}
-        results={results} hide={() => setResults(null)} />
+      <RecentRuns controls={controls} disabled={editingDisabled} copy={copied ? null : copy} perform={perform} onPrepareRead={onPrepareRead}
+        found={found} clear={() => { setFound(null); hideResults(); }}
+        results={results} hide={hideResults} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
         {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>
@@ -747,4 +877,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead }) {
       <PrivateBuilds controls={controls} disabled={editingDisabled} perform={perform} />
     </div>}
   </section>;
+  // Use the same observation in the stop review. Opening it must not
+  // refresh the controls, dismiss the result or submit a service request.
+  const registry = registryCount(controls?.registry_remaining)
+    ? { remaining: controls.registry_remaining, run: perform, kept, keep } : null;
+  return <RunningRegistry.Provider value={registry}>
+    {reviews}{renderBackground?.(controls)}
+  </RunningRegistry.Provider>;
 }

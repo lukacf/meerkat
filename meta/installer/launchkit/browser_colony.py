@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 
-from .blueprint import parse_blueprint_json
+from .blueprint import ID, parse_blueprint_json
 from .colony_client import ColonyClient, ColonyError, ColonyPlan
 from .local_team import SelectedTeam, selected_team
 from .projects import DraftConflict
@@ -50,10 +50,12 @@ _COMMANDS = {
     },
     "control": {
         "controls": set(),
+        "registry": {"keyword", "confirm"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
         "run_status": {"run_id"},
         "run_results": {"run_id"},
+        "run_inputs": {"run_id", "flow", "definition_digest"},
         "run_once": {"flow"},
         "review": {"operation", "identity", "tool"},
         "daily": {"time", "timezone", "flow"},
@@ -99,7 +101,11 @@ def _command(action, command, origin):
             raise ValueError
     if name == "finder_draft" and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
         raise ValueError
-    if name == "run_status" and not _uuid(command["run_id"]):
+    if name in ("run_status", "run_inputs") and not _uuid(command["run_id"]):
+        raise ValueError
+    if name == "run_inputs" and (command["run_id"] == str(UUID(int=0))
+                                 or not re.fullmatch(ID, command["flow"])
+                                 or not re.fullmatch("sha256:[0-9a-f]{64}", command["definition_digest"])):
         raise ValueError
     if name == "console":
         command["origin"] = origin

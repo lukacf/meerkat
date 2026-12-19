@@ -5,7 +5,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
 import { accessOperations, checkedBuildReview, checkedControls, checkedPublicReads, checkedReview, checkedRunResults,
-  dailyReview, replacementDraft, validProposedRead } from "./colony-reviews.mjs";
+  checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity, validProposedRead } from "./colony-reviews.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
@@ -607,6 +607,10 @@ test("unavailable calendar or stale schedule never implies a grant expiry compar
     assert.match(panel(), /Next run time unavailable/);
     assert.doesNotMatch(panel(), /No active direct grant/);
   }
+  snapshot = { ...snapshot, schedules: [{ ...row, phase: "paused", next_due_at_utc: "2027-02-05T07:45:00Z" }] };
+  await click("Refresh");
+  assert.match(panel(), /paused/);
+  assert.doesNotMatch(panel(), /Next run|No active direct grant|Latest expiry/);
   for (const fields of [{ current: false }, { flow: "unknown" }, { flow: "constructor" }]) {
     snapshot = { ...snapshot, schedules: [{ ...row, next_due_at_utc: "2027-02-05T07:45:00Z", ...fields }] };
     await click("Refresh");
@@ -874,6 +878,137 @@ test("sign-in and member rebuild are independent reviews for the selected member
 
 const accountRead = { ...read, server: "events", complete: false, gated: false,
   target: { kind: "mcp_server", server: "events", tools: ["calendar"] }, public_arguments: { day: 1 } };
+
+const signedIn = { ...accountRead, complete: true, gated: true, running_build: true,
+  account_phase: "authorized", can_verify_inputs: true };
+const inputCommand = { action: "review", operation: "verify_inputs", identity: read.identity, tool: read.tool };
+const inputOffer = row => ({ ...review, details: { ...review.details, operation: "verify_inputs", read: row } });
+
+test("checking saved inputs requires an explicit review and submits only the host ID on confirmation", async t => {
+  let row = signedIn;
+  const { calls, click, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [{ ...read, identity: "other" }, row] };
+    if (command.action === "review") return inputOffer(row);
+    if (command.action === "cancel") return { message: "Cancelled." };
+    row = { ...accountRead, account_phase: "reauth_required" };
+    return { message: "Checked the current tool list." };
+  });
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  assert.match(text(), /Local account · Signed in/);
+  await click("Review service input check");
+  assert.deepEqual(calls.at(-1), inputCommand);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.match(panel.textContent, /list tools on events with your signed-in account/);
+  assert.match(panel.textContent, /won’t run the operation or grant access/);
+  assert.match(panel.textContent, /does not guarantee the tool will be available later/);
+  assert.match(panel.textContent, /"day": 1/);
+  await click("Cancel");
+  assert.deepEqual(calls.slice(-2), [{ action: "cancel", review_id: review.review_id }, { action: "controls" }]);
+  assert.ok(!calls.some(command => command.action === "confirm"));
+  await click("Review service input check");
+  await click("Check service inputs");
+  assert.deepEqual(calls.slice(-3), [inputCommand, { action: "confirm", review_id: review.review_id }, { action: "controls" }]);
+  assert.match(text(), /Checked the current tool list/);
+  assert.match(text(), /Local account · Sign in again/);
+  assert.ok(!button("Review service input check") && button("Review sign-in"));
+});
+
+test("an input check requires a matching, authorized single-tool offer in controls and review", () => {
+  const check = (selected, offered) => checkedReview(inputOffer(offered), inputCommand, { ...controls, reads: [selected] });
+  const older = { ...accountRead, account_phase: "authorized" };
+  const noArguments = { ...signedIn };
+  delete noArguments.public_arguments;
+  for (const row of [signedIn, noArguments, { ...signedIn, complete: false, gated: false },
+    { ...signedIn, slack_prompt: true, can_reload_slack: true }]) {
+    assert.ok(check(row, row));
+    const command = { ...inputCommand, operation: "logout" };
+    const offer = { ...review, details: { ...review.details, operation: "logout", read: row } };
+    assert.ok(checkedReview(offer, command, { ...controls, reads: [row] }));
+  }
+  assert.throws(() => check(signedIn, noArguments));
+  for (const row of [accountRead, older]) {
+    assert.ok(checkedControls({ ...controls, reads: [row] }));
+    assert.ok(accessOperations(row).includes("account") && !accessOperations(row).includes("verify_inputs"));
+    assert.throws(() => check(row, signedIn));
+    assert.throws(() => check(signedIn, row));
+  }
+  for (const patch of [{ can_verify_inputs: false }, { can_verify_inputs: "true" }, { can_verify_inputs: 1 },
+    { account_phase: "authorization_required" }, { account_phase: undefined }, { account_phase: ["authorized"] },
+    { server: null }, { public_read: {} }, { target: read.target }, { target: { ...signedIn.target, server: "other" } },
+    { target: { ...signedIn.target, tools: ["calendar", "other"] } }, { public_arguments: null },
+    { public_arguments: { day: [] } }, { token: "unexpected" }, { running_build: "yes" }]) {
+    const invalid = { ...signedIn, ...patch };
+    assert.ok(!accessOperations(invalid).includes("verify_inputs"));
+    assert.throws(() => checkedControls({ ...controls, reads: [invalid] }));
+    assert.throws(() => check(invalid, invalid));
+  }
+  for (const patch of [{ operation: "other" }, { identity: "other" }, { resource: "other" },
+    { public_arguments: { day: "1" } }, { purpose: "other" }, { can_reload_slack: true }])
+    assert.throws(() => check(signedIn, { ...signedIn, ...patch }));
+  assert.throws(() => checkedReview(inputOffer(signedIn), { ...inputCommand, grant_window: "1h" },
+    { ...windowControls, reads: [signedIn] }));
+});
+
+test("setup and login lead the grant choices while grants remain available before sign-in", async t => {
+  let row = { ...accountRead, gated: true, complete: true, account_phase: "authorization_required" };
+  const { click, button, text, document } = await mount(t, command => command.action === "controls"
+    ? { ...windowControls, reads: [row] } : { ...review, details: { ...review.details, read: row } });
+  const first = () => document.querySelector('[aria-label="Service access"] li button').textContent;
+  assert.match(text(), /Local account · Sign-in required/);
+  assert.match(text(), /grant starts on approval, even if sign-in is still pending/);
+  assert.equal(first(), "Review sign-in");
+  assert.ok(!button("Review 1-hour grant").disabled && !button("Review service input check"));
+  row = { ...row, slack_prompt: true, can_set_slack: true };
+  await click("Refresh");
+  assert.equal(first(), "Review Slack secret setup");
+  assert.ok(!button("Review sign-in"));
+  await click("Review 10-minute grant");
+  assert.match(document.querySelector('[aria-label="Host review"]').textContent, /starts on approval and lasts 10 minutes/);
+  assert.ok(!button("Grant access").disabled);
+});
+
+test("a refused login stays conclusive when refreshing the account fails", async t => {
+  const signedOut = { ...accountRead, account_phase: "authorization_required" };
+  let received = false;
+  const { click, button, calls, text } = await mount(t, command => {
+    if (received) throw new Error("Connection ended.");
+    if (command.action === "controls") return { ...controls, reads: [signedOut] };
+    if (command.action === "review") return { ...review,
+      details: { ...review.details, operation: "login", read: signedOut } };
+    received = true;
+    return { message: "Sign-in refused. The account did not match the saved setup." };
+  });
+  await click("Review sign-in");
+  await click("Sign in");
+  assert.match(text(), /Sign-in refused.*account status could not be refreshed.*Choose Refresh/);
+  assert.doesNotMatch(text(), /may have finished/);
+  assert.ok(!button("Sign in") && !button("Review sign-in"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "review", "confirm", "controls"]);
+});
+
+test("a changed account or lost sign-in receipt calls for a refresh without retrying", async t => {
+  let row = signedIn;
+  const signedOut = { ...accountRead, account_phase: "authorization_required" };
+  const { click, button, calls, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [row] };
+    if (command.action === "review") return { ...review,
+      details: { ...review.details, operation: command.operation, read: signedOut } };
+    throw new Error("Connection ended.");
+  });
+  await click("Review service input check");
+  assert.ok(!button("Check service inputs") && !button("Review service input check"));
+  assert.match(text(), /Nothing was confirmed.*Refresh to check the current account/);
+  row = signedOut;
+  await click("Refresh");
+  await click("Review sign-in");
+  await click("Sign in");
+  assert.match(text(), /Sign-in may have finished.*Refresh to check the account/);
+  assert.ok(!button("Sign in") && !button("Review sign-in"));
+  row = signedIn;
+  await click("Refresh");
+  assert.ok(button("Review service input check"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "review", "controls", "review", "confirm", "controls"]);
+});
 
 test("account reviews use the latest host phase and skip redundant changes even when grants are unavailable", async t => {
   let phase;
@@ -1487,6 +1622,81 @@ test("a mismatched result never shows its text and does not trigger an automatic
   assert.deepEqual(calls.map(command => command.action), ["controls", "run_results"]);
 });
 
+const sourceWorkflow = { ...controls.workflows.briefing, definition_digest: "sha256:" + "a".repeat(64) };
+const inputControls = { ...runs, workflows: { other: controls.workflows.briefing, briefing: sourceWorkflow } };
+const inputSelection = { run_id: run.run_id, flow: run.flow, definition_digest: sourceWorkflow.definition_digest };
+const oldRunInputs = '{"ticket":18446744073709551615,"nested":{"text":"<b>not markup</b>"}}';
+
+test("a completed run can supply inputs only for its current definition, recipients and dependencies", () => {
+  const source = runSource(run, inputControls);
+  const reply = { ...inputSelection, params_json: oldRunInputs };
+  assert.equal(checkedRunInputs(reply, source, inputControls).drafts.json, oldRunInputs);
+  for (const patch of [{ run_id: "other" }, { flow: "other" }, { definition_digest: "sha256:" + "c".repeat(64) },
+    { extra: true }, ...["null", "[]", '{"x":', null, { key: "oops" }, JSON.stringify({ x: "é".repeat(8200) })]
+      .map(params_json => ({ params_json }))])
+    assert.throws(() => checkedRunInputs({ ...reply, ...patch }, source, inputControls));
+  for (const change of [{ definition_digest: "sha256:" + "b".repeat(64) },
+    { steps: source.steps.map(step => ({ ...step, member: "other:main" })) },
+    { steps: source.steps.map(step => ({ ...step, receives_outputs_from: [] })) }])
+    assert.throws(() => checkedRunInputs(reply, source, { workflows: { briefing: { ...sourceWorkflow, ...change } } }));
+  for (const status of ["failed", "pending", "running", "canceled"])
+    assert.equal(runSource({ ...run, status }, inputControls), null);
+});
+
+test("a fresh reviewed run uses exact editable JSON from the selected run, never schedule inputs", async t => {
+  let snapshot = inputControls;
+  const { calls, click, edit, text, document, button } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "run_results") return results;
+    if (command.action === "run_inputs") return { ...inputSelection, params_json: oldRunInputs };
+    if (command.action === "run_once") {
+      const offer = oneTimeOffer(command);
+      return { ...offer, details: { ...offer.details, ...sourceWorkflow } };
+    }
+    if (command.action === "cancel") return { message: "Cancelled" };
+    throw new Error("Unrequested decision");
+  });
+  const textarea = () => document.querySelector(onceForm + " textarea");
+  assert.equal(document.querySelector(onceForm + " select").value, "other");
+  await edit(onceForm + " textarea", "another draft");
+  assert.ok(!button("Copy inputs to new run"));
+  await click("View results");
+  await click("Copy inputs to new run");
+  assert.deepEqual(calls.map(c => c.action), ["controls", "run_results", "run_inputs"]);
+  assert.deepEqual(calls.at(-1), { action: "run_inputs", ...inputSelection });
+  assert.equal(textarea().value, oldRunInputs);
+  assert.equal(document.querySelector(onceForm + " select").value, run.flow);
+  assert.equal(document.querySelectorAll("textarea")[1].value, "");
+  assert.match(document.activeElement.textContent, /New run from briefing/);
+  await click("Discard copied inputs");
+  assert.equal(textarea().value, "another draft");
+  await click("View results");
+  await click("Copy inputs to new run");
+  const edited = oldRunInputs.replace("ticket", "order");
+  await edit(onceForm + " textarea", edited);
+  await click("Review one-time run");
+  assert.deepEqual(calls.at(-1), { action: "run_once", flow: "briefing", params_json: edited });
+  assert.ok(button("Run once") && !document.querySelector("b"));
+  await click("Cancel");
+  assert.equal(textarea().value, edited);
+  snapshot = controls;
+  await click("Refresh");
+  assert.equal(textarea().value, "");
+  assert.match(text(), /workflow changed/);
+  assert.ok(!calls.some(c => c.action === "confirm"));
+});
+
+test("unverifiable inputs leave the manual draft intact and suppress host error bodies", async t => {
+  const { click, edit, document, text } = await mount(t, command => command.action === "controls" ? inputControls :
+    command.action === "run_results" ? results : { error: "private failure" });
+  await edit(onceForm + " textarea", "still here");
+  await click("View results");
+  await click("Copy inputs to new run");
+  assert.match(text(), /Could not verify the previous inputs/);
+  assert.doesNotMatch(text(), /private failure/);
+  assert.equal(document.querySelector(onceForm + " textarea").value, "still here");
+});
+
 const onceForm = '[aria-label="Run a workflow once"]';
 function oneTimeOffer({ flow, params_json = "{}" }, review_id = "run-review") {
   return { review_id, summary: "Run this workflow once now.", details: {
@@ -2033,4 +2243,118 @@ test("building from the selected extract does not treat earlier steps as its sou
   assert.match(text(), /Earlier steps were not checked/);
   assert.match(text(), /No independent check yet/);
   assert.ok(!button("Download Excel workbook").disabled && !button("Review rebuilt table"));
+});
+
+test("the stop preview shows full counts even when recent history excludes earlier revisions", () => {
+  const step = { member: "lead:main", step: "lookup", receives_outputs_from: [] };
+  const workflows = { report: { definition_digest: "a".repeat(64), all_steps_receive_parameters: true, steps: [step] } };
+  const input = { reads: [], workflows, schedules: [], runs_complete: false, runs: [{
+    run_id: "1", flow: "report", status: "running", created_at: "2026-12-18T10:00:00Z", completed_at: null,
+    steps: [{ ...step, status: "dispatched" }], params: "private task",
+  }] };
+  const snapshot = patch => stopActivity(checkedControls({ ...input, ...patch }));
+  const counts = { pending: 2, running: 3 };
+  assert.deepEqual(snapshot({ workflow_activity: counts }),
+    { ...counts, known: true, saved: 0, outdated: 0, next: null });
+  for (const value of [undefined, null, {}, 0, { ...counts, running: 0 }, { ...counts, pending: -1 },
+    { ...counts, pending: 1.5 }, { ...counts, running: Number.MAX_SAFE_INTEGER + 1 },
+    { ...counts, pending: "3" }, { ...counts, private: "private task" }]) {
+    assert.deepEqual(snapshot({ workflow_activity: value }),
+      { pending: 0, running: 1, known: false, saved: 0, outdated: 0, next: null });
+  }
+  assert.equal(snapshot({ workflow_activity: counts, runs_complete: true }).known, false);
+  const idle = { runs: [], runs_complete: true };
+  assert.equal(snapshot(idle).known, false);
+  assert.equal(snapshot({ ...idle, workflow_activity: { pending: 0, running: 0 } }).known, true);
+  assert.equal(stopActivity(null), null);
+});
+
+test("the stop preview counts stale schedules and displays only the earliest reported current run", () => {
+  const row = { current: true, phase: "active", flow: "report", params_json: "private" };
+  const schedules = [
+    { ...row, id: "a", next_due_at_utc: "2026-12-20T17:00:00Z" },
+    { ...row, id: "b", next_due_at_utc: "2026-12-20T08:00:00Z", current: false },
+    { ...row, id: "c", next_due_at_utc: "2026-12-20T12:00:00Z" },
+    { ...row, id: "d", next_due_at_utc: null },
+    { ...row, id: "e", next_due_at_utc: "unknown" },
+    { ...row, id: "f", next_due_at_utc: "2026-12-20T06:00:00Z", phase: "paused" },
+    { ...row, id: "g", next_due_at_utc: "2026-12-20T07:00:00" },
+  ];
+  assert.deepEqual(stopActivity(checkedControls({ reads: [], workflows: {}, schedules })),
+    { pending: 0, running: 0, known: false, saved: 7, outdated: 1,
+      next: { flow: "report", at: "2026-12-20T12:00:00Z" } });
+});
+
+const runningLead = { name: "com.example.maps/maps", version: "1.0", endpoint: "https://maps.example.com/mcp" };
+
+test("a running search keeps the chosen public listing local to the originating read", async t => {
+  const selections = [];
+  const first = { action: "registry", keyword: "maps", confirm: "search" };
+  const after = "a".repeat(64);
+  const { calls, click, text, edit, document, button } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [missing], registry_remaining: 8 };
+    if (command.action === "run_results") return withHint(hint);
+    return command.after ? { registry_remaining: 6, listings: [runningLead] }
+      : { registry_remaining: 7, listings: [], next_after: after };
+  }, false, scope => selections.push(scope));
+  await click("View results");
+  const selector = '[aria-label="Suggested service read"] .colony-running-registry input';
+  assert.equal(document.querySelector(selector).value, "");
+  await edit(selector, "maps");
+  await click("Search public registry for “maps”");
+  assert.ok(text().includes("7 remaining") && text().includes(hint.public_search));
+  await click("Load more");
+  await click("Keep for setup");
+  assert.ok(text().includes("6 remaining") && text().includes(runningLead.endpoint));
+  assert.deepEqual(selections, []);
+  await click("Review stop for setup");
+  await click("Review stop for suggested read");
+  assert.deepEqual(selections, [missing, { ...hint, registryLead: runningLead }]);
+  await click("Remove address");
+  await click("Review stop for suggested read");
+  assert.deepEqual(selections.at(-1), hint);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }, first, { ...first, after }]);
+  await click("Hide results");
+  assert.ok(!text().includes(runningLead.endpoint) && !button("Keep for setup"));
+});
+
+test("a kept address cannot cross changed search suggestions or an explicit hide", async t => {
+  let current = hint;
+  const { click, text, edit } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [missing], registry_remaining: 8 };
+    if (command.action === "run_results") return withHint(current);
+    return { registry_remaining: 7, listings: [runningLead] };
+  }, false, () => assert.fail("unexpected setup"));
+  await click("View results");
+  await edit('[aria-label="Suggested service read"] .colony-running-registry input', "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  assert.ok(text().includes(runningLead.endpoint));
+  await click("Refresh");
+  current = { ...hint, public_search: "Different service" };
+  await click("View results");
+  assert.ok(!text().includes(runningLead.endpoint));
+  await click("Hide results");
+  current = hint;
+  await click("View results");
+  assert.ok(!text().includes(runningLead.endpoint));
+});
+
+test("running registry handles a failed request and malformed reply without sending the read", async t => {
+  const responses = [{ registry_failed: true, registry_remaining: 3 },
+    { registry_remaining: 2, listings: [{ ...runningLead, endpoint: "https://different.org/" }] }];
+  const { calls, edit, click, text, button, document } = await mount(t, command =>
+    command.action === "controls" ? { ...runs, missing_reads: [missing], registry_remaining: 4 } : responses.shift(),
+  false, () => assert.fail("Unexpected stop review"));
+  await edit(".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  assert.match(text(), /registry search failed/);
+  assert.match(text(), /3 remaining/);
+  await click("Search public registry for “maps”");
+  assert.match(text(), /could not confirm the public search/);
+  assert.ok(!button("Keep for setup") && !document.querySelector(".colony-running-registry"));
+  assert.ok(button("Review stop for setup"));
+  await click("Refresh");
+  assert.equal(document.querySelector(".colony-running-registry input").value, "");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "registry", "registry", "controls"]);
 });

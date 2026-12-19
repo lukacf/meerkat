@@ -564,13 +564,13 @@ fn registry_accepts_only_an_omitted_or_exact_page_digest() {
     let mut request = json!({"action":"registry","keyword":"example","confirm":"search"});
     assert!(matches!(
         serde_json::from_value::<Action>(request.clone()),
-        Ok(Action::Registry { after: None, .. })
+        Ok(Action::Registry(Search { after: None, .. }))
     ));
     let digest = ContentDigest::of_bytes(b"page");
     request["after"] = json!(digest);
     assert!(matches!(
         serde_json::from_value::<Action>(request.clone()),
-        Ok(Action::Registry { after: Some(after), .. }) if after == digest
+        Ok(Action::Registry(Search { after: Some(after), .. })) if after == digest
     ));
     let mut extra = request.clone();
     extra["cursor"] = json!("untrusted");
@@ -597,10 +597,12 @@ async fn registry_page_requires_new_confirmation_and_a_known_host_selection() ->
     let config = Config::default();
     let mut review = Review::open(&team, TEAM, &config, root).await?;
     review.registry = Registry::with_receipt(|| panic!("unexpected registry request"));
-    let page = |confirm: &str| Action::Registry {
-        keyword: "example".into(),
-        confirm: confirm.into(),
-        after: Some(ContentDigest::of_bytes(b"unknown")),
+    let page = |confirm: &str| {
+        Action::Registry(Search {
+            keyword: "example".into(),
+            confirm: confirm.into(),
+            after: Some(ContentDigest::of_bytes(b"unknown")),
+        })
     };
     let preview = review.act(&team, TEAM, &config, root, prepare()).await?;
     for (confirm, expected) in [
@@ -650,11 +652,11 @@ async fn public_discovery_obeys_the_destination_host_before_touching_any_service
     assert_eq!(view["allow_public"], false);
     assert_eq!(view["profiles"], json!([]));
     for action in [
-        Action::Registry {
+        Action::Registry(Search {
             keyword: "invalid keyword".into(),
             confirm: "search".into(),
             after: Some(ContentDigest::of_bytes(b"disabled")),
-        },
+        }),
         Action::LookupAccount {
             url: "https://example.invalid/mcp".into(),
             confirm: "sign in example.invalid".into(),

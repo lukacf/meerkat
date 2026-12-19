@@ -711,10 +711,31 @@ impl DestinationReads {
         if !self.startup_servers().contains(server) {
             return Err(unavailable());
         }
-        let config = self.routes[server].read.server();
+        self.http_inputs_match(server, resolver, egress)
+            .await
+            .then_some(())
+            .ok_or_else(unavailable)
+    }
+
+    /// Contact just this account-backed server and list its operations
+    /// with the stored account. Use after an explicit service check or
+    /// startup approval. Never logs in, calls a tool or issues a grant.
+    /// False also covers unavailable accounts and inconclusive listings.
+    pub async fn http_inputs_match(
+        &self,
+        server: &Id,
+        resolver: Arc<dyn McpAuthResolver>,
+        egress: &HttpEgressProfile,
+    ) -> bool {
+        let Some(binding) = self.routes.get(server) else {
+            return false;
+        };
+        let config = binding.read.server();
         // FixedHttpRead is HTTP only and has one reviewed operation.
-        let operation = config.tool_names.keys().next().ok_or_else(unavailable)?;
-        let (connection, tools) = McpConnection::connect_and_enumerate_with_profiles(
+        let Some(operation) = config.tool_names.keys().next() else {
+            return false;
+        };
+        let Ok((connection, tools)) = McpConnection::connect_and_enumerate_with_profiles(
             config,
             McpAuthMode::Stored,
             Some(resolver),
@@ -723,16 +744,11 @@ impl DestinationReads {
             egress,
         )
         .await
-        .map_err(|_| unavailable())?;
-        connection.close().await.map_err(|_| unavailable())?;
-        if !inputs::startup_operation(
-            &tools,
-            operation,
-            self.routes[server].read.public_arguments(),
-        ) {
-            return Err(unavailable());
-        }
-        Ok(())
+        else {
+            return false;
+        };
+        connection.close().await.is_ok()
+            && inputs::matches_operation(&tools, operation, binding.read.public_arguments())
     }
 
     /// The base destination's exact binding for a required HTTP read.

@@ -1,4 +1,4 @@
-//! Check an account-backed startup read against the provider's current tool list.
+//! Check an account-backed read against the provider's current tool list.
 //! This inspects the existing listing without making a tool call or granting access.
 
 use super::PublicReadArguments;
@@ -6,10 +6,10 @@ use meerkat_core::ToolDef;
 use serde_json::Value;
 use std::sync::Arc;
 
-// Check the provider's raw operation before the team starts. Its name alone
+// Check the provider's raw operation for one account-backed read. Its name alone
 // cannot show that a member can see it or that the approved call still fits.
 // Keep provider text and schema diagnostics out of the operator response.
-pub(super) fn startup_operation(
+pub(super) fn matches_operation(
     tools: &[Arc<ToolDef>],
     operation: &str,
     args: &PublicReadArguments,
@@ -108,7 +108,7 @@ mod tests {
         );
         let check = |tools: Vec<ToolDef>| {
             let tools: Vec<_> = tools.into_iter().map(Arc::new).collect();
-            startup_operation(&tools, operation, &arguments)
+            matches_operation(&tools, operation, &arguments)
         };
         let unrelated = ToolDef::new("different", "", json!({}));
         assert!(check(vec![unrelated.clone(), definition.clone()]));
@@ -141,7 +141,7 @@ mod tests {
         let check = |schema: Value| {
             let tool = ToolDef::new("read", "", schema);
             let args = serde_json::from_value(json!({"limit":40})).unwrap();
-            startup_operation(&[Arc::new(tool)], "read", &args)
+            matches_operation(&[Arc::new(tool)], "read", &args)
         };
         let mut schema = json!({
             "properties":{"limit":{"$ref":"#/$defs/count"}},

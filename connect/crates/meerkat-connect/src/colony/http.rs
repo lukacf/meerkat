@@ -9,10 +9,11 @@ pub(super) use lookup::lookup_account;
 
 use super::{DestinationReads, Id, Result};
 use meerkat::{
-    HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
-    McpOAuthClientSecret, McpOAuthLoopbackBegin, McpServerIdentity, OidcUserInfoAccountStrategy,
-    TokenStoreBackend,
+    HostAuthError, HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
+    McpOAuthClientSecret, McpOAuthError, McpOAuthLoopbackBegin, McpServerIdentity,
+    OidcUserInfoAccountStrategy, TokenStoreBackend,
 };
+use meerkat_auth_core::connector_oauth::ConnectorOAuthRefusal;
 use meerkat_connect::{
     hosted_read,
     portable::{destination::SlackSecretSource, host::HostReads},
@@ -25,6 +26,7 @@ use std::{
 };
 
 type SlackSlot = Arc<OnceLock<SlackRegistration<SlackSecretSource>>>;
+pub(super) const ACCOUNT_MISMATCH: &str = "Sign-in refused. The account did not match the saved setup. Sign in again with the approved account. For Slack, check the workspace too.";
 const SLACK_PROFILE: &str = "Could not verify the reviewed Slack app for this account.";
 
 fn slack_error(error: SlackError) -> &'static str {
@@ -324,6 +326,37 @@ impl<'a> Accounts<'a> {
         }
     }
 
+    pub(super) fn optional_account(&self, server: &Id) -> bool {
+        self.sources.http_reads().contains_key(server)
+            && !self.sources.startup_servers().contains(server)
+    }
+
+    // Listing tools contacts the provider. Only execute after confirmation,
+    // with the same stored account and host policy as the selected read.
+    pub(super) async fn verify_optional_inputs(&self, server: &Id) -> &'static str {
+        if !self.optional_account(server)
+            || !matches!(self.phase(server).await, Ok(HostMcpAuthPhase::Authorized))
+        {
+            return "Check the optional account and sign in before checking service inputs.";
+        }
+        let Ok(resolver) = self.auth.mcp_oauth_authority() else {
+            return "The host could not check this account. Refresh before retrying.";
+        };
+        if self
+            .sources
+            .http_inputs_match(
+                server,
+                Arc::new(resolver),
+                &meerkat_mcp::HttpEgressProfile::trusted_host(),
+            )
+            .await
+        {
+            "The current tool list matches the approved operation and inputs. No tool ran. This check does not grant access or guarantee a later call."
+        } else {
+            "Could not confirm the approved operation and inputs. Check the service, account and input requirements. Member grants stay unchanged."
+        }
+    }
+
     pub async fn verify_startup(&self, guided: bool) -> Result<()> {
         for server in self.sources.startup_servers() {
             let phase = self.phase(server).await?;
@@ -430,6 +463,11 @@ impl<'a> Accounts<'a> {
         let pending = match self.auth.mcp_begin_loopback_login(target, None).await {
             Ok(McpOAuthLoopbackBegin::Started(pending)) => pending,
             Ok(McpOAuthLoopbackBegin::Joined(_)) => return Err("Sign-in already in progress."),
+            Err(HostAuthError::McpOAuth(McpOAuthError::Verification(
+                ConnectorOAuthRefusal::AccountMismatch,
+            ))) => {
+                return Err(ACCOUNT_MISMATCH);
+            }
             Err(_) => {
                 return Err(
                     "Could not start sign-in. Verify the destination and account settings.",
@@ -440,15 +478,19 @@ impl<'a> Accounts<'a> {
             let _ = pending.close().await;
             return Err("Could not confirm browser launch. Check account status before retrying.");
         }
-        if pending.complete(Duration::from_secs(180)).await.is_ok()
-            && self
-                .status(server)
-                .await
-                .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized)
-        {
-            Ok(signed_in)
-        } else {
-            Err("Sign-in unconfirmed. Check account status before retrying.")
+        match pending.complete(Duration::from_secs(180)).await {
+            Err(McpOAuthError::Verification(ConnectorOAuthRefusal::AccountMismatch)) => {
+                Err(ACCOUNT_MISMATCH)
+            }
+            Ok(_)
+                if self
+                    .status(server)
+                    .await
+                    .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized) =>
+            {
+                Ok(signed_in)
+            }
+            _ => Err("Sign-in unconfirmed. Check account status before retrying."),
         }
     }
 }
@@ -814,6 +856,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_in_refuses_a_different_account_without_disclosing_either_subject() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        let row = &mut doc["http_reads"][0];
+        row["url"] = json!(peer.mcp_url());
+        row["account"] = json!("another-approved-subject");
+        row["raw_operation"] = json!("echo");
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let (_, owner) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+        let accounts = owner.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let refusal = accounts
+            .account(&server, AccountAction::Login, move |url| {
+                handle.block_on(follow_authorize_url(&url))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, super::ACCOUNT_MISMATCH);
+        assert!(!refusal.contains(SUBJECT));
+        assert!(!refusal.contains("another-approved-subject"));
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            "Account sign-in required."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_explicit_sign_in_contacts_the_provider_and_reopen_uses_the_same_account() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
         let peer = McpOAuthFixture::spawn().await.unwrap();
@@ -906,12 +977,71 @@ mod tests {
             .await
             .unwrap();
         let before = peer.request_paths();
+        assert!(
+            account
+                .verify_optional_inputs(&server)
+                .await
+                .starts_with("Check the optional account")
+        );
+        assert_eq!(before, peer.request_paths());
         assert_eq!(
             account.verify_inputs(&server).await,
             "The current tool list matches the approved operation and inputs. No tool ran. Deployment checks again."
         );
         assert!(peer.request_paths().len() > before.len());
         assert!(other.request_paths().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optional_input_check_needs_the_signed_in_route_and_uses_its_reviewed_operation() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        for (operation, matches) in [("echo", true), ("missing", false)] {
+            let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+            let row = &mut doc["http_reads"][0];
+            row["url"] = json!(peer.mcp_url());
+            row["account"] = json!(SUBJECT);
+            row["raw_operation"] = json!(operation);
+            let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+            let (_, account) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+            let account = account.unwrap();
+            let paths = peer.request_paths();
+            assert!(
+                account
+                    .verify_optional_inputs(&server)
+                    .await
+                    .starts_with("Check the optional account")
+            );
+            assert_eq!(peer.request_paths(), paths);
+            let handle = tokio::runtime::Handle::current();
+            account
+                .account(&server, AccountAction::Login, move |url| {
+                    handle.block_on(follow_authorize_url(&url))
+                })
+                .await
+                .unwrap();
+            let paths = peer.request_paths();
+            let before = account.status(&server).await.unwrap();
+            assert!(
+                account
+                    .verify_inputs(&server)
+                    .await
+                    .starts_with("Check the required account")
+            );
+            assert!(
+                account
+                    .verify_optional_inputs(&Id::new("other").unwrap())
+                    .await
+                    .starts_with("Check the optional account")
+            );
+            assert_eq!(peer.request_paths(), paths);
+            let reply = account.verify_optional_inputs(&server).await;
+            assert_eq!(reply.starts_with("The current tool list matches"), matches);
+            assert_eq!(reply.starts_with("Could not confirm"), !matches);
+            assert!(peer.request_paths().len() > paths.len());
+            assert_eq!(account.status(&server).await.unwrap(), before);
+        }
     }
 
     #[cfg(target_os = "linux")]

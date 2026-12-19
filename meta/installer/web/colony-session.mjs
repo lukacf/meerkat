@@ -39,7 +39,10 @@ async function protectedRequest(url, body, signal) {
   const token = await session;
   if (!valid(token)) throw unavailable();
   try {
-    return await request(url, { ...options(token), signal, ...(body && { method: "POST", body, timeoutMs: 240000 }) });
+    // A confirmation may include interactive sign-in. Allow the launcher's
+    // 15 s instance check and 315 s command window plus time for the reply.
+    const timeoutMs = body?.action === "control" && body.command?.action === "confirm" ? 345000 : 240000;
+    return await request(url, { ...options(token), signal, ...(body && { method: "POST", body, timeoutMs }) });
   } catch (failure) {
     if (failure.status === 403) {
       session = remember(null);

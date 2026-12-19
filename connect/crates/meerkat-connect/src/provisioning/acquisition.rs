@@ -1,7 +1,10 @@
 //! Turn host-reviewed software into a verified local installation. The host
 //! keeps the review, directory, runtime and evidence. Core owns tool access.
 
+mod installed_read;
 pub mod preview;
+
+pub use installed_read::InstalledReadError;
 
 use super::{
     Connector, ContentDigest,
@@ -261,6 +264,18 @@ impl ReviewedBundle {
         root: &Path,
         node: &Path,
     ) -> Result<(Self, Installation), AcquisitionError> {
+        let (reviewed, evidence) = Self::check_receipt(bytes, expected)?;
+        let installed = reviewed.clone().reopen(root, node, &evidence)?;
+        Ok((reviewed, installed))
+    }
+
+    /// Recover the approved description independently of local availability.
+    /// Never use this as proof of installation. Reopen and verify the payload
+    /// before every launch, including after a previously successful check.
+    pub fn check_receipt(
+        bytes: &[u8],
+        expected: &ContentDigest,
+    ) -> Result<(Self, PreparedArtifactEvidence), AcquisitionError> {
         check_pin(bytes, expected, Self::MAX_RECEIPT_BYTES)?;
         let receipt: Receipt =
             serde_json::from_slice(bytes).map_err(|_| AcquisitionError::Document)?;
@@ -276,11 +291,13 @@ impl ReviewedBundle {
             return Err(AcquisitionError::Document);
         }
         let reviewed = Self::validated(receipt.recipe, None)?;
-        if reviewed.offer().id() != receipt.offer_id {
+        if reviewed.offer().id() != receipt.offer_id
+            || receipt.evidence.manifest_digest() != &reviewed.offer().manifest
+            || receipt.evidence.component() != &reviewed.recipe.name
+        {
             return Err(AcquisitionError::Document);
         }
-        let installed = reviewed.clone().reopen(root, node, &receipt.evidence)?;
-        Ok((reviewed, installed))
+        Ok((reviewed, receipt.evidence))
     }
 
     fn prepare(
@@ -364,7 +381,7 @@ mod tests {
     use crate::public_https::tests::{Server, response};
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
-    fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
+    pub(super) fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
         let proposal = Proposal {
             public_read: None,
             bundle: None,
@@ -502,7 +519,7 @@ mod tests {
         ));
     }
 
-    fn fixture_directory() -> tempfile::TempDir {
+    pub(super) fn fixture_directory() -> tempfile::TempDir {
         let private = tempfile::tempdir().unwrap();
         let root = private.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();

@@ -340,6 +340,9 @@ fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
     let mut view = operator::report(row);
     view["tool"] = json!(row.name);
     view["server"] = json!(row.mcp_server);
+    if let Some(installed) = review.installed_reads.get(row.name.as_str()) {
+        view["installed_read"] = installed.clone();
+    }
     if let Some(public) = review.public_reads.get(row.name.as_str()) {
         view["public_read"] = public.clone();
     }

@@ -8,10 +8,14 @@
 
 mod catalog;
 mod inputs;
+#[cfg(feature = "colony-host")]
+mod installed;
 mod public;
 #[cfg(feature = "colony-host")]
 mod slack;
 pub use catalog::{StartupCatalog, StartupMatch};
+#[cfg(feature = "colony-host")]
+pub use installed::{InstalledRead, InstalledReadSource};
 use public::PublicRead;
 #[cfg(feature = "colony-host")]
 pub use slack::{SlackSecretSource, SlackSettings};
@@ -51,6 +55,9 @@ pub enum DestinationError {
         "live reports need a host source, a canonical absolute path and a maximum age of 1 to 604800 seconds"
     )]
     Report,
+    #[cfg(feature = "colony-host")]
+    #[error("installed reads require a matching approval from the destination host")]
+    Installed,
     #[cfg(feature = "colony-host")]
     #[error("choose one registered Slack app, account and public channel read per destination")]
     Slack,
@@ -103,6 +110,9 @@ struct Destination {
     snapshots: Vec<Object<Excerpt>>,
     #[serde(default)]
     http_reads: Vec<Object<Route>>,
+    #[cfg(feature = "colony-host")]
+    #[serde(default, deserialize_with = "present")]
+    installed_reads: Option<Vec<Object<InstalledRead>>>,
     // Presence is explicit: an addition cannot declare startup routes.
     #[serde(default, deserialize_with = "present")]
     startup_http_reads: Option<Vec<Object<Route>>>,
@@ -241,7 +251,7 @@ pub(super) fn addition_scopes(
     if extension && input.hosted_discovery.is_some() {
         return Err(DestinationError::Discovery);
     }
-    Ok(input
+    let scopes = input
         .snapshots
         .into_iter()
         .map(|Object(row)| LocalRead {
@@ -255,15 +265,40 @@ pub(super) fn addition_scopes(
             operation: row.operation,
             resource: row.resource,
             purpose: row.purpose,
-        }))
-        .collect())
+        }));
+    #[cfg(feature = "colony-host")]
+    let scopes = scopes.chain(
+        input
+            .installed_reads
+            .into_iter()
+            .flatten()
+            .map(|Object(row)| LocalRead {
+                member: row.member,
+                operation: row.operation,
+                resource: row.resource,
+                purpose: row.purpose,
+            }),
+    );
+    Ok(scopes.collect())
 }
 
 impl Destination {
+    fn has_optional_reads(&self) -> bool {
+        #[cfg(feature = "colony-host")]
+        if self
+            .installed_reads
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return true;
+        }
+        !self.snapshots.is_empty() || !self.http_reads.is_empty()
+    }
+
     fn check_addition(&self) -> Result<(), DestinationError> {
         if self.startup_http_reads.is_some()
             || self.startup_reports.is_some()
-            || (self.snapshots.is_empty() && self.http_reads.is_empty())
+            || !self.has_optional_reads()
             || self
                 .snapshots
                 .iter()
@@ -281,7 +316,7 @@ impl Destination {
         Ok(())
     }
 
-    fn decode(bytes: &[u8], allow_public_reads: bool) -> Result<Self, DestinationError> {
+    fn decode(bytes: &[u8], allow_pinned_reads: bool) -> Result<Self, DestinationError> {
         // Free-form snapshot data would otherwise silently keep the
         // last value for a repeated key, even inside a nested object.
         serde_json::from_slice::<crate::unique_json::UniqueJson>(bytes)
@@ -289,6 +324,10 @@ impl Destination {
         let Object(input): Object<Destination> =
             serde_json::from_slice(bytes).map_err(|_| DestinationError::Document)?;
         // Check every row, even when an offline catalog ignores optional reads.
+        #[cfg(feature = "colony-host")]
+        if !allow_pinned_reads && input.installed_reads.is_some() {
+            return Err(DestinationError::Installed);
+        }
         for Object(row) in input
             .startup_http_reads
             .iter()
@@ -299,7 +338,7 @@ impl Destination {
                 (Some(_), None)
                     if row.public_result_kib.is_none() && row.public_search.is_none() => {}
                 (None, Some(_))
-                    if allow_public_reads
+                    if allow_pinned_reads
                         && row
                             .public_search
                             .as_ref()
@@ -376,6 +415,14 @@ pub struct HttpBinding {
     pub read: Arc<FixedHttpRead>,
 }
 
+#[derive(Clone)]
+pub(super) enum PinnedReads {
+    Disabled,
+    Public,
+    #[cfg(feature = "colony-host")]
+    PublicAndInstalled(Arc<dyn InstalledReadSource>),
+}
+
 /// The destination's validated snapshots, HTTP bindings and discovery choices.
 /// Use [Self::host_reads] followed by [PortableTeam::prepare_meta] to validate
 /// the complete native member profiles and gates before starting the team.
@@ -384,6 +431,8 @@ pub struct DestinationReads {
     local: Arc<SnapshotCatalog>,
     report_ages: BTreeMap<String, u64>,
     public: BTreeMap<String, Arc<PublicRead>>,
+    #[cfg(feature = "colony-host")]
+    installed: BTreeMap<String, Arc<InstalledRead>>,
     routes: BTreeMap<Id, HttpBinding>,
     #[cfg(feature = "colony-host")]
     slack: Option<slack::Registration>,
@@ -417,7 +466,14 @@ impl DestinationReads {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self, DestinationError> {
-        Self::parse_destination(team, source, additions, permits, reports, false)
+        Self::parse_destination(
+            team,
+            source,
+            additions,
+            permits,
+            reports,
+            PinnedReads::Disabled,
+        )
     }
 
     /// As [Self::parse_with_reports], also allowing host-reviewed public HTTPS
@@ -433,19 +489,28 @@ impl DestinationReads {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self, DestinationError> {
-        Self::parse_destination(team, source, additions, permits, reports, true)
+        Self::parse_destination(
+            team,
+            source,
+            additions,
+            permits,
+            reports,
+            PinnedReads::Public,
+        )
     }
 
-    fn parse_destination<'a>(
+    pub(super) fn parse_destination<'a>(
         team: &PortableTeam,
         source: Option<&[u8]>,
         additions: impl IntoIterator<Item = &'a [u8]>,
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
-        allow_public_reads: bool,
+        pinned: PinnedReads,
     ) -> Result<Self, DestinationError> {
         let mut report_ages = BTreeMap::new();
         let mut public = BTreeMap::new();
+        #[cfg(feature = "colony-host")]
+        let mut installed = BTreeMap::new();
         let mut servers = BTreeSet::new();
         let permits = Arc::new(permits);
         let project =
@@ -460,12 +525,25 @@ impl DestinationReads {
         let mut names = BTreeSet::new();
         let base = source.into_iter().map(|bytes| (bytes, false));
         for (bytes, addition) in base.chain(additions.into_iter().map(|file| (file, true))) {
-            let input = Destination::decode(bytes, allow_public_reads)?;
+            let input = Destination::decode(bytes, !matches!(pinned, PinnedReads::Disabled))?;
             if input.project != project {
                 return Err(DestinationError::Project);
             }
             if addition {
                 input.check_addition()?;
+            }
+            #[cfg(feature = "colony-host")]
+            if let Some(rows) = input.installed_reads {
+                let PinnedReads::PublicAndInstalled(source) = &pinned else {
+                    return Err(DestinationError::Installed);
+                };
+                for Object(row) in rows {
+                    if !names.insert(row.tool.clone()) {
+                        return Err(DestinationError::ToolConflict);
+                    }
+                    let read = row.bind(&project, &mut local, permits.clone(), source.clone())?;
+                    installed.insert(read.tool.clone(), read);
+                }
             }
             for member in input.hosted_discovery.unwrap_or_default() {
                 if !discovery.insert(member) {
@@ -589,6 +667,8 @@ impl DestinationReads {
             local: Arc::new(local),
             report_ages,
             public,
+            #[cfg(feature = "colony-host")]
+            installed,
             routes,
             #[cfg(feature = "colony-host")]
             slack,

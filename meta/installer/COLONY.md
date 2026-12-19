@@ -524,6 +524,40 @@ work started after that refresh.
    the member’s grant separately. Replace schedules for the previous
    team revision. Check prior results before starting a new run.
 
+### Installing software for an optional read
+
+For a stopped colony, choose **Local Node MCPB package** for a missing
+optional read. This option requires the host to allow public reads and
+find a trusted Node executable on its PATH. Choose a self-contained
+package that needs no account, configuration or extra launch arguments.
+
+**Only install software you trust.** Node runs the package without a
+sandbox. It can use the operating system user’s files and network.
+The read permission governs who can call the tool. It cannot restrict
+what the package code does once launched.
+
+1. Choose **Find an MCPB package** or enter a public release yourself.
+   Check the publisher, license, operation and input schema. Get the
+   archive SHA-256 independently from a trusted source. A directory
+   listing alone cannot establish trust.
+2. Confirm the release hostname. **Download and inspect package** fetches
+   the archive on the host. For **Use a local copy**, select an archive
+   up to 512 KiB and choose **Inspect local copy**. The host checks that
+   copy against the pin and skips the download. Inspection checks the
+   Node version and reads the archive without running its code.
+3. Check the entry point, file list, schema and digests. Within five
+   minutes type `install and allow launch` and choose **Install and allow
+   launch**. This permits future execution on this computer. Discarding
+   the service update leaves the installation on disk.
+4. Enter the fixed public inputs for this operation. Review and apply
+   the service update, then restart the colony. Under **Service access**,
+   check the member, software receipt, inputs and duration before granting
+   access. Revoke access there to stop future calls by that member.
+
+If the host detects a changed Node executable or installed package, the
+read fails. Check the installation before retrying. A fresh review is
+required if you close the setup window before applying the update.
+
 ### Starting a new run with earlier inputs
 
 When you stop from a member’s suggestion and stay in the same window,

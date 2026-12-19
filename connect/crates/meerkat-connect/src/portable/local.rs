@@ -7,13 +7,17 @@
 //! Meta's claim protects one generation, not a switch between generations.
 
 mod additions;
+#[cfg(all(test, feature = "colony-host"))]
+mod installed;
 mod plan;
-pub use additions::AdditionReview;
+pub use additions::{AdditionReview, ClaimedAdditionReview};
 pub use plan::{LocalReadProposals, local_plan, local_read_preview};
 
+#[cfg(feature = "colony-host")]
+use super::destination::InstalledReadSource;
 use super::{
     PortableTeam,
-    destination::{DestinationReads, ReportSource},
+    destination::{DestinationReads, PinnedReads, ReportSource},
     host::PreparedMetaTeam,
     selection::{ContentDigest, SelectionError, TeamSelection, TeamSelector},
 };
@@ -106,6 +110,7 @@ pub struct LocalDeployment<'a> {
     extended_plan: Option<crate::embedded::ReadPlan>,
     browser_read_proposals: bool,
     records: DestinationReads,
+    pinned_reads: PinnedReads,
     reports: Option<Arc<dyn ReportSource>>,
 }
 
@@ -295,14 +300,60 @@ impl<'a> LocalDeployment<'a> {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self> {
+        Self::with_read_sources(
+            project,
+            team,
+            base,
+            additions,
+            permits,
+            reports,
+            PinnedReads::Public,
+        )
+    }
+
+    /// As [Self::with_public_reads], also permitting optional reads that the
+    /// destination matches to approved installations. Supply the same host
+    /// authority when reopening the team or reviewing an addition. Each
+    /// installed read still needs a Core grant and dispatch permission.
+    #[cfg(feature = "colony-host")]
+    pub fn with_installed_reads(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+        installed: Arc<dyn InstalledReadSource>,
+    ) -> Result<Self> {
+        Self::with_read_sources(
+            project,
+            team,
+            base,
+            additions,
+            permits,
+            reports,
+            PinnedReads::PublicAndInstalled(installed),
+        )
+    }
+
+    fn with_read_sources(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+        pinned_reads: PinnedReads,
+    ) -> Result<Self> {
         let additions: Vec<_> = additions.into_iter().collect();
         let resolved = plan::resolve(project, team.bytes, additions.iter().map(|f| f.bytes), None)?;
-        let records = DestinationReads::parse_with_public_reads(
+        let records = DestinationReads::parse_destination(
             &resolved.team,
             base.map(|f| f.bytes),
             resolved.sources,
             permits,
             reports.clone(),
+            pinned_reads.clone(),
         )?;
         Ok(Self {
             project,
@@ -315,6 +366,7 @@ impl<'a> LocalDeployment<'a> {
                 .then_some(resolved.team.plan),
             browser_read_proposals: false,
             records,
+            pinned_reads,
             reports,
         })
     }
@@ -341,12 +393,13 @@ impl<'a> LocalDeployment<'a> {
         preview: Option<Arc<dyn McpAuthResolver>>,
     ) -> Result<meerkat_mob::MobDefinition> {
         let (team, additions) = self.prefix(count)?;
-        let sources = DestinationReads::parse_with_public_reads(
+        let sources = DestinationReads::parse_destination(
             &team,
             self.base.map(|f| f.bytes),
             additions,
             |_, _| false,
             self.reports.clone(),
+            self.pinned_reads.clone(),
         )?;
         let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
         Ok(team.prepare_meta(Some(reads))?.definition)

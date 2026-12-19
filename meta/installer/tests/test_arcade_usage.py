@@ -27,7 +27,11 @@ def test_live_studio_export():
     publication, = team["requirements"]["may_request"]
     assert publication["review"] == "operator" and publication["operation"] == "build.publish"
     assert [flow["id"] for flow in doc["flows"]] == ["prototype", "improve"]
-    assert "source_html" in doc["flows"][1]["steps"][0]["prompt"]
+    prototype, improve = doc["flows"]
+    for key in ("private_revision.source_html", "private_revision.feedback"):
+        assert key in prototype["steps"][0]["prompt"]
+    assert "private_revision" in prototype["steps"][1]["prompt"]
+    assert "source_html" in improve["steps"][0]["prompt"] and "private_revision" not in improve["steps"][0]["prompt"]
 
 
 @pytest.fixture

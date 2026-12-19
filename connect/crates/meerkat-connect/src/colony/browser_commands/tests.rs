@@ -43,11 +43,15 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         &json!({"action":"controls"}),
         &json!({"action":"registry","keyword":"docs","confirm":"search"}),
         &json!({"action":"recent_public_reads","identity":"research:main"}),
+        &json!({"action":"check_installation","identity":"research:main","tool":"minutes"}),
         &json!({"action":"public_read_fingerprints","identity":"research:main"}),
     ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [
             "missing_reads",
+            "receipt_sha256",
+            "public_arguments",
+            "verified",
             "missing_read",
             "proposed_read",
             "public_search",
@@ -266,7 +270,7 @@ fn reloaded_public_search_is_visible_in_review_and_keeps_the_tool_grant() -> cra
         records.public_read(row.name.as_str()).unwrap(),
     );
     let grants = json!({"gate":{"next_build":{"gated":{"tools":["learn_docs"]}}},"grants":[]});
-    let view = read_view(&review, row, &grants);
+    let view = read_view(&review, row, &grants, None);
     let operation = Operation::Grant {
         grant_window: GrantWindow::TenMinutes,
     };
@@ -296,7 +300,7 @@ fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
     assert!(selection(&review, "missing:main", "minutes").is_err());
     let gate = json!({"gated":{"mcp_servers":["documents"]}});
     let mut list = json!({"gate":{"running":gate,"next_build":gate},"grants":[]});
-    let view = |list: &Value| read_view(&review, row, list);
+    let view = |list: &Value| read_view(&review, row, list, None);
     assert!(
         check_grants(
             &Operation::Grant {
@@ -353,7 +357,7 @@ fn revocation_selects_one_of_several_live_grants_and_refuses_ambiguous_lists() {
     let mut list = json!({"gate":{"next_build":gate},
         "grants":[direct_grant(&row,FIRST),direct_grant(&row,SECOND)]});
     list["grants"][1]["expires_at_ms"] = json!(2000);
-    let view = |list: &Value| read_view(&review, &row, list);
+    let view = |list: &Value| read_view(&review, &row, list, None);
     let both = view(&list);
     assert!(
         check_grants(
@@ -428,7 +432,7 @@ fn approvals_are_single_use_and_bound_to_the_reviewed_receipt() {
     let list = json!({"grants":[direct_grant(&row, FIRST),direct_grant(&row, SECOND)]});
     let plan = |id: &str| Plan {
         summary: "Revoke",
-        details: access_details(&revoke(id), read_view(&review, &row, &list)),
+        details: access_details(&revoke(id), read_view(&review, &row, &list, None)),
         account: None,
         effect: Effect::Revoke(&row, ToolGrantId::parse(id).unwrap()),
     };

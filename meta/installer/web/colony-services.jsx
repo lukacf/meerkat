@@ -306,7 +306,11 @@ function SlackScope() {
 
 function SlackChannelLink({ draft, change }) {
   const [link, setLink] = useState(null);
-  if (link === null) return <Action onClick={() => setLink("")}>Use a Slack channel link</Action>;
+  if (link === null) return <>
+    <p>Only know the #channel name? Open Slack in your browser and select the public channel.
+      Copy the address ending in <code>/client/T…/C…</code> to fill both workspace and channel IDs.</p>
+    <Action onClick={() => setLink("")}>Use a Slack channel link</Action>
+  </>;
   const ids = slackChannelIds(link);
   const fillWorkspace = ids?.workspace && !draft.workspace;
   const conflict = ids && ((draft.channel && draft.channel !== ids.channel) ||
@@ -325,7 +329,7 @@ function SlackChannelLink({ draft, change }) {
     {ids && <>
       <p role="status">Channel <code>{ids.channel}</code> · {ids.workspace
         ? <>Workspace <code>{ids.workspace}</code></>
-        : "This link has no workspace ID. Enter it manually."}</p>
+        : <>This link has no workspace ID. Find the T… ID after <code>/client/</code> in the Slack browser address.</>}</p>
       {conflict ? <p role="alert">This link differs from your entries. Check the workspace and channel
         and clear any conflicting field before copying.</p> :
         <Action onClick={() => {
@@ -1011,7 +1015,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           </>}
           {adding && services.package_node_missing === true && optional.every(scope => !drafts[scopeKey(scope)]?.source) &&
             <p>New local MCPB packages need Node.js. The host couldn’t find it. Choose another source,
-              or install a trusted Node.js runtime and reinstall the Forge shortcut before reopening Forge.</p>}
+              or choose Quit Forge, install a trusted Node.js runtime and reinstall the Forge shortcut.
+              Launch the updated shortcut to use the new runtime.</p>}
           {optional.map(scope => source(scope, true))}
         </>}
         <Action primary disabled={skip && (interrupted || adding)} onClick={prepare}>
@@ -1057,7 +1062,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           <Account key={JSON.stringify([server, step])} server={server} step={step} services={services} run={run} />)}
         {ready && <p role="status">{newRead
           ? <>Deploy now to keep the existing setup without adding {requestedRead.manual ? "your read" : "the proposed read"}.</>
-          : "Access setup is complete. The host checks live operations when you deploy."}</p>}
+          : <>Ready to deploy. The host checks required operations during startup.
+            {!!optional.length && " Review optional access after deployment."}</>}</p>}
         {uncertain && <p>Check the account again before deploying.</p>}
       </>}
     </fieldset>

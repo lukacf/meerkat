@@ -253,6 +253,11 @@ impl Target {
                         Ok(result) => {
                             send(json!({"services":review.view(&team,&config)?,"result":result}))?
                         }
+                        Err(error) if error.is::<startup_review::InstallationUnavailable>() => {
+                            send(
+                                json!({"error":startup_review::InstallationUnavailable.to_string()}),
+                            )?;
+                        }
                         Err(error) if listing => {
                             use meerkat_connect::provisioning::acquisition::InstalledReadError;
                             let message = error

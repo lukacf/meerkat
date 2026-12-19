@@ -82,6 +82,24 @@ pub(super) async fn prepare(
     Ok(Test(Arc::new(build)))
 }
 
+impl Test {
+    /// A fresh check of the completed run and exact private file precedes
+    /// both the browser review and the one-time run decision.
+    pub(super) async fn revision_source(
+        &self,
+        runtime: &UnifiedRuntime,
+        inputs: &reload::Inputs<'_>,
+        flow: &str,
+        digest: &ContentDigest,
+    ) -> Option<(&str, &ContentDigest)> {
+        let build = &self.0;
+        (build.workflow["flow_id"] == flow
+            && &build.content == digest
+            && build.current(runtime, inputs).await)
+            .then_some((build.html.as_str(), build.evidence.record_digest()))
+    }
+}
+
 pub(super) async fn delivery(
     runtime: &UnifiedRuntime,
     inputs: &reload::Inputs<'_>,

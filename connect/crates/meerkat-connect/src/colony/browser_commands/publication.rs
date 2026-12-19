@@ -1,6 +1,6 @@
 //! Private workflow builds. Chat proposals require the delivery scope of a
 //! specific tracked send, which a Console transcript cannot establish.
-use super::{Host, REVIEW_TTL, Result, STALE};
+use super::{Effect, Host, Plan, REVIEW_TTL, Result, STALE};
 use crate::{ContentDigest, Id, operator::Review, playtest, release, release_run};
 use meerkat_mob::RunId;
 use meerkat_mobkit::UnifiedRuntime;
@@ -19,6 +19,90 @@ pub(crate) struct Selection {
     member: Id,
     resource: Id,
     purpose: Id,
+}
+
+/// The browser supplies a reference and the operator's observations. Only
+/// the destination can supply the bytes or construct the workflow request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Revision {
+    flow: String,
+    run_id: RunId,
+    step: String,
+    member: Id,
+    resource: Id,
+    purpose: Id,
+    content_sha256: ContentDigest,
+    feedback: String,
+}
+
+impl Revision {
+    fn candidate(&self, review: &Review) -> Result<release::Candidate> {
+        if self.feedback.trim().is_empty() || self.feedback.len() > 4096 {
+            return Err("Enter feedback of at most 4096 bytes.");
+        }
+        Selection {
+            run_id: self.run_id.clone(),
+            step: self.step.clone(),
+            member: self.member.clone(),
+            resource: self.resource.clone(),
+            purpose: self.purpose.clone(),
+        }
+        .candidate(review)
+    }
+
+    pub(super) async fn plan<'a>(&self, host: &Host<'a>) -> Result<Plan<'a>> {
+        const UNAVAILABLE: &str =
+            "Check delivery first. The host needs the completed run and its exact private file.";
+        let build = Box::pin(playtest::prepare(
+            host.runtime,
+            host.inputs,
+            host.review,
+            self.candidate(host.review)?,
+        ))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+        let (source, record) = Box::pin(build.revision_source(
+            host.runtime,
+            host.inputs,
+            &self.flow,
+            &self.content_sha256,
+        ))
+        .await
+        .ok_or(UNAVAILABLE)?;
+        self.run(host.review, source, record)
+    }
+
+    fn run<'a>(
+        &self,
+        review: &'a Review,
+        source: &str,
+        record: &ContentDigest,
+    ) -> Result<Plan<'a>> {
+        let workflow = review.flows.reviewed.get(&self.flow).ok_or(STALE)?;
+        let revision = json!({
+            "source_html":source, "content_sha256":self.content_sha256,
+            "run_id":self.run_id, "step":self.step, "member":self.member,
+            "resource":self.resource, "purpose":self.purpose, "feedback":self.feedback
+        });
+        let request = workflow.request(
+            [("private_revision".to_owned(), revision)]
+                .into_iter()
+                .collect(),
+        );
+        let details = json!({
+            "operation":"revise_build", "flow":self.flow, "record_sha256": record,
+            "effective_params_json":request["params"].to_string(),
+            "definition_digest":workflow.definition_digest(),
+            "all_steps_receive_parameters":true, "steps":workflow.steps(),
+        });
+        Ok(Plan {
+            summary: "Run this workflow once with the private HTML and your feedback. Every step receives both. Model and tool use can incur costs. Saving a new build requires separate approval.",
+            details,
+            account: None,
+            effect: Effect::RunOnce(workflow, request),
+        })
+    }
 }
 
 impl Selection {
@@ -185,6 +269,77 @@ mod tests {
     use super::super::Request;
     use super::*;
     use crate::{PortableTeam, operator::Workflows};
+
+    #[test]
+    fn revision_selection_never_accepts_browser_source_or_workflow_parameters() {
+        let (review, id, record) = release_run::tests::fixture();
+        let publication = &review.publications[0];
+        let (source, _) =
+            release_run::proposal(&review, publication, &id, "build", &record).unwrap();
+        let command = json!({
+            "action":"revise_build", "flow":"prototype", "run_id":id, "step":"build",
+            "member":publication.member, "resource":publication.resource, "purpose":publication.purpose,
+            "content_sha256":ContentDigest::of_bytes(source.as_bytes()),
+            "feedback":"Make the opening legible."
+        });
+        for key in [
+            "source_html",
+            "path",
+            "params_json",
+            "role_targets",
+            "review_id",
+        ] {
+            let mut invalid = command.clone();
+            invalid[key] = json!("untrusted");
+            assert!(serde_json::from_value::<Request>(invalid).is_err());
+        }
+        let parse = |input| {
+            let Request::ReviseBuild(revision) = serde_json::from_value::<Request>(input).unwrap()
+            else {
+                panic!("expected a revision");
+            };
+            revision
+        };
+        for feedback in ["   ".to_string(), "é".repeat(2049)] {
+            let mut invalid = command.clone();
+            invalid["feedback"] = json!(feedback);
+            assert!(parse(invalid).candidate(&review).is_err());
+        }
+        let mut revision = parse(command.clone());
+        assert_eq!(revision.candidate(&review).unwrap().index, 0);
+        let digest = ContentDigest::of_bytes(b"record");
+        let plan = revision.run(&review, source, &digest).unwrap();
+        assert_eq!(plan.details["record_sha256"], digest.as_str());
+        let mut pending = super::super::Commands::default();
+        let original = revision.run(&review, source, &digest).unwrap();
+        pending.offer(Request::ReviseBuild(parse(command.clone())), original);
+        let changed = revision
+            .run(&review, source, &ContentDigest::of_bytes(b"other"))
+            .unwrap();
+        assert!(pending.pending.take().unwrap().validate(changed).is_err());
+        let Effect::RunOnce(flow, request) = plan.effect else {
+            panic!("a revision must be a one-time run");
+        };
+        assert_eq!(request["flow_id"], "prototype");
+        assert_eq!(plan.details["definition_digest"], flow.definition_digest());
+        assert_eq!(plan.details["steps"], json!(flow.steps()));
+        assert_eq!(
+            plan.details["effective_params_json"],
+            request["params"].to_string()
+        );
+        let mut expected = command;
+        expected.as_object_mut().unwrap().remove("action");
+        expected.as_object_mut().unwrap().remove("flow");
+        expected["source_html"] = json!(source);
+        assert_eq!(request["params"], json!({"private_revision":expected}));
+        revision.flow = "unknown".into();
+        assert!(revision.run(&review, source, &digest).is_err());
+        let pasted = request["params"].to_string();
+        assert!(super::super::run_once_plan(&review, "prototype", &pasted).is_err());
+        assert!(
+            super::super::daily_request(&review, "09:02", "UTC", "prototype", &pasted).is_err()
+        );
+    }
 
     #[test]
     fn only_an_exact_workflow_selector_can_request_a_private_build() {

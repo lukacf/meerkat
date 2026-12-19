@@ -2135,6 +2135,7 @@ test("saved sources show only committed scopes, actual tools and safe source met
   assert.match(groups[2], /Skipped optional reads \(1\).*writer:main.*map.read.*traffic.*update/);
   assert.doesNotMatch(groups[2], /Tool/);
   assert.match(summary().textContent, /grants no access.*Earlier grants may still be active/);
+  assert.match(document.body.textContent, /Ready to deploy.*Review optional access after deployment/);
   assert.equal(ready.at(-1), true);
   assert.deepEqual(calls, []);
 });
@@ -2501,6 +2502,7 @@ test("Slack link review is local and fills only explicitly chosen IDs without re
   const check = document.querySelector('[type="checkbox"]');
   const link = "https://app.slack.com/client/T123/C789";
   assert.match(document.body.textContent, /Copy member ID/);
+  assert.match(document.body.textContent, /#channel name.*\/client\/T…\/C….*workspace and channel IDs/);
   await act(async () => check.click());
   await click("Use a Slack channel link");
   await edit("Slack channel link", link);
@@ -2520,6 +2522,7 @@ test("Slack link review is local and fills only explicitly chosen IDs without re
   assert.ok(!button("Fill channel ID"));
   assert.match(document.body.textContent, /differs from your entries/);
   await edit("Slack channel link", "https://my-team.slack.com/archives/C567");
+  assert.match(document.body.textContent, /no workspace ID.*T… ID after \/client\//);
   assert.ok(!button("Fill channel ID"));
   await edit("Public Slack channel ID", "");
   await click("Fill channel ID");
@@ -3410,6 +3413,7 @@ test("a host without Node explains the missing package option without blocking o
   const { edit, document, click, calls } = await mount(t, { ...stopped, package_node_missing: true });
   await click("Add optional services");
   assert.equal(document.body.textContent.split("New local MCPB packages need Node").length - 1, 1);
+  assert.match(document.body.textContent, /Quit Forge.*reinstall the Forge shortcut.*Launch the updated shortcut/s);
   assert.doesNotMatch(document.body.textContent, /Local Node MCPB package/);
   await edit("Source", "text");
   assert.doesNotMatch(document.body.textContent, /New local MCPB packages need Node/);

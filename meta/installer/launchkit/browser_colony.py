@@ -41,6 +41,7 @@ _PACKAGE_REVIEWS = {
     "select_package_tool": {"review_id", "review_sha256", "operation"},
     "install_package": {"review_id", "review_sha256", "confirm"},
 }
+_BUILD_SELECTION = {"run_id", "step", "resource", "member", "purpose"}
 _COMMANDS = {
     "setup": {
         **_PACKAGE_PREVIEWS,
@@ -65,6 +66,7 @@ _COMMANDS = {
     "control": {
         "controls": set(),
         "registry": {"keyword", "confirm"},
+        "check_installation": {"identity", "tool"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
         "run_status": {"run_id"},
@@ -74,8 +76,9 @@ _COMMANDS = {
         "review": {"operation", "identity", "tool"},
         "daily": {"time", "timezone", "flow"},
         "unschedule": {"id"},
-        "delivery": {"run_id", "step", "resource", "member", "purpose"},
-        "publish": {"run_id", "step", "resource", "member", "purpose"},
+        "delivery": _BUILD_SELECTION,
+        "publish": _BUILD_SELECTION,
+        "revise_build": _BUILD_SELECTION | {"flow", "content_sha256", "feedback"},
         "confirm": {"review_id"},
         "cancel": {"review_id"},
         "console": set(),
@@ -138,11 +141,20 @@ def _command(action, command, origin):
         raise ValueError
     if name == "finder_installed_draft" and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):
         raise ValueError
-    if name in ("run_status", "run_inputs") and not _uuid(command["run_id"]):
+    if name in ("run_status", "run_inputs", "revise_build") and not _uuid(command["run_id"]):
         raise ValueError
-    if name == "run_inputs" and (command["run_id"] == str(UUID(int=0))
-                                 or not re.fullmatch(ID, command["flow"])
-                                 or not re.fullmatch("sha256:[0-9a-f]{64}", command["definition_digest"])):
+    if name in ("run_inputs", "revise_build") and (
+        command["run_id"] == str(UUID(int=0)) or not re.fullmatch(ID, command["flow"])
+    ):
+        raise ValueError
+    if name == "run_inputs" and not re.fullmatch("sha256:[0-9a-f]{64}", command["definition_digest"]):
+        raise ValueError
+    if name == "revise_build" and (
+        not re.fullmatch(ID, command["step"])
+        or not all(command[key].strip() for key in ("member", "resource", "purpose", "feedback"))
+        or not re.fullmatch("[0-9a-f]{64}", command["content_sha256"])
+        or len(command["feedback"].encode("utf-8")) > 4096
+    ):
         raise ValueError
     if name == "console":
         command["origin"] = origin

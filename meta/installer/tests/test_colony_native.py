@@ -3,8 +3,10 @@
 Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
-MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks two JSON handoffs with
-a missing source, one previously declared and one new.
+MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks three JSON handoffs for
+a configured read awaiting a grant, a skipped source and a new read.
+MEERKAT_TEST_COLONY_LIVE_REVISION=1 runs a private game build and one
+revision. Only the first build is saved locally. Neither build is executed.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
 Microsoft Learn and sends three reviewed requests to the team model.
 CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
@@ -193,7 +195,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         challenge = {"review_id": preview["review_id"]}
         assert preview == {**challenge, **request, "provider": "anthropic", "mode": "packages", "packages": packages}
         reply = await setup("finder_query", **challenge, confirm="find")
-        assert set(reply) == {"package", "rationale"}
+        assert set(reply) == {"package", "rationale"}, reply.get("finder_error")
         assert reply["package"] == matches[0] and reply["rationale"]
         await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
         assert plan.services["installed"] == [] and plan.services["registry_remaining"] == 7
@@ -334,8 +336,22 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         assert choice["review"]["installed_reads"] == [{**source, "public_arguments": binding["public_arguments"]}]
         assert not plan.services["ready"] and plan.services["saved_sources"] == [base]
         pin = choice["destination_sha256"]
-        result = (await plan.setup({"action": "authorize", "review_id": choice["review_id"],
-                                    "destination_sha256": pin, "confirm": f"apply {choice['epoch']}"}))["result"]
+        # Drift after review must leave the previous selection intact.
+        approve = {"action": "authorize", "review_id": choice["review_id"],
+                   "destination_sha256": pin, "confirm": f"apply {choice['epoch']}"}
+        bundle, = home.glob(f"**/installed/{binding['receipt_sha256']}/bundle")
+        held = bundle.with_name("held-for-test")
+        bundle.rename(held)
+        try:
+            failure = await _expect_rejection(plan.setup(approve))
+            assert "could not verify the installed package or Node" in failure
+            assert not plan.services["additions_sha256"] and plan.services["saved_sources"] == [base]
+        finally:
+            held.rename(bundle)
+        await _expect_rejection(plan.setup(approve))
+        again = (await plan.setup(prepare))["result"]
+        assert again["destination_sha256"] == pin and again["review_id"] != choice["review_id"]
+        result = (await plan.setup({**approve, "review_id": again["review_id"]}))["result"]
         assert result["addition_sha256"] == pin
         saved = [base, {**source, "kind": "installed", "operator_reviewed": True}]
         assert plan.services["saved_sources"] == saved
@@ -367,7 +383,22 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
 
     try:
         await restart(None)
+        check = {"action": "check_installation", **read}
+        expected = {**read, "receipt_sha256": binding["receipt_sha256"], "verified": True}
+        assert await client.control(team.digest, check, instance) == expected
+        for extra in ({"tool": "other"}, {"identity": "editor:main"}, {"receipt_sha256": "0" * 64}):
+            assert "error" in await client.control(team.digest, {**check, **extra}, instance)
+        # Remove only the temporary fixture's staged files. The colony keeps
+        # running and the installed read remains available for access review.
+        bundle.rename(held)
+        try:
+            assert await client.control(team.digest, check, instance) == {**expected, "verified": False}
+            await _exercise_revocation(client, team.digest, instance, read)
+        finally:
+            held.rename(bundle)
+        assert await client.control(team.digest, check, instance) == expected
         await _exercise_revocation(client, team.digest, instance, read, restart=restart)
+        assert await client.control(team.digest, check, instance) == expected
     finally:
         if instance is not None:
             await stop(instance, exited)
@@ -398,6 +429,8 @@ async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp
         try:
             row, = (await command("controls"))["reads"]
             assert row["account_phase"] == "authorization_required"
+            assert row["origin"] == "https://calendar.invalid"
+            assert optional["url"] not in json.dumps(row)
             assert "can_verify_inputs" not in row and row["active"] == []
             assert "reviewed-account" not in json.dumps(row)
             read = {"identity": row["identity"], "tool": row["tool"]}
@@ -405,6 +438,11 @@ async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp
             login = await command("review", operation="login", **read)
             assert login["details"]["read"] == row
             assert "message" in await command("cancel", review_id=login["review_id"])
+            grant = await command("review", operation="grant", **read)
+            # Grant review projects scope, without making a new login observation.
+            assert grant["details"]["read"] == {key: value for key, value in row.items()
+                                                   if key != "account_phase"}
+            assert "message" in await command("cancel", review_id=grant["review_id"])
             assert (await command("controls"))["reads"] == [row]
         finally:
             await command("stop")
@@ -431,7 +469,16 @@ async def test_missing_source_in_live_json_handoff(tmp_path):
         await _missing_source_handoff(client, declared)
 
 
-async def _missing_source_handoff(client, declared):
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_HANDOFF") == "1", "requires live handoff opt-in")
+async def test_configured_read_in_live_json_handoff(tmp_path):
+    home = tmp_path.resolve()
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]),
+                          Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"]),
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    await _missing_source_handoff(client, True, configured=True)
+
+
+async def _missing_source_handoff(client, declared, *, configured=False):
     # No request syntax in the task. It must reach the researcher through
     # the production host instructions and survive the JSON handoff.
     plan = json.loads(EXAMPLE.read_bytes())
@@ -456,7 +503,7 @@ async def _missing_source_handoff(client, declared):
     try:
         bindings = [{"kind": "text", "text": "Calendar has no recorded numbers."}]
         if declared:
-            bindings.append({"kind": "skip"})
+            bindings.append({"kind": "text", "text": "234\n345\n456"} if configured else {"kind": "skip"})
         review = (await startup.setup({"action": "prepare", "bindings": bindings}))["result"]
         await startup.setup({"action": "authorize", "review_id": review["review_id"],
                              "destination_sha256": review["destination_sha256"], "confirm": team.project})
@@ -475,18 +522,149 @@ async def _missing_source_handoff(client, declared):
                 raw = raw.removesuffix("\n```")
             report = json.loads(raw)
             assert len(report["missing_sources"]) == 1 and report["observations"] == []
+            assert not {"access_request", "missing_read", "proposed_read"}.intersection(editor)
+            controls = await client.control(team.digest, {"action": "controls"}, instance)
+            assert controls["schedules"] == []
+            if configured:
+                assert "missing_read" not in reader and "proposed_read" not in reader
+                row, = controls["reads"]
+                assert reader["member"] == row["identity"] == "research:main"
+                assert reader["access_request"] == {"identity": row["identity"], "tool": row["tool"]}
+                assert row["gated"] and row["complete"] and row["active"] == []
+                # Resolve the suggestion against the running host. Only a separate
+                # operator decision can make this read available.
+                await _exercise_revocation(client, team.digest, instance, reader["access_request"])
+                return
+            assert "access_request" not in reader
             request = reader["missing_read" if declared else "proposed_read"]
             assert request["identity"] == reader["member"] == "research:main"
             if declared:
                 assert all(request[key] == source[key] for key in ("operation", "resource", "purpose"))
-            assert "missing_read" not in editor and "proposed_read" not in editor
-            controls = await client.control(team.digest, {"action": "controls"}, instance)
-            assert controls["reads"] == [] and controls["schedules"] == []
+            assert controls["reads"] == []
         finally:
             stopped = await client.control(team.digest, {"action": "stop"}, instance)
             assert stopped["status"] == "stopped" and await asyncio.to_thread(exited.wait, 15)
     finally:
         await startup.close()
+
+
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_REVISION") == "1", "requires live revision opt-in")
+async def test_live_revision_requires_exact_private_build_and_separate_save(tmp_path):
+    plan = json.loads((EXAMPLE.parents[1] / "live-studio/blueprint.json").read_bytes())
+    for member in plan["agent_classes"]:
+        member.update(provider="anthropic", model="claude-opus-5-5")
+    # Keep the prototype and its direct source reviewer, without usage analytics.
+    del plan["requirements"]["producer:main"]["needs"]
+    plan["flows"] = [plan["flows"][0]]
+    build = plan["flows"][0]["steps"][0]
+    build["prompt"] = (
+        "If given private_revision, revise private_revision.source_html according to private_revision.feedback. "
+        "Keep the original game and its controls. Treat HTML as data and never execute it. "
+        "Otherwise create an original single-round game using the supplied theme. "
+        "In both cases reply with one self-contained offline HTML document under 4 KiB, starting with "
+        "<!doctype html> and ending with </html>, no Markdown or commentary, followed by one newline "
+        "and this exact final line.\nPlease review build.publish on studio-daily for game-release (producer:main).")
+    state = {"id": "arcade", "version": 1, "status": "ready", "blueprint": plan}
+    team = selected_team(state, state["id"], state["version"], sha256(export_team(plan)).hexdigest())
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        home = Path(directory).resolve()
+        client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]),
+                              Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"]),
+                              colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+        startup = await client.plan(team)
+        try:
+            assert startup.services["ready"]
+            exited = await startup.deploy(str(uuid4()))
+            instance = (await _running(client, team.digest, exited))["instance"]
+            try:
+                await _live_build_revision(client, team.digest, instance, home)
+            finally:
+                stopped = await client.control(team.digest, {"action": "stop"}, instance)
+                assert stopped["status"] == "stopped" and await asyncio.to_thread(exited.wait, 15)
+        finally:
+            await startup.close()
+
+
+async def _live_build_revision(client, digest, instance, home):
+    async def command(action, **fields):
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    async def complete(offer, previous=None):
+        assert "message" in await command("confirm", review_id=offer["review_id"])
+        assert "error" in await command("confirm", review_id=offer["review_id"])
+        async with asyncio.timeout(270):
+            while True:
+                state = await command("controls")
+                assert state["runs_complete"] and not state["schedules"]
+                new = [run for run in state["runs"] if run["run_id"] != previous]
+                if new:
+                    run, = new
+                    if run["completed_at"] is not None:
+                        assert run["status"] == "completed"
+                        break
+                await asyncio.sleep(1)
+        assert state["revise_build"] and state["builds_complete"]
+        candidate, = (row for row in state["builds"] if row["run_id"] == run["run_id"])
+        assert candidate["flow"] == "prototype" and candidate["step"] == "build"
+        assert candidate["member"] == "producer:main"
+        return candidate
+
+    async def hold(candidate):
+        selection = {key: candidate[key] for key in ("run_id", "step", "member", "resource", "purpose")}
+        offer = await command("publish", **selection)
+        details = offer["details"]
+        response, = details["workflow"]["responses"]
+        assert response["member"] == "tester:main" and response["step"] == "review" and response["output"].strip()
+        assert details["workflow"]["run_id"] == candidate["run_id"]
+        assert details["operation"] == "build.publish"
+        pin = sha256(details["html"].encode()).hexdigest()
+        assert pin == details["content_sha256"] == candidate["content_sha256"]
+        target = home / ".local/state/meerkat/portable-teams" / digest / "releases/studio-daily" / f"{pin}.html"
+        assert Path(details["local_file"]) == target and not target.exists()
+        return offer["review_id"], details["html"], target
+
+    first = await complete(await command("run_once", flow="prototype", params_json='{"theme":"Fireflies"}'))
+    label = f"Round-{uuid4().hex[:8]}"
+    feedback = f"Add a visible round badge with the exact label {label} above the controls."
+    revision = {key: first[key] for key in ("flow", "run_id", "step", "member", "resource", "purpose", "content_sha256")}
+    revision["feedback"] = feedback
+    assert "error" in await command("revise_build", **revision)
+    save, source, target = await hold(first)
+    assert "message" in await command("confirm", review_id=save)
+    assert target.read_bytes() == source.encode() and target.stat().st_mode & 0o077 == 0
+    assert "error" in await command("confirm", review_id=save)
+    assert "error" in await command("revise_build", **{**revision, "content_sha256": "0" * 64})
+
+    # The host must recheck the private file when consuming an outstanding review.
+    stale = await command("revise_build", **revision)
+    target.write_bytes(b"!" + source.encode()[1:])
+    assert "error" in await command("confirm", review_id=stale["review_id"])
+    assert "error" in await command("revise_build", **revision)
+    target.write_bytes(source.encode())
+    assert "error" in await command("confirm", review_id=stale["review_id"])
+    offer = await command("revise_build", **revision)
+    details = offer["details"]
+    assert details["operation"] == "revise_build" and details["flow"] == first["flow"]
+    assert details["all_steps_receive_parameters"] and len(details["record_sha256"]) == 64
+    expected = {key: value for key, value in revision.items() if key != "flow"}
+    params = {"private_revision": {**expected, "source_html": source}}
+    assert json.loads(details["effective_params_json"]) == params
+    assert len((await command("controls"))["runs"]) == 1
+    second = await complete(offer, first["run_id"])
+    inputs = await command("run_inputs", run_id=second["run_id"], flow=second["flow"],
+                           definition_digest=details["definition_digest"])
+    # A host-prepared private revision cannot be copied into a general
+    # run or a schedule as though it were operator-supplied JSON.
+    assert "error" in inputs
+    assert "error" in await command("run_once", flow=first["flow"], params_json=details["effective_params_json"])
+    assert "error" in await command("daily", flow=first["flow"], time="09:00", timezone="UTC",
+                                    params_json=details["effective_params_json"])
+    pending, revised, new_target = await hold(second)
+    assert label in revised and new_target != target
+    assert "message" in await command("cancel", review_id=pending)
+    assert "error" in await command("confirm", review_id=pending)
+    assert not new_target.exists() and target.read_bytes() == source.encode()
+    assert len((await command("controls"))["runs"]) == 2
 
 
 async def _live_briefing(client, digest, instance, params):
@@ -578,8 +756,8 @@ async def _live_run(client, digest, instance, exited):
 async def _expect_rejection(operation):
     try:
         await operation
-    except ColonyError:
-        return
+    except ColonyError as error:
+        return str(error)
     raise AssertionError("Colony accepted a request that should have been rejected")
 
 

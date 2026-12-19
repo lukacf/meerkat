@@ -357,6 +357,24 @@ impl Store {
         Ok((approval, arguments))
     }
 
+    /// Use the same inert checks for an operator inspection and dispatch.
+    /// Only dispatch can proceed to read_fixed, always after a fresh check.
+    async fn reopen_read(
+        &self,
+        scope: &SnapshotScope,
+        read: &InstalledRead,
+    ) -> Option<(Installation, String, Value)> {
+        let (store, scope, read) = (self.clone(), scope.clone(), read.clone());
+        tokio::task::spawn_blocking(move || store.checked_read(&scope, &read))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    pub(super) async fn verifies(&self, scope: &SnapshotScope, read: &InstalledRead) -> bool {
+        self.reopen_read(scope, read).await.is_some()
+    }
+
     fn checked_read(
         &self,
         scope: &SnapshotScope,
@@ -377,12 +395,7 @@ impl InstalledReadSource for Store {
     }
 
     async fn read(&self, scope: &SnapshotScope, read: &InstalledRead) -> Option<Value> {
-        let (store, scope, read) = (self.clone(), scope.clone(), read.clone());
-        let (installed, version, arguments) =
-            tokio::task::spawn_blocking(move || store.checked_read(&scope, &read))
-                .await
-                .ok()?
-                .ok()?;
+        let (installed, version, arguments) = self.reopen_read(scope, read).await?;
         installed.read_fixed(&version, arguments).await.ok()
     }
 }

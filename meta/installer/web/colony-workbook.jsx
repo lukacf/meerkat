@@ -110,7 +110,7 @@ function WorkbookTable({ report, disabled, close, rawExtract }) {
   const [headers, ...rows] = report.table;
   const end = Math.min(start + pageSize, rows.length);
   return <>
-    {report.structured ? <p>{report.rows} data rows · {headers.length} columns
+    {report.structured ? <p>{report.rows} {report.rows === 1 ? "data row" : "data rows"} · {headers.length} {headers.length === 1 ? "column" : "columns"}
       {report.totals.length > 0 && " · Final row contains calculated totals"}</p> :
       rawExtract ? <p>Text only. Each line of the original reply goes into the Source column.</p> :
       <p>Text only. Each line goes into the Source column. To get separate columns and numeric cells,
@@ -124,7 +124,7 @@ function WorkbookTable({ report, disabled, close, rawExtract }) {
         </tr>)}</tbody>
       </table>
     </div>
-    <p>Rows {start + 1}–{end} of {rows.length}</p>
+    <p>{end === start + 1 ? `Row ${end}` : `Rows ${start + 1}–${end}`} of {rows.length}</p>
     <div className="portable-export-actions">
       {rows.length > pageSize && <>
         <button type="button" className="setup-action" disabled={!start} onClick={() => setStart(start - pageSize)}>Previous rows</button>

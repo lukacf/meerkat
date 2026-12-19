@@ -89,10 +89,13 @@ async def _selection(request, *, settings=False):
         query = request.query_params
         if not query and not settings:
             return {}
-        if (len(query.multi_items()) != 2 or set(query) != {"version", "sha256"}
+        fields = {"version", "sha256"}
+        if not settings and query.get("view") == "deployment":
+            fields.add("view")
+        if (len(query.multi_items()) != len(fields) or set(query) != fields
                 or not re.fullmatch("[1-9][0-9]{0,18}", query["version"])):
             raise ValueError
-        data = {"version": int(query["version"]), "sha256": query["sha256"]}
+        data = {**query, "version": int(query["version"])}
     else:
         types = request.headers.getlist("content-type")
         if (request.method != "POST" or request.query_params or len(types) != 1
@@ -345,6 +348,15 @@ class BrowserColony:
     async def _act(self, store, identity, version, digest, launches, data):
         action = data.get("action")
         review = self._reviews.get(identity)
+        if data.get("view") == "deployment":
+            # A saved launch and a new setup review can share the same bytes.
+            # Management observes only the former and leaves the review intact.
+            if not launches:
+                raise DraftConflict("This saved team has no matching deployment.")
+            status = await self._status(store, digest, launches)
+            if review and review.team.version == version and review.team.digest == digest and not review.plan.closed:
+                status["setup_pending"] = True
+            return status
         if review and review.plan.closed:
             self._reviews.pop(identity)
             review = None

@@ -3,7 +3,7 @@ import { providerNames } from "./colony-session.mjs";
 import { PortableTeamReview } from "./capability-requirements.jsx";
 import { ColonyServices } from "./colony-services.jsx";
 import { ColonyReviews } from "./colony-reviews.jsx";
-import { colonyRequest, checkColonyStatus, checkColonyProviders, openColonyConsole } from "./colony-setup.mjs";
+import { colonyRequest, checkColonyStatus, checkColonyProviders, openColonyConsole, reviewRestart } from "./colony-setup.mjs";
 import { ForgeWelcomeOrientation } from "./first-experience.jsx";
 import "./colony-setup.css";
 
@@ -147,7 +147,7 @@ const messages = {
 
 // This component lives only for the selected, validated guide revision. Reserve
 // one request at a time, including service edits, operator decisions and polls.
-export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }) {
+export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, onRestart, onOpenLatest }) {
   const { file, ownsSelection } = review;
   const management = !plan;
   const [status, setStatus] = useState(null);
@@ -165,7 +165,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }
     setOperation(body?.action ?? "check");
     setError("");
     const send = async (command, modelAccess = false) => {
-      const value = await colonyRequest(guideId, version, file, command, controller.signal, modelAccess);
+      const value = await colonyRequest(guideId, version, file, command, controller.signal, { providers: modelAccess, management });
       if (!current() || controller.signal.aborted) throw new Error("This review is no longer current.");
       return value;
     };
@@ -244,6 +244,26 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }
       throw failure;
     }
   }, [transact, instance, current, update]);
+  const restart = async () => {
+    if (!current() || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setOperation("restart");
+    setError("");
+    try {
+      const checked = await reviewRestart(guideId, version, file.portable_team_sha256, controller.signal);
+      if (current() && !controller.signal.aborted) onRestart(checked);
+    } catch (failure) {
+      if (current() && failure.name !== "AbortError")
+        setError("Forge could not verify this deployment against the saved team. Refresh the deployment records or open the latest setup.");
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        if (current()) setOperation(null);
+      }
+    }
+  };
+
   const openConsole = async () => {
     try {
       const handoff = await control({ action: "console" });
@@ -275,8 +295,19 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }
               : ["unconfirmed", "unavailable"].includes(status.status)
                 ? <button type="button" className="setup-action" disabled={busy} onClick={() => update()}>Check status</button> : null}
             {!following && status.status !== "unavailable" && (management
-              ? <p>Open the saved setup conversation and choose Connect services, then Review team and services.
-                You can add optional services before deploying the latest plan.</p>
+              ? <section className="colony-decision">
+                  {review.currentVersion === version ? <>
+                    <p>{status.setup_pending === true
+                      ? "You have an unfinished setup review for this deployment."
+                      : "Check this team’s model access and services before restarting it."} Only Deploy starts the colony.</p>
+                    <button type="button" className="setup-action primary" disabled={busy} onClick={restart}>
+                      {operation === "restart" ? "Verifying saved team…" : status.setup_pending === true
+                        ? "Resume setup review" : "Review restart"}
+                    </button>
+                  </> : <p>This deployment uses revision {version}. The saved setup is now at revision {review.currentVersion}.
+                    A changed team can start a different colony with separate state. Check the latest setup before deploying.</p>}
+                  <button type="button" className="setup-action" disabled={busy} onClick={onOpenLatest}>Open latest setup</button>
+                </section>
               : providers && <ModelAccess view={providers} busy={busy} save={edit => update(edit, true)}
                   onReview={() => update({ action: "plan" })} />)}
           </> : busy && <p role="status">Checking this team with the local host…</p>}

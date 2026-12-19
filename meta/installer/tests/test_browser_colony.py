@@ -218,6 +218,82 @@ async def _after_stop(api):
         return status
 
 
+async def test_deployment_view_retains_an_open_setup_for_the_same_team(api):
+    host = await _deploy(api)
+    api.client.control.side_effect = [host, {"status": "stopped", "instance": host["instance"]}]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "stopped"
+
+    query = {**api.selection, "view": "deployment"}
+    review = (await api.post("plan")).json()
+    assert review["status"] == "review"
+    response = await api.http.get(api.state["id"], params=query)
+    assert response.json() == {**api.selection, "status": "stopped", "setup_pending": True}
+    assert (await api.get()).json() == review
+    api.client.control.return_value = host
+    assert (await api.http.get(api.state["id"], params=query)).json() == {
+        **api.selection, "status": "running", "instance": host["instance"], "setup_pending": True}
+    assert (await api.get()).json() == review
+    api.plan.close.assert_not_called()
+    api.plan.setup.assert_not_called()
+    assert (await api.post("cancel", review_id=review["review_id"])).json()["status"] == "idle"
+
+
+async def test_deployment_view_requires_exact_launch_and_keeps_historical_status(api):
+    identity = api.state["id"]
+    query = {**api.selection, "view": "deployment"}
+    assert (await api.http.get(identity, params=query)).status_code == 409
+    api.client.control.assert_not_called()
+    host = await _deploy(api)
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    api.store.save(api.state, 1)
+    api.client.control.reset_mock()
+    for guide, params in ((other["id"], query), (identity, {**query, "version": 2}),
+                          (identity, {**query, "sha256": "0" * 64})):
+        assert (await api.http.get(guide, params=params)).status_code == 409
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    expected = {**api.selection, "status": "running", "instance": host["instance"]}
+    assert (await api.http.get(identity, params=query)).json() == expected
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.post("plan", version=2)).json()["status"] == "review"
+    api.client.control.return_value = host
+    assert (await api.http.get(identity, params=query)).json() == expected
+    api.client.control.return_value = {**host, "launch": str(uuid4())}
+    assert (await api.http.get(identity, params=query)).json() == {**api.selection, "status": "unavailable"}
+
+
+async def test_deployment_view_neither_advertises_nor_removes_a_closed_setup(api):
+    host = await _deploy(api)
+    identity = api.state["id"]
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.post("plan")).json()["status"] == "review"
+    review = api.app.state.browser._reviews[identity]
+    api.plan.closed = True
+    response = await api.http.get(identity, params={**api.selection, "view": "deployment"})
+    assert response.json()["status"] == "unconfirmed" and "setup_pending" not in response.json()
+    assert api.app.state.browser._reviews[identity] is review
+
+
+async def test_deployment_view_is_only_for_an_exact_management_get(api, authenticated):
+    http, endpoint = authenticated
+    query = {**api.selection, "view": "deployment"}
+    for params in ({"view": "deployment"}, {**query, "view": ""}, {**query, "view": "review"},
+                   {**query, "extra": "x"}, [*query.items(), ("view", "deployment")],
+                   [*query.items(), ("view", "review")], [*query.items(), ("version", 1)]):
+        assert (await http.get(endpoint, params=params)).status_code == 422
+    assert (await http.get(endpoint + "/providers", params=query)).status_code == 422
+    assert (await http.post(endpoint, json={**query, "action": "plan"})).status_code == 422
+    response = await http.post(endpoint, params={"view": "deployment"}, json={**api.selection, "action": "plan"})
+    assert response.status_code == 422
+    api.client.control.assert_not_called()
+    api.client.plan.assert_not_called()
+
+
 async def test_stop_waits_for_native_status_without_holding_browser_request(api):
     host = await _deploy(api)
     stop = asyncio.Event()

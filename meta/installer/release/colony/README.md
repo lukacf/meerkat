@@ -170,8 +170,17 @@ again. Remove and replace any schedules for the earlier team revision.
 **Quit Forge** closes the setup application. A running colony continues
 until stopped or the computer shuts down. Reopen Forge and use
 **My deployments** to check the host and return to Meta Console.
-After a reboot, review and start the team again. If a stop is unconfirmed,
-check the host status before trying to start another copy.
+If a stop is unconfirmed, check the host status before trying to start
+another copy.
+
+After a stop or reboot, choose **Manage colony** → **Review restart**.
+Check model access and choose **Review team and services**. If you closed
+the tab during that review, choose **Resume setup review** to pick up where
+you left off. Only **Deploy** starts the colony.
+
+If the saved setup has changed, choose **Open latest setup** to review
+the new plan. Deploying a changed team can create a separate colony with
+its own state.
 
 To remove a locally saved model key, choose **Check saved keys** under
 **My deployments**. Match the provider and team fingerprint, then confirm

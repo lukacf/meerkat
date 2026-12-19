@@ -129,12 +129,14 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
           <p><code>{destination}</code></p>
           <button type="button" className="setup-action" onClick={() => {
             const ownsSelection = detail.selectionScope.capture(detail.state);
-            if (ownsSelection) setColony({ title: label, version: colony.version,
+            if (ownsSelection) setColony({ title: label, version: colony.version, currentVersion: detail.state.version,
               file: { portable_team_sha256: colony.sha256 }, ownsSelection });
           }}>Manage colony</button>
         </article>)}
-      {colony && colony.ownsSelection() && <BrowserColonySetup guideId={selected.id}
-        version={colony.version} review={colony} onDismiss={dismissColony} />}
+      {colony && colony.ownsSelection() && <BrowserColonySetup key={colony.plan ? 'setup' : 'management'}
+        guideId={selected.id} version={colony.version} plan={colony.plan} review={colony} onDismiss={dismissColony}
+        onRestart={checked => { if (colony.ownsSelection()) setColony({ ...colony, ...checked }); }}
+        onOpenLatest={() => { if (colony.ownsSelection()) { retire(); onOpenSetup(selected.id); } }} />}
       {hasApplication && <p>Use the verified controls below. Stop keeps files and cloud resources. Cloud removal requires a separate data-loss confirmation.</p>}
       {detail?.state && hasApplication && <DeploymentPanel key={selected.id} state={detail.state}
         plan={guidePlan(detail.state) || { project: { name: selected.name } }} build={null}

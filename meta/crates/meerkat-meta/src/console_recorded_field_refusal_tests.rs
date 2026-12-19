@@ -1243,6 +1243,7 @@ fn every_caller_of_the_member_resolution_gives_the_recorded_refusal_or_names_no_
         ]);
     let voice_verbs = [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,

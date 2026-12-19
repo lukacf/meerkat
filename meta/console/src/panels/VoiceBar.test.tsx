@@ -10,6 +10,7 @@ const activeState: VoiceSessionSnapshot = {
   target: { identity: "identity:alpha", label: "Alpha" },
   microphoneMuted: false,
   speakerMuted: false,
+  liveSpeech: [],
   error: null,
   notice: null,
 };
@@ -19,9 +20,59 @@ const controls = {
   onClose: vi.fn(),
   onToggleMicrophone: vi.fn(),
   onToggleSpeaker: vi.fn(),
+  onStartCamera: vi.fn(),
+  onStopCamera: vi.fn(),
 };
 
 describe("voice controls", () => {
+  it("only offers camera sharing on the connected call that supports it", () => {
+    const view = render(<VoiceBar state={activeState} {...controls} />);
+    const camera = () => screen.queryByRole("button", { name: /camera/i });
+    expect(camera()).not.toBeInTheDocument();
+    const ready = { ...activeState, camera: "off" as const, activeChannelId: "channel-a" };
+    view.rerender(<VoiceBar state={{ ...ready, phase: "connecting" }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={{ ...ready, reconnecting: true }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={{ ...ready, activeChannelId: null }} {...controls} />);
+    expect(camera()).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={ready} {...controls} />);
+    expect(controls.onStartCamera).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Share camera with GPT Live" }));
+    expect(controls.onStartCamera).toHaveBeenCalledWith("channel-a");
+    view.rerender(<VoiceBar state={{ ...ready, camera: "requesting" }} {...controls} />);
+    expect(screen.queryByText("Sharing camera with GPT Live")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel camera request" }));
+    expect(controls.onStopCamera).toHaveBeenCalledOnce();
+  });
+
+  it("keeps sharing visible during microphone mute and lets the caller stop just video", () => {
+    const onStopCamera = vi.fn();
+    const onClose = vi.fn();
+    const state = { ...activeState, camera: "sharing" as const, microphoneMuted: true };
+    const view = render(<VoiceBar state={state} {...controls} onClose={onClose} onStopCamera={onStopCamera} />);
+    expect(screen.getByTestId("voice-status")).toHaveTextContent("Microphone muted");
+    expect(screen.getByText("Sharing camera with GPT Live")).toHaveAttribute("role", "status");
+    fireEvent.click(screen.getByRole("button", { name: "Stop sharing camera" }));
+    expect(onStopCamera).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    view.rerender(<VoiceBar state={{ ...state, phase: "closing" }} {...controls} />);
+    expect(screen.queryByText("Sharing camera with GPT Live")).not.toBeInTheDocument();
+  });
+
+  it("shows nonfatal camera errors and offers retry only if the peer accepts video", () => {
+    const view = render(<VoiceBar state={{
+      ...activeState, activeChannelId: "channel-a", camera: "off", cameraError: "Camera permission denied.",
+    }} {...controls} />);
+    expect(screen.getByText("Camera permission denied.")).toHaveAttribute("role", "status");
+    expect(screen.getByRole("button", { name: "Share camera with GPT Live" })).toBeEnabled();
+    expect(screen.getByTestId("voice-status")).toHaveTextContent(TALK_READY_STATUS);
+    view.rerender(<VoiceBar state={{ ...activeState, cameraError: "Camera unavailable." }} {...controls} />);
+    expect(screen.getByText("Camera unavailable.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /camera/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mute microphone" })).toBeEnabled();
+  });
+
   it("labels the persistent voice agent and exposes independent mute controls", () => {
     const view = render(<VoiceBar state={activeState} {...controls} />);
     expect(screen.getByRole("region", { name: "Voice with Alpha" })).toBeInTheDocument();
@@ -183,6 +234,131 @@ describe("voice controls", () => {
     expect(confirmed).not.toHaveAttribute("aria-busy");
     expect(confirmed).toHaveAttribute("data-readiness", "confirmed");
     expect(confirmed).not.toHaveClass("composer__voice--checking");
+  });
+});
+
+describe("Live video and audio controls", () => {
+  const camera = {
+    ...activeState, activeChannelId: "channel-a", camera: "sharing", videoSource: "camera",
+    screenAvailable: true, cameraFacing: "user", canFlipCamera: true,
+    cameraDevices: [{ deviceId: "front", label: "Face camera" }, { deviceId: "back", label: "Desk camera" }],
+    cameraDeviceId: "front",
+  } as const;
+
+  it("switches views without opening or closing the sender, and keeps Stop reachable in Strip", () => {
+    const onLayoutChange = vi.fn();
+    const onStopCamera = vi.fn();
+    const onStartCamera = vi.fn();
+    const videoPreview = { getTracks: vi.fn() } as unknown as MediaStream;
+    const props = { ...controls, state: { ...camera, videoPreview }, onLayoutChange, onStopCamera, onStartCamera, focusAvailable: true };
+    const view = render(<VoiceBar {...props} layout="stage" />);
+    const video = screen.getByLabelText("Outgoing video preview · Face camera") as HTMLVideoElement;
+    expect(video.srcObject).toBe(videoPreview);
+    expect(video.muted && video.playsInline && video.autoplay).toBe(true);
+    expect(screen.getByText("Sending to GPT Live")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stage" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Focus" }));
+    expect(onLayoutChange).toHaveBeenCalledWith("focus");
+    view.rerender(<VoiceBar {...props} layout="focus" />);
+    expect(screen.getByTestId("voice-bar")).toHaveAttribute("data-voice-layout", "focus");
+    expect(screen.getByLabelText("Outgoing video preview · Face camera")).toBe(video);
+    fireEvent.click(screen.getByRole("button", { name: "Strip" }));
+    expect(onLayoutChange).toHaveBeenCalledWith("strip");
+    view.rerender(<VoiceBar {...props} layout="strip" />);
+    expect(video.srcObject).toBeNull();
+    expect(onStartCamera).not.toHaveBeenCalled();
+    expect(onStopCamera).not.toHaveBeenCalled();
+    expect(screen.getByText("Sharing camera with GPT Live")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Stop sharing camera" }));
+    expect(onStopCamera).toHaveBeenCalledOnce();
+  });
+
+  it("switches an explicitly chosen source and cancels pending screen selection", () => {
+    const onStartScreen = vi.fn();
+    const onStopCamera = vi.fn();
+    const onFlipCamera = vi.fn();
+    const onStartCamera = vi.fn();
+    const props = { ...controls, onStartScreen, onStopCamera, onFlipCamera, onStartCamera };
+    const view = render(<VoiceBar state={camera} {...props} />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Choose camera" }), { target: { value: "back" } });
+    expect(onStartCamera).toHaveBeenCalledWith("channel-a", "back");
+    fireEvent.click(screen.getByRole("button", { name: "Flip camera" }));
+    expect(onFlipCamera).toHaveBeenCalledWith("channel-a");
+    fireEvent.click(screen.getByRole("button", { name: "Switch to screen sharing with GPT Live" }));
+    expect(onStartScreen).toHaveBeenCalledWith("channel-a");
+    const display = { ...camera, videoSource: "screen" as const };
+    view.rerender(<VoiceBar state={{ ...display, camera: "requesting" }} {...props} />);
+    expect(screen.queryByText("Sharing screen with GPT Live")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel screen request" }));
+    expect(onStopCamera).toHaveBeenCalledOnce();
+    view.rerender(<VoiceBar state={display} {...props} />);
+    expect(screen.getByText("Sharing screen with GPT Live")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Flip camera" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Choose camera" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stop sharing screen" }));
+    expect(onStopCamera).toHaveBeenCalledTimes(2);
+    view.rerender(<VoiceBar state={{ ...camera, screenAvailable: false }} {...props} />);
+    expect(screen.queryByRole("button", { name: /screen/i })).not.toBeInTheDocument();
+  });
+
+  it("shows only supported device controls and keeps mute independent during changes", () => {
+    const onSelectMicrophone = vi.fn();
+    const onSelectSpeaker = vi.fn();
+    const props = { ...controls, onSelectMicrophone, onSelectSpeaker };
+    const state = {
+      ...activeState, activeChannelId: "channel-b",
+      microphoneDevices: [{ deviceId: "a", label: "Phone" }, { deviceId: "b", label: "" }],
+      speakerDevices: [{ deviceId: "c", label: "Desk speaker" }], microphoneDeviceId: "a",
+    };
+    const view = render(<VoiceBar state={state} {...props} />);
+    const input = screen.getByRole("combobox", { name: "Choose microphone" });
+    expect(input).toHaveValue("a");
+    expect(screen.getByRole("option", { name: "Microphone 2" })).toHaveValue("b");
+    fireEvent.change(input, { target: { value: "b" } });
+    expect(onSelectMicrophone).toHaveBeenCalledWith("channel-b", "b");
+    const output = screen.getByRole("combobox", { name: "Choose speaker" });
+    fireEvent.change(output, { target: { value: "c" } });
+    expect(onSelectSpeaker).toHaveBeenCalledWith("channel-b", "c");
+    view.rerender(<VoiceBar state={{ ...state, audioDevicePending: true }} {...props} />);
+    expect(input).toBeDisabled();
+    expect(output).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Mute microphone" })).toBeEnabled();
+    view.rerender(<VoiceBar state={{ ...state, audioDeviceError: "Speaker unavailable." }} {...props} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Speaker unavailable.");
+    view.rerender(<VoiceBar state={{ ...state, reconnecting: true }} {...props} />);
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("keeps another pane free of video, captions and new share requests, while preserving Stop", () => {
+    const state = { ...camera, videoPreview: {} as MediaStream };
+    const props = { ...controls, onLayoutChange: vi.fn(), onStartScreen: vi.fn(), focusAvailable: false };
+    const view = render(<VoiceBar {...props} layout="stage" state={state} />);
+    expect(view.container.querySelector("video")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Live layout" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop sharing camera" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /screen/i })).not.toBeInTheDocument();
+    view.rerender(<VoiceBar {...props} state={{ ...state, camera: "off" }} />);
+    expect(screen.queryByRole("button", { name: /camera|screen/i })).not.toBeInTheDocument();
+  });
+
+  it("shows the newest provisional caption only and retires it without mutating history", () => {
+    vi.useFakeTimers();
+    try {
+      const item = { itemId: "x", speaker: "assistant" as const, text: "Only live", final: false, startedAt: 0 };
+      const state = { ...camera, videoPreview: {} as MediaStream, liveSpeech: [item] };
+      const props = { ...controls, state, layout: "stage" as const, startedAt: Date.now() - 252000 };
+      const view = render(<VoiceBar {...props} provisionalSpeech={[]} />);
+      expect(screen.queryByText("Only live")).not.toBeInTheDocument();
+      expect(screen.getByText("04:12")).toBeInTheDocument();
+      view.rerender(<VoiceBar {...props} provisionalSpeech={[item]} />);
+      expect(screen.getByText("Only live")).toBeVisible();
+      act(() => { vi.advanceTimersByTime(6100); });
+      expect(screen.queryByText("Only live")).not.toBeInTheDocument();
+      expect(screen.getByText("04:18")).toBeInTheDocument();
+      expect(state.liveSpeech).toEqual([item]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

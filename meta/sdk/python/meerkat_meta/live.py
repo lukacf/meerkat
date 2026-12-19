@@ -14,7 +14,7 @@ _EXECUTION_MODE_CAPABILITIES: dict[str, str] = {
     "client_context": LIVE_EXECUTION_CLIENT_CONTEXT_V1,
 }
 
-# Public Live (``gpt-live-1.1``) client-context execution profile served by a
+# Public Live client-context execution profile served by a
 # gateway registered through ``runtime_options.openai_live``. Callers select
 # it through ``live/open { execution_identity: { version: "v1", profile_id } }``.
 OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID = "openai.gpt-live-1.client-context.v1"
@@ -139,13 +139,12 @@ class OpenAiLiveSummaryConfig:
 
 @dataclass(frozen=True)
 class OpenAiLiveGatewayConfig:
-    """Public OpenAI Live (``gpt-live-1.1``) host registration.
+    """Public OpenAI Live host registration.
 
     Serialized as ``runtime_options.openai_live`` by ``openai_live()`` or
-    ``runtime_options.console_voice`` by ``console_voice()``. The gateway fixes the
-    execution identity (provider OpenAI, model ``gpt-live-1.1``, this configured
-    API-key binding); the host names only the principal, realm, binding,
-    voice, and optional trusted session instructions. Requires a gateway
+    ``runtime_options.console_voice`` by ``console_voice()``. The gateway uses
+    this API-key binding and defaults to ``gpt-live-1.1``. Each builder method
+    can select ``gpt-live-1.2`` with ``webrtc_camera=True``. Requires a gateway
     compiled with ``openai-live``. The stdio registration is mutually exclusive
     with the deprecated :class:`ExperimentalLiveGatewayConfig`.
     """
@@ -157,7 +156,9 @@ class OpenAiLiveGatewayConfig:
     session_instructions: str | None = None
     summary: OpenAiLiveSummaryConfig | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, webrtc_camera: bool = False) -> dict[str, Any]:
+        if not isinstance(webrtc_camera, bool):
+            raise TypeError("openai live webrtc_camera must be a boolean")
         values = {
             "principal": self.principal,
             "realm": self.realm,
@@ -182,6 +183,30 @@ class OpenAiLiveGatewayConfig:
             if not isinstance(self.summary, OpenAiLiveSummaryConfig):
                 raise TypeError("openai live summary must be an OpenAiLiveSummaryConfig")
             result["summary"] = self.summary.to_dict()
+        if webrtc_camera:
+            result["webrtc_camera"] = True
+        return result
+
+    def to_console_dict(
+        self,
+        *,
+        webrtc_camera: bool = False,
+        instant_connect: bool = False,
+        external_live_session_instructions: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize Console-only host options without changing stdio defaults."""
+        result = self.to_dict(webrtc_camera=webrtc_camera)
+        if not isinstance(instant_connect, bool):
+            raise TypeError("console voice instant_connect must be a boolean")
+        if instant_connect:
+            result["instant_connect"] = True
+        if external_live_session_instructions is not None:
+            result["external_live"] = {
+                "session_instructions": _non_empty(
+                    external_live_session_instructions,
+                    "console voice external_live_session_instructions",
+                )
+            }
         return result
 
 
@@ -453,6 +478,40 @@ class LiveContinuityMode:
 
 
 @dataclass(frozen=True)
+class SupersededLiveOwner:
+    """Previous voice owner displaced by this open. Carries no authority."""
+
+    owner: Literal["console_voice", "external_live"]
+    identity: str
+    channel_id: str | None = None
+
+    @classmethod
+    def from_open(cls, data: dict[str, Any]) -> SupersededLiveOwner | None:
+        if "superseded" not in data:
+            return None
+        raw = data["superseded"]
+        if not isinstance(raw, dict):
+            raise ValueError("superseded voice owner must be an object")
+        _exact(raw, {"owner", "identity", "channel_id"}, "superseded")
+        owner = raw.get("owner")
+        if owner not in ("console_voice", "external_live"):
+            raise ValueError("superseded voice owner is unknown")
+        return cls(
+            owner=owner,
+            identity=_string(raw, "identity", "superseded"),
+            channel_id=(
+                _string(raw, "channel_id", "superseded") if "channel_id" in raw else None
+            ),
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        result = {"owner": self.owner, "identity": self.identity}
+        if self.channel_id is not None:
+            result["channel_id"] = self.channel_id
+        return result
+
+
+@dataclass(frozen=True)
 class LiveChannelHandle:
     channel_id: str
     target_identity: str
@@ -462,6 +521,7 @@ class LiveChannelHandle:
     # What the open went ahead without, such as ``"staged_prompt_refused"``;
     # empty when the server reported nothing. Unknown values are kept as sent.
     advisories: tuple[str, ...] = ()
+    superseded: SupersededLiveOwner | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LiveChannelHandle:
@@ -474,6 +534,7 @@ class LiveChannelHandle:
                 "capabilities",
                 "continuity",
                 "advisories",
+                "superseded",
             },
             "live channel handle",
         )
@@ -489,6 +550,7 @@ class LiveChannelHandle:
             capabilities=LiveChannelCapabilities.from_dict(capabilities),
             continuity=LiveContinuityMode.from_dict(continuity),
             advisories=_advisories(data, "live channel handle"),
+            superseded=SupersededLiveOwner.from_open(data),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -501,6 +563,8 @@ class LiveChannelHandle:
         }
         if self.advisories:
             wire["advisories"] = list(self.advisories)
+        if self.superseded is not None:
+            wire["superseded"] = self.superseded.to_dict()
         return wire
 
 
@@ -522,6 +586,7 @@ class PendingLiveChannelHandle:
     continuity: LiveContinuityMode
     # What the open went ahead without, as on ``LiveChannelHandle``.
     advisories: tuple[str, ...] = ()
+    superseded: SupersededLiveOwner | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingLiveChannelHandle:
@@ -536,6 +601,7 @@ class PendingLiveChannelHandle:
                 "capabilities",
                 "continuity",
                 "advisories",
+                "superseded",
             },
             "pending live channel handle",
         )
@@ -553,6 +619,7 @@ class PendingLiveChannelHandle:
             capabilities=LiveChannelCapabilities.from_dict(capabilities),
             continuity=LiveContinuityMode.from_dict(continuity),
             advisories=_advisories(data, "pending live channel handle"),
+            superseded=SupersededLiveOwner.from_open(data),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -572,6 +639,8 @@ class PendingLiveChannelHandle:
         }
         if self.advisories:
             wire["advisories"] = list(self.advisories)
+        if self.superseded is not None:
+            wire["superseded"] = self.superseded.to_dict()
         return wire
 
 

@@ -8,7 +8,7 @@ const create = vi.mocked(createVoiceSession);
 const sessions: VoiceSession[] = [];
 const idle: VoiceSessionSnapshot = {
   phase: "idle", target: null, microphoneMuted: false,
-  speakerMuted: false, error: null, notice: null,
+  speakerMuted: false, error: null, notice: null, liveSpeech: [],
 };
 
 beforeEach(() => {
@@ -18,10 +18,16 @@ beforeEach(() => {
     const session: VoiceSession = {
       subscribe: () => () => {},
       getSnapshot: () => idle,
+      prepare: vi.fn(async () => {}),
+      discardPreparation: vi.fn(),
       start: vi.fn(async () => {}),
       close: vi.fn(async () => {}),
       toggleMicrophone: vi.fn(),
       toggleSpeaker: vi.fn(),
+      startCamera: vi.fn(async () => {}),
+      startScreen: vi.fn(async () => {}),
+      flipCamera: vi.fn(async () => {}),
+      stopCamera: vi.fn(),
       dispose: vi.fn(),
       sampleWaveform: vi.fn(),
     };

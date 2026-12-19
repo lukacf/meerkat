@@ -47,12 +47,6 @@
       "count": 1
     },
     {
-      "file": "console/src/lib/use-voice-controller.ts",
-      "code": 2741,
-      "message": "Property 'liveSpeech' is missing in type '{ phase: \"idle\"; target: null; microphoneMuted: false; speakerMuted: false; error: null; notice: null; }' but required in type 'VoiceSessionSnapshot'.",
-      "count": 1
-    },
-    {
       "file": "console/src/panels/ChatPane.tsx",
       "code": 2339,
       "message": "Property 'variant' does not exist on type 'ConversationMessageEntry | ConversationFlowRunEntry'.\n  Property 'variant' does not exist on type 'ConversationFlowRunEntry'.",

@@ -30,7 +30,7 @@ use crate::console_voice::closing_test_support::ClosingVoiceSession;
 use crate::console_voice::{
     ConsoleVoiceController, ConsoleVoiceHost, ConsoleVoiceSession, VOICE_ACTIVITY_METHOD,
     VOICE_ANSWER_RECEIVED_METHOD, VOICE_CAPTIONS_METHOD, VOICE_CLOSE_METHOD,
-    VOICE_CONTEXT_STATUS_METHOD, VOICE_OPEN_METHOD, VOICE_READINESS_METHOD,
+    VOICE_CONTEXT_STATUS_METHOD, VOICE_OPEN_METHOD, VOICE_PREPARE_METHOD, VOICE_READINESS_METHOD,
     VOICE_REPLACEMENT_METHOD, VoiceError,
 };
 
@@ -321,24 +321,36 @@ async fn a_voice_close_before_its_open_answers_a_hidden_member_as_a_name_no_memb
     Ok(())
 }
 
+/// Both preflight verbs name the member before there is a call.
+fn voice_preflight(name: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (VOICE_READINESS_METHOD, json!({ "identity": name })),
+        (
+            VOICE_PREPARE_METHOD,
+            json!({ "identity": name, "offer_sdp": "v=0\r\nCONSOLE_FIXTURE_OFFER" }),
+        ),
+    ]
+}
+
 /// The voice verbs accept a member's name up to their own length limit for
-/// a member private to another person as for a name no member holds: at 240
-/// and at 256 bytes the readiness, the open and the close answer the two
-/// alike, and one byte over the limit both are refused as invalid.
+/// a member private to another person as for a name no member holds. At 240
+/// and at 256 bytes the preflight, open and close answer the two alike.
+/// One byte over the limit both are refused as invalid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voice_request_answers_a_hidden_member_with_a_long_name_as_a_name_no_member_holds()
 -> TestResult {
     let console = voice_console("voice-names-long").await?;
     let first_person = caller_scope(&console.app, &console.alice).await?;
     let second_person = caller_scope(&console.app, &console.bob).await?;
-    let readiness_open_close = |name: &str, request: &str| {
+    let preflight_open_close = |name: &str, request: &str| {
         let call = json!({ "identity": name, "request_id": request });
-        vec![
-            (VOICE_READINESS_METHOD, json!({ "identity": name })),
+        let mut requests = voice_preflight(name);
+        requests.extend([
             (VOICE_OPEN_METHOD, call.clone()),
             (VOICE_OPEN_METHOD, call.clone()),
             (VOICE_CLOSE_METHOD, call),
-        ]
+        ]);
+        requests
     };
     let mut wrong = Vec::new();
     for length in [240_usize, 256, 257] {
@@ -368,14 +380,14 @@ async fn a_voice_request_answers_a_hidden_member_with_a_long_name_as_a_name_no_m
         let free_request = format!("call-free-{length}");
         let of_hidden = answers(
             &console,
-            readiness_open_close(&hidden, &hidden_request),
+            preflight_open_close(&hidden, &hidden_request),
             &hidden,
             &hidden_request,
         )
         .await;
         let of_free = answers(
             &console,
-            readiness_open_close(&free, &free_request),
+            preflight_open_close(&free, &free_request),
             &free,
             &free_request,
         )
@@ -383,7 +395,8 @@ async fn a_voice_request_answers_a_hidden_member_with_a_long_name_as_a_name_no_m
         if length <= 256 {
             assert!(
                 of_free[0].contains(r#""available":false"#)
-                    && of_free[1].contains("voice_unavailable"),
+                    && of_free[1].contains("voice_unavailable")
+                    && of_free[2].contains("voice_unavailable"),
                 "control: a name of {length} bytes no member holds is answered by the voice \
                  host: {of_free:?}"
             );
@@ -565,7 +578,7 @@ async fn a_topology_apply_answers_a_hidden_endpoint_in_the_words_of_a_name_no_me
 
 /// The voice door asks the access rules about the name as its caller
 /// spelled it. Under rules that allow every caller a call by exact names,
-/// the readiness and a call from its open to its close answer a member
+/// both preflight verbs and a call from its open to its close answer a member
 /// private to another person as they answer a name no member holds, and
 /// neither with the rules' refusal. The voice host is never asked under the
 /// private member's name.
@@ -623,27 +636,29 @@ async fn a_voice_call_allowed_by_exact_names_answers_a_hidden_member_as_a_name_n
             .hides_agent(PRIVATE),
         "control: the member is hidden from the second person"
     );
-    let readiness_then_a_call = |name: &str, request: &str| {
-        let mut requests = vec![(VOICE_READINESS_METHOD, json!({ "identity": name }))];
+    let preflight_then_a_call = |name: &str, request: &str| {
+        let mut requests = voice_preflight(name);
         requests.extend(a_call_from_open_to_close(name, request));
         requests
     };
     let hidden = answers(
         &console,
-        readiness_then_a_call(PRIVATE, "call-hidden"),
+        preflight_then_a_call(PRIVATE, "call-hidden"),
         PRIVATE,
         "call-hidden",
     )
     .await;
     let free = answers(
         &console,
-        readiness_then_a_call(FREE, "call-free"),
+        preflight_then_a_call(FREE, "call-free"),
         FREE,
         "call-free",
     )
     .await;
     assert!(
-        free[0].contains(r#""available":false"#) && free[1].contains("voice_unavailable"),
+        free[0].contains(r#""available":false"#)
+            && free[1].contains("voice_unavailable")
+            && free[2].contains("voice_unavailable"),
         "control: the rules allow the name no member holds, and the voice host answers it: \
          {free:?}"
     );

@@ -916,6 +916,7 @@ fn console_methods() -> Vec<&'static str> {
         crate::rpc::topology_methods::TOPOLOGY_OPERATION_METHOD,
         crate::rpc::topology_methods::TOPOLOGY_AUDIT_METHOD,
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,

@@ -8,6 +8,7 @@ const IDLE: VoiceSessionSnapshot = {
   speakerMuted: false,
   error: null,
   notice: null,
+  liveSpeech: [],
 };
 const idleSnapshot = () => IDLE;
 const idleSubscribe = () => () => {};

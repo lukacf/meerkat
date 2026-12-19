@@ -2177,9 +2177,20 @@ class MetaRuntime:
                 self._config.experimental_live_config.to_dict()
             )
         if self._config.openai_live_config is not None:
-            runtime_options["openai_live"] = self._config.openai_live_config.to_dict()
+            runtime_options["openai_live"] = self._config.openai_live_config.to_dict(
+                webrtc_camera=self._config.openai_live_webrtc_camera
+            )
+            policy = self._config.openai_live_playback_policy
+            if policy != "caller_confirmed_snapshots":
+                runtime_options["openai_live"]["playback_policy"] = policy
         if self._config.console_voice_config is not None:
-            runtime_options["console_voice"] = self._config.console_voice_config.to_dict()
+            runtime_options["console_voice"] = self._config.console_voice_config.to_console_dict(
+                webrtc_camera=self._config.console_voice_webrtc_camera,
+                instant_connect=self._config.console_voice_instant_connect,
+                external_live_session_instructions=(
+                    self._config.console_voice_external_live_session_instructions
+                ),
+            )
         if self._config.declare_spec_update_expected_revision is not None:
             runtime_options["mob_composition"] = {"authority": "authoritative"}
             runtime_options["declare_spec_update"] = {

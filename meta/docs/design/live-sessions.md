@@ -121,6 +121,69 @@ Compile with `openai-live` (the release binary feature). In `rpc_gateway`, suppl
 state. In standalone `meta_gateway`, supply top-level `console_voice`,
 `auth_config`, and `persistent_sessions: true`.
 
+Optionally set `console_voice.webrtc_camera` to `true`. This selects
+`gpt-live-1.2` and advertises a camera sender on Console calls. Omitting it
+or setting it to `false` retains the 1.1 voice flow. Only the host selects
+this capability. For a headless WebRTC caller, use the same option on
+`runtime_options.openai_live` instead. Each registration selects the
+model for its own route. Neither grants access to a camera.
+
+The browser reserves a send-only H.264 transceiver before creating the
+offer, waits for ICE gathering, and checks the negotiated direction. A
+share requires the user to start it on that active channel. Permission
+approval alone cannot start capture on a later call. Stop, loss of the
+source, interruption, replacement and close all end the share. The SDK
+cancels the source and stops any track returned after cancellation.
+Voice can continue if the camera is unavailable. Sampled video fragments
+stay out of the durable executor. The generic `video_in` capability still
+refers only to frame uploads.
+
+### Instant Connect transport preparation
+
+An authenticated, writable Console can opt into [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#use-instant-connect)
+with `console_voice.instant_connect: true` and a project webhook. The
+default is off. The process reads the endpoint signing key from
+`MEERKAT_LIVE_WEBHOOK_SECRET` at host composition. A Rust registration
+literal must set `instant_connect` explicitly. Use `parse_console` to parse
+this option. The public stdio registration rejects it.
+
+1. A visible, focused, eligible chat may prepare once per focus. The
+   authenticated `meta/console/voice/prepare` request carries only identity
+   and an offer from the original peer. The gateway checks view and send
+   access, resolves the live target and calls `POST /v1/live/connections`
+   with a random application reference. It omits the session entirely.
+   No device, history, instruction, voice reservation or tool is used.
+2. The browser keeps an opaque preparation ID, SDP answer and expiry in
+   memory. The gateway retains up to 32 preparations and limits them to
+   120 seconds or provider expiry, whichever comes first. The browser
+   disposes of an idle peer after at most 90 seconds or on focus loss.
+   A future preparation uses a new peer. Expiry does not refresh a ticket
+   in the background.
+3. Start applies the answer on the original peer in parallel with ordinary
+   permission and readiness checks. During normal channel binding the browser
+   submits its preparation ID alongside its original offer. A claim requires
+   the same authenticated audience, requested identity, canonical member,
+   session and offer. Claim consumes the slot even if the request is cancelled.
+4. The project delivers `live.transport.connected` to
+   `POST /console/voice/transport-connected` on this gateway. Verify the
+   [Standard Webhooks signature](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+   over the raw body with a five-minute timestamp tolerance. Only the first
+   matching callback supplies the provider session ID. It can arrive before
+   or after the claim. A claim waits up to eight seconds within its validity
+   window. Keep routing sticky to the same gateway process.
+5. The verified ID permits the pending sideband attachment. The ordinary
+   Live authority still owns admission, answer receipt and activation.
+   On delivery the broker sends the configured session and seed privately
+   and waits for `session.started`. A failed prepared attempt is torn down.
+   It does not initiate a second provider conversation.
+
+The bounded audit in `specs/machines/meerkat_machine/live_instant_connect_audit.sh`
+checks both event orders against the generated admission and binding actions.
+The HTTP tests cover the signature boundary and the browser tests cover
+device gating. No model of a callback proves microphone or speaker behavior.
+
+### Console registration
+
 The console voice registration uses the shared public profile shape:
 
 ```json
@@ -149,6 +212,21 @@ credential is sent to the browser by the voice endpoints.
 public GPT Live door. Ordinary `live: true` may be registered beside
 `console_voice`; see the next section. Console voice does not alter ordinary
 agent text RPCs.
+
+### Strict application calls beside Console
+
+In the stdio gateway a host may also supply
+`console_voice.external_live.session_instructions` as a nonempty string.
+For example a robot host can register separate, trusted room guidance with
+`builder.console_voice(config, webrtc_camera=True, external_live_session_instructions=room_guidance)`.
+In TypeScript set `externalLiveSessionInstructions` in `consoleVoice`.
+The application gets a strict public WebRTC entry on `meta/live/*` with
+the same principal, realm, binding, model and voice, and unmeasured
+playback. The guidance is fixed at registration and never read from the
+calling agent. Console retains its own instructions and camera consent.
+The gateway shares the arbiter and the context mirror. This option alone
+does not enable the ordinary WebSocket route. Continue to use standalone
+`openai_live` for a headless-only application.
 
 ### One shared live owner: console voice beside the external live channel
 
@@ -272,9 +350,10 @@ question of its own.
 Both gateway HTTP apps install a console request controller; without the above
 configuration it cannot enable voice or open a provider:
 
-- `meta/console/voice/open {identity, request_id}` returns the raw strict
-  pending handle from the composed shared host; an
-  unconfigured host returns `-32050`, `data.kind: "voice_unavailable"`.
+- `meta/console/voice/open {identity, request_id}` returns the strict pending
+  handle. Camera-enabled hosts add the top-level field `webrtc_camera: true`
+  to this Console response. Read it separately before parsing the generic
+  handle. An unconfigured host returns `-32050`, `data.kind: "voice_unavailable"`.
 - `meta/console/voice/close {identity, request_id}` fences that
   request ID for its authenticated principal, including when close arrives
   before open, while its closed slot is retained as described below. It returns
@@ -436,10 +515,45 @@ recovery has closed that old channel. The console adapter therefore uses
 `meta/console/voice/replacement {identity, request_id}`. It returns
 `{required: false}` or
 `{required: true, reason, replacement, canonical_seed_cursor}`, where
-`replacement` is the full strict pending handle. Install a new peer and owner,
+`replacement` has the same shape as the Console open response. Read its
+own optional `webrtc_camera` flag. Release the previous sender without
+transferring camera consent. Install a new peer and owner,
 answer/acknowledge/activate it under the same pinned request identity, and
 suppress old-peer loss callbacks during intentional replacement. Neither
 receipt invention nor repeatedly calling the old active-only SDK API is valid.
+
+### Headless video from an application device
+
+An application with its own WebRTC peer can select the public Live route
+with `Meta.builder().openai_live(config, webrtc_camera=True)` in Python or
+`builder.openaiLive({ ...config, webrtcCamera: true })` in TypeScript.
+Use the existing playback owner and `live_connect` handshake. Reserve a
+send-only H.264 transceiver alongside audio during offer preparation.
+Keep it idle until activation and explicit authorization for this call.
+The ordinary WebSocket channel does not accept a WebRTC track. Changing
+an existing voice session to this transport requires opening a new call.
+
+A continuous WebRTC speaker may have no way to measure the exact portion
+of each output played. In that case set `playback_policy="provider_managed_unmeasured"`
+on Python's `openai_live` call or `playbackPolicy: "provider_managed_unmeasured"`
+in TypeScript's `openaiLive` config. This selects the existing unmeasured
+transcript lifecycle. The gateway publishes no actionable playback handles
+and waits for no playback confirmation. The transcript does not prove what
+a listener heard. Owner registration, activation and interruption still apply.
+The stdio default is `caller_confirmed_snapshots`. Console manages its own
+policy and rejects this option. Neither setting starts a camera.
+
+For a robot, keep capture in the process that owns its media connection.
+Pull only fresh frames from that connection. The host binds selection to
+the authenticated caller, the active channel, its generation and its lease.
+On replacement, source failure or lost authority, stop reading and discard
+pending input. Recheck the lease before handing a frame to the sender.
+Release the source on abort and do not resume sharing on a new channel
+without another authorization. Stopping one camera need not end audio.
+The provider may already have received earlier frames.
+
+See `meta/sdk/python/examples/headless_video` for a synthetic BGR feed.
+No camera address, video bytes or device credentials belong in tool calls.
 
 ### Existing strict wire contract to preserve
 
@@ -836,7 +950,8 @@ advertising those generic atoms.
 Meerkat ships a public OpenAI Live path behind the `openai-live` feature (meta
 forwards it as `crates/meerkat-meta/openai-live`): for the released
 `gpt-live-1` catalog row since 0.8.38, and since Core 0.9.20 for
-`gpt-live-1.1`, the model a Meta host now opens. It reuses the strict channel machinery above
+`gpt-live-1.1`, the default for Meta hosts. Console can opt in to
+`gpt-live-1.2` as described above. The public path reuses the strict channel machinery above
 (pending/active receipts, WebRTC answer, playback custody, client-context
 delegation) but has no operator, Gate0 qualification, or factory identity:
 the released catalog row, the host's configured OpenAI API-key binding, and
@@ -862,8 +977,9 @@ non-empty strings; `auth_binding.profile` and `session_instructions` are
 optional (omitted or `null`). `auth_binding.realm` must equal `realm`, the
 binding origin is always `Configured`, and unknown fields anywhere in the
 object are rejected. The gateway fixes the execution identity to provider
-OpenAI, model `gpt-live-1.1` (`meerkat::GPT_LIVE_PUBLIC_MODEL`), and that
-binding, then composes the public open authority. Like `experimental_live`, the registration is independent of
+OpenAI, the registered binding and the default model `gpt-live-1.1`
+(`meerkat::GPT_LIVE_PUBLIC_MODEL`) or `gpt-live-1.2` if the host sets
+`webrtc_camera: true`. It then composes the public open authority. Like `experimental_live`, the registration is independent of
 `runtime_options.live` and does not mount the HTTP `/live/ws` route.
 
 Capabilities advertise `live.execution_identity.v1` and

@@ -11,6 +11,11 @@ pub struct PublicLiveRegistration {
     pub realm: RealmId,
     pub binding: AuthBindingRef,
     pub voice: String,
+    /// Select GPT Live 1.2 for WebRTC camera input. The peer still
+    /// controls whether to offer video and when to start sharing.
+    pub webrtc_camera: bool,
+    /// Console-only. A signed provider webhook correlates the pending transport.
+    pub instant_connect: bool,
     pub session_instructions: Option<String>,
     /// Bounds and model for the concurrent context summary.
     pub summary: ConsoleVoiceSummaryConfig,
@@ -66,6 +71,8 @@ struct RegistrationWire {
     realm: String,
     auth_binding: BindingWire,
     voice: String,
+    #[serde(default)]
+    webrtc_camera: bool,
     session_instructions: Option<String>,
     summary: Option<SummaryWire>,
 }
@@ -117,6 +124,32 @@ fn nonempty(value: &str, field: &str) -> Result<String, String> {
 }
 
 impl PublicLiveRegistration {
+    /// Select once at host composition. Opening a call cannot override this.
+    #[cfg(feature = "openai-live")]
+    pub(crate) fn live_model(&self) -> &'static str {
+        if self.webrtc_camera {
+            "gpt-live-1.2"
+        } else {
+            meerkat::GPT_LIVE_PUBLIC_MODEL
+        }
+    }
+
+    /// Console registration accepts prepared transports only at explicit host opt-in.
+    pub fn parse_console(value: &Value) -> Result<Self, String> {
+        let mut registration = value.clone();
+        let enabled = match registration
+            .as_object_mut()
+            .and_then(|fields| fields.remove("instant_connect"))
+        {
+            None => false,
+            Some(Value::Bool(value)) => value,
+            _ => return Err("instant_connect must be a boolean".into()),
+        };
+        let mut result = Self::parse(&registration)?;
+        result.instant_connect = enabled;
+        Ok(result)
+    }
+
     /// Accept only a configured binding reference, never a browser-provided
     /// credential, model override, experimental profile, or provider.
     pub fn parse(value: &Value) -> Result<Self, String> {
@@ -154,6 +187,8 @@ impl PublicLiveRegistration {
                 origin: BindingOrigin::Configured,
             },
             voice: nonempty(&wire.voice, "voice")?,
+            webrtc_camera: wire.webrtc_camera,
+            instant_connect: false,
             session_instructions: wire
                 .session_instructions
                 .map(|instructions| nonempty(&instructions, "session_instructions"))
@@ -184,9 +219,38 @@ mod tests {
     }
 
     #[test]
+    fn instant_connect_is_an_explicit_console_only_option() {
+        let mut value = registration();
+        assert!(
+            !PublicLiveRegistration::parse_console(&value)
+                .expect("default")
+                .instant_connect
+        );
+        for flag in [true, false] {
+            value["instant_connect"] = serde_json::json!(flag);
+            assert_eq!(
+                PublicLiveRegistration::parse_console(&value)
+                    .expect("flag")
+                    .instant_connect,
+                flag
+            );
+            assert!(PublicLiveRegistration::parse(&value).is_err());
+        }
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+        ] {
+            value["instant_connect"] = invalid;
+            assert!(PublicLiveRegistration::parse_console(&value).is_err());
+        }
+    }
+
+    #[test]
     fn public_live_registration_preserves_exact_configured_binding() {
         let parsed = PublicLiveRegistration::parse(&registration()).expect("registration");
         assert_eq!(parsed.principal, "alice");
+        assert!(!parsed.webrtc_camera);
         assert_eq!(parsed.binding.origin, BindingOrigin::Configured);
         assert_eq!(parsed.binding.realm, parsed.realm);
         assert_eq!(parsed.binding.binding.as_str(), "openai");
@@ -195,6 +259,29 @@ mod tests {
         assert_eq!(parsed.summary.max_input_bytes, 64 * 1024);
         assert_eq!(parsed.summary.max_output_bytes, 4 * 1024);
         assert!(parsed.summary.model.is_none());
+    }
+
+    #[test]
+    fn camera_opt_in_requires_an_explicit_boolean() {
+        let mut value = registration();
+        for flag in [false, true] {
+            value["webrtc_camera"] = json!(flag);
+            assert_eq!(
+                PublicLiveRegistration::parse(&value)
+                    .expect("registration")
+                    .webrtc_camera,
+                flag
+            );
+        }
+        for invalid in [
+            Value::Null,
+            json!("true"),
+            json!(1),
+            json!({"model":"gpt-live-1.2"}),
+        ] {
+            value["webrtc_camera"] = invalid;
+            assert!(PublicLiveRegistration::parse(&value).is_err());
+        }
     }
 
     #[test]

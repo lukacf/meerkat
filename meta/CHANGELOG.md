@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Set `console_voice.webrtc_camera` to `true` on the gateway to select
+  GPT Live 1.2 and offer camera sharing in Console voice calls. Sharing
+  requires a separate user action. The default remains voice on 1.1.
+  This option also works under `runtime_options.console_voice` in
+  `rpc_gateway`. Hosts that supply their own WebRTC peer can select 1.2
+  with `runtime_options.openai_live.webrtc_camera` instead. The host
+  retains control of the source and its permissions.
+
+### Breaking
+
+- Rust hosts constructing `meerkat_meta::public_live_config::PublicLiveRegistration`
+  directly must add `webrtc_camera: false` to keep their current behavior.
+  Existing JSON configurations can omit this field.
+
 ## [0.9.28] - 2026-12-19
 
 ### Added

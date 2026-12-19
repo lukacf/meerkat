@@ -985,6 +985,76 @@ pub struct ServiceMemberLiveHost<B: SessionAgentBuilder + 'static = FactoryAgent
         Option<Arc<dyn crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityProvider>>,
 }
 
+#[cfg(all(feature = "live-webrtc", feature = "openai-live"))]
+type MirrorAuthority = Arc<dyn crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityProvider>;
+
+/// The authority stays with the exact channel until generated close. A
+/// transport can stop publishing before the machine resolves an ambiguous
+/// delivery. Its replacement must retain that channel's authorization and
+/// instructions even if another caller is now opening the same session.
+#[cfg(all(feature = "live-webrtc", feature = "openai-live"))]
+struct MirrorChannel {
+    authority: MirrorAuthority,
+    control: Option<Arc<dyn crate::experimental_gpt_live::ExperimentalGptLiveControlPlane>>,
+}
+
+#[cfg(all(feature = "live-webrtc", feature = "openai-live"))]
+#[derive(Default)]
+struct MirrorChannels {
+    controls:
+        tokio::sync::Mutex<std::collections::HashMap<(SessionId, LiveChannelId), MirrorChannel>>,
+    control_changed: tokio::sync::Notify,
+    replacements: tokio::sync::Mutex<
+        std::collections::HashMap<
+            SessionId,
+            (MirrorAuthority, ExperimentalLiveReplacementRequired),
+        >,
+    >,
+}
+
+#[cfg(all(feature = "live-webrtc", feature = "openai-live"))]
+impl MirrorChannels {
+    async fn pending_for(
+        &self,
+        session_id: &SessionId,
+        authority: &MirrorAuthority,
+    ) -> Option<ExperimentalLiveReplacementRequired> {
+        self.replacements
+            .lock()
+            .await
+            .get(session_id)
+            .filter(|(owner, _)| Arc::ptr_eq(owner, authority))
+            .map(|(_, replacement)| replacement.clone())
+    }
+
+    async fn release_control(&self, key: &(SessionId, LiveChannelId), authority: &MirrorAuthority) {
+        if let Some(channel) = self.controls.lock().await.get_mut(key)
+            && Arc::ptr_eq(&channel.authority, authority)
+        {
+            channel.control = None;
+        }
+    }
+
+    async fn control(
+        &self,
+        key: &(SessionId, LiveChannelId),
+    ) -> Option<Arc<dyn crate::experimental_gpt_live::ExperimentalGptLiveControlPlane>> {
+        self.controls.lock().await.get(key)?.control.clone()
+    }
+
+    async fn recovery_owner(
+        &self,
+        key: &(SessionId, LiveChannelId),
+    ) -> Result<MirrorAuthority, String> {
+        let mut controls = self.controls.lock().await;
+        let channel = controls
+            .get_mut(key)
+            .ok_or_else(|| "exact live recovery authority is unavailable".to_string())?;
+        channel.control = None;
+        Ok(Arc::clone(&channel.authority))
+    }
+}
+
 /// Shared production composition for canonical context mirroring. It wraps
 /// the owning host's delegation activator, retains exact provider controls by
 /// generated channel identity, and publishes typed replacement-required
@@ -998,16 +1068,7 @@ pub struct ExperimentalGptLiveContextMirrorHost<
     open_authority: Arc<dyn crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityProvider>,
     downstream_activator:
         Arc<dyn crate::experimental_gpt_live::ExperimentalLiveBoundChannelActivator>,
-    controls: tokio::sync::Mutex<
-        std::collections::HashMap<
-            (SessionId, LiveChannelId),
-            Arc<dyn crate::experimental_gpt_live::ExperimentalGptLiveControlPlane>,
-        >,
-    >,
-    control_changed: tokio::sync::Notify,
-    replacements: tokio::sync::Mutex<
-        std::collections::HashMap<SessionId, ExperimentalLiveReplacementRequired>,
-    >,
+    channels: Arc<MirrorChannels>,
     /// The runtime this mirror host was built on: the host's. The runtime
     /// asks for an ambiguous delivery's replacement from its own serving
     /// runtime, and the replacement open may create the session's actor,
@@ -1035,14 +1096,32 @@ impl<B: SessionAgentBuilder + 'static> ExperimentalGptLiveContextMirrorHost<B> {
             member_host,
             open_authority,
             downstream_activator,
-            controls: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-            control_changed: tokio::sync::Notify::new(),
-            replacements: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            channels: Arc::default(),
             host_runtime: tokio::runtime::Handle::try_current().ok(),
         });
         runtime.set_live_context_mirror_host(Arc::clone(&host)
             as Arc<dyn meerkat_runtime::live_context_mirror::LiveContextMirrorHost>);
         host
+    }
+
+    /// Give a second host registration its own admission and transport while
+    /// retaining the installed machine mirror, member and delegation owner.
+    /// The activator used to bind the channel determines its recovery owner.
+    #[must_use]
+    pub fn for_shared_host(
+        &self,
+        open_authority: Arc<
+            dyn crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityProvider,
+        >,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Arc::clone(&self.runtime),
+            member_host: Arc::clone(&self.member_host),
+            open_authority,
+            downstream_activator: Arc::clone(&self.downstream_activator),
+            channels: Arc::clone(&self.channels),
+            host_runtime: self.host_runtime.clone(),
+        })
     }
 
     /// Run a replacement open on the host's runtime and await it. Dropping
@@ -1090,17 +1169,20 @@ impl<B: SessionAgentBuilder + 'static> ExperimentalGptLiveContextMirrorHost<B> {
         &self,
         session_id: &SessionId,
     ) -> Option<ExperimentalLiveReplacementRequired> {
-        self.replacements.lock().await.get(session_id).cloned()
+        self.channels
+            .pending_for(session_id, &self.open_authority)
+            .await
     }
 
     async fn publish_replacement(
         &self,
         session_id: SessionId,
+        owner: MirrorAuthority,
         replacement: ExperimentalLiveReplacementRequired,
     ) -> Result<(), String> {
         // Serialize with close feedback, then consult the generated receipt:
         // close may have completed after open returned but before publication.
-        let mut replacements = self.replacements.lock().await;
+        let mut replacements = self.channels.replacements.lock().await;
         let custody = self
             .runtime
             .validate_live_channel_custody_by_pending_receipt(
@@ -1116,7 +1198,7 @@ impl<B: SessionAgentBuilder + 'static> ExperimentalGptLiveContextMirrorHost<B> {
                 | meerkat_runtime::meerkat_machine::LiveChannelCustodyState::Revoked
         ) {
             drop(replacements);
-            self.open_authority
+            owner
                 .unbind_channel(
                     &LiveChannelId::new(&replacement.open().channel_id),
                     &session_id,
@@ -1124,7 +1206,7 @@ impl<B: SessionAgentBuilder + 'static> ExperimentalGptLiveContextMirrorHost<B> {
                 .await;
             return Err(ExperimentalLiveContextRecoveryError::ClosedBeforePublication.to_string());
         }
-        replacements.insert(session_id, replacement);
+        replacements.insert(session_id, (owner, replacement));
         Ok(())
     }
 }
@@ -1177,8 +1259,14 @@ impl<B: SessionAgentBuilder + 'static>
         self.downstream_activator
             .prepare_bound_channel(binding, Arc::clone(&control))
             .await?;
-        self.controls.lock().await.insert(key, control);
-        self.control_changed.notify_waiters();
+        self.channels.controls.lock().await.insert(
+            key,
+            MirrorChannel {
+                authority: Arc::clone(&self.open_authority),
+                control: Some(control),
+            },
+        );
+        self.channels.control_changed.notify_waiters();
         Ok(())
     }
 
@@ -1194,11 +1282,12 @@ impl<B: SessionAgentBuilder + 'static>
             .await
             .is_ok();
         if caught_up {
-            let mut replacements = self.replacements.lock().await;
+            let mut replacements = self.channels.replacements.lock().await;
             if replacements
                 .get(binding.session_id())
-                .is_some_and(|replacement| {
-                    replacement.open().channel_id == binding.channel_id().as_str()
+                .is_some_and(|(owner, replacement)| {
+                    Arc::ptr_eq(owner, &self.open_authority)
+                        && replacement.open().channel_id == binding.channel_id().as_str()
                 })
             {
                 replacements.remove(binding.session_id());
@@ -1213,7 +1302,9 @@ impl<B: SessionAgentBuilder + 'static>
                 .deactivate_bound_channel(&binding)
                 .await;
         }
-        self.controls.lock().await.remove(&key);
+        self.channels
+            .release_control(&key, &self.open_authority)
+            .await;
     }
 
     async fn observe_provider_lifecycle(
@@ -1265,10 +1356,12 @@ impl<B: SessionAgentBuilder + 'static>
         self.downstream_activator
             .deactivate_bound_channel(binding)
             .await?;
-        self.controls
-            .lock()
-            .await
-            .remove(&(binding.session_id().clone(), binding.channel_id().clone()));
+        self.channels
+            .release_control(
+                &(binding.session_id().clone(), binding.channel_id().clone()),
+                &self.open_authority,
+            )
+            .await;
         Ok(())
     }
 
@@ -1409,7 +1502,7 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
             authority.session_id().clone(),
             authority.channel_id().clone(),
         );
-        let Some(control) = self.controls.lock().await.get(&key).cloned() else {
+        let Some(control) = self.channels.control(&key).await else {
             return Ok((
                 authority,
                 meerkat_core::LiveAppendDeliveryOutcome::Ambiguous,
@@ -1447,11 +1540,11 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
         let key = (lease.session_id().clone(), lease.channel_id().clone());
         let cancellation = lease.cancellation_token();
         loop {
-            let changed = self.control_changed.notified();
+            let changed = self.channels.control_changed.notified();
             if cancellation.is_cancelled() {
                 return Err("bootstrap provider-control handoff was cancelled".into());
             }
-            if self.controls.lock().await.contains_key(&key) {
+            if self.channels.control(&key).await.is_some() {
                 return Ok(());
             }
             tokio::select! {
@@ -1478,11 +1571,9 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
             authority.channel_id().clone(),
         );
         let control = self
-            .controls
-            .lock()
+            .channels
+            .control(&key)
             .await
-            .get(&key)
-            .cloned()
             .ok_or_else(|| "exact bootstrap provider control is unavailable".to_string())?;
         control
             .append_bootstrap_context(authority, context)
@@ -1495,12 +1586,12 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
         authority: meerkat_runtime::live_execution::LiveContextAmbiguityRecoveryAuthority,
     ) -> Result<(), String> {
         let session_id = authority.session_id().clone();
-        self.controls
-            .lock()
-            .await
-            .remove(&(session_id.clone(), authority.closing_channel_id().clone()));
+        let owner = self
+            .channels
+            .recovery_owner(&(session_id.clone(), authority.closing_channel_id().clone()))
+            .await?;
         let member_host = Arc::clone(&self.member_host);
-        let open_authority = Arc::clone(&self.open_authority);
+        let open_authority = Arc::clone(&owner);
         let replacement = self
             .open_replacement_on_host_runtime(async move {
                 member_host
@@ -1509,7 +1600,8 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
                     .map_err(|error| error.to_string())
             })
             .await?;
-        self.publish_replacement(session_id, replacement).await
+        self.publish_replacement(session_id, owner, replacement)
+            .await
     }
 
     async fn recover_ambiguous_delegation_result(
@@ -1517,12 +1609,12 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
         authority: meerkat_runtime::live_execution::LiveDelegationResultAmbiguityRecoveryAuthority,
     ) -> Result<(), String> {
         let session_id = authority.session_id().clone();
-        self.controls
-            .lock()
-            .await
-            .remove(&(session_id.clone(), authority.closing_channel_id().clone()));
+        let owner = self
+            .channels
+            .recovery_owner(&(session_id.clone(), authority.closing_channel_id().clone()))
+            .await?;
         let member_host = Arc::clone(&self.member_host);
-        let open_authority = Arc::clone(&self.open_authority);
+        let open_authority = Arc::clone(&owner);
         let replacement = self
             .open_replacement_on_host_runtime(async move {
                 member_host
@@ -1531,7 +1623,8 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
                     .map_err(|error| error.to_string())
             })
             .await?;
-        self.publish_replacement(session_id, replacement).await
+        self.publish_replacement(session_id, owner, replacement)
+            .await
     }
 
     async fn retire_closed_channel(
@@ -1539,10 +1632,14 @@ impl<B: SessionAgentBuilder + 'static> meerkat_runtime::live_context_mirror::Liv
         session_id: &SessionId,
         authority: &meerkat_live::LiveChannelCloseCommitAuthority,
     ) {
-        let mut replacements = self.replacements.lock().await;
+        self.channels.controls.lock().await.remove(&(
+            session_id.clone(),
+            LiveChannelId::new(authority.channel_id()),
+        ));
+        let mut replacements = self.channels.replacements.lock().await;
         if replacements
             .get(session_id)
-            .is_some_and(|replacement| replacement.open().channel_id == authority.channel_id())
+            .is_some_and(|(_, replacement)| replacement.open().channel_id == authority.channel_id())
         {
             replacements.remove(session_id);
         }
@@ -3587,6 +3684,124 @@ impl meerkat_live::LiveToolDispatcher for ServiceLiveToolDispatcher {
             )
             .await
             .map_err(|err| meerkat_live::LiveToolDispatchError::from_session_error(session_id, err))
+    }
+}
+
+#[cfg(all(test, feature = "live-webrtc", feature = "openai-live"))]
+mod mirror_channels_tests {
+    use super::*;
+
+    struct NoBinderOpenAuthority;
+
+    #[async_trait]
+    impl crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityProvider for NoBinderOpenAuthority {
+        async fn prepare_open(
+            &self,
+            _canonical_session_id: &SessionId,
+            _execution_identity: &meerkat_contracts::WireLiveExecutionIdentityOverrideV1,
+        ) -> Result<
+            Box<dyn crate::experimental_gpt_live::ExperimentalLivePendingOpen>,
+            crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityError,
+        > {
+            Err(crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityError::Unavailable)
+        }
+
+        async fn unbind_channel(
+            &self,
+            _channel_id: &LiveChannelId,
+            _canonical_session_id: &SessionId,
+        ) {
+        }
+
+        async fn close_physical_if_bound(
+            &self,
+            _channel_id: &LiveChannelId,
+            _canonical_session_id: &SessionId,
+        ) -> Result<
+            crate::experimental_gpt_live::ExperimentalLivePhysicalClose,
+            crate::experimental_gpt_live::ExperimentalLiveOpenAuthorityError,
+        > {
+            Ok(crate::experimental_gpt_live::ExperimentalLivePhysicalClose::NotBound)
+        }
+    }
+
+    fn replacement_open_result(channel_id: &str) -> meerkat_contracts::LiveOpenResult {
+        serde_json::from_value(serde_json::json!({
+            "channel_id": channel_id,
+            "transport": {
+                "transport": "webrtc",
+                "token": "fresh-token",
+                "answer_method": "live/webrtc/answer"
+            },
+            "capabilities": {
+                "audio_in": true,
+                "audio_out": true,
+                "text_in": true,
+                "text_out": true,
+                "image_in": false,
+                "video_in": false,
+                "transcript_supported": true,
+                "barge_in_supported": true,
+                "provider_native_resume": false
+            },
+            "continuity": {"mode": "transcript_only"}
+        }))
+        .expect("replacement open result")
+    }
+
+    #[tokio::test]
+    async fn mirror_channels_keep_the_exact_authority_through_recovery_and_replacement() {
+        let channels = MirrorChannels::default();
+        let console: MirrorAuthority = Arc::new(NoBinderOpenAuthority);
+        let peer: MirrorAuthority = Arc::new(NoBinderOpenAuthority);
+        let session = SessionId::new();
+        let original = (session.clone(), LiveChannelId::new("external"));
+        let other = (session.clone(), LiveChannelId::new("console"));
+        for (key, owner) in [(&original, &peer), (&other, &console)] {
+            channels.controls.lock().await.insert(
+                key.clone(),
+                MirrorChannel {
+                    authority: Arc::clone(owner),
+                    control: None,
+                },
+            );
+        }
+        channels.release_control(&original, &peer).await;
+        let recovered = channels
+            .recovery_owner(&original)
+            .await
+            .expect("original registration survives transport shutdown");
+        assert!(Arc::ptr_eq(&recovered, &peer));
+        assert!(Arc::ptr_eq(
+            &channels
+                .recovery_owner(&other)
+                .await
+                .expect("Console registration"),
+            &console
+        ));
+        assert!(
+            channels
+                .recovery_owner(&(SessionId::new(), original.1.clone()))
+                .await
+                .is_err()
+        );
+        channels.controls.lock().await.remove(&original);
+        assert!(channels.recovery_owner(&original).await.is_err());
+        let replacement = ExperimentalLiveReplacementRequired::CanonicalContext {
+            open: replacement_open_result("new-external"),
+            canonical_seed_cursor: 14,
+            pending_receipt: "external-receipt".to_string(),
+        };
+        channels
+            .replacements
+            .lock()
+            .await
+            .insert(session.clone(), (recovered, replacement.clone()));
+        assert!(channels.pending_for(&session, &console).await.is_none());
+        assert_eq!(
+            channels.pending_for(&session, &peer).await,
+            Some(replacement)
+        );
     }
 }
 

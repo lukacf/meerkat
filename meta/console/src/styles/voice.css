@@ -1,2 +1,63 @@
-/* Voice bar (its rules live in panels/voice-bar.css today).
-   Split from console-host.css (imported there, in this order). */
+/* Keep one transcript, composer, and live surface mounted in all three
+   layouts. Video controls must remain reachable while a long draft scrolls. */
+.conv__voice {
+  flex: none;
+  min-width: 0;
+  padding: 8px clamp(10px, 2.5%, 16px) 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  position: relative;
+  z-index: 29;
+}
+.conv__voice > .voice-bar { width: 100%; box-sizing: border-box; margin: 0; }
+.conv__voice + .composer { border-top: none; }
+.conv[data-live-view="stage"] .conv__empty .cc-panel-empty__art { display: none; }
+
+/* In Focus the active pane already occupies the workspace. Reserve the left
+   column for the preview and keep the text column's normal flex layout,
+   including notices, the pending stack, Find, and the anchored transcript. */
+@container cc-pane (min-width: 760px) {
+  .conv[data-live-view="focus"] {
+    --live-column: min(66%, calc(100% - 348px));
+    padding-inline-start: var(--live-column);
+  }
+  .conv[data-live-view="focus"] > .conv__voice {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--live-column);
+    padding: clamp(10px, 1.4cqw, 20px);
+    border-right: 1px solid var(--_cc-border-soft);
+    box-sizing: border-box;
+  }
+  .conv[data-live-view="focus"] > .conv-turn-rail { left: calc(var(--live-column) + 6px); }
+  .conv[data-live-view="focus"] > .composer { border-top: 1px solid var(--line); }
+}
+
+/* A portrait device keeps the preview near the camera and the keyboard
+   below the transcript. A small split or a keyboard must still leave room
+   to reach the call controls and to send a message. */
+@container cc-pane (max-width: 759px) and (min-height: 520px) {
+  .conv:is([data-live-view="focus"], [data-live-view="stage"]) > .conv__head-frame { order: -2; }
+  .conv:is([data-live-view="focus"], [data-live-view="stage"]) > .conv__voice { order: -1; }
+}
+@container cc-pane (max-height: 460px) {
+  .conv__voice { padding: 3px 8px 0; }
+  .conv[data-live-view] > .conv__body { flex-basis: 16px; }
+}
+
+/* Keep typing in the same input when media opens. Align Send with the draft
+   as in a short pane so video leaves room for the live transcript. */
+@container cc-pane (min-height: 441px) {
+  .conv[data-live-view] .composer__shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+  }
+  .conv[data-live-view] .composer__attachments { grid-column: 1 / -1; }
+  .conv[data-live-view] .composer__shell > * + * { margin-top: 0; }
+  .conv[data-live-view] :is(.composer__chip, .composer__spacer) { display: none; }
+  .conv[data-live-view] > .composer { padding-block: 7px; }
+  .conv[data-live-view] .composer__footer { margin-top: 4px; }
+}

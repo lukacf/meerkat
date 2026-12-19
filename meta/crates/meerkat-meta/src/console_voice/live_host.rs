@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::auth::{ConsoleLiveBindingAuthority, ConsoleLiveGrant};
+use super::instant::InstantBook;
 use super::summary_window::{SummaryCache, SummaryKey, recent_window};
 use super::{
     ConsoleVoiceController, ConsoleVoiceHost, ConsoleVoiceSession, VoiceCaptionBatch,
@@ -147,6 +148,10 @@ impl PublicGptLiveProvisionalCaptionSink for VoiceCaptionHub {
 }
 
 struct SharedHost {
+    /// Immutable for the authenticated registration, including replacement
+    /// channels opened under the same execution identity.
+    webrtc_camera: bool,
+    instant: Option<Arc<InstantBook>>,
     handle: meerkat_mob::MobHandle,
     // Exported with the voice host: the owning public view.
     identity_runtime: Option<crate::identity_first::PublicIdentityRuntime>,
@@ -260,6 +265,46 @@ impl ConsoleVoiceController {
         registration: PublicLiveRegistration,
         summary_override: Option<(LiveContextSummaryPolicy, String)>,
     ) -> Result<Self, String> {
+        Self::compose_live_host_with_peer(
+            runtime,
+            ctx,
+            service,
+            machine,
+            factory,
+            registration,
+            summary_override,
+            None,
+        )
+        .map(|(console, _)| console)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same console composition inputs with an optional host-registered peer"
+    )]
+    pub(crate) fn compose_live_host_with_peer<B: SessionAgentBuilder + 'static>(
+        runtime: &Arc<UnifiedRuntime>,
+        ctx: Arc<crate::live_wiring::GatewayLiveContext>,
+        service: Arc<PersistentSessionService<B>>,
+        machine: Arc<meerkat_runtime::MeerkatMachine>,
+        factory: meerkat::AgentFactory,
+        registration: PublicLiveRegistration,
+        summary_override: Option<(LiveContextSummaryPolicy, String)>,
+        external: Option<crate::live_wiring::ExternalLivePeer>,
+    ) -> Result<(Self, Option<LiveRpcHandler>), String> {
+        let instant = if registration.instant_connect {
+            #[cfg(test)]
+            let book = if summary_override.is_some() {
+                InstantBook::for_test()
+            } else {
+                InstantBook::configured()?
+            };
+            #[cfg(not(test))]
+            let book = InstantBook::configured()?;
+            Some(book)
+        } else {
+            None
+        };
         let summary_config = registration.summary.clone();
         let access = runtime
             .access_controller()
@@ -282,7 +327,7 @@ impl ConsoleVoiceController {
                 binding_authority: binding.clone(),
                 execution_identity: SessionLlmIdentity {
                     provider: meerkat_core::Provider::OpenAI,
-                    model: meerkat::GPT_LIVE_PUBLIC_MODEL.to_string(),
+                    model: registration.live_model().to_string(),
                     self_hosted_server_id: None,
                     provider_params: None,
                     auth_binding: Some(registration.binding.clone()),
@@ -348,13 +393,18 @@ impl ConsoleVoiceController {
                 captions: Arc::clone(&captions),
             }),
         );
-        let handler = crate::live_wiring::live_rpc_handler_with_console_policy(
-            ctx, service, machine, capability, summary,
+        let (handler, external) = crate::live_wiring::live_rpc_handler_with_console_policy(
+            ctx, service, machine, capability, summary, external,
         );
         let selection = serde_json::from_value(json!({ "version": "v1", "profile_id": PROFILE }))
             .map_err(|error| format!("invalid public live profile: {error}"))?;
-        Ok(Self {
+        let controller = Self {
+            instant: instant
+                .as_ref()
+                .map(|book| (Arc::clone(book), registration.webrtc_camera)),
             host: Some(Arc::new(Host(Arc::new(SharedHost {
+                webrtc_camera: registration.webrtc_camera,
+                instant,
                 handle: runtime.mob_handle(),
                 identity_runtime: runtime.identity_runtime(),
                 access,
@@ -367,7 +417,8 @@ impl ConsoleVoiceController {
             })))),
             ..Self::default()
         }
-        .with_arbiter(arbiter))
+        .with_arbiter(arbiter);
+        Ok((controller, external))
     }
 }
 
@@ -440,6 +491,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct ProviderCapture {
         creates: AtomicUsize,
+        preparation: StdMutex<Option<Value>>,
         body: StdMutex<Option<Value>>,
         disconnect: tokio::sync::Notify,
         disconnected: tokio::sync::Notify,
@@ -492,6 +544,20 @@ pub(crate) mod tests {
             use axum::extract::ws::{Message as SocketMessage, WebSocketUpgrade};
             use axum::response::IntoResponse as _;
             use axum::routing::{get, post};
+            async fn prepare(
+                State(capture): State<Arc<ProviderCapture>>,
+                axum::Json(body): axum::Json<Value>,
+            ) -> impl axum::response::IntoResponse {
+                *capture.preparation.lock().expect("prepare") = Some(body);
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(json!({
+                        "id":"provider-only-id",
+                        "expires_at":chrono::Utc::now().timestamp()+120,
+                        "transport":{"type":"webrtc","sdp":"v=0\r\nPREPARED_ANSWER"}
+                    })),
+                )
+            }
             async fn create(
                 State(capture): State<Arc<ProviderCapture>>,
                 axum::Json(body): axum::Json<Value>,
@@ -511,7 +577,16 @@ pub(crate) mod tests {
                 upgrade: WebSocketUpgrade,
             ) -> axum::response::Response {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    let session = json!({"id":"console_voice_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
+                    if capture.preparation.lock().expect("prepare").is_some() {
+                        let Some(Ok(SocketMessage::Text(text))) = socket.recv().await else {
+                            return;
+                        };
+                        let start: Value = serde_json::from_str(&text).expect("startup");
+                        assert_eq!(start["type"], "session.start");
+                        *capture.body.lock().expect("start") = Some(start);
+                    }
+                    let model = capture.body.lock().expect("capture").as_ref().expect("create body")["session"]["model"].clone();
+                    let session = json!({"id":"console_voice_fixture","model":model,"status":"active","expires_at":12345.5});
                     socket.send(SocketMessage::Text(json!({
                         "type":"session.started","event_id":"started","session":session
                     }).to_string().into())).await.expect("session started");
@@ -612,6 +687,7 @@ pub(crate) mod tests {
             let capture = Arc::new(ProviderCapture::default());
             let app = axum::Router::new()
                 .route("/health", get(|| async { "ok" }))
+                .route("/v1/live/connections", post(prepare))
                 .route("/v1/live/sessions", post(create))
                 .route("/v1/live/sessions/{session_id}/attach", get(attach))
                 .with_state(capture.clone());
@@ -753,22 +829,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn console_voice_actual_shared_host_opens_owned_pending_channel_without_mutating_background()
      {
-        exercise_shared_host(false, SummaryScenario::Success).await;
+        exercise_shared_host(false, SummaryScenario::Success, false).await;
+    }
+
+    #[tokio::test]
+    async fn console_voice_camera_selects_live_1_2_without_changing_receipt_custody() {
+        exercise_shared_host(false, SummaryScenario::Success, true).await;
     }
 
     #[tokio::test]
     async fn console_voice_actual_shared_host_closes_after_provider_disconnect() {
-        exercise_shared_host(true, SummaryScenario::Success).await;
+        exercise_shared_host(true, SummaryScenario::Success, false).await;
     }
 
     #[tokio::test]
     async fn console_voice_concurrent_summary_failure_is_typed_and_does_not_gate_activation() {
-        exercise_shared_host(false, SummaryScenario::Failure).await;
+        exercise_shared_host(false, SummaryScenario::Failure, false).await;
     }
 
     #[tokio::test]
     async fn console_voice_close_cancels_exact_pending_summary_and_fences_status() {
-        exercise_shared_host(false, SummaryScenario::CancelWhileGenerating).await;
+        exercise_shared_host(false, SummaryScenario::CancelWhileGenerating, false).await;
     }
 
     async fn wait_context(
@@ -1111,6 +1192,26 @@ pub(crate) mod tests {
         config: &Config,
         provider_url: &str,
     ) -> ConsoleVoiceController {
+        configured_console_host(
+            runtime,
+            service,
+            machine,
+            factory,
+            config,
+            provider_url,
+            false,
+        )
+    }
+
+    fn configured_console_host(
+        runtime: &Arc<UnifiedRuntime>,
+        service: &Arc<PersistentSessionService<meerkat::FactoryAgentBuilder>>,
+        machine: &Arc<meerkat_runtime::MeerkatMachine>,
+        factory: &meerkat::AgentFactory,
+        config: &Config,
+        provider_url: &str,
+        instant: bool,
+    ) -> ConsoleVoiceController {
         let policy = LiveContextSummaryPolicy::new(
             Arc::new(Summary {
                 calls: Arc::new(AtomicUsize::new(0)),
@@ -1123,9 +1224,10 @@ pub(crate) mod tests {
             Duration::from_secs(30),
         )
         .expect("summary policy");
-        let registration = PublicLiveRegistration::parse(&json!({
+        let registration = PublicLiveRegistration::parse_console(&json!({
             "principal":"voice@example.com","realm":"voice",
-            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin"
+            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin",
+            "instant_connect":instant, "webrtc_camera":instant
         }))
         .expect("registration");
         let ctx = Arc::new(crate::live_wiring::attach_live(
@@ -2250,7 +2352,11 @@ pub(crate) mod tests {
         runtime.shutdown().await;
     }
 
-    async fn exercise_shared_host(disconnect_provider: bool, scenario: SummaryScenario) {
+    async fn exercise_shared_host(
+        disconnect_provider: bool,
+        scenario: SummaryScenario,
+        camera: bool,
+    ) {
         let _guard = SHARED_HOST_TEST_LOCK.lock().await;
         let contract: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/console_voice_v1.json"))
@@ -2312,7 +2418,7 @@ pub(crate) mod tests {
         );
         let registration = PublicLiveRegistration::parse(&json!({
             "principal":"voice@example.com","realm":"voice",
-            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin"
+            "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin","webrtc_camera":camera
         }))
         .expect("registration");
         let ctx = Arc::new(crate::live_wiring::attach_live(
@@ -2428,6 +2534,40 @@ pub(crate) mod tests {
         assert_eq!(pending["target_identity"], "agent-a");
         assert_eq!(pending["capabilities"]["text_in"], false);
         assert_eq!(pending["capabilities"]["text_out"], false);
+        assert_eq!(pending["capabilities"]["video_in"], false);
+        assert_eq!(
+            pending.get("webrtc_camera"),
+            camera.then_some(json!(true)).as_ref()
+        );
+        let replayed = rpc(
+            &app,
+            &token,
+            "meta/console/voice/open",
+            json!({"identity":"agent-a","request_id":"voice-request"}),
+        )
+        .await;
+        assert_eq!(&replayed["result"], pending);
+        if camera {
+            // Exercise the replacement projection with distinct channel
+            // custody without asking the provider to rotate the session.
+            let slot = controller
+                .request_slot(
+                    "voice@example.com",
+                    &open_request("voice-request", "agent-a"),
+                )
+                .await
+                .expect("owned call");
+            let session = slot.state.lock().await.session.clone().expect("session");
+            let mut next = session.pending();
+            next.channel_id = "replacement-channel".into();
+            next.pending_receipt = "replacement-receipt".into();
+            let wire =
+                serde_json::to_value(session.bootstrap(next)).expect("replacement bootstrap");
+            assert_eq!(wire["webrtc_camera"], true);
+            assert_eq!(wire["channel_id"], "replacement-channel");
+            assert_eq!(wire["pending_receipt"], "replacement-receipt");
+            assert_eq!(wire["capabilities"]["video_in"], false);
+        }
         let context = wait_context(
             &app,
             &token,
@@ -2518,6 +2658,11 @@ pub(crate) mod tests {
             0,
             "readiness, summary, and pending open do not create a provider session"
         );
+        let offer = if camera {
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n"
+        } else {
+            "v=0\r\nCONSOLE_FIXTURE_OFFER"
+        };
         let answer = rpc(
             &app,
             &token,
@@ -2526,7 +2671,7 @@ pub(crate) mod tests {
                 "identity":"agent-a","channel_id":pending["channel_id"],
                 "pending_receipt":pending["pending_receipt"],
                 "readiness_receipt":registered["result"]["readiness_receipt"],
-                "token":pending["transport"]["token"],"offer_sdp":"v=0\r\nCONSOLE_FIXTURE_OFFER"
+                "token":pending["transport"]["token"],"offer_sdp":offer
             }),
         )
         .await;
@@ -2797,6 +2942,16 @@ pub(crate) mod tests {
             .expect("create body")
             .clone()
             .expect("provider created");
+        assert_eq!(
+            body["session"]["model"],
+            if camera {
+                "gpt-live-1.2"
+            } else {
+                "gpt-live-1.1"
+            }
+        );
+        assert_eq!(body["transport"]["sdp"], offer);
+        assert!(body["session"].get("video").is_none());
         // Meerkat 0.8.50: an open whose context summary is not ready yet (a
         // Late open) seeds the most recent committed turns verbatim as
         // startup input, at most
@@ -3026,6 +3181,286 @@ pub(crate) mod tests {
             status["result"]["phase"], "pending",
             "the answered channel is not yet acknowledged: {status}"
         );
+    }
+
+    #[tokio::test]
+    async fn console_voice_instant_connect_close_wins_while_the_answer_waits_for_its_webhook() {
+        let _guard = SHARED_HOST_TEST_LOCK.lock().await;
+        let rt = RealRuntime::start("instant-close").await;
+        let controller = configured_console_host(
+            &rt.runtime,
+            &rt.service,
+            &rt.machine,
+            &rt.factory,
+            &rt.config,
+            &rt.provider.url,
+            true,
+        );
+        let capture = &rt.provider.capture;
+        let principal = "voice@example.com";
+        let offer = "v=0\r\nOFFER";
+        let ticket = controller
+            .prepare(principal, None, "agent-a", None, offer)
+            .await
+            .expect("ticket");
+        let sent = capture
+            .preparation
+            .lock()
+            .expect("prepare")
+            .clone()
+            .expect("ticket request");
+        let request = super::super::VoiceRequest {
+            identity: "agent-a".to_string(),
+            request_id: "instant-close".to_string(),
+        };
+        let pending = serde_json::to_value(
+            controller
+                .open(principal, request.clone())
+                .await
+                .expect("open"),
+        )
+        .expect("pending handle");
+        let session = controller
+            .owned_session(principal, &request)
+            .await
+            .expect("session");
+        let registered = session
+            .dispatch(
+                None,
+                "meta/live/playback_owner/register",
+                json!({
+                    "identity":"agent-a","channel_id":pending["channel_id"],
+                    "pending_receipt":pending["pending_receipt"]
+                }),
+            )
+            .await
+            .expect("playback owner");
+        let params = json!({
+            "identity":"agent-a","channel_id":pending["channel_id"],
+            "pending_receipt":pending["pending_receipt"],
+            "readiness_receipt":registered["readiness_receipt"],
+            "token":pending["transport"]["token"],"offer_sdp":offer,
+        });
+        let mut prepared = params.clone();
+        prepared["preparation_id"] = ticket["preparation_id"].clone();
+        // Poll straight through to the absent webhook. A direct answer
+        // cannot take the pending offer out from under this attempt.
+        let mut answer = session.dispatch(None, "live/webrtc/answer", prepared);
+        assert!(futures::poll!(&mut answer).is_pending());
+        assert_eq!(
+            session.dispatch(None, "live/webrtc/answer", params).await,
+            Err(VoiceError::Busy)
+        );
+        controller
+            .close(principal, request)
+            .await
+            .expect("close before callback");
+        controller.instant_book().expect("book").connected(
+            sent["app"]["ref"].as_str().expect("reference"),
+            "console_voice_fixture".to_string(),
+        );
+        assert_eq!(answer.await, Err(VoiceError::Unauthorized));
+        assert!(capture.body.lock().expect("startup").is_none());
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
+        controller.shutdown().await.expect("voice shutdown");
+        rt.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn console_voice_instant_connect_keeps_private_start_bound_to_one_pending_answer() {
+        let _guard = SHARED_HOST_TEST_LOCK.lock().await;
+        let rt = RealRuntime::start("instant").await;
+        let controller = configured_console_host(
+            &rt.runtime,
+            &rt.service,
+            &rt.machine,
+            &rt.factory,
+            &rt.config,
+            &rt.provider.url,
+            true,
+        );
+        let (app, token) = console_app(&rt.runtime, &controller);
+        let capture = &rt.provider.capture;
+        let offer = "v=0\r\nCONSOLE_PREPARED_OFFER";
+        let ready = rpc(
+            &app,
+            &token,
+            "meta/console/voice/readiness",
+            json!({"identity":"agent-a"}),
+        )
+        .await;
+        assert_eq!(ready["result"]["instant_connect"], true, "{ready}");
+        assert_eq!(ready["result"]["webrtc_camera"], true);
+        assert!(capture.preparation.lock().expect("prepare").is_none());
+        assert_eq!(
+            controller
+                .prepare("other@example.com", None, "agent-a", None, offer)
+                .await,
+            Err(VoiceError::Unauthorized)
+        );
+
+        let response = rpc(
+            &app,
+            &token,
+            "meta/console/voice/prepare",
+            json!({"identity":"agent-a", "offer_sdp":offer}),
+        )
+        .await;
+        let ticket = &response["result"];
+        assert_eq!(ticket["answer_sdp"], "v=0\r\nPREPARED_ANSWER", "{response}");
+        assert!(ticket["expires_at"].is_u64());
+        assert!(ticket["preparation_id"].is_string());
+        assert!(!ticket.to_string().contains("provider-only-id"));
+        let sent = capture
+            .preparation
+            .lock()
+            .expect("prepare")
+            .clone()
+            .expect("ticket request");
+        assert_eq!(sent["transport"]["sdp"], offer);
+        assert!(sent.get("session").is_none());
+        let webhook_ref = sent["app"]["ref"].as_str().expect("opaque ref");
+        assert!(!ticket.to_string().contains(webhook_ref));
+        // A matching verified webhook alone can't spend the connection or
+        // expose any session context. A separate open and answer are needed.
+        let now = chrono::Utc::now().timestamp();
+        let event = json!({
+            "id":"evt_fixture","type":"live.transport.connected","object":"event",
+            "created_at":now,"data":{"type":"webrtc", "session_id":"console_voice_fixture",
+            "app":{"ref":webhook_ref}}
+        })
+        .to_string();
+        let signature = {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            use hmac::Mac as _;
+            let mut mac =
+                hmac::Hmac::<sha2::Sha256>::new_from_slice(b"test only").expect("fixture");
+            mac.update(format!("evt_fixture.{now}.{event}").as_bytes());
+            format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
+        };
+        for (signed, expected) in [
+            ("v1,invalid", axum::http::StatusCode::UNAUTHORIZED),
+            (signature.as_str(), axum::http::StatusCode::NO_CONTENT),
+            (signature.as_str(), axum::http::StatusCode::NO_CONTENT),
+        ] {
+            let callback = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/console/voice/transport-connected")
+                        .header("content-type", "application/json")
+                        .header("webhook-id", "evt_fixture")
+                        .header("webhook-timestamp", now.to_string())
+                        .header("webhook-signature", signed)
+                        .body(axum::body::Body::from(event.clone()))
+                        .expect("callback"),
+                )
+                .await
+                .expect("callback response");
+            assert_eq!(callback.status(), expected);
+        }
+        assert!(capture.body.lock().expect("startup").is_none());
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
+
+        let pending = open_pending_voice(&app, &token, "prepared-open").await;
+        let registered = rpc(
+            &app,
+            &token,
+            "meta/live/playback_owner/register",
+            json!({
+                "identity":"agent-a","channel_id":pending["channel_id"],
+                "pending_receipt":pending["pending_receipt"]
+            }),
+        )
+        .await;
+        let params = json!({
+            "identity":"agent-a","channel_id":pending["channel_id"],
+            "pending_receipt":pending["pending_receipt"],
+            "readiness_receipt":registered["result"]["readiness_receipt"],
+            "token":pending["transport"]["token"],"offer_sdp":offer,
+            "preparation_id":ticket["preparation_id"]
+        });
+        assert_eq!(
+            controller
+                .dispatch_channel(
+                    "voice@example.com",
+                    Some("different-private-owner"),
+                    "live/webrtc/answer",
+                    params.clone(),
+                )
+                .await,
+            Err(VoiceError::Unauthorized)
+        );
+        for (name, value) in [
+            ("offer_sdp", json!("different-offer")),
+            ("pending_receipt", json!("wrong")),
+            ("token", json!("wrong")),
+            ("preparation_id", Value::Null),
+        ] {
+            let mut invalid = params.clone();
+            invalid[name] = value;
+            let failed = rpc(&app, &token, "live/webrtc/answer", invalid).await;
+            assert!(failed["error"].is_object(), "{failed}");
+        }
+        let answer = rpc(&app, &token, "live/webrtc/answer", params.clone()).await;
+        assert_eq!(
+            answer["result"]["answer_sdp"], ticket["answer_sdp"],
+            "{answer}"
+        );
+        let replay = rpc(&app, &token, "live/webrtc/answer", params).await;
+        assert!(replay["error"].is_object(), "{replay}");
+        let status = rpc(
+            &app,
+            &token,
+            "meta/live/status",
+            json!({
+                "identity":"agent-a","channel_id":pending["channel_id"],
+                "pending_receipt":pending["pending_receipt"]
+            }),
+        )
+        .await;
+        assert_eq!(status["result"]["phase"], "pending", "{status}");
+        assert!(capture.body.lock().expect("startup").is_none());
+        let delivered = rpc(
+            &app,
+            &token,
+            "meta/console/voice/answer_received",
+            json!({
+                "identity":"agent-a","channel_id":pending["channel_id"],"request_id":"prepared-open"
+            }),
+        )
+        .await;
+        assert_eq!(delivered["result"]["accepted"], true, "{delivered}");
+        crate::test_wait::poll_until(
+            "prepared Console channel becomes active",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || {
+                let active = rpc(
+                    &app,
+                    &token,
+                    "meta/live/status",
+                    json!({
+                        "identity":"agent-a","channel_id":pending["channel_id"],
+                        "pending_receipt":pending["pending_receipt"]
+                    }),
+                )
+                .await;
+                active["result"]["phase"] == "active"
+            },
+        )
+        .await;
+        let start = capture
+            .body
+            .lock()
+            .expect("start")
+            .clone()
+            .expect("session.start");
+        assert_eq!(start["session"]["model"], "gpt-live-1.2");
+        assert!(start["session"]["instructions"].is_string());
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
+        controller.shutdown().await.expect("voice shutdown");
+        rt.runtime.shutdown().await;
     }
 
     /// The process-wide realtime open reservation is held: a probe is refused
@@ -3813,6 +4248,7 @@ impl SharedHost {
                 ..Deliveries::default()
             }),
             polls: StdMutex::new(HashMap::new()),
+            answering: Mutex::new(()),
         }))
     }
 }
@@ -3821,8 +4257,47 @@ fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Same scope at prepare and answer. Keep the optional key as a trailing
+/// element so an absent key cannot alias any present key, including "".
+fn preparation_key(grant: &ConsoleLiveGrant, identity: &str) -> Vec<String> {
+    let mut key = vec![
+        grant.principal.clone(),
+        identity.to_string(),
+        grant.identity.to_string(),
+        grant.session.to_string(),
+    ];
+    key.extend(grant.private_owner_key.clone());
+    key
+}
+
 #[async_trait]
 impl ConsoleVoiceHost for Host {
+    async fn prepare(
+        &self,
+        principal: &str,
+        private_owner_key: Option<&str>,
+        identity: &str,
+        spelled: Option<&str>,
+        offer_sdp: &str,
+    ) -> Result<Value, VoiceError> {
+        let book = self.0.instant.as_ref().ok_or(VoiceError::Unavailable)?;
+        let grant = self
+            .0
+            .target(principal, private_owner_key, identity, spelled)
+            .await?;
+        // The credential is resolved through the same binding and grant as
+        // the actual open. No member context or instructions leave here.
+        let reservation = book.reserve(preparation_key(&grant, identity))?;
+        let prepared = self
+            .0
+            .authority
+            .prepare_instant_connect(&grant.session, offer_sdp, reservation.webhook_ref())
+            .await
+            .map_err(|_| VoiceError::Unavailable)?;
+        check_share_access(&grant, &self.0.access, identity)?;
+        reservation.commit(prepared)
+    }
+
     async fn ready(
         &self,
         principal: &str,
@@ -3932,6 +4407,21 @@ struct HttpAuthority {
     access: AccessController,
 }
 
+fn check_share_access(
+    grant: &ConsoleLiveGrant,
+    controller: &AccessController,
+    identity: &str,
+) -> Result<(), VoiceError> {
+    let access = grant.access_view(controller);
+    if grant.revoked.load(Ordering::SeqCst)
+        || !access.allows_agent(ACTION_AGENT_VIEW, identity)
+        || !access.allows_agent(ACTION_AGENT_SEND, identity)
+    {
+        return Err(VoiceError::Unauthorized);
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl AuthenticatedHttpLiveAuthority for HttpAuthority {
     fn principal(&self) -> &meerkat_core::PrincipalRef {
@@ -3954,13 +4444,8 @@ impl AuthenticatedHttpLiveAuthority for HttpAuthority {
             operation,
             LiveOperation::Close | LiveOperation::Status | LiveOperation::PlaybackOwnerRevoke
         ) {
-            let access = self.grant.access_view(&self.access);
-            if self.grant.revoked.load(Ordering::SeqCst)
-                || !access.allows_agent(ACTION_AGENT_VIEW, &self.identity)
-                || !access.allows_agent(ACTION_AGENT_SEND, &self.identity)
-            {
-                return Err(VoiceError::Unauthorized.rpc_error());
-            }
+            check_share_access(&self.grant, &self.access, &self.identity)
+                .map_err(VoiceError::rpc_error)?;
         }
         Ok(())
     }
@@ -3990,6 +4475,9 @@ struct Session {
     deliveries: Mutex<Deliveries>,
     /// Status polls per channel until the channel is first seen active.
     polls: StdMutex<HashMap<String, PollTrace>>,
+    // Refuse concurrent answers on this exact call (including a direct
+    // negotiation racing a prepared one). Teardown never takes this lock.
+    answering: Mutex<()>,
 }
 
 impl Session {
@@ -4023,6 +4511,60 @@ impl Session {
                 "console voice status polls settled"
             );
         }
+    }
+
+    /// Exchange a one-use preparation for this pending channel's provider
+    /// transport. The regular strict answer below still checks both receipts
+    /// and owns delivery. The browser cannot supply a provider session id.
+    async fn bind_prepared(
+        &self,
+        private_owner_key: Option<&str>,
+        id: &str,
+        params: &Value,
+    ) -> Result<(), VoiceError> {
+        let book = self
+            .shared
+            .instant
+            .as_ref()
+            .ok_or(VoiceError::Unavailable)?;
+        if private_owner_key != self.grant.private_owner_key.as_deref() {
+            return Err(VoiceError::Unauthorized);
+        }
+        let pending = self.pending();
+        let meerkat_contracts::WireLiveTransportBootstrap::Webrtc { token, .. } =
+            &pending.transport
+        else {
+            return Err(VoiceError::InvalidRequest);
+        };
+        let field = |key: &str| params.get(key).and_then(Value::as_str);
+        if field("identity") != Some(self.identity.as_str())
+            || field("channel_id") != Some(pending.channel_id.as_str())
+            || field("pending_receipt") != Some(pending.pending_receipt.as_str())
+            || field("token") != Some(token.as_str())
+            || field("readiness_receipt").is_none_or(str::is_empty)
+        {
+            return Err(VoiceError::InvalidRequest);
+        }
+        let offer = field("offer_sdp").ok_or(VoiceError::InvalidRequest)?;
+        check_share_access(&self.grant, &self.shared.access, &self.identity)?;
+        let key = preparation_key(&self.grant, &self.identity);
+        // Only this call's answer is reserved. No registry, arbiter or
+        // delivery lock is held while waiting for the verified webhook.
+        let (prepared, session_id) = book.claim(id, &key, offer).await?;
+        check_share_access(&self.grant, &self.shared.access, &self.identity)?;
+        if self.pending().channel_id != pending.channel_id {
+            return Err(VoiceError::RequestConflict);
+        }
+        self.shared
+            .authority
+            .bind_instant_connect(
+                &meerkat_live::LiveChannelId::new(pending.channel_id),
+                &self.grant.session,
+                prepared,
+                session_id,
+            )
+            .await
+            .map_err(|_| VoiceError::HostFailed)
     }
 
     async fn call(
@@ -4123,7 +4665,7 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = pending.clone();
         Ok(Some(
-            json!({"required":true, "reason":reason, "replacement":pending,
+            json!({"required":true, "reason":reason, "replacement":self.bootstrap(pending),
                 "canonical_seed_cursor":replacement.canonical_seed_cursor()}),
         ))
     }
@@ -4131,6 +4673,10 @@ impl Session {
 
 #[async_trait]
 impl ConsoleVoiceSession for Session {
+    fn webrtc_camera(&self) -> bool {
+        self.shared.webrtc_camera
+    }
+
     fn pending(&self) -> PendingLiveChannelHandle {
         self.current
             .lock()
@@ -4206,12 +4752,33 @@ impl ConsoleVoiceSession for Session {
         self.captions.wait_read(channel, after, wait).await
     }
 
-    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, VoiceError> {
+    async fn dispatch(
+        &self,
+        private_owner_key: Option<&str>,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value, VoiceError> {
         let channel = params
             .get("channel_id")
             .and_then(Value::as_str)
             .ok_or(VoiceError::InvalidRequest)?
             .to_string();
+        let _answer = if method == meerkat_live::LIVE_WEBRTC_ANSWER_METHOD {
+            let guard = self.answering.try_lock().map_err(|_| VoiceError::Busy)?;
+            if let Some(id) = params
+                .as_object_mut()
+                .and_then(|p| p.remove("preparation_id"))
+            {
+                let id = id
+                    .as_str()
+                    .filter(|id| super::valid_request_atom(id))
+                    .ok_or(VoiceError::InvalidRequest)?;
+                self.bind_prepared(private_owner_key, id, &params).await?;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         if method == "meta/live/playback_owner/register" {
             let pending = self.pending();
             if params.get("pending_receipt").and_then(Value::as_str)

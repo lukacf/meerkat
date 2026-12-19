@@ -2292,6 +2292,7 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/live/open",
     "meta/console/send",
     crate::console_voice::VOICE_OPEN_METHOD,
+    crate::console_voice::VOICE_PREPARE_METHOD,
     "meta/console/recover_send",
     // Operator instruction writes: the mob's journal, which the
     // authoritative launch delivers to its members.

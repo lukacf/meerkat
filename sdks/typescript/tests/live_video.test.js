@@ -218,3 +218,66 @@ test("close stops capture immediately and detaches after an in-flight replaceTra
   assert.equal(session.sharing, false);
   assert.deepEqual(tracks, [device.track, null]);
 });
+
+test("external track acquisition is scoped to one share and never changes the microphone", async () => {
+  const { open, tracks, controller } = fixture();
+  const session = await open();
+  const first = camera().track;
+  const second = camera().track;
+  let firstSignal, secondSignal;
+  await session.startVideo(async signal => { firstSignal = signal; return first; });
+  await assert.rejects(session.startVideo(assert.fail), /already requested/);
+  assert.equal(firstSignal.aborted, false);
+  await session.stopCamera();
+  assert.equal(firstSignal.aborted, true);
+  assert.equal(first.readyState, "ended");
+  await session.startVideo(async signal => { secondSignal = signal; return second; });
+  controller.abort();
+  await session.close();
+  assert.equal(secondSignal.aborted, true);
+  assert.deepEqual(tracks, [first, null, second, null]);
+});
+
+test("aborted remote acquisition cannot replace a newer source even if it responds late", async () => {
+  const { open, tracks } = fixture();
+  const session = await open();
+  const delayed = deferred();
+  const old = camera().track;
+  const next = camera().track;
+  let lease;
+  const starting = session.startVideo(signal => { lease = signal; return delayed.promise; });
+  await session.stopCamera();
+  assert.equal(lease.aborted, true);
+  await session.startVideo(async () => next);
+  delayed.resolve(old);
+  await assert.rejects(starting, /cancelled/);
+  assert.equal(old.readyState, "ended");
+  assert.deepEqual(tracks, [next]);
+  assert.equal(session.sharing, true);
+  next.dispatchEvent(new Event("ended"));
+  assert.equal(session.sharing, false);
+  await session.close();
+});
+
+test("a non-video track never reaches the negotiated sender", async () => {
+  const { open, tracks } = fixture();
+  const session = await open();
+  const invalid = camera().track;
+  invalid.kind = "audio";
+  await assert.rejects(session.startVideo(async () => invalid), /No live camera track/);
+  assert.equal(invalid.readyState, "ended");
+  assert.deepEqual(tracks, []);
+  await session.close();
+});
+
+test("failed codec configuration retires the transceiver without opening the camera", async () => {
+  const { video, open } = fixture();
+  let retired = 0;
+  video.setCodecPreferences = () => { throw new Error("unsupported codec"); };
+  video.stop = () => { retired++; };
+  const session = await open();
+  assert.equal(retired, 1);
+  assert.equal(session.available, false);
+  await assert.rejects(session.startVideo(assert.fail), /unavailable/);
+  await session.close();
+});

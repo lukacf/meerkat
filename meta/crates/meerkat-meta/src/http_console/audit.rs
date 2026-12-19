@@ -43,6 +43,7 @@ pub(super) fn is_audited_console_method(method: &str) -> bool {
             "meta/console/send"
                 | "meta/console/recover_send"
                 | crate::console_voice::VOICE_OPEN_METHOD
+                | crate::console_voice::VOICE_PREPARE_METHOD
                 | "live/webrtc/answer"
         )
         && !method.starts_with("meta/live/")

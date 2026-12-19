@@ -424,6 +424,29 @@ video, `available` is false and the call can continue by voice. Stopping
 and restarting the camera reuses the same sender. An audio-only offer
 requires a new call to add video.
 
+A host that already owns a video source can supply a dedicated live
+`MediaStreamTrack` instead. For example, an authorized robot camera bridge
+could return the video track of its incoming WebRTC stream. The application
+owns device selection and permission. The callback below is application code.
+
+```ts
+shareRobotButton.onclick = async () => {
+  await video.startVideo(signal => acquireAuthorizedVideoTrack(signal));
+};
+```
+
+Listen for abort inside the callback to close the upstream subscription,
+including while the source is opening. If other consumers share a camera,
+hand the controller a dedicated track or clone. It stops that track on
+`stopCamera()`, hangup, or a failed attachment. End one share before starting
+another. A late track from an obsolete request is stopped. Keep media out
+of the control RPC and do not pass a URL or device credentials to the model.
+
+Hosts with their own SDP exchange can use `prepareGptLiveCamera` before
+`createOffer()` and `waitForLiveWebrtcIce` after `setLocalDescription()`.
+The former returns `undefined` without H.264. Keep the share action disabled
+until the same call is active and the controller reports `available`.
+
 Abort the call signal on teardown, including during setup. Once connected,
 `await video.close()` also stops capture and waits for detachment. The call
 owner still closes the channel, microphone and peer. Earlier images can

@@ -503,6 +503,7 @@ async fn a_mobs_selector_on_any_other_read_is_refused() {
         "meta/access/get",
         "meta/capabilities",
         "meta/console/send",
+        "meta/console/voice/prepare",
         "meta/console/voice/readiness",
         "meta/console/whoami",
         "meta/decisions/get",

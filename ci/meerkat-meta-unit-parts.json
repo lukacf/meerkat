@@ -46,6 +46,7 @@
       "console_member_ref::tests",
       "console_voice::body_read_counting_store",
       "console_voice::captions::contract_tests",
+      "console_voice::instant::tests",
       "console_voice::live_host::tests",
       "console_voice::summary::tests",
       "console_voice::summary_window::tests",

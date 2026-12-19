@@ -6,7 +6,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
 from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
@@ -119,6 +119,14 @@ class MetaBuilderConfig:
     # ``runtime_options.console_mcp`` (``console_mcp()``); ``None`` sends
     # nothing. After every earlier field too, for the same reason.
     console_mcp: bool | None = None
+    # Each host registration opts in independently.
+    console_voice_webrtc_camera: bool = False
+    console_voice_instant_connect: bool = False
+    console_voice_external_live_session_instructions: str | None = None
+    openai_live_webrtc_camera: bool = False
+    openai_live_playback_policy: Literal[
+        "caller_confirmed_snapshots", "provider_managed_unmeasured"
+    ] = "caller_confirmed_snapshots"
 
 
 class MetaBuilder:
@@ -509,8 +517,22 @@ class MetaBuilder:
         self._config.member_auth_binding = binding
         return self
 
-    def openai_live(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
-        """Install the public OpenAI Live (``gpt-live-1.1``) host registration.
+    def openai_live(
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        playback_policy: Literal[
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ] = "caller_confirmed_snapshots",
+    ) -> MetaBuilder:
+        """Install the public OpenAI Live stdio registration.
+
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 for a WebRTC peer
+        with optional video. Voice alone defaults to GPT Live 1.1.
+        Set ``playback_policy="provider_managed_unmeasured"`` for continuous
+        media without exact speaker receipts. Transcript rows retain explicit
+        unmeasured provenance. Owner registration and activation still apply.
 
         Serialized as ``runtime_options.openai_live``. Disabled by default and
         requires a gateway binary compiled with ``openai-live``. It exposes
@@ -519,20 +541,50 @@ class MetaBuilder:
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("openai_live requires OpenAiLiveGatewayConfig")
-        config.to_dict()
+        config.to_dict(webrtc_camera=webrtc_camera)
+        if playback_policy not in (
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ):
+            raise ValueError("invalid openai_live playback_policy")
+        self._config.openai_live_playback_policy = playback_policy
         self._config.openai_live_config = config
+        self._config.openai_live_webrtc_camera = webrtc_camera
         return self
 
-    def console_voice(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
+    def console_voice(
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        instant_connect: bool = False,
+        external_live_session_instructions: str | None = None,
+    ) -> MetaBuilder:
         """Register authenticated console voice via ``runtime_options.console_voice``.
 
         Requires persistent sessions, console auth, and an ``openai-live``
         gateway. The principal must match the authenticated console subject.
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 and let the caller
+        choose when to share a camera. Voice alone defaults to GPT Live 1.1.
+        Set ``instant_connect=True`` to let Console prepare a WebRTC ticket
+        without opening the microphone. Requires a configured Live webhook.
+        Supplying ``external_live_session_instructions`` also enables strict
+        stdio Live under the same principal, binding and playback policy.
+        Only those external calls use the supplied trusted instructions.
+        The ordinary WebSocket route remains a separate opt-in.
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("console_voice requires OpenAiLiveGatewayConfig")
-        config.to_dict()
+        config.to_console_dict(
+            webrtc_camera=webrtc_camera,
+            instant_connect=instant_connect,
+            external_live_session_instructions=external_live_session_instructions,
+        )
+        self._config.console_voice_instant_connect = instant_connect
+        self._config.console_voice_external_live_session_instructions = (
+            external_live_session_instructions
+        )
         self._config.console_voice_config = config
+        self._config.console_voice_webrtc_camera = webrtc_camera
         return self
 
     def experimental_live(

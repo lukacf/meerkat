@@ -29,7 +29,7 @@ import {
 } from "./models.js";
 import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
-import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
+import type { ConsoleVoiceGatewayConfig, ExperimentalLiveGatewayConfig, OpenAiLiveStdioConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
 import { checkedInitProgressHandler } from "./transport.js";
 import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
@@ -250,8 +250,8 @@ export interface MetaBuilderConfig {
   topologyProvider: TopologyProvider | null;
   jobCredentialResolver: JobCredentialResolver | null;
   experimentalLiveConfig: ExperimentalLiveGatewayConfig | null;
-  openaiLiveConfig: OpenAiLiveGatewayConfig | null;
-  consoleVoiceConfig?: OpenAiLiveGatewayConfig | null;
+  openaiLiveConfig: OpenAiLiveStdioConfig | null;
+  consoleVoiceConfig?: ConsoleVoiceGatewayConfig | null;
 }
 
 function defaultConfig(): MetaBuilderConfig {
@@ -640,13 +640,13 @@ export class MetaBuilder {
   }
 
   /**
-   * Install the public OpenAI Live (`gpt-live-1.1`) stdio registration
+   * Install the public OpenAI Live stdio registration
    * (`runtime_options.openai_live`).
    *
    * The gateway remains disabled when omitted. The selected binary must be
    * compiled with `openai-live`. Mutually exclusive with `experimentalLive`.
    */
-  openaiLive(config: OpenAiLiveGatewayConfig): this {
+  openaiLive(config: OpenAiLiveStdioConfig): this {
     this._config.openaiLiveConfig = config;
     return this;
   }
@@ -656,7 +656,7 @@ export class MetaBuilder {
    * Requires persistent sessions, console auth, and an `openai-live` gateway.
    * The principal must match the authenticated console subject.
    */
-  consoleVoice(config: OpenAiLiveGatewayConfig): this {
+  consoleVoice(config: ConsoleVoiceGatewayConfig): this {
     this._config.consoleVoiceConfig = config;
     return this;
   }

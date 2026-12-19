@@ -19,6 +19,10 @@ pub(super) struct SavedSource {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Source {
     Excerpt,
+    Installed {
+        raw_operation: Id,
+        receipt_sha256: super::ContentDigest,
+    },
     Report {
         max_age_seconds: u64,
     },
@@ -53,6 +57,11 @@ pub(super) fn inventory(
             let name = name.as_str();
             let source = if let Some(max_age_seconds) = records.report_max_age(name) {
                 Source::Report { max_age_seconds }
+            } else if let Some(read) = records.installed_read(name) {
+                Source::Installed {
+                    raw_operation: serde_json::from_value(read["raw_operation"].clone())?,
+                    receipt_sha256: serde_json::from_value(read["receipt_sha256"].clone())?,
+                }
             } else if let Some(public) = records.public_read(name) {
                 Source::Public {
                     public_search_count: public

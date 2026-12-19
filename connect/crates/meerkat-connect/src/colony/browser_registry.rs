@@ -1,7 +1,9 @@
 //! Explicit operator searches on the fixed public registry. Startup keeps one
 //! registry for its review. The running host renews its own across clients.
 use super::ContentDigest;
-use meerkat_connect::provisioning::research::registry::{Registry, RegistryPage, registry_after};
+use meerkat_connect::provisioning::research::registry::{
+    Registry, RegistryPageWithPackages, registry_after,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -29,7 +31,7 @@ impl Search {
         }
         let before = registry.remaining();
         let page = registry
-            .lookup_page(&self.keyword, self.after.as_ref())
+            .lookup_with_packages(&self.keyword, self.after.as_ref())
             .await;
         reply(page, before, registry.remaining())
     }
@@ -37,7 +39,11 @@ impl Search {
 
 // A failed outbound call still costs a search. Return a receipt so either
 // browser view can refresh the count without exposing transport details.
-fn reply(page: Result<RegistryPage>, before: usize, remaining: usize) -> Result<Receipt> {
+fn reply(
+    page: Result<RegistryPageWithPackages>,
+    before: usize,
+    remaining: usize,
+) -> Result<Receipt> {
     let result = match page {
         Ok(page) => serde_json::to_value(page).map_err(|_| "Registry evidence unavailable")?,
         Err(_) if remaining < before => json!({"registry_failed": true}),
@@ -120,7 +126,8 @@ mod tests {
         assert_eq!(window.remaining(), 8);
         let first = Instant::now();
         let next = ContentDigest::of_bytes(b"page");
-        let page = RegistryPage {
+        let page = RegistryPageWithPackages {
+            packages: vec![],
             listings: vec![],
             next_after: Some(next.clone()),
         };

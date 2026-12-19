@@ -5,13 +5,18 @@ The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
 Microsoft Learn and sends three reviewed requests to the team model.
+CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
+installed-read test. Set MEERKAT_TEST_COLONY_LIVE_PACKAGE=1 with the live config to
+send one workflow to the team after its approved package survives restart.
 """
 import asyncio
+from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -37,12 +42,12 @@ EXTRA_READ = {"member": "editor:main", "operation": "issues.read",
               "resource": "launch-issues", "purpose": "check-blockers"}
 
 
-def _team():
+def _team(*, optional_member="editor:main"):
     plan = json.loads(EXAMPLE.read_bytes())
     for member in plan["agent_classes"]:
         member.update(provider="anthropic", model="claude-opus-5-5")
-    editor = plan["requirements"]["editor:main"]
-    editor["may_request"] = [{**editor.pop("needs")[0], "review": "operator"}]
+    optional = plan["requirements"][optional_member]
+    optional["may_request"] = [{**optional.pop("needs")[0], "review": "operator"}]
     state = {"id": "briefing", "version": 1, "status": "ready", "blueprint": plan}
     return selected_team(state, state["id"], state["version"], sha256(export_team(plan)).hexdigest())
 
@@ -66,6 +71,180 @@ async def _running(client, digest, exited):
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
 async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
     await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True)
+
+
+def _package_request(home, numbers):
+    fixtures = home / "fixtures"
+    fixtures.mkdir(mode=0o700)
+    generator = (Path(__file__).resolve().parents[3] /
+                 "connect/crates/meerkat-connect/tests/provisioning/fixtures/generate.py")
+    subprocess.run([sys.executable, "-I", "-S", "-B", generator, fixtures, "--channel-id", *numbers], check=True)
+    archive = (fixtures / "slack/artifact.mcpb").read_bytes()
+    pin = sha256(archive).hexdigest()
+    schema = {"type": "object", "required": ["channel"], "additionalProperties": False,
+              "properties": {"channel": {"type": "string", "enum": ["launch"]}}}
+    return {"action": "inspect_package", "tool": "launch_channel", "publisher": "fixture",
+            "license": "fixture", "source": "https://example.org/releases", "operation": "channel_history",
+            "archive_url": "https://example.org/slack.mcpb", "archive_sha256": pin, "pin": pin,
+            "mirror_base64": b64encode(archive).decode("ascii"), "input_schema_json": json.dumps(schema),
+            "confirm": "example.org"}
+
+
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_HOST") and os.environ.get("CONNECT_FIXTURE_NODE"),
+            "requires the native colony host and a trusted Node 22.2+ executable")
+async def test_installed_read_requires_separate_install_binding_and_grant(tmp_path):
+    home = tmp_path.resolve()
+    node = which(os.environ["CONNECT_FIXTURE_NODE"])
+    assert node, "CONNECT_FIXTURE_NODE must select an executable"
+    # The host discovers Node on its own PATH. No setup request selects a path.
+    (home / "node").symlink_to(Path(node).resolve(strict=True))
+    config = (Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
+              if os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE") == "1" else None)
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                                      # Keep the fixture Node first. Live provider helpers need system tools.
+                                      "PATH": os.pathsep.join((str(home), os.defpath)) if config else str(home)})
+    team = _team(optional_member="research:main")
+    numbers = [str(100 + (uuid4().int % 900)) for _ in range(3)]
+    inspect = await asyncio.to_thread(_package_request, home, numbers)
+    read = {"identity": "research:main", "tool": inspect["tool"]}
+    access = {"operation": "messages.history", "resource": "launch-channel", "purpose": "collect-updates"}
+    scope = {"member": read["identity"], "tool": read["tool"], **access}
+
+    async def stop(instance, exited):
+        reply = await client.control(team.digest, {"action": "stop"}, instance)
+        assert reply == {"status": "stopped", "instance": instance}
+        assert await asyncio.to_thread(exited.wait, 10)
+
+    async def check_missing(plan, stale=None):
+        exited = await plan.deploy(str(uuid4()))
+        observed = await _running(client, team.digest, exited)
+        instance = observed["instance"]
+        try:
+            controls = await client.control(team.digest, {"action": "controls"}, instance)
+            if stale:
+                other, install = stale
+                await _expect_rejection(other.setup(install))
+                await _expect_rejection(other.setup(inspect))
+                assert other.services["installed"] == []
+            assert controls["reads"] == []
+            assert controls["missing_reads"] == [{"identity": read["identity"], **access}]
+            grant = {"action": "review", "operation": "grant", **read}
+            assert "error" in await client.control(team.digest, grant, instance)
+            return observed["generation"]
+        finally:
+            await stop(instance, exited)
+
+    async def installation(plan):
+        preview = (await plan.setup(inspect))["result"]
+        assert preview["local_mirror"] and preview["files"] == ["manifest.json", "server.mjs"]
+        assert preview["tool"] == read["tool"] and preview["input_schema_json"] == inspect["input_schema_json"]
+        assert preview["software"]["archive_sha256"] == inspect["pin"]
+        assert preview["software"]["raw_operation"] == inspect["operation"]
+        assert str(home) not in json.dumps(preview)
+        return {"action": "install_package", "review_id": preview["review_id"],
+                "review_sha256": preview["review_sha256"], "confirm": "install and allow launch"}
+
+    plan = await client.plan(team)
+    try:
+        await _expect_rejection(plan.setup(inspect))
+        startup = (await plan.setup({"action": "prepare", "bindings": [
+            {"kind": "text", "text": "Calendar checked on Thursday."}, {"kind": "skip"}]}))["result"]
+        await plan.setup({"action": "authorize", "review_id": startup["review_id"],
+                          "destination_sha256": startup["destination_sha256"], "confirm": team.project})
+        base, = plan.services["saved_sources"]
+        assert base["kind"] == "excerpt" and base["member"] == "editor:main"
+        generation = await check_missing(plan)
+    finally:
+        await plan.close()
+
+    plan = await client.plan(team)
+    try:
+        assert plan.services["allow_packages"] and plan.services["installed"] == []
+        missing, = plan.services["addition"]["missing"]
+        assert {key: missing[key] for key in scope} == scope
+        cancelled = await installation(plan)
+        await plan.setup({"action": "skip"})
+        await _expect_rejection(plan.setup(cancelled))
+        refused = await installation(plan)
+        await _expect_rejection(plan.setup({**refused, "confirm": "install"}))
+        await _expect_rejection(plan.setup(refused))
+        assert (await plan.setup({"action": "skip"}))["services"]["installed"] == []
+
+        approved = await installation(plan)
+        staged = (await plan.setup(approved))["result"]
+        await _expect_rejection(plan.setup(approved))
+        assert plan.services["installed"] == [staged] and staged["tool"] == read["tool"]
+        assert plan.services["saved_sources"] == [base] and not plan.services["additions_sha256"]
+        # Even a real launch after staging must leave the read unavailable.
+        other = await client.plan(team)
+        try:
+            assert await check_missing(plan, (other, await installation(other))) == generation
+        finally:
+            await other.close()
+    finally:
+        await plan.close()
+
+    plan = await client.plan(team)
+    try:
+        binding = {"kind": "installed", "receipt_sha256": staged["receipt_sha256"],
+                   "raw_operation": inspect["operation"], "public_arguments": {"channel": "launch"}}
+        prepare = {"action": "prepare", "bindings": [binding]}
+        # A receipt copied from a closed planner cannot select a new source.
+        await _expect_rejection(plan.setup(prepare))
+        confirmed = (await plan.setup(await installation(plan)))["result"]
+        assert confirmed["software"] == staged["software"]
+        binding["receipt_sha256"] = confirmed["receipt_sha256"]
+        for stale in ({"receipt_sha256": "0" * 64}, {"raw_operation": "other"}):
+            await _expect_rejection(plan.setup({**prepare, "bindings": [{**binding, **stale}]}))
+        await _expect_rejection(plan.setup({**prepare, "bindings": [{**binding, "public_arguments": {}}]}))
+        first = (await plan.setup(prepare))["result"]
+        await plan.setup({"action": "edit_addition"})
+        assert not plan.services["addition"]["pending"] and plan.services["installed"] == [confirmed]
+        await _expect_rejection(plan.setup({"action": "authorize", "review_id": first["review_id"],
+                                           "destination_sha256": first["destination_sha256"], "confirm": f"apply {first['epoch']}"}))
+        choice = (await plan.setup(prepare))["result"]
+        source = {**scope, "receipt_sha256": binding["receipt_sha256"], "raw_operation": inspect["operation"]}
+        assert choice["review"]["installed_reads"] == [{**source, "public_arguments": binding["public_arguments"]}]
+        assert not plan.services["ready"] and plan.services["saved_sources"] == [base]
+        pin = choice["destination_sha256"]
+        result = (await plan.setup({"action": "authorize", "review_id": choice["review_id"],
+                                    "destination_sha256": pin, "confirm": f"apply {choice['epoch']}"}))["result"]
+        assert result["addition_sha256"] == pin
+        saved = [base, {**source, "kind": "installed", "operator_reviewed": True}]
+        assert plan.services["saved_sources"] == saved
+        assert await client.control(team.digest, {"action": "status"}) == {"status": "absent"}
+    finally:
+        await plan.close()
+
+    instance = exited = None
+
+    async def restart(previous):
+        nonlocal instance, exited
+        if previous is not None:
+            await stop(previous, exited)
+            instance = None
+        restored = await client.plan(team)
+        try:
+            assert restored.services["ready"] and restored.services["saved_sources"] == saved
+            assert restored.services["additions_sha256"] == [pin]
+            assert "public_arguments" not in json.dumps(restored.services["saved_sources"])
+            exited = await restored.deploy(str(uuid4()))
+            observed = await _running(client, team.digest, exited)
+            instance = observed["instance"]
+            assert instance != previous and observed["generation"] == generation
+            if previous is not None and config is not None:
+                await _live_installed_read(client, team.digest, instance, numbers)
+            return instance
+        finally:
+            await restored.close()
+
+    try:
+        await restart(None)
+        await _exercise_revocation(client, team.digest, instance, read, restart=restart)
+    finally:
+        if instance is not None:
+            await stop(instance, exited)
 
 
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
@@ -113,6 +292,33 @@ async def test_packaged_workflow_reaches_both_results(tmp_path):
     config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
     assert config.is_absolute() and config.is_file()
     await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config)
+
+
+async def _live_installed_read(client, digest, instance, numbers):
+    async def command(action, **fields):
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    # Only the local fixture knows the three numbers. No model prompt,
+    # archive metadata or session history contains them before the call.
+    params = {"text": "Call launch_channel and report all three numbers in message order. Include every number."}
+    review = await command("run_once", flow="briefing", params_json=json.dumps(params))
+    receipt = await command("confirm", review_id=review["review_id"])
+    async with asyncio.timeout(180):
+        while True:
+            state = await command("controls")
+            if state["runs"]:
+                run, = state["runs"]
+                assert receipt["message"] == f"Workflow started. Run ID {run['run_id']}"
+                if run["completed_at"] is not None:
+                    assert run["status"] == "completed"
+                    break
+            await asyncio.sleep(1)
+    result = await command("run_results", run_id=run["run_id"])
+    reader, = (row for row in result["outputs"] if row["step"] == "research")
+    text = reader["text"]
+    for expected in numbers:
+        _, match, text = text.partition(expected)
+        assert match, "Missing or out-of-order message in the research step"
 
 
 async def _live_run(client, digest, instance, exited):

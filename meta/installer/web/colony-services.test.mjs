@@ -3,7 +3,8 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import React, { act } from "react";
 import { checkPreview, endpointHost, fixedArguments, prepareReads, savedSourceSummary, scopeKey, slackChannelIds, suggestedRows,
-  validRegistryLead } from "./colony-services.mjs";
+  validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
+import { packageError } from "./colony-package.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
@@ -106,6 +107,7 @@ test("a private preview can be edited, requires typed approval, and never enable
   const label = "Type trails to approve this service setup";
   await edit(label, "trails");
   await click("Edit sources");
+  assert.equal(calls.length, 1);
   await click("Review service access", { ...preview, review_id: "another" });
   assert.ok(button("Approve service setup").disabled);
   await edit(label, "trails");
@@ -2989,5 +2991,298 @@ test("a pasted Slack member ID survives link setup and both ID edits clear appro
   await act(async () => check.click());
   await edit("Your Slack member ID", "U456");
   assert.equal(check.checked, false);
+  assert.deepEqual(calls, []);
+});
+
+const archive_url = "https://releases.example.org/docs.mcpb", archive_sha256 = "9".repeat(64);
+const bundle = { name: "org.example/docs", version: "2.1.0", archive_url, archive_sha256 };
+const inspectPackage = { action: "inspect_package", tool: extension.tool, publisher: "example", license: "MIT",
+  source: "https://example.org/docs", operation: "get_docs", archive_url, archive_sha256, pin: archive_sha256,
+  input_schema_json: '{ "type": "object", "properties": { "id": {"type":"integer"} } }',
+  confirm: "releases.example.org" };
+const software = { publisher: inspectPackage.publisher, name: "docs", version: bundle.version, source: inspectPackage.source,
+  archive_url, archive_sha256, entrypoint: "lib/main.js", node_sha256: "a".repeat(64),
+  node_version: "v22.2.0", raw_operation: inspectPackage.operation, schema_sha256: "b".repeat(64) };
+const packageReview = { review_id: "package-1", review_sha256: "3".repeat(64), software,
+  local_mirror: false, tool: extension.tool, input_schema_json: inspectPackage.input_schema_json, license: "MIT",
+  description: "<b>Look up documents</b>", files: ["manifest.json", software.entrypoint] };
+const installed = { tool: extension.tool, receipt_sha256: "4".repeat(64), software };
+const installedRead = { ...localRead, tool: extension.tool, receipt_sha256: installed.receipt_sha256,
+  raw_operation: software.raw_operation, public_arguments: {} };
+const packageServices = { ...extending, allow_packages: true };
+const installedUpdate = { ...proposal, review: { local_read_v1: localRead,
+  source: { project: "trails", installed_reads: [installedRead] } } };
+const inspectLabel = "Download and inspect package";
+const installLabel = "Install and allow launch";
+const installPhrase = "install and allow launch";
+const installConfirm = "Type install and allow launch to approve this installation";
+const downloadConfirm = "Type releases.example.org to confirm the download host";
+
+async function fillPackage({ edit }, manual = true) {
+  if (manual) {
+    await edit("HTTPS release archive URL", archive_url);
+    await edit("Directory or release SHA-256", archive_sha256);
+  }
+  await edit("Publisher ID", inspectPackage.publisher);
+  await edit("License", inspectPackage.license);
+  await edit("HTTPS publisher citation", inspectPackage.source);
+  await edit("Raw read operation", inspectPackage.operation);
+  await edit("Public input schema JSON", inspectPackage.input_schema_json);
+}
+
+test("a package search, inspection, launch approval and new read update each require a separate decision", async t => {
+  const ui = await mount(t, packageServices);
+  const { edit, click, button, document, calls, ready, window } = ui;
+  await edit("Source", "installed");
+  await edit("Public keyword", "docs");
+  assert.deepEqual(calls, []);
+  await click("Search public registry for “docs”", { listings: [registryLead], packages: [], next_after: "8".repeat(64) });
+  assert.doesNotMatch(document.body.textContent, /maps.example.com/);
+  await click("Load more", { listings: [], packages: [bundle, { ...bundle, archive_url: "http://unsafe.invalid/pkg.mcpb" }] });
+  assert.doesNotMatch(document.body.textContent, /unsafe.invalid/);
+  await click("Fill archive URL and directory digest");
+  await fillPackage(ui, false);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  assert.equal(button(inspectLabel).disabled, true);
+  assert.match(document.body.textContent, /runs its selected Node executable/);
+  await edit("Independent SHA-256 pin", "a".repeat(64));
+  assert.equal(button(inspectLabel).disabled, true);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  assert.deepEqual(calls, [{ action: "registry", keyword: "docs", confirm: "search" },
+    { action: "registry", keyword: "docs", confirm: "search", after: "8".repeat(64) }]);
+  await click(inspectLabel, packageReview);
+  assert.deepEqual(calls.at(-1), inspectPackage);
+  for (const value of [...Object.values(software), packageReview.input_schema_json, packageReview.license, "manifest.json",
+    "Look up documents", packageReview.review_sha256, "without a sandbox", "files and network", "grant member access"])
+    assert.ok(document.body.textContent.includes(value), value);
+  assert.ok(!document.querySelector("b"));
+  await edit(installConfirm, "install");
+  assert.ok(button(installLabel).disabled);
+  await edit(installConfirm, installPhrase);
+  await click(installLabel, installed);
+  assert.deepEqual(calls.at(-1), { action: "install_package", review_id: "package-1",
+    review_sha256: packageReview.review_sha256, confirm: installPhrase });
+  assert.equal(calls.length, 4);
+  assert.ok(document.body.textContent.includes(inspectPackage.input_schema_json));
+  await click("Review additional services");
+  assert.equal(calls.length, 4);
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await click("Review additional services", installedUpdate);
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "installed",
+    receipt_sha256: installed.receipt_sha256, raw_operation: software.raw_operation, public_arguments: {} }] });
+  assert.match(document.body.textContent, /Grant this read separately.*Installed Node MCPB package.*get_docs.*Receipt SHA-256.*Fixed public arguments/);
+  assert.ok(button("Apply additional services").disabled);
+  assert.equal(ready.includes(true), false);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("editing a pending source keeps the new read and its draft and allows a replacement package inspection", async t => {
+  const view = { ...packageServices, installed: [installed] };
+  const ui = await mount(t, view);
+  const { edit, click, render, calls, document, button, ready } = ui;
+  await edit("Source", "installed");
+  await click("Use installed package");
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await click("Review additional services", installedUpdate);
+  await render({ ...view, addition: { ...view.addition, pending: true } });
+  await edit(`Type apply ${epoch} to approve this service setup`, "apply " + epoch);
+  await click("Edit sources", new Error("Host could not release the review"));
+  assert.match(document.body.textContent, /Host could not release/);
+  assert.ok(button("Apply additional services").disabled);
+  assert.ok(!button(inspectLabel));
+  await click("Edit sources", {});
+  await render(view);
+  assert.deepEqual(calls.slice(1), [{ action: "edit_addition" }, { action: "edit_addition" }]);
+  assert.match(document.body.textContent, /Source for the new local read.*learn-docs.*Installed package.*get_docs/s);
+  assert.ok(!button("Apply additional services"));
+  await click("Choose another package");
+  assert.ok(button("Use installed package"));
+  await fillPackage(ui);
+  const replacement = { archive_url: archive_url + ".new.mcpb", archive_sha256: "8".repeat(64) };
+  await edit("HTTPS release archive URL", replacement.archive_url);
+  await edit("Directory or release SHA-256", replacement.archive_sha256);
+  await edit("Independent SHA-256 pin", replacement.archive_sha256);
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, { ...packageReview, software: { ...software, ...replacement } });
+  assert.deepEqual(calls.at(-1), { ...inspectPackage, ...replacement, pin: replacement.archive_sha256 });
+  assert.ok(button(installLabel).disabled);
+  assert.ok(!ready.includes(true));
+});
+
+test("a refreshed pending update can release its review for package inspection without discarding the update", async t => {
+  const { edit, click, calls, render, button, ready } = await mount(t, { ...pending, allow_packages: true });
+  await edit("Source", "installed");
+  assert.ok(!button(inspectLabel));
+  await click("Edit sources", {});
+  await render({ ...stopped, allow_packages: true });
+  assert.deepEqual(calls, [{ action: "edit_addition" }]);
+  assert.ok(button(inspectLabel));
+  assert.ok(!button("Edit sources"));
+  assert.ok(!ready.includes(true));
+});
+
+test("a local copy never falls back to a download or sends a file path, even after changing release", async t => {
+  const ui = await mount(t, packageServices);
+  const { edit, click, button, document, window, calls } = ui;
+  await edit("Source", "installed");
+  await fillPackage(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  await edit("Archive source", "local");
+  const label = "Inspect local copy", confirm = "Type releases.example.org to confirm the provenance host";
+  const select = async bytes => {
+    const input = document.querySelector('input[type="file"]');
+    Object.defineProperty(input, "files", { configurable: true, value: [new window.File([bytes], "private-name.mcpb")] });
+    await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+    // jsdom FileReader completes on the next task after loadstart.
+    await act(async () => {
+      await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    });
+  };
+  await edit(confirm, inspectPackage.confirm);
+  assert.ok(button(label).disabled && !button(inspectLabel));
+  await select(new Uint8Array(512 * 1024 + 1));
+  await edit(confirm, inspectPackage.confirm);
+  assert.ok(button(label).disabled && !button(inspectLabel));
+  assert.match(document.body.textContent, /nonempty .mcpb file/);
+  await select(new Uint8Array([0, 255]));
+  assert.ok(button(label).disabled);
+  await edit(confirm, inspectPackage.confirm);
+  assert.equal(button(label).disabled, false);
+  await edit("HTTPS release archive URL", archive_url + ".other");
+  await edit("HTTPS release archive URL", archive_url);
+  await edit(confirm, inspectPackage.confirm);
+  assert.ok(button(label).disabled && !button(inspectLabel));
+  await select(new Uint8Array([0, 255]));
+  await edit(confirm, inspectPackage.confirm);
+  assert.deepEqual(calls, []);
+  await click(label, packageReview);
+  assert.deepEqual(calls, [{ ...inspectPackage, mirror_base64: "AP8=" }]);
+  assert.ok(!button(installLabel));
+  await select(new Uint8Array([0, 255]));
+  await edit(confirm, inspectPackage.confirm);
+  await click(label, { ...packageReview, local_mirror: true });
+  assert.match(document.body.textContent, /Local archive copy/);
+  assert.ok(button(installLabel).disabled);
+  await click("Edit package details");
+  assert.ok(button(label).disabled && !button(inspectLabel));
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("a mismatched package review or receipt cannot authorize a launch or a service binding", async t => {
+  const ui = await mount(t, packageServices);
+  const { edit, click, button, document, calls } = ui;
+  await edit("Source", "installed");
+  await fillPackage(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  for (const patch of [{ files: [] }, { files: [software.entrypoint, "../extra"] }, { tool: "other" },
+    { software: { ...software, archive_sha256: "a".repeat(64) } }, { software: { ...software, raw_operation: "another" } },
+    { input_schema_json: '{"type":"object"}' }, { review_sha256: "short" }]) {
+    await edit(downloadConfirm, inspectPackage.confirm);
+    await click(inspectLabel, { ...packageReview, ...patch });
+    assert.ok(!button(installLabel) && button(inspectLabel).disabled);
+  }
+  await edit(downloadConfirm, inspectPackage.confirm);
+  await click(inspectLabel, packageReview);
+  await edit(installConfirm, installPhrase);
+  await click(installLabel, { ...installed, software: { ...software, node_sha256: "f".repeat(64) } });
+  assert.match(document.body.textContent, /did not confirm the reviewed installation/);
+  assert.ok(!document.querySelector('[type="checkbox"]'));
+  assert.equal(calls.filter(row => row.action === "install_package").length, 1);
+  assert.ok(!button(installLabel));
+});
+
+test("only a stopped optional read can select a staged package for its own tool", async t => {
+  const { edit, render, document, click, calls } = await mount(t, { ...services, optional: [later], allow_packages: true });
+  assert.doesNotMatch(document.body.textContent, /Local Node MCPB package/);
+  await render({ ...stopped, allow_packages: 1 });
+  await click("Add optional services");
+  assert.doesNotMatch(document.body.textContent, /Local Node MCPB package/);
+  const item = { ...installed, tool: skipped.tool };
+  await render({ ...stopped, allow_packages: true, installed: [installed, item] });
+  await click("Add optional services");
+  await edit("Source", "installed");
+  assert.equal([...document.querySelectorAll("button")].filter(node => node.textContent === "Use installed package").length, 1);
+  await click("Use installed package");
+  await click("Add argument");
+  await edit("Name", "id");
+  await edit("Type", "integer");
+  await edit("Value", "120");
+  assert.deepEqual(calls, []);
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  const row = { ...need, resource: skipped.resource, tool: skipped.tool, receipt_sha256: item.receipt_sha256,
+    raw_operation: software.raw_operation, public_arguments: { id: 120 } };
+  const review = { project: "trails", installed_reads: [row] };
+  for (const patch of [{ receipt_sha256: "8".repeat(64) }, { public_arguments: {} }, { raw_operation: "another" },
+    { server: "other" }, { tool: later.tool }, { member: "another" }]) {
+    await click("Review additional services", { ...update, review: { ...review, installed_reads: [{ ...row, ...patch }] } });
+    assert.match(document.body.textContent, /does not match the selected reads/);
+  }
+  await click("Review additional services", { ...update, review });
+  assert.deepEqual(calls.at(-1).bindings, [{ kind: "installed", raw_operation: software.raw_operation,
+    receipt_sha256: item.receipt_sha256, public_arguments: { id: 120 } }, { kind: "skip" }]);
+  assert.match(document.body.textContent, /Installed Node MCPB package.*"id": 120.*Left unconfigured/s);
+});
+
+test("the installed source summary requires an optional scope, operation and receipt, independently of new installations", async t => {
+  const row = { ...localRead, tool: extension.tool, operator_reviewed: true, kind: "installed",
+    raw_operation: software.raw_operation, receipt_sha256: installed.receipt_sha256 };
+  const saved = { ...emptyTeam, optional: [extension], additions_sha256: [update.destination_sha256], saved_sources: [row] };
+  const { document, ready } = await mount(t, saved);
+  assert.match(document.body.textContent, /Optional sources.*Installed Node MCPB package.*get_docs.*Receipt SHA-256/);
+  assert.equal(ready.at(-1), true);
+  for (const patch of [{ kind: "excerpt" }, { operator_reviewed: false }, { receipt_sha256: "" }, { raw_operation: "" },
+    { origin: endpoint }, { account: "private" }, { public_arguments: {} }])
+    assert.equal(savedSourceSummary({ ...saved, saved_sources: [{ ...row, ...patch }] }), null);
+  const draft = { kind: "installed", installed, confirmed: true };
+  for (const view of [{ ...packageServices, required: [extension] },
+    { ...packageServices, optional: [extension], addition: null }, { ...extending, optional: [extension] },
+    { ...packageServices, optional: [later] }])
+    assert.throws(() => prepareReads(view, [draft]), /installed package/);
+});
+
+test("package suggestions require public directory evidence and inspection requires exact independent inputs", () => {
+  assert.ok(validRegistryPackage({ ...bundle, archive_url: "https://other.example.org/v1.2.3+tag/docs.mcpb" }));
+  for (const patch of [{ name: "docs" }, { version: " " }, { archive_sha256: "B".repeat(64) },
+    { archive_url: "https://127.0.0.1/docs.mcpb" }, { archive_url: "https://example.org/pkg.zip" },
+    { archive_url: "https://example.org/download.mcpb?code=x" }, { pin: archive_sha256 }])
+    assert.ok(!validRegistryPackage({ ...bundle, ...patch }));
+  assert.equal(packageError(inspectPackage), undefined);
+  for (const patch of [{ publisher: "MixedCase" }, { operation: "get docs" }, { license: "a\nb" },
+    { archive_url: "file:///docs.mcpb" }, { archive_url: "https://user@example.org/docs.mcpb" },
+    { source: "http://example.org/" }, { input_schema_json: "[]" }, { input_schema_json: "invalid" },
+    { input_schema_json: " ".repeat(16384) + '{"type":"object"}' }, { pin: archive_sha256 + "0" }])
+    assert.ok(packageError({ ...inspectPackage, ...patch }));
+});
+
+test("another setup action retires the single-use software review and its typed phrase", async t => {
+  const ui = await mount(t, { ...stopped, allow_packages: true });
+  const { edit, click, button, calls } = ui;
+  await click("Add optional services");
+  await edit("Source", "installed");
+  await fillPackage(ui);
+  await edit("Independent SHA-256 pin", archive_sha256);
+  const inspection = async () => {
+    await edit(downloadConfirm, inspectPackage.confirm);
+    await click(inspectLabel, { ...packageReview, tool: skipped.tool });
+  };
+  await inspection();
+  await edit(installConfirm, installPhrase);
+  await edit("Source", "public", 1);
+  await edit("Public keyword", "docs");
+  await click("Search public registry for “docs”", { listings: [] });
+  assert.ok(!button(installLabel));
+  await inspection();
+  assert.ok(button(installLabel).disabled);
+  assert.deepEqual(calls.map(row => row.action), ["inspect_package", "registry", "inspect_package"]);
+});
+
+test("an interrupted update reuses only the staged receipt and cannot inspect another release", async t => {
+  const retry = { ...packageServices, installed: [installed],
+    addition: { ...packageServices.addition, retry_sha256: update.destination_sha256 } };
+  const { edit, click, calls, button } = await mount(t, retry);
+  await edit("Source", "installed");
+  assert.ok(!button(inspectLabel));
+  await click("Use installed package");
+  assert.ok(!button(installLabel));
   assert.deepEqual(calls, []);
 });

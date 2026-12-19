@@ -131,6 +131,34 @@ async def test_extend_read_only_relays_a_scope_to_the_current_setup(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_software_inspection_and_installation_require_distinct_host_actions(api):
+    plan_id = (await api.post("plan")).json()["review_id"]
+    inspect = {"action": "inspect_package", "tool": "report", "publisher": "maps",
+               "license": "MIT", "source": "https://example.org/documentation",
+               "operation": "lookup", "archive_url": "https://example.org/maps.mcpb",
+               "archive_sha256": "a" * 64, "pin": "a" * 64, "input_schema_json": '{"type":"object"}',
+               "confirm": "example.org"}
+    install = {"action": "install_package", "review_id": str(uuid4()), "review_sha256": "b" * 64,
+               "confirm": "install and allow launch"}
+    for command in ({**inspect, "mirror_base64": None}, {**inspect, "mirror_base64": ""},
+                    {**inspect, "mirror_base64": "x" * 699_053}, {**inspect, "pin": None}, {**inspect, "archive_sha256": "BAD"},
+                    {**inspect, "node": "/bin/node"}, {**install, "argv": []},
+                    {**install, "review_id": "other"}, {**install, "review_sha256": "bad"},
+                    {**install, "confirm": True}, {**install, "grant": "report"}):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"services": api.plan.services, "result": {}}
+    for command in (inspect, {**inspect, "mirror_base64": "YWJj"}, install):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 200
+        api.plan.setup.assert_awaited_with(command)
+    api.plan.setup.reset_mock()
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    for command in (inspect, install):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+
+
 async def test_finder_confirmation_only_references_the_native_preview(api):
     review = (await api.post("plan")).json()
     plan_id = review["review_id"]

@@ -2,6 +2,7 @@
 //! never a destination document, state path, adapter name or grant.
 mod additions;
 mod finder;
+mod package;
 mod sources;
 use additions::Addition;
 
@@ -37,6 +38,7 @@ use uuid::Uuid;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Skip {},
+    EditAddition {},
     ExtendRead {
         member: Id,
         operation: Id,
@@ -65,6 +67,12 @@ pub(super) enum Action {
         confirm: String,
     },
     Registry(Search),
+    InspectPackage(Box<package::Inspect>),
+    InstallPackage {
+        review_id: Uuid,
+        review_sha256: ContentDigest,
+        confirm: String,
+    },
     LookupAccount {
         url: String,
         confirm: String,
@@ -107,6 +115,11 @@ pub(super) enum Command {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Binding {
     Skip {},
+    Installed {
+        receipt_sha256: ContentDigest,
+        raw_operation: Id,
+        public_arguments: PublicReadArguments,
+    },
     Text {
         text: String,
     },
@@ -217,6 +230,8 @@ pub(super) struct Review {
     interrupted: bool,
     question: Option<finder::Question>,
     registry: Registry,
+    package: Option<Box<package::Pending>>,
+    installed: BTreeMap<String, Value>,
     inventory: Option<PublicInventory>,
     inspected: BTreeMap<(String, Id), PublicInspection>,
 }
@@ -341,6 +356,18 @@ fn line(text: &str) -> Result<()> {
     Ok(())
 }
 
+// Resolve only host-selected absolute search directories. No browser or
+// directory metadata can supply the executable, its path or its arguments.
+fn node() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("node"))
+        .find(|path| path.is_file())?
+        .canonicalize()
+        .ok()
+}
+
 impl Review {
     pub(super) async fn open(
         team: &PortableTeam,
@@ -378,6 +405,8 @@ impl Review {
             interrupted: location == Directory::Interrupted,
             question: None,
             registry: Registry::default(),
+            package: None,
+            installed: BTreeMap::new(),
             inventory: None,
             inspected: BTreeMap::new(),
         };
@@ -540,6 +569,10 @@ impl Review {
                 );
             }
             view["local_reads"] = json!(update.local_reads);
+            if public && (node().is_some() || !self.installed.is_empty()) {
+                view["allow_packages"] = json!(true);
+                view["installed"] = json!(self.installed.values().collect::<Vec<_>>());
+            }
         }
         Ok(view)
     }
@@ -554,8 +587,64 @@ impl Review {
     ) -> Result<Value> {
         ReviewedFile::new(bytes, &self.team_digest)?;
         let question = self.question.take();
+        // Only the next action can consume an inspection. Never let it
+        // displace a destination review or grant a member access.
+        let package = self.package.take();
         if self.addition.as_ref().is_some_and(|a| a.refresh) {
             return Err("Reopen the stopped deployment before continuing.".into());
+        }
+        if matches!(
+            action,
+            Action::InspectPackage(_) | Action::InstallPackage { .. }
+        ) {
+            let addition = self
+                .addition
+                .as_ref()
+                .filter(|a| {
+                    allow_public(config) && a.has_choices() && a.proposal.is_none() && !a.retrying()
+                })
+                .ok_or("Review a stopped colony with a missing optional read first.")?;
+            let (selection, _) = self.observed.as_ref().ok_or("Missing stopped team.")?;
+            let project = team.definition.id.as_str();
+            let files = self.files(root)?;
+            let deployment = self.deployment(project, bytes, config, &files, None)?;
+            let claim = Box::pin(deployment.claim_addition_review(root, selection, || {
+                Ok(http::Accounts::open(project, None, config)?.0)
+            }))
+            .await?
+            .filter(|c| c.revision == addition.revision)
+            .ok_or("Review the current stopped team again.")?;
+            match action {
+                Action::InspectPackage(request) => {
+                    // Inspection is read-only. Release before the network request.
+                    // Install takes a new claim through the final staging write.
+                    drop(claim);
+                    if !addition
+                        .choices()?
+                        .iter()
+                        .any(|(_, tool, _)| *tool == request.tool)
+                    {
+                        return Err("Select a missing read on this team.".into());
+                    }
+                    let node = node().ok_or("No host Node installation available.")?;
+                    let (pending, view) = Box::pin(request.preview(&node)).await?;
+                    self.package = Some(Box::new(pending));
+                    return Ok(view);
+                }
+                Action::InstallPackage {
+                    review_id,
+                    review_sha256,
+                    confirm,
+                } => {
+                    let pending = package.ok_or("Inspect the package before installing.")?;
+                    let result =
+                        Box::pin(pending.install(root, review_id, review_sha256, &confirm)).await?;
+                    let tool = result["tool"].as_str().ok_or("Missing installed tool.")?;
+                    self.installed.insert(tool.to_owned(), result.clone());
+                    return Ok(result);
+                }
+                _ => unreachable!(),
+            }
         }
         if let Action::Account {
             server,
@@ -605,6 +694,12 @@ impl Review {
                 addition.extend(bytes, &files, scope)?;
                 self.inventory = None;
                 self.inspected.clear();
+                Ok(json!({}))
+            }
+            Action::EditAddition {} => {
+                if self.addition.is_none() || previous.is_none() {
+                    return Err("Review an addition before editing it.".into());
+                }
                 Ok(json!({}))
             }
             Action::Skip {} => {
@@ -803,6 +898,9 @@ impl Review {
                 self.inspected.insert(key, inspection);
                 Ok(result)
             }
+            Action::InspectPackage(_) | Action::InstallPackage { .. } => {
+                Err("Review a stopped colony first.".into())
+            }
             Action::Account { .. } => Err("Expected an authorized startup server.".into()),
         }
     }
@@ -822,11 +920,34 @@ impl Review {
         }
         let (mut snapshots, mut reports, mut routes, mut optional) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut installed = Vec::new();
         for ((scope, tool, server), binding) in requirements.into_iter().zip(bindings) {
             let mut route = row(scope, &tool, &server);
             let (operation, public_arguments, confirm) = match binding {
                 Binding::Skip {} if scope.operator_reviewed => continue,
                 Binding::Skip {} => return Err("A required read cannot be skipped.".into()),
+                Binding::Installed {
+                    receipt_sha256,
+                    raw_operation,
+                    public_arguments,
+                } => {
+                    self.installed
+                        .get(&tool)
+                        .filter(|value| {
+                            self.addition.is_some()
+                                && scope.operator_reviewed
+                                && allow_public(config)
+                                && value["receipt_sha256"] == receipt_sha256.as_str()
+                                && value["software"]["raw_operation"] == raw_operation.as_str()
+                        })
+                        .ok_or("Review the installed software for this optional read first.")?;
+                    installed.push(json!({
+                        "member":scope.member, "operation":scope.access.operation, "resource":scope.access.resource,
+                        "purpose":scope.purpose, "tool":tool, "receipt_sha256":receipt_sha256,
+                        "raw_operation":raw_operation, "public_arguments":public_arguments,
+                    }));
+                    continue;
+                }
                 Binding::Text { text } => {
                     // Browser textareas normalize pasted line endings to LF.
                     // Keep row and column boundaries in the approved snapshot.
@@ -941,16 +1062,27 @@ impl Review {
                 routes.push(route);
             }
         }
-        if snapshots.is_empty() && reports.is_empty() && routes.is_empty() && optional.is_empty() {
+        if installed.is_empty()
+            && snapshots.is_empty()
+            && reports.is_empty()
+            && routes.is_empty()
+            && optional.is_empty()
+        {
             return Err("Choose a source or skip optional setup.".into());
         }
-        StartupDraft::encode(
+        let bytes = StartupDraft::encode(
             team.definition.id.as_str(),
             &snapshots,
             &reports,
             &routes,
             &optional,
-        )
+        )?;
+        if installed.is_empty() {
+            return Ok(bytes);
+        }
+        let mut document: Value = serde_json::from_slice(&bytes)?;
+        document["installed_reads"] = Value::Array(installed);
+        draft::document_bytes(&document)
     }
 
     // Select through the same local authority as a native startup-account

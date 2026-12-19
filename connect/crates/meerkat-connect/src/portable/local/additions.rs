@@ -105,6 +105,13 @@ pub struct AdditionReview {
     pub retry_last: bool,
 }
 
+/// Keeps Meta's generation claim alive for a reviewed local operation.
+/// Drop this guard before opening or declaring a deployment.
+pub struct ClaimedAdditionReview {
+    pub revision: AdditionReview,
+    _claim: Box<meerkat_mobkit::UnifiedRuntimeBuilder>,
+}
+
 impl super::LocalDeployment<'_> {
     /// Observe a stopped team's stored definition under Meta's exclusive
     /// generation claim. No definition yet means the initial build is pending.
@@ -116,6 +123,20 @@ impl super::LocalDeployment<'_> {
         expected: &super::TeamSelection,
         preview: impl FnOnce() -> Result<std::sync::Arc<dyn meerkat_mcp::McpAuthResolver>>,
     ) -> Result<Option<AdditionReview>> {
+        Ok(self
+            .claim_addition_review(root, expected, preview)
+            .await?
+            .map(|claim| claim.revision))
+    }
+
+    /// Like [Self::addition_review], retaining exclusive access to the stopped
+    /// generation while the caller stages reviewed software for it.
+    pub async fn claim_addition_review(
+        &self,
+        root: &Path,
+        expected: &super::TeamSelection,
+        preview: impl FnOnce() -> Result<std::sync::Arc<dyn meerkat_mcp::McpAuthResolver>>,
+    ) -> Result<Option<ClaimedAdditionReview>> {
         let directory = self.directory(root);
         let store = super::selected_store(&directory)?.ok_or(CONFLICT)?;
         let selector = super::TeamSelector::new(&store, "local", self.project)?;
@@ -167,9 +188,12 @@ impl super::LocalDeployment<'_> {
         if selector.current().await?.as_ref() != Some(expected) {
             return Err(CONFLICT.into());
         }
-        Ok(Some(AdditionReview {
-            epoch: NonZeroU64::new(snapshot.epoch()).ok_or(CONFLICT)?,
-            retry_last,
+        Ok(Some(ClaimedAdditionReview {
+            revision: AdditionReview {
+                epoch: NonZeroU64::new(snapshot.epoch()).ok_or(CONFLICT)?,
+                retry_last,
+            },
+            _claim: Box::new(_claim),
         }))
     }
 }

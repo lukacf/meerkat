@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   approvalCommand, approvalText, checkPreview, endpointHost, hostedSource, matchesOptionalReads,
-  matchesInputs, prepareReads, publicResultLimit, registryKeyword, validRegistryLead, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
+  matchesInputs, packageAllowed, prepareReads, publicResultLimit, registryKeyword, validRegistryLead,
+  validRegistryPackage, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { PackageRead } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validProposedRead, validReadHint, validReadLabel, validReadOperation } from "./colony-reviews.mjs";
@@ -62,6 +64,10 @@ function listingKey({ name, version, endpoint, website }) {
   return JSON.stringify([name, version, endpoint, website]);
 }
 
+function packageKey({ name, version, archive_url, archive_sha256 }) {
+  return JSON.stringify([name, version, archive_url, archive_sha256]);
+}
+
 function RegistryListing({ item }) {
   return <>
     <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.endpoint}</code></p>
@@ -69,7 +75,7 @@ function RegistryListing({ item }) {
   </>;
 }
 
-export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, running = false }) {
+export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, running = false, packageSearch = false }) {
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const exhausted = remaining === 0;
   const details = useRef(null);
@@ -80,11 +86,18 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     }
   }, [fromFinder]);
 
+  function choose(value) {
+    select(value);
+    details.current.open = false;
+    details.current.querySelector("summary").focus();
+  }
+
   function search(after) {
     const previous = after ? listings : [];
     run({ action: "registry", keyword, confirm: "search", ...(after && { after }) }, result => {
       if (result.registry_failed) throw new Error("The last public registry search failed.");
-      const unique = new Map([...previous, ...result.listings].map(item => [listingKey(item), item]));
+      const results = packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
+      const unique = new Map([...previous, ...results].map(item => [packageSearch ? packageKey(item) : listingKey(item), item]));
       const token = result.next_after;
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
@@ -93,7 +106,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   }
 
   return <details ref={details}>
-    <summary>{running ? "Find a public server before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    <summary>{packageSearch ? "Find an MCPB package" : running ? "Find a public server before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
     {running && <p>Choosing an address does not contact the server or stop the colony.</p>}
     {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
       Choosing an address won’t contact the service or sign you in.</p>}
@@ -101,24 +114,27 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     {running ? <p role="status">The colony shares a limit of 8 searches per 15 minutes. Each additional page uses one search.
       {Number.isInteger(remaining) && ` ${remaining} remaining.`} Refresh after 15 minutes to check the remaining searches.</p>
       : exhausted ? <p role="status">No public registry searches remain in this setup.
-      You can still choose earlier results or enter a verified endpoint below.</p>
+      You can still choose earlier results or enter {packageSearch ? "package details" : "a verified endpoint"} below.</p>
       : <p>Each search or additional page uses one of 8 public searches shared across service setup.
         {Number.isInteger(remaining) && ` ${remaining} remaining.`}</p>}
     <Field label="Public keyword" value={keyword} maxLength={80} onChange={term => update({ keyword: term })} />
     <Action disabled={exhausted || !registryKeyword(keyword)} onClick={() => search()}>
       Search public registry{keyword && ` for “${keyword}”`}
     </Action>
-    {!!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
+    {packageSearch && !!listings?.length && <p>Unverified releases. Choosing a package replaces the package details
+      with only the archive URL and directory digest. Verify the release independently before inspection.</p>}
+    {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and endpoint independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
-    {listings?.map(item => <div key={listingKey(item)}>
+    {listings?.map(item => packageSearch ? <div key={packageKey(item)}>
+      <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
+      <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
+      <Action onClick={() => choose(item)}>Fill archive URL and directory digest</Action>
+    </div> : <div key={listingKey(item)}>
       <RegistryListing item={item} />
-      <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)} onClick={() => {
-        select(running ? item : item.endpoint);
-        details.current.open = false;
-        details.current.querySelector("summary").focus();
-      }}>{running ? "Keep for setup" : "Use this address"}</Action>
+      <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)}
+        onClick={() => choose(running ? item : item.endpoint)}>{running ? "Keep for setup" : "Use this address"}</Action>
     </div>)}
-    {emptyPage && <p role="status">No new eligible servers on this page.{!next && !exhausted && " Try another keyword."}</p>}
+    {emptyPage && <p role="status">No new eligible {packageSearch ? "packages" : "servers"} on this page.{!next && !exhausted && " Try another keyword."}</p>}
     {canFind && !url && emptyPage && !listings.length &&
       <p>For a public server address, try “Help me find a service” above and choose “Research with web search”.</p>}
     {next && <>
@@ -392,9 +408,13 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       {services.allow_public && services.profiles?.map(({ endpoint, operation }, i) =>
         <option key={i} value={`profile:${i}`}>{operation} · {endpoint}</option>)}
       {services.allow_public && <option value="public">Public MCP service or registry</option>}
+      {packageAllowed(services, optional) && <option value="installed">Local Node MCPB package</option>}
       <option value="text">Fixed excerpt</option>
       {!optional && services.allow_report && <option value="report">Local JSON report</option>}
     </Field>
+    {kind === "installed" && packageAllowed(services, optional) && <PackageRead draft={draft} change={change}
+      services={services} scope={scope} run={actions.run} Registry={Registry}
+      review={actions.packageReview} setReview={actions.setPackageReview} />}
     {kind === "text" && <>
       <p>This text keeps line breaks, tabs and spaces. It never refreshes. The member and its model
         can read the full excerpt when they have access. Omit secrets.</p>
@@ -437,7 +457,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
         <Field label="Verified account subject ID" value={draft.account} onChange={account => editPair({ account })} />
       </>}
     </>}
-    {!switchToSlack && (kind === "oauth" || kind === "hosted" || draft.inspection) && <>
+    {!switchToSlack && (kind === "oauth" || kind === "hosted" || draft.inspection || draft.installed) && <>
       <Arguments rows={draft.args} searching={!!draft.publicSearch} change={args => change({ args })} />
       {kind === "public" && <>
         <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
@@ -501,7 +521,7 @@ function Review({ prepared, services, edit, run }) {
     <p>{adding ? "Update" : "Destination"} SHA-256 <code>{destination_sha256}</code></p>
     <Field label={`Type ${confirmation} to approve this service setup`} value={confirm} onChange={setConfirm} />
     <div className="portable-export-actions">
-      <Action onClick={edit}>Edit sources</Action>
+      <Action onClick={() => { setConfirm(""); edit(); }}>Edit sources</Action>
       <Action primary disabled={confirm !== confirmation} onClick={() => run(approvalCommand(prepared, confirm))}>
         {adding ? "Apply additional services" : "Approve service setup"}
       </Action>
@@ -515,6 +535,11 @@ function ReviewedSources({ rows, services }) {
     <p>{row.operation} · {row.purpose} · Tool <code>{row.tool}</code></p>
     {row.data && <><p>Fixed excerpt</p><pre>{row.data.text}</pre></>}
     {row.path && <p>Live report · <code>{row.path}</code> · Maximum age {row.max_age_seconds} seconds</p>}
+    {row.receipt_sha256 && <>
+      <p>Installed Node MCPB package · <code>{row.raw_operation}</code></p>
+      <p>Receipt SHA-256 <code>{row.receipt_sha256}</code></p>
+      <p>Fixed public arguments</p><pre>{JSON.stringify(row.public_arguments, null, 2)}</pre>
+    </>}
     {row.server && <>
       <p>{row.server} · {row.url ?? hostedSource(services, row.hosted).endpoint} · {row.raw_operation}</p>
       {row.slack ? <>
@@ -535,7 +560,7 @@ function ReviewedSources({ rows, services }) {
 }
 
 const sourceKinds = {
-  excerpt: "Fixed excerpt", report: "Local JSON report", account: "Service with sign-in", public: "Public service",
+  installed: "Installed Node MCPB package", excerpt: "Fixed excerpt", report: "Local JSON report", account: "Service with sign-in", public: "Public service",
 };
 
 function SavedGroup({ title, rows, compact }) {
@@ -545,6 +570,7 @@ function SavedGroup({ title, rows, compact }) {
     <ul>{rows.map(row => <li key={scopeKey(row)}>
       <strong>{row.member}</strong> · {row.operation} on <strong>{row.resource}</strong> · Purpose {row.purpose}
       {row.kind && <small>{sourceKinds[row.kind]}
+        {row.kind === "installed" && <> · <code>{row.raw_operation}</code> · Receipt SHA-256 <code>{row.receipt_sha256}</code></>}
         {row.origin && <> · <code>{row.origin}</code></>}
         {row.kind === "public" && <> · {publicResultLimit(row)}</>}
         {row.public_search_count && <> · {row.public_search_count} approved search {row.public_search_count === 1 ? "phrase" : "phrases"}</>}
@@ -692,7 +718,7 @@ export function ColonyServices(props) {
   const { epoch, extension, retry_sha256 } = props.services.addition ?? {};
   // A catalog change retires any draft or review referencing its old pins and addresses.
   const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256,
-    props.services.hosted]);
+    props.services.hosted, props.services.allow_packages]);
   // An explicit choice can carry a search suggestion across the host's
   // transition into source setup. Drafts and approvals never cross it.
   const [chosenProposal, setChosenProposal] = useState(null);
@@ -732,6 +758,7 @@ function requestedScope(hint, optional, addition) {
 function ServiceEditor({ services, project, request, busy, onReady, requestedRead: handoff, chosenProposal, setChosenProposal }) {
   const [drafts, setDrafts] = useState({});
   const [inventory, setInventory] = useState(null);
+  const [packageReview, setPackageReview] = useState(null);
   const [prepared, setPrepared] = useState(null);
   const [finderId, setFinderId] = useState(null);
   const [editing, setEditing] = useState(!!services.addition?.pending);
@@ -775,7 +802,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     setError("");
     setNotice("");
     setChecking(true);
-    // Every setup action consumes the planner's previous Finder question.
+    // The host only retains an inspection or Finder question for the next action.
+    setPackageReview(null);
     setFinderId(null);
     if (["inspect", "discover"].includes(command.action)) setInventory(null);
     try {
@@ -814,6 +842,15 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     } catch (failure) { setError(failure.message); }
   }
 
+  // Package inspection requires the stopped host to release its pending
+  // proposal. Discarding the update would also remove the new read.
+  const releaseProposal = adding && addition.pending && !addition.retry_sha256 && services.allow_packages === true;
+  function editSources() {
+    if (releaseProposal) return run({ action: "edit_addition" }, () => setPrepared(null));
+    setPrepared(null);
+    setError("");
+  }
+
   function startRead(mode) {
     setCreating(mode);
     setChosenProposal(null);
@@ -826,9 +863,12 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
     return <Source key={key} scope={scope} services={choices} optional={optional} finderId={finderId}
       selected={scope === selected} registryLead={scope === selected ? lead : undefined}
       draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
+      packageReview={packageReview?.key === key ? packageReview.review : null}
+      setPackageReview={review => setPackageReview(review && { key, review })}
       discover={command => run(command, result => setInventory({ ...result, key }))}
       replace={draft => {
         setError("");
+        if (packageReview?.key === key) setPackageReview(null);
         if (inventory?.key === key && (drafts[key]?.source !== draft.source || drafts[key]?.url !== draft.url))
           setInventory(null);
         setDrafts(current => ({ ...current, [key]: draft }));
@@ -846,6 +886,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           Re-enter the same sources and approve them again to recover update SHA-256 <code>{addition.retry_sha256}</code>.</p>}
         {adding && addition.pending && !Object.keys(drafts).length && !addition.retry_sha256 &&
           <p role="status">An earlier review is pending. Enter the sources again or discard the update.</p>}
+        {releaseProposal && <Action onClick={editSources}>Edit sources</Action>}
         {interrupted && <p role="alert">The last setup stopped before the host saved its selection.
           Re-enter and approve the same choices to continue.</p>}
         {(required.length > 0 || optional.length > 0) &&
@@ -881,10 +922,8 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
           {adding ? "Review additional services" : skip && !interrupted ? "Continue without optional sources" : "Review service access"}
         </Action>
       </>}
-      {(!authorized || adding) && prepared && <Review prepared={prepared} services={choices} edit={() => {
-        setPrepared(null);
-        setError("");
-      }} run={run} />}
+      {(!authorized || adding) && prepared &&
+        <Review prepared={prepared} services={choices} edit={editSources} run={run} />}
       {adding && !addition.retry_sha256 &&
         <Action onClick={() => run({ action: "skip" })}>Discard service update</Action>}
       {authorized && !adding && creating && <NewRead members={services.extend_members ?? []}

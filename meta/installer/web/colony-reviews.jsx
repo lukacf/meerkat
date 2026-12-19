@@ -34,6 +34,17 @@ function GrantNotice({ duration }) {
     The grant does not schedule work or renew automatically. Core confirms the grant and its expiry.</p>;
 }
 
+function InstalledReadNotice({ read }) {
+  if (!read) return null;
+  return <div>
+    <p>Installed package · <code>{read.raw_operation}</code>. Each allowed call runs local code
+      with your operating system account’s file and network access.</p>
+    <p>Fixed public inputs</p>
+    <pre>{JSON.stringify(read.public_arguments, null, 2)}</pre>
+    <p>Installation receipt · <code>{read.receipt_sha256}</code></p>
+  </div>;
+}
+
 function ReadAccess({ row, disabled, review, windows }) {
   const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
   const operations = accessOperations(row);
@@ -42,6 +53,7 @@ function ReadAccess({ row, disabled, review, windows }) {
     <p>Purpose · {purpose}</p>
     <p>Tool · <code>{tool}</code>{server && <> · Server <code>{server}</code></>}</p>
     {row.public_read && <p>{publicResultLimit(row.public_read)}</p>}
+    <InstalledReadNotice read={row.installed_read} />
     <PublicSearchDetails read={row.public_read} />
     <details>
       <summary>Exact read scope</summary>
@@ -523,6 +535,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       <p>Tool · <code>{pending.details.read.tool}</code>
         {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
       {pending.details.read.public_read && <p>{publicResultLimit(pending.details.read.public_read)}</p>}
+      <InstalledReadNotice read={pending.details.read.installed_read} />
       <PublicSearchDetails read={pending.details.read.public_read} />
     </>}
     {pending.operation === "verify_inputs" && <p>The host will list tools on <code>{pending.details.read.server}</code> with

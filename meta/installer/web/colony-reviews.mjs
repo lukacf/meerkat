@@ -30,10 +30,19 @@ function validPublicRead({ public_read: read, server }) {
     endpointHost(read.url) && !publicSearchError(read.public_search, read.public_arguments);
 }
 
+function validInstalledRead(row) {
+  if (!Object.hasOwn(row, "installed_read")) return true;
+  const read = row.installed_read;
+  return row.server === null && !Object.hasOwn(row, "public_read") && object(read) &&
+    read.member === row.identity && read.tool === row.tool && read.operation === row.operation &&
+    read.resource === row.resource && read.purpose === row.purpose && readId(read.raw_operation) &&
+    text(read.receipt_sha256) && /^[a-f0-9]{64}$/.test(read.receipt_sha256) && object(read.public_arguments);
+}
+
 function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
-    !Object.hasOwn(row, "public_search") && validPublicRead(row) &&
+    !Object.hasOwn(row, "public_search") && validPublicRead(row) && validInstalledRead(row) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids) &&
     (row.account_phase === undefined || (text(row.server) && row.public_read == null &&
@@ -377,7 +386,7 @@ function matchesAccess(details, command, controls) {
   if (candidates?.length !== 1) return false;
   const [selected] = candidates;
   const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target,
-    row.public_arguments, row.public_read]);
+    row.public_arguments, row.public_read, row.installed_read]);
   if (!readScope(selected) || scope(selected) !== scope(read)) return false;
   // A local sign-in review can proceed even when the host cannot list grants.
   // Older hosts report the phase only in the review.

@@ -4,7 +4,7 @@ use super::*;
 use meerkat_connect::portable::local::{AdditionReview, Start};
 
 pub(super) struct Addition {
-    revision: AdditionReview,
+    pub(super) revision: AdditionReview,
     committed: Box<PortableTeam>,
     pub(super) local_reads: Vec<Value>,
     pub(super) extension: Option<Extension>,
@@ -117,6 +117,7 @@ impl Addition {
 }
 
 pub(super) struct Files {
+    store: std::sync::Arc<crate::installed::Store>,
     base: Option<Vec<u8>>,
     additions: Vec<Vec<u8>>,
 }
@@ -129,6 +130,7 @@ impl Files {
             let doc = doc.get("source").unwrap_or(&doc);
             for field in [
                 "snapshots",
+                "installed_reads",
                 "startup_reports",
                 "startup_http_reads",
                 "http_reads",
@@ -147,9 +149,25 @@ impl Files {
         bytes: &[u8],
         config: &Config,
     ) -> Result<(PortableTeam, super::super::DestinationReads)> {
+        if allow_public(config) {
+            let (team, sources) = meerkat_connect::portable::local::local_plan(
+                project,
+                bytes,
+                self.additions.iter().map(Vec::as_slice),
+            )?;
+            let records = super::super::DestinationReads::parse_with_installed_reads(
+                &team,
+                self.base.as_deref(),
+                sources,
+                |_, _| true,
+                report::source(),
+                self.store.clone(),
+            )?;
+            return Ok((team, records));
+        }
         let (team, records) =
             super::super::local_catalog(project, bytes, self.base.as_deref(), &self.additions)?;
-        if records.has_public_reads() && !allow_public(config) {
+        if records.has_public_reads() {
             return Err("Public reads are disabled by the destination host.".into());
         }
         Ok((team, records))
@@ -180,7 +198,11 @@ impl Review {
                 additions.push(bytes);
             }
         }
-        Ok(Files { base, additions })
+        Ok(Files {
+            base,
+            additions,
+            store: std::sync::Arc::new(crate::installed::Store::new(root)),
+        })
     }
 
     pub(super) fn deployment<'a>(
@@ -208,13 +230,14 @@ impl Review {
             additions.push(ReviewedFile::new(&proposal.bytes, &proposal.digest)?);
         }
         if allow_public(config) {
-            LocalDeployment::with_public_reads(
+            LocalDeployment::with_installed_reads(
                 project,
                 reviewed,
                 base,
                 additions,
                 |_, _| true,
                 report::source(),
+                files.store.clone(),
             )
         } else {
             LocalDeployment::with_reports(
@@ -251,9 +274,22 @@ impl Review {
         let mut interrupted = None;
         let retry = if revision.retry_last {
             let last = files.additions.pop().ok_or("Missing pinned read.")?;
-            interrupted = serde_json::from_slice::<Value>(&last)?
-                .get("local_read_v1")
-                .cloned();
+            let document = serde_json::from_slice::<Value>(&last)?;
+            interrupted = document.get("local_read_v1").cloned();
+            // The reviewed pin of the interrupted file, never a new browser
+            // selection, determines which installation can be used on retry.
+            let source = document.get("source").unwrap_or(&document);
+            for row in source["installed_reads"].as_array().into_iter().flatten() {
+                let pin = serde_json::from_value::<ContentDigest>(row["receipt_sha256"].clone())?;
+                let tool = row["tool"].as_str().ok_or("Missing approved tool.")?;
+                let software = files.store.review(&pin)?;
+                self.installed.insert(
+                    tool.to_owned(),
+                    json!({
+                        "tool":tool, "receipt_sha256":pin, "software":software,
+                    }),
+                );
+            }
             Some(pins.last().ok_or("Missing addition pin.")?.clone())
         } else {
             None

@@ -20,10 +20,19 @@ export function registryKeyword(term) {
 // same-origin website are only consistency checks, never proof of ownership.
 const registryTerm = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(value);
 
-function registryAddress(value, limit) {
+function directoryHost(host) {
+  const labels = host.split(".");
+  const suffix = labels.at(-1);
+  return host.length <= 253 && labels.length > 1 && /^[a-z]{2,}$/.test(suffix) &&
+    !["localhost", "local", "internal", "invalid", "test", "example", "onion", "arpa", "home", "lan"].includes(suffix) &&
+    labels.every(label => /^[a-z0-9-]{1,63}$/.test(label) && !label.startsWith("-") &&
+      !label.endsWith("-") && !label.startsWith("xn--"));
+}
+
+function registryAddress(value, limit, path = /^[a-zA-Z0-9/_~.-]+$/) {
   if (typeof value !== "string" || value.length > limit || !endpointHost(value)) return;
   const url = new URL(value);
-  if (url.href === value && !url.port && /^[a-zA-Z0-9/_~.-]+$/.test(url.pathname)) return url;
+  if (url.href === value && !url.port && path.test(url.pathname)) return url;
 }
 
 export function validRegistryLead(item) {
@@ -35,17 +44,23 @@ export function validRegistryLead(item) {
   const [namespace, slug, extra] = name.split("/");
   if (!registryTerm(slug) || extra !== undefined || !namespace.includes(".")) return false;
   const url = registryAddress(endpoint, 512);
-  if (!url || url.hostname.length > 253) return false;
-  const labels = url.hostname.split(".");
-  const suffix = labels.at(-1);
+  if (!url || !directoryHost(url.hostname)) return false;
   const domain = namespace.split(".").reverse().join(".");
-  if ((url.hostname !== domain && !url.hostname.endsWith("." + domain)) ||
-      !/^[a-z]{2,}$/.test(suffix) ||
-      ["localhost", "local", "internal", "invalid", "test", "example", "onion", "arpa", "home", "lan"].includes(suffix) ||
-      !labels.every(label => /^[a-z0-9-]{1,63}$/.test(label) && !label.startsWith("-") &&
-        !label.endsWith("-") && !label.startsWith("xn--"))) return false;
+  if (url.hostname !== domain && !url.hostname.endsWith("." + domain)) return false;
   return !Object.hasOwn(item, "website") ||
     (website !== endpoint && registryAddress(website, 256)?.origin === url.origin);
+}
+
+// Release hosting may differ from the publisher domain. A directory
+// digest is a claim, never a substitute for the operator’s independent pin.
+export function validRegistryPackage(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 4 ||
+      typeof item.name !== "string" || !registryTerm(item.version) ||
+      typeof item.archive_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(item.archive_sha256)) return false;
+  const [namespace, slug, extra] = item.name.split("/");
+  const url = registryAddress(item.archive_url, 512, /^[a-zA-Z0-9/_~.+-]+$/);
+  return extra === undefined && registryTerm(slug) && directoryHost(namespace.split(".").reverse().join(".")) &&
+    !!url && directoryHost(url.hostname) && /\/[^/]+\.mcpb$/.test(url.pathname);
 }
 
 // Preserve the entire suggested object and its types or offer manual entry.
@@ -195,7 +210,17 @@ function slackBinding(draft) {
   return { kind: "slack", account, slack, channel, limit: Number(limit), confirm: "read" };
 }
 
-function binding(draft, services, optional) {
+export function packageAllowed(services, optional) {
+  return optional && !!services.addition && services.allow_packages === true;
+}
+
+export function installedCall({ raw_operation, receipt_sha256 }) {
+  return typeof receipt_sha256 === "string" && /^[a-f0-9]{64}$/.test(receipt_sha256) &&
+    typeof raw_operation === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,191}$/.test(raw_operation) &&
+    !raw_operation.split("/").some(part => ["", ".", ".."].includes(part));
+}
+
+function binding(draft, services, optional, tool) {
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
   if (draft.publicSearch !== undefined && kind !== "public")
     throw new Error("Search phrases require a public service without sign-in.");
@@ -211,6 +236,14 @@ function binding(draft, services, optional) {
     if (!path?.startsWith("/") || !/^[1-9]\d*$/.test(age) || Number(age) > 604800)
       throw new Error("Enter an absolute report path and an age between 1 and 604800 seconds.");
     return { kind, path, max_age_seconds: Number(age) };
+  }
+  if (kind === "installed") {
+    const { installed } = draft;
+    const call = { receipt_sha256: installed?.receipt_sha256, raw_operation: installed?.software?.raw_operation };
+    if (!packageAllowed(services, optional) || !tool || installed?.tool !== tool || !installedCall(call))
+      throw new Error("Choose an installed package for this optional read.");
+    if (confirmed !== true) throw new Error("Verify the installed operation and its full read scope.");
+    return { kind, ...call, public_arguments: fixedArguments(args) };
   }
   if (kind === "slack") return slackBinding(draft);
   if ((kind === "oauth" || kind === "public") && slackAddress(url))
@@ -244,8 +277,8 @@ function binding(draft, services, optional) {
 
 export function prepareReads(services, drafts) {
   const scopes = [...services.required, ...(services.optional ?? [])];
-  const bindings = scopes.map(({ member, resource }, index) => {
-    try { return binding(drafts[index], services, index >= services.required.length); }
+  const bindings = scopes.map(({ member, resource, tool }, index) => {
+    try { return binding(drafts[index], services, index >= services.required.length, tool); }
     catch (error) { throw new Error(`${member} · ${resource} — ${error.message}`); }
   });
   const slackReads = bindings.filter(row => row.kind === "slack").length;
@@ -293,7 +326,7 @@ export function matchesOptionalReads({ addition, required, optional, authorized,
 }
 
 const savedFields = new Set(["member", "operation", "resource", "purpose", "tool", "operator_reviewed", "kind",
-  "origin", "max_age_seconds", "public_result_kib", "public_search_count"]);
+  "origin", "max_age_seconds", "public_result_kib", "public_search_count", "receipt_sha256", "raw_operation"]);
 
 function validSavedSource(row) {
   if (!row || typeof row !== "object" || Array.isArray(row) ||
@@ -301,6 +334,8 @@ function validSavedSource(row) {
       ![row.member, row.operation, row.resource, row.purpose].every(value => typeof value === "string" && value.trim()) ||
       typeof row.tool !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(row.tool) ||
       typeof row.operator_reviewed !== "boolean") return false;
+  if (Object.hasOwn(row, "receipt_sha256") !== (row.kind === "installed") ||
+      Object.hasOwn(row, "raw_operation") !== (row.kind === "installed")) return false;
   const remote = row.kind === "account" || row.kind === "public";
   if (Object.hasOwn(row, "origin") !== remote ||
       (Object.hasOwn(row, "public_result_kib") && (row.kind !== "public" || ![16, 64].includes(row.public_result_kib))) ||
@@ -318,6 +353,7 @@ function validSavedSource(row) {
   }
   if (row.kind === "report") return !row.operator_reviewed && Number.isInteger(row.max_age_seconds) &&
     row.max_age_seconds >= 1 && row.max_age_seconds <= 604800;
+  if (row.kind === "installed") return row.operator_reviewed && installedCall(row);
   return row.kind === "excerpt";
 }
 
@@ -366,10 +402,10 @@ export function savedSourceSummary(services) {
 }
 
 export function reviewGroups(review) {
-  const { snapshots = [], startup_reports = [], startup_http_reads = [], http_reads = [] } = review;
+  const { snapshots = [], startup_reports = [], startup_http_reads = [], http_reads = [], installed_reads = [] } = review;
   return {
     required: [...snapshots.filter(row => row.operator_reviewed === false), ...startup_reports, ...startup_http_reads],
-    optional: [...snapshots.filter(row => row.operator_reviewed === true), ...http_reads],
+    optional: [...snapshots.filter(row => row.operator_reviewed === true), ...http_reads, ...installed_reads],
   };
 }
 
@@ -387,6 +423,10 @@ function matchesSource(section, row, scope, selected, optional, services) {
   } else if (selected.kind === "report") {
     if (optional || section !== "startup_reports") return false;
     expected = { ...local, path: selected.path, max_age_seconds: selected.max_age_seconds };
+  } else if (selected.kind === "installed") {
+    if (section !== "installed_reads" || !packageAllowed(services, optional) || !installedCall(selected)) return false;
+    const { raw_operation, receipt_sha256, public_arguments } = selected;
+    expected = { member, operation, resource, purpose, tool, raw_operation, receipt_sha256, public_arguments };
   } else if (selected.kind === "slack") {
     if (section !== (optional ? "http_reads" : "startup_http_reads") || !server) return false;
     try {
@@ -436,8 +476,10 @@ function matchesSources(review, services, bindings) {
   if (!pending.size) return false;
   for (const [section, rows] of Object.entries(review)) {
     if (section === "project") continue;
-    if (!["snapshots", "startup_reports", "startup_http_reads", "http_reads"].includes(section) ||
-        !Array.isArray(rows) || (!rows.length && services.addition?.extension)) return false;
+    if (!Array.isArray(rows) || (!rows.length && services.addition?.extension)) return false;
+    if (section === "installed_reads") {
+      if (!rows.length || !packageAllowed(services, true)) return false;
+    } else if (!["snapshots", "startup_reports", "startup_http_reads", "http_reads"].includes(section)) return false;
     for (const row of rows) {
       const key = row && scopeKey(row);
       const choice = pending.get(key);

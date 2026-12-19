@@ -31,6 +31,9 @@ pub(super) fn report(row: &Read) -> Value {
 
 pub(super) fn report_with_destination(row: &Read, destination: &super::DestinationReads) -> Value {
     let mut value = report(row);
+    if let Some(installed) = destination.installed_read(row.name.as_str()) {
+        value["installed_read"] = installed;
+    }
     if let Some(public) = destination.public_read(row.name.as_str()) {
         value["public_read"] = public;
     }
@@ -53,6 +56,11 @@ fn show(row: &Read, number: usize) {
 impl Review {
     fn show_read(&self, row: &Read, number: usize) {
         show(row, number);
+        if let Some(installed) = self.installed_reads.get(row.name.as_str()) {
+            println!(
+                "  Installed software runs as this OS user with the reviewed arguments   {installed}"
+            );
+        }
         if let Some(public) = self.public_reads.get(row.name.as_str()) {
             println!("  Public read without an account   {public}");
         }
@@ -592,6 +600,7 @@ pub(super) struct Review {
     pub managed: bool,
     pub allow_public: bool,
     pub public_reads: BTreeMap<String, Value>,
+    pub installed_reads: BTreeMap<String, Value>,
     pub names: super::draft::Names,
     pub daily_draft: super::daily::Draft,
     pub playtest_runner: Option<super::runner::Runner>,

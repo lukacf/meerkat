@@ -83,6 +83,7 @@ impl Inputs<'_> {
             let doc: Value = serde_json::from_slice(bytes)?;
             for field in [
                 "snapshots",
+                "installed_reads",
                 "startup_reports",
                 "startup_http_reads",
                 "http_reads",
@@ -139,6 +140,25 @@ impl Inputs<'_> {
         // scope. Unwrap only the additions already approved at startup.
         let (team, mut additions) = self.reviewed_plan()?;
         additions.push(bytes);
+        #[cfg(unix)]
+        let sources = if let Some(root) = self
+            .options
+            .state_dir
+            .as_deref()
+            .filter(|_| super::allow_public(self.config))
+        {
+            super::DestinationReads::parse_with_installed_reads(
+                &team,
+                self.destination,
+                additions,
+                |_, _| true,
+                super::report::source(),
+                std::sync::Arc::new(super::installed::Store::new(root)),
+            )?
+        } else {
+            catalog_sources(&team, self.destination, additions)?
+        };
+        #[cfg(not(unix))]
         let sources = catalog_sources(&team, self.destination, additions)?;
         if sources.has_public_reads() && !super::allow_public(self.config) {
             return Err(

@@ -14,6 +14,8 @@ mod daily;
 mod draft;
 mod finder;
 mod http;
+#[cfg(unix)]
+mod installed;
 mod managed;
 mod open;
 mod operator;
@@ -447,14 +449,26 @@ async fn run_team(
         .as_deref()
         .ok_or("missing destination state directory")?;
     let inputs = if allow_public(config) {
-        LocalDeployment::with_public_reads(
+        #[cfg(unix)]
+        let host = LocalDeployment::with_installed_reads(
             project,
             team_file,
             base,
             reviewed,
             |_, _| true,
             report::source(),
-        )?
+            Arc::new(installed::Store::new(root)),
+        )?;
+        #[cfg(not(unix))]
+        let host = LocalDeployment::with_public_reads(
+            project,
+            team_file,
+            base,
+            reviewed,
+            |_, _| true,
+            report::source(),
+        )?;
+        host
     } else {
         LocalDeployment::with_reports(
             project,
@@ -640,7 +654,17 @@ async fn serve(
                     .map(|read| (name.to_owned(), read))
             })
             .collect();
+        let installed_reads = optional_reads
+            .iter()
+            .filter_map(|row| {
+                let name = row.name.as_str();
+                destination
+                    .installed_read(name)
+                    .map(|read| (name.to_owned(), read))
+            })
+            .collect();
         Some(Arc::new(operator::Review {
+            installed_reads,
             roster,
             #[cfg(unix)]
             read_proposals: if inputs.browser() {

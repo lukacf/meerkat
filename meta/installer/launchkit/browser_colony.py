@@ -34,6 +34,9 @@ _ACTIONS = {
 }
 _COMMANDS = {
     "setup": {
+        "inspect_package": {"tool", "publisher", "license", "source", "operation", "archive_url",
+                            "archive_sha256", "pin", "input_schema_json", "confirm"},
+        "install_package": {"review_id", "review_sha256", "confirm"},
         "finder_preview": {"model", "mode", "need"},
         "finder_select": {"url", "model", "need"},
         "finder_draft": {"url", "operation", "definition_sha256", "model", "need"},
@@ -45,6 +48,7 @@ _COMMANDS = {
         "extend_read": {"member", "operation", "resource", "purpose"},
         "prepare": {"bindings"},
         "skip": set(),
+        "edit_addition": set(),
         "authorize": {"review_id", "destination_sha256", "confirm"},
         "account": {"server", "command", "confirm"},
     },
@@ -80,6 +84,11 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
+    if name == "inspect_package" and "mirror_base64" in command:
+        mirror = command["mirror_base64"]
+        if not isinstance(mirror, str) or not 0 < len(mirror) <= 699_052:
+            raise ValueError
+        fields = fields | {"mirror_base64"}
     if name == "registry" and "after" in command:
         if not isinstance(command["after"], str) or not re.fullmatch("[0-9a-f]{64}", command["after"]):
             raise ValueError
@@ -99,6 +108,14 @@ def _command(action, command, origin):
     for key in fields:
         if not isinstance(command[key], list if key == "bindings" else str):
             raise ValueError
+    if name == "inspect_package" and not all(
+        re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")
+    ):
+        raise ValueError
+    if name == "install_package" and (
+        not _uuid(command["review_id"]) or not re.fullmatch("[0-9a-f]{64}", command["review_sha256"])
+    ):
+        raise ValueError
     if name == "finder_draft" and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
         raise ValueError
     if name in ("run_status", "run_inputs") and not _uuid(command["run_id"]):
@@ -440,6 +457,9 @@ class BrowserColony:
             await review.plan.close()
             return {"status": "idle"}
         if action == "setup":
+            if data["command"]["action"] in ("inspect_package", "install_package"):
+                if (await self._status(store, digest, launches))["status"] not in _INACTIVE:
+                    raise DraftConflict("Check the existing host before reviewing software.")
             reply = await review.plan.setup(data["command"])
             return {**review.view(), "result": reply["result"]}
 

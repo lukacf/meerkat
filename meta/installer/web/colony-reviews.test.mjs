@@ -26,6 +26,28 @@ const controls = {
 const review = { review_id: "opaque-host-id", summary: "Review the requested access",
   details: { deployment: "digest", operation: "grant", read } };
 
+test("an installed grant shows the fixed call and cannot switch packages during review", async t => {
+  const installed = { member: read.identity, tool: read.tool, operation: read.operation, resource: read.resource,
+    purpose: read.purpose, receipt_sha256: "b".repeat(64), raw_operation: "get_events", public_arguments: { day: "Monday" } };
+  const selected = { ...read, installed_read: installed };
+  const offer = candidate => ({ ...review, details: { ...review.details, read: candidate } });
+  const snapshot = { ...controls, reads: [selected] };
+  const command = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
+  for (const change of [{ receipt_sha256: "e".repeat(64) }, { member: "other" },
+    { raw_operation: "other" }, { public_arguments: { day: "Friday" } }]) {
+    assert.throws(() => checkedReview(offer({ ...selected, installed_read: { ...installed, ...change } }),
+      command, snapshot));
+  }
+  assert.throws(() => checkedReview(offer(read), command, snapshot));
+  const { click, text, button, calls } = await mount(t, request =>
+    request.action === "controls" ? snapshot : offer(selected));
+  assert.match(text(), /Installed package.*get_events.*Monday/s);
+  await click("Review 10-minute grant");
+  assert.ok(button("Grant access"));
+  assert.ok(text().includes(installed.receipt_sha256));
+  assert.deepEqual(calls.map(row => row.action), ["controls", "review"]);
+});
+
 test("each distinct direct grant supports revocation but only one grant permits a member rebuild", () => {
   assert.deepEqual(accessOperations(read), ["grant"]);
   assert.deepEqual(accessOperations({ ...read, active: [grant] }), ["revoke"]);

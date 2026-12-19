@@ -148,10 +148,13 @@ function slackRegistration({ app_id, client_id, callback_port, browser_prompt, s
 }
 
 function slackBinding(draft) {
-  const { account, channel, limit, confirmed } = draft;
+  const { workspace, memberId, channel, limit, confirmed } = draft;
   const slack = slackRegistration(draft);
-  if (typeof account !== "string" || !/^T[A-Z0-9]{1,63}:[UW][A-Z0-9]{1,63}$/.test(account))
-    throw new Error("Enter the Slack workspace and user IDs together, such as T123:U456 or T123:W456.");
+  if (typeof workspace !== "string" || !/^T[A-Z0-9]{1,63}$/.test(workspace))
+    throw new Error("Enter a Slack workspace ID starting with T.");
+  if (typeof memberId !== "string" || !/^[UW][A-Z0-9]{1,63}$/.test(memberId))
+    throw new Error("Enter your Slack member ID starting with U or W.");
+  const account = workspace + ":" + memberId;
   if (typeof channel !== "string" || !/^C[A-Z0-9]{1,63}$/.test(channel))
     throw new Error("Enter one public Slack channel ID starting with C.");
   if (!/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 100)

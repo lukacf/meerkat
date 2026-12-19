@@ -336,12 +336,15 @@ test("a profile pin mismatch consumes the listing and withholds read confirmatio
   assert.equal(document.querySelectorAll('[type="checkbox"]').length, 0);
 });
 
+function startupAccount(ready) {
+  return { ...services, ready, authorized: true, destination_sha256: preview.destination_sha256,
+    servers: ["existing"], accounts: { existing: ready ? "authorized" : "authorization_required" },
+    account_targets: { existing: { ...need, origin: "https://maps.example" } } };
+}
+
 test("recovered accounts need the exact server and a fresh host state before deployment", async t => {
   const server = "existing";
-  const status = ready => ({ ...services, ready, authorized: true, destination_sha256: preview.destination_sha256,
-    servers: [server], accounts: { existing: ready ? "authorized" : "authorization_required" },
-    account_targets: { existing: { ...need, origin: "https://maps.example" } } });
-  const { edit, click, calls, ready, button, render, document } = await mount(t, status(false));
+  const { edit, click, calls, ready, button, render, document } = await mount(t, startupAccount(false));
   assert.match(document.body.textContent, /maps.example/);
   const label = "Type existing to sign in or out";
   assert.ok(button("Sign in").disabled);
@@ -349,16 +352,81 @@ test("recovered accounts need the exact server and a fresh host state before dep
   await click("Sign in", { message: "Check browser" });
   assert.deepEqual(calls.at(-1), { action: "account", command: "login", server, confirm: server });
   assert.equal(ready.at(-1), false);
-  await render(status(true));
+  await render(startupAccount(true));
   assert.equal(ready.at(-1), true);
   assert.ok(button("Sign out").disabled);
   await edit(label, server);
   await click("Sign out", new Error("Connection lost"));
   assert.equal(ready.at(-1), false);
-  await render(status(false));
+  await render(startupAccount(false));
   await click("Check account", {});
   assert.equal(ready.at(-1), false);
   assert.deepEqual(calls.map(row => row.command), ["login", "logout", "status"]);
+});
+
+test("a startup input check needs its own exact confirmation for each provider contact", async t => {
+  const view = startupAccount(true);
+  const { edit, click, calls, ready, button, render, document } = await mount(t, view);
+  const label = "Type check existing to check service inputs";
+  const check = "Check service inputs";
+  const command = { action: "account", server: "existing", command: "verify_inputs", confirm: "check existing" };
+  assert.match(document.body.textContent, /contacts https:\/\/maps.example with your account to list tools/);
+  assert.match(document.body.textContent, /won’t run a tool, grant access or start the colony/);
+  assert.ok(button(check).disabled);
+  for (const value of ["existing", "check other", "check existing "]) {
+    await edit(label, value);
+    assert.ok(button(check).disabled);
+  }
+  await edit(label, command.confirm);
+  assert.ok(button("Sign out").disabled);
+  assert.deepEqual(calls, []);
+  await click(check, new Error("Provider unavailable"));
+  assert.match(document.body.textContent, /Provider unavailable/);
+  await render({ ...view });
+  assert.ok(button(check).disabled);
+  assert.deepEqual(calls, [command]);
+  assert.equal(ready.at(-1), false);
+  assert.match(document.body.textContent, /Check the account again before deploying/);
+  await click("Check account", {});
+  assert.equal(ready.at(-1), true);
+  await render({ ...view, ready: false });
+  await edit(label, command.confirm);
+  await click(check, { message: "Saved inputs match." });
+  assert.match(document.body.textContent, /Saved inputs match\./);
+  assert.ok(button(check).disabled);
+  assert.deepEqual(calls, [command, { action: "account", server: "existing", command: "status", confirm: "existing" }, command]);
+  assert.equal(ready.at(-1), false);
+});
+
+test("a successful input check cannot resolve an earlier account failure", async t => {
+  const { edit, click, ready, document } = await mount(t, startupAccount(true));
+  await click("Check account", new Error("Connection lost"));
+  await edit("Type check existing to check service inputs", "check existing");
+  await click("Check service inputs", { message: "Saved inputs match." });
+  assert.equal(ready.at(-1), false);
+  assert.match(document.body.textContent, /Check the account again before deploying/);
+  await click("Check account", {});
+  assert.equal(ready.at(-1), true);
+});
+
+test("input checks require a signed-in startup account with a known provider and completed Slack setup", async t => {
+  const view = startupAccount(true);
+  const { render, button, calls, edit } = await mount(t, view);
+  const check = "Check service inputs";
+  await edit("Type check existing to check service inputs", "check existing");
+  await render({ ...slackStartup({ can_reload_slack: true }), accounts: view.accounts });
+  assert.ok(button(check).disabled && button("Reload Slack secret").disabled);
+  for (const phase of ["authorization_required", "reauth_required", "unknown"]) {
+    await render({ ...view, accounts: { existing: phase } });
+    assert.ok(!button(check));
+  }
+  await render({ ...view, account_targets: {} });
+  assert.ok(!button(check));
+  for (const flags of [{ slack_prompt: true }, { slack_prompt: true, can_set_slack: true }]) {
+    await render({ ...slackStartup(flags), accounts: view.accounts });
+    assert.ok(!button(check));
+  }
+  assert.deepEqual(calls, []);
 });
 
 test("mixed sources stay attached to their member when the host returns a different order", async t => {
@@ -2088,7 +2156,7 @@ test("a reviewed keyword reaches only an empty sign-in form and retains the sele
 });
 
 const slack = { app_id: "A123", client_id: "123.456", callback_port: 3118, secret_file: "/private/slack/client" };
-const slackDraft = { kind: "slack", ...slack, callback_port: "3118", account: "T123:U456",
+const slackDraft = { kind: "slack", ...slack, callback_port: "3118", workspace: "T123", memberId: "U456",
   channel: "C789", limit: "20", confirmed: true };
 const slackBinding = { kind: "slack", account: "T123:U456", slack, channel: "C789", limit: 20, confirm: "read" };
 const slackRow = { ...scope, url: "https://mcp.slack.com/mcp", raw_operation: "slack_read_channel",
@@ -2097,12 +2165,14 @@ const slackRow = { ...scope, url: "https://mcp.slack.com/mcp", raw_operation: "s
 test("Slack accepts one registered public channel read per destination and sends only the reviewed fields", () => {
   const prepare = patch => prepareReads(services, [{ ...slackDraft, ...patch }]).bindings[0];
   assert.deepEqual(prepare({ url: endpoint, operation, args: [], secret: "ignored" }), slackBinding);
-  assert.equal(prepare({ account: "T1:W2", limit: "1", callback_port: "1" }).limit, 1);
+  assert.deepEqual(prepare({ workspace: "T1", memberId: "W2", limit: "1", callback_port: "1" }),
+    { ...slackBinding, account: "T1:W2", limit: 1, slack: { ...slack, callback_port: 1 } });
   assert.equal(prepare({ client_id: "a._-".repeat(32), limit: "100", callback_port: "65535" }).slack.callback_port, 65535);
   for (const [key, invalid] of Object.entries({
     app_id: ["A", "A123a", "B123", "A".repeat(65)],
     client_id: ["", "a".repeat(129), "abc/123", undefined],
-    account: ["T123", "T123:W", "U123:T123", "T123:U1:U2", "T12:U-Ab", "T1:B1"],
+    workspace: ["", "T", "U123", "T123:U456", "T1-", "T".repeat(65), undefined, ["T1"]],
+    memberId: ["", "W", "T123", "B123", "U1:U2", "T123:U456", "U-Ab", "W".repeat(65), undefined, ["U1"]],
     callback_port: ["", "0", "80", "65536", "3118.5", "31e2"],
     secret_file: ["client", "/", "/client/", "/a/../b", "/a/./b", "/a//b", "/a\nb", "/" + "é".repeat(2048)],
     channel: ["#announcements", "G123", "C", "C..", "C".repeat(65)],
@@ -2151,7 +2221,7 @@ test("Slack sign-in starts with a blank registration and requires a fresh read r
   await click("Switch to Slack channel history");
   assert.equal(document.querySelector("select").value, "slack");
   assert.deepEqual([...document.querySelectorAll("input[type=text], input:not([type])")].map(node => node.value),
-    Array(6).fill(""));
+    Array(7).fill(""));
   assert.equal(check().checked, false);
   assert.ok(!button("Add argument"));
   assert.match(document.body.textContent, /Set Slack secret.*separate protected window/);
@@ -2161,7 +2231,8 @@ test("Slack sign-in starts with a blank registration and requires a fresh read r
   assert.match(document.body.textContent, /channels:history.*one page.*older messages and thread replies/);
   await edit("Slack app ID", slack.app_id);
   await edit("Slack client ID", slack.client_id);
-  await edit("Workspace ID and user ID", slackRow.account);
+  await edit("Slack workspace ID", "T123");
+  await edit("Your Slack member ID", "U456");
   await edit("Registered callback port", "3118");
   assert.ok(document.body.textContent.includes("http://127.0.0.1:3118/mcp/oauth/callback"));
   await edit("Absolute path to the client secret file", slack.secret_file);
@@ -2231,7 +2302,8 @@ test("only exact Slack channel links yield IDs, with no inferred workspace from 
 test("Slack link review is local and fills only explicitly chosen IDs without replacing an account or approval", async t => {
   const { document, window, calls, edit, click, button } = await mount(t);
   await edit("Source", "slack");
-  const account = document.querySelector('[placeholder="T123:U456"]');
+  const workspace = document.querySelector('[placeholder="T123"]');
+  const member = document.querySelector('[placeholder="U456"]');
   const channel = document.querySelector('[placeholder="C123"]');
   const check = document.querySelector('[type="checkbox"]');
   const link = "https://app.slack.com/client/T123/C789";
@@ -2240,14 +2312,16 @@ test("Slack link review is local and fills only explicitly chosen IDs without re
   await click("Use a Slack channel link");
   await edit("Slack channel link", link);
   assert.match(document.body.textContent, /Channel C789 · Workspace T123/);
-  assert.deepEqual([account.value, channel.value, check.checked], ["", "", true]);
+  assert.deepEqual([workspace.value, member.value, channel.value, check.checked], ["", "", "", true]);
   await edit("Slack channel link", link + "?x=1");
   assert.ok(!button("Fill channel and workspace IDs"));
   await edit("Slack channel link", link);
   await click("Fill channel and workspace IDs");
-  assert.deepEqual([account.value, channel.value, check.checked], ["T123:", "C789", false]);
+  assert.deepEqual([workspace.value, member.value, channel.value, check.checked], ["T123", "", "C789", false]);
   assert.ok(!document.querySelector("textarea"));
-  await edit("Workspace ID and user ID", "T123:U456");
+  await act(async () => check.click());
+  await edit("Your Slack member ID", "U456");
+  assert.equal(check.checked, false);
   await click("Use a Slack channel link");
   await edit("Slack channel link", link.replace("T123", "T124"));
   assert.ok(!button("Fill channel ID"));
@@ -2256,7 +2330,7 @@ test("Slack link review is local and fills only explicitly chosen IDs without re
   assert.ok(!button("Fill channel ID"));
   await edit("Public Slack channel ID", "");
   await click("Fill channel ID");
-  assert.deepEqual([account.value, channel.value, check.checked], ["T123:U456", "C567", false]);
+  assert.deepEqual([workspace.value, member.value, channel.value, check.checked], ["T123", "U456", "C567", false]);
   assert.deepEqual(calls, []);
   await edit("Slack app ID", slack.app_id);
   await edit("Slack client ID", slack.client_id);
@@ -2320,7 +2394,8 @@ test("switching back to browser setup discards file selection and requires fresh
   await edit("Source", "slack");
   await edit("Slack app ID", slack.app_id);
   await edit("Slack client ID", slack.client_id);
-  await edit("Workspace ID and user ID", slackRow.account);
+  await edit("Slack workspace ID", "T123");
+  await edit("Your Slack member ID", "U456");
   await edit("Registered callback port", "3118");
   await edit("Public Slack channel ID", "C789");
   await edit("Message limit (1–100)", "20");
@@ -2427,7 +2502,8 @@ test("a new Slack app manifest contains only the reviewed callback, one user sco
   assert.ok(!button(label));
   await edit("Slack app ID", "A123");
   await edit("Slack client ID", "123.456");
-  await edit("Workspace ID and user ID", "T123:U456");
+  await edit("Slack workspace ID", "T123");
+  await edit("Your Slack member ID", "U456");
   await edit("Public Slack channel ID", "C123");
   await edit("Slack client secret setup", "file");
   await edit("Absolute path to the client secret file", "/private/location");
@@ -2801,4 +2877,23 @@ test("a second read of the same public endpoint cannot reuse the first read’s 
   assert.ok(document.querySelector('[aria-label="writer:main · trail-map"] [aria-label="' + chooseOperation + '"] input'));
   assert.ok(!button(reuseRequest));
   assert.doesNotMatch(document.body.textContent, /Find public train times/);
+});
+
+test("a pasted Slack member ID survives link setup and both ID edits clear approval", async t => {
+  const { document, calls, edit, click } = await mount(t);
+  await edit("Source", "slack");
+  await edit("Your Slack member ID", "W999");
+  await click("Use a Slack channel link");
+  await edit("Slack channel link", "https://app.slack.com/client/T123/C789");
+  await click("Fill channel and workspace IDs");
+  const check = document.querySelector('[type="checkbox"]');
+  const member = document.querySelector('[placeholder="U456"]');
+  assert.equal(member.value, "W999");
+  await act(async () => check.click());
+  await edit("Slack workspace ID", "T456");
+  assert.equal(check.checked, false);
+  await act(async () => check.click());
+  await edit("Your Slack member ID", "U456");
+  assert.equal(check.checked, false);
+  assert.deepEqual(calls, []);
 });

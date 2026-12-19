@@ -100,6 +100,7 @@ pub(super) enum Action {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Command {
     Status,
+    VerifyInputs,
     Login,
     SetSlack,
     ReloadSlack,
@@ -191,6 +192,10 @@ impl Account {
             Command::ReloadSlack => self.can_reload_slack && confirm == format!("reload {server}"),
             Command::Login => {
                 (!self.slack_prompt || self.can_reload_slack) && confirm == server.as_str()
+            }
+            Command::VerifyInputs => {
+                self.phase == Some(HostMcpAuthPhase::Authorized)
+                    && confirm == format!("check {server}")
             }
             Command::Status | Command::Logout => confirm == server.as_str(),
         }
@@ -1012,14 +1017,18 @@ impl Review {
                 .ok_or("Required account owner unavailable.")?
                 .for_reads(&prepared.destination);
             if let Some((server, command)) = action {
-                let command = match command {
-                    Command::Status => http::AccountAction::Status,
-                    Command::Login => http::AccountAction::Login,
-                    Command::SetSlack => http::AccountAction::SetSlack,
-                    Command::ReloadSlack => http::AccountAction::ReloadSlack,
-                    Command::Logout => http::AccountAction::Logout,
+                let action = match command {
+                    Command::VerifyInputs => None,
+                    Command::Status => Some(http::AccountAction::Status),
+                    Command::Login => Some(http::AccountAction::Login),
+                    Command::SetSlack => Some(http::AccountAction::SetSlack),
+                    Command::ReloadSlack => Some(http::AccountAction::ReloadSlack),
+                    Command::Logout => Some(http::AccountAction::Logout),
                 };
-                message = Some(Box::pin(accounts.command(&server, command)).await);
+                message = Some(match action {
+                    Some(action) => Box::pin(accounts.command(&server, action)).await,
+                    None => Box::pin(accounts.verify_inputs(&server)).await,
+                });
             }
             for server in prepared.destination.startup_servers() {
                 let binding = &prepared.destination.http_reads()[server];

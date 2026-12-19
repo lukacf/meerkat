@@ -105,7 +105,7 @@ impl Discover {
     fn inspect(self, file: File, local: bool, runtime: Runtime) -> Result<(Step, Value)> {
         let archive = Archive::inspect(file, &self.pin)?;
         archive.check_metadata(&self.tool)?;
-        check_version(&runtime, archive.minimum_node())?;
+        toolkit_package::check_mcpb_node_version(runtime.version(), archive.minimum_node())?;
         let manifest = archive.manifest();
         let software = json!({
             "name":Id::new(&manifest.name)?, "version":manifest.version,

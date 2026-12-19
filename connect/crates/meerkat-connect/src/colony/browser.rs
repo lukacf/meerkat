@@ -239,17 +239,10 @@ impl Target {
                         }
                         Err(error) if listing => {
                             use meerkat_connect::provisioning::acquisition::InstalledReadError;
-                            let message = match error.downcast_ref::<InstalledReadError>() {
-                                Some(InstalledReadError::Close) => {
-                                    "The package may have run. The host could not confirm shutdown. Check the host before launching it again."
-                                }
-                                Some(InstalledReadError::Schema) => {
-                                    "The package ran and closed without a usable tool list. Check the publisher’s operation and input schema."
-                                }
-                                _ => {
-                                    "The host could not complete the tool listing. The package may have run. Check the host before a new review."
-                                }
-                            };
+                            let message = error
+                                .downcast_ref::<InstalledReadError>()
+                                .unwrap_or(&InstalledReadError::Transport)
+                                .listing_message();
                             send(json!({"error":message}))?;
                         }
                         Err(_) => send(

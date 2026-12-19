@@ -3,10 +3,7 @@
 
 use super::{ContentDigest, Installation, canonical_json};
 use crate::provisioning::{DeclaredEffect, Id, proposal::BundleLead};
-use meerkat_core::{
-    McpAccountDeclaration, McpServerAccess, McpServerConfig, ToolDef,
-    mcp_config::McpTransportConfig,
-};
+use meerkat_core::{McpServerAccess, McpServerConfig, ToolDef, mcp_config::McpTransportConfig};
 use meerkat_mcp::{McpConnection, McpServerCloseOutcome};
 use serde_json::{Value, json};
 use std::{
@@ -36,6 +33,27 @@ pub enum InstalledReadError {
     Transport,
     #[error("Could not confirm shutdown of the installed server")]
     Close,
+}
+
+impl InstalledReadError {
+    /// Describe a failed one-time listing without implying an installation,
+    /// grant or read took place.
+    pub fn listing_message(&self) -> &'static str {
+        match self {
+            Self::Close => {
+                "The package may have run. The host could not confirm shutdown. Check the host before launching it again."
+            }
+            Self::Schema => {
+                "The package ran and closed without a usable tool list. Check the publisher’s operation and input schema."
+            }
+            Self::Node => {
+                "Check the trusted Node executable and the package’s required Node version before listing tools."
+            }
+            _ => {
+                "The host could not complete the tool listing. The package may have run. Check the host before a new review."
+            }
+        }
+    }
 }
 
 impl Installation {
@@ -198,23 +216,12 @@ fn inventory(tools: &[ToolDef]) -> Result<BTreeMap<String, String>, InstalledRea
     Ok(schemas)
 }
 
-fn account_free(mut config: McpServerConfig) -> Result<McpServerConfig, InstalledReadError> {
-    let McpTransportConfig::Stdio(stdio) = &mut config.transport else {
-        return Err(InstalledReadError::Software);
-    };
-    if config.connector.is_some() || !stdio.env.is_empty() || !stdio.secret_env.is_empty() {
-        return Err(InstalledReadError::Software);
-    }
-    // Core's trusted-host stdio transport inherits the process environment.
-    // Clear it before exec. An '=' could turn the Node path into an env
-    // assignment and leave the script in command position.
-    if !Path::new(&stdio.command).is_absolute() || stdio.command.contains('=') {
-        return Err(InstalledReadError::Node);
-    }
-    let node = std::mem::replace(&mut stdio.command, "/usr/bin/env".into());
-    stdio.args.splice(..0, ["-i".into(), node]);
-    config.account = Some(McpAccountDeclaration::NoAccount);
-    Ok(config)
+fn account_free(config: McpServerConfig) -> Result<McpServerConfig, InstalledReadError> {
+    use crate::provisioning::mcpb;
+    mcpb::account_free(config).map_err(|error| match error {
+        mcpb::StageError::Node => InstalledReadError::Node,
+        _ => InstalledReadError::Software,
+    })
 }
 
 async fn connect(config: &McpServerConfig) -> Result<McpConnection, InstalledReadError> {
@@ -321,7 +328,7 @@ mod tests {
         ReviewedBundle,
         tests::{fixture_directory, selection},
     };
-    use meerkat_core::types::ToolAudience;
+    use meerkat_core::{McpAccountDeclaration, types::ToolAudience};
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
     fn schema() -> Value {

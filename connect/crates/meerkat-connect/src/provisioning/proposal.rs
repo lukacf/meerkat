@@ -42,11 +42,13 @@ impl BundleLead {
         (schema.get("type")?.as_str()? == "object").then_some(schema)
     }
 
+    pub(super) fn valid_archive_url(address: &str) -> bool {
+        address.len() <= 2048
+            && https(address).is_some_and(|url| url.as_str() == address && url.port() != Some(0))
+    }
+
     pub(super) fn valid(&self) -> bool {
-        self.archive_url.len() <= 2048
-            && https(&self.archive_url)
-                .is_some_and(|url| url.as_str() == self.archive_url && url.port() != Some(0))
-            && self.input_schema().is_some()
+        Self::valid_archive_url(&self.archive_url) && self.input_schema().is_some()
     }
 }
 

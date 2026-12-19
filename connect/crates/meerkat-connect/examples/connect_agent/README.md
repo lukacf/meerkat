@@ -803,15 +803,45 @@ lead** entries separately from hosted servers. A server can have both.
 Connect accepts an unambiguous MCPB entry with a plain HTTPS archive URL,
 a SHA-256 and the stdio transport. It skips entries that supply arguments
 or environment settings. The archive can be on another domain. No archive
-is downloaded during search.
+is downloaded during search. The agent can recommend a package it found.
+Check its rationale in `/list` or `/setup`. A recommendation identifies one
+observed name, version and archive URL. If the same URL has conflicting
+digests, Connect withdraws that recommendation.
 
 Check the publisher, release, supported operations and runtime yourself.
 The directory cannot establish whether the package uses Node or needs
-an account. Ask the agent to cite an independently documented operation.
+an account.
+
+If the publisher omits the operation or schema, type `/setup` and choose
+the package. For a release you located separately, use `/package` and
+provide the verified HTTPS archive URL yourself. Both paths support a
+self-contained Node bundle that needs no account, settings or arguments.
+
+1. Supply the publisher's HTTPS documentation URL and a SHA-256 digest
+   verified independently of the registry and agent. Confirm the exact
+   hostname to inspect the download or a local mirror.
+2. Check the files, entry point, publisher, license and Node executable.
+   **Listing tools runs the package with your OS account's file and
+   network access.** Cancel unless you have independently reviewed and
+   trust that code. To proceed, confirm `launch NAME once to list tools`
+   with the displayed name.
+3. Connect closes the listing process. Review the operations and schemas.
+   Choose a number, cancel or type `agent`. The last option asks before
+   sharing the publisher ID, public citation and operation names with the
+   model. This costs a model turn and the information stays in the session.
+   Review the suggested operation and its actual schema. Confirm
+   `review NAME OPERATION` to continue. Connect checks the same archive
+   again before software review.
+4. Check the behavior of every allowed argument before classifying the
+   operation and reviewing installation. Use `/review` for the separate
+   access request. Listing alone installs nothing and grants no access.
+
+If the operation is documented, ask the agent to cite it.
 For a citation without a complete bundle, enter `/prepare` with the
 **suggestion** number. At the archive prompt enter `package N` with the
 **package lead** number. Check the displayed URL and provide the exact
-public schema and an independently verified SHA-256 as described below.
+public schema or type `list` to look it up with a separately approved
+one-time launch. Supply an independently verified SHA-256 as described below.
 A mismatch stops review before Connect opens a mirror file or downloads
 anything. If different digests were listed for the same URL, investigate
 the release before continuing.
@@ -822,6 +852,17 @@ bundle, deliberately selects it for an unrelated workbook citation, and
 checks that Connect rejects the mismatch. The example runs only the
 generated workbook package from its local mirror. It depends on the
 public registry still listing the example.
+
+To exercise both listing paths with a real provider, run the following
+from this example directory. Set `CONNECT_FIXTURE_NODE` to your trusted
+absolute Node path. Each run generates a local package with fresh test
+values, uses an offline mirror and checks that the model returns those
+values after the grant. Neither run contacts Slack.
+
+```sh
+python3 live_listing.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL"
+python3 live_listing.py "$CONNECT" --config "$MODEL_CONFIG" --model "$MODEL" --citation
+```
 
 ### Prepare a suggested release
 
@@ -838,6 +879,13 @@ JSON file containing that operation’s exact public MCP `inputSchema`
 (up to 16 KiB). Keep credentials and private data out of the schema.
 Do not guess the schema or infer it from example arguments. Cancel if
 you cannot verify it. Connect keeps the original suggestion unchanged.
+
+For an account-free package without settings or arguments, you may type
+`list` at the schema prompt instead of supplying a file. Follow the
+[one-time launch review](#find-a-local-bundle-in-the-registry) above.
+Connect requires an exact match for the cited operation. It never
+substitutes another operation. The file-based steps below avoid this
+extra launch.
 
 Rust hosts can use the same [software review API](../../PROVISIONING.md).
 

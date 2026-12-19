@@ -149,6 +149,29 @@ pub enum StageError {
     Launch,
 }
 
+/// Use the same empty process environment for discovery and every
+/// account-free launch. This does not restrict filesystem or network access.
+#[cfg(feature = "local-live")]
+pub(super) fn account_free(mut config: McpServerConfig) -> Result<McpServerConfig, StageError> {
+    use meerkat_core::{McpAccountDeclaration, mcp_config::McpTransportConfig};
+    let McpTransportConfig::Stdio(stdio) = &mut config.transport else {
+        return Err(StageError::Launch);
+    };
+    if config.connector.is_some() || !stdio.env.is_empty() || !stdio.secret_env.is_empty() {
+        return Err(StageError::Launch);
+    }
+    // Core's trusted-host stdio transport inherits the process environment.
+    // Clear it before exec. An '=' could turn the Node path into an env
+    // assignment and leave the script in command position.
+    if !Path::new(&stdio.command).is_absolute() || stdio.command.contains('=') {
+        return Err(StageError::Node);
+    }
+    let node = std::mem::replace(&mut stdio.command, "/usr/bin/env".into());
+    stdio.args.splice(..0, ["-i".into(), node]);
+    config.account = Some(McpAccountDeclaration::NoAccount);
+    Ok(config)
+}
+
 fn document<T: serde::de::DeserializeOwned>(
     name: &'static str,
     bytes: &[u8],
@@ -291,7 +314,10 @@ impl<'a> Review<'a> {
         }
         let node = node.canonicalize().map_err(|_| StageError::Node)?;
         let metadata = fs::metadata(&node).map_err(|_| StageError::Node)?;
-        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        if !metadata.is_file()
+            || metadata.mode() & 0o111 == 0
+            || node.as_os_str().as_encoded_bytes().contains(&b'=')
+        {
             return Err(StageError::Node);
         }
         let command = node
@@ -358,6 +384,38 @@ mod tests {
     const PACKAGE: &[u8] =
         include_bytes!("../../../toolkit-package/tests/fixtures/node-install/package.json");
     const CONFIGURATION: &[u8] = b"{}";
+
+    #[cfg(feature = "local-live")]
+    #[test]
+    fn account_free_launch_keeps_arguments_and_discards_the_ambient_environment() {
+        use meerkat_core::{McpAccountDeclaration, mcp_config::McpTransportConfig};
+        let config = |node: &str| {
+            McpServerConfig::stdio(
+                "research",
+                node,
+                vec!["/opt/team tool/main.js".into(), "tag=public".into()],
+                Default::default(),
+            )
+        };
+        let command = account_free(config("/opt/runtime/node")).unwrap();
+        assert_eq!(command.account, Some(McpAccountDeclaration::NoAccount));
+        let McpTransportConfig::Stdio(stdio) = command.transport else {
+            panic!()
+        };
+        assert_eq!(stdio.command, "/usr/bin/env");
+        assert_eq!(
+            stdio.args,
+            [
+                "-i",
+                "/opt/runtime/node",
+                "/opt/team tool/main.js",
+                "tag=public"
+            ]
+        );
+        for path in ["node", "/opt/node=alias"] {
+            assert!(matches!(account_free(config(path)), Err(StageError::Node)));
+        }
+    }
 
     #[test]
     fn every_document_requires_its_own_raw_digest_before_deserialization() {

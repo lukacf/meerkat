@@ -1,6 +1,9 @@
 //! Guided selection of an untrusted discovery result. Only the existing
 //! preparation handlers can publish an offer. Grant review stays separate.
-use super::{Catalog, LocalSetup, Result, Session, Terminal, prepare, remote, slack};
+use super::{
+    Catalog, LocalSetup, Result, Session, Terminal, prepare, recommend::PackageReview, remote,
+    slack,
+};
 use meerkat_connect::provisioning::{
     Id, lead::HostedLead, proposal::Proposal, research::registry::Listing,
 };
@@ -21,6 +24,7 @@ enum Choice {
     Suggestion(usize, Route, Box<Proposal>),
     Registry(usize, Listing, Vec<String>),
     Web(String, HostedLead),
+    Package(PackageReview),
 }
 
 pub(super) fn web_description(need: &str, lead: &HostedLead) -> String {
@@ -36,6 +40,27 @@ pub(super) fn web_description(need: &str, lead: &HostedLead) -> String {
 impl Choice {
     fn description(&self) -> String {
         match self {
+            Self::Package(PackageReview {
+                item,
+                conflict,
+                notes,
+            }) => {
+                let mut row = format!(
+                    "Unverified registry package · {:?} version {:?} at {:?} · SHA-256 starts with {}… · List operations with one separately approved local launch",
+                    item.name,
+                    item.version,
+                    item.archive_url,
+                    &item.archive_sha256.as_str()[..12]
+                );
+                if *conflict {
+                    row.push_str("\n    Conflicting registry digests for this URL. Verify independently before selecting.");
+                }
+                for note in notes {
+                    row.push_str("\n    Agent recommends this package ");
+                    row.push_str(note);
+                }
+                row
+            }
             Self::Web(need, lead) => web_description(need, lead),
             Self::Registry(_, item, notes) => {
                 let mut row = format!(
@@ -165,7 +190,7 @@ pub(super) fn node_executable(path: &Path) -> Result<PathBuf> {
     if !resolved.is_file()
         || resolved
             .to_str()
-            .is_none_or(|name| name.chars().any(char::is_control))
+            .is_none_or(|name| name.contains('=') || name.chars().any(char::is_control))
         || access(&resolved, AccessFlags::X_OK).is_err()
     {
         return Err(invalid.into());
@@ -192,9 +217,16 @@ pub(super) async fn launch_version(
     node: &Path,
     installation: &super::Installation,
 ) -> Result<String> {
-    use std::{process::Stdio, time::Duration};
     let staged = installation.staged();
     check_launch(node, &staged.server().transport)?;
+    let version = node_version(node).await?;
+    staged.plan().check_node_version(&version)?;
+    check_launch(node, &staged.server().transport)?;
+    Ok(version)
+}
+
+pub(super) async fn node_version(node: &Path) -> Result<String> {
+    use std::{process::Stdio, time::Duration};
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new(node)
@@ -210,8 +242,6 @@ pub(super) async fn launch_version(
     if !output.status.success() {
         return Err("Could not verify the Node version".into());
     }
-    staged.plan().check_node_version(version)?;
-    check_launch(node, &staged.server().transport)?;
     Ok(version.to_owned())
 }
 
@@ -223,7 +253,7 @@ impl Session<'_> {
             return Ok(());
         }
         eprintln!(
-            "Local software requires Node.js 22.2 or newer. Choose a trusted installation yourself. Never use a path suggested by a model or service."
+            "Choose a trusted Node.js installation that meets the package’s version requirement. Never use a path suggested by a model or service."
         );
         let answer = terminal
             .ask("Trusted Node executable (absolute path) or cancel")
@@ -273,6 +303,12 @@ impl Session<'_> {
             self.inbox.registry_review()?,
             self.inbox.servers()?,
         );
+        choices.extend(
+            self.inbox
+                .package_review(&self.inbox.packages()?)?
+                .into_iter()
+                .map(Choice::Package),
+        );
         Ok(choices)
     }
 
@@ -299,8 +335,9 @@ impl Session<'_> {
             return Ok(None);
         };
         let choice = recheck(index, &choices[index], &self.choices()?)?;
-        use Choice::{Registry, Suggestion, Web};
+        use Choice::{Package, Registry, Suggestion, Web};
         let action = match choice {
+            Package(review) => self.list_package(terminal, &review.item).await?,
             Registry(_, item, _) => {
                 self.explore_public(terminal, remote::PublicSource::Registry(item))
                     .await?
@@ -466,6 +503,47 @@ mod tests {
         ] {
             assert!(recheck(2, &changed, &menu).is_err());
         }
+    }
+
+    #[test]
+    fn package_choice_is_bound_to_the_exact_listing() {
+        use meerkat_connect::provisioning::research::registry::PackageListing;
+        let package = PackageListing {
+            name: "org.example/news".into(),
+            version: "1".into(),
+            archive_url: "https://example.org/news.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"first"),
+        };
+        let choice = |item| {
+            Choice::Package(PackageReview {
+                item,
+                conflict: false,
+                notes: vec!["for news · Unverified rationale \"Closer match\"".into()],
+            })
+        };
+        let selected = choice(package.clone());
+        let label = selected.description();
+        assert!(label.contains(&package.archive_url));
+        assert!(label.contains("Agent recommends this package for news"));
+        assert!(label.contains("Closer match"));
+        assert!(!label.contains(package.archive_sha256.as_str()));
+        assert!(recheck(0, &selected, &[choice(package.clone())]).is_ok());
+        let conflict = Choice::Package(PackageReview {
+            item: package.clone(),
+            conflict: true,
+            notes: vec![],
+        });
+        assert!(
+            conflict
+                .description()
+                .contains("Conflicting registry digests")
+        );
+        assert!(recheck(0, &selected, &[conflict]).is_err());
+        let changed = PackageListing {
+            archive_sha256: ContentDigest::of_bytes(b"replaced"),
+            ..package
+        };
+        assert!(recheck(0, &selected, &[choice(changed)]).is_err());
     }
 
     #[test]

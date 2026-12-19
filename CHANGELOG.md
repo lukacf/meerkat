@@ -77,6 +77,24 @@ them.
   `WorkGraphLifecycleEffect::Unblocked`. The generated WorkGraph kernel adds
   `Input::Unblock`, `InputKind::Unblock`, `Effect::Unblocked`,
   `EffectKind::Unblocked` and `TransitionId::UnblockBlocked`.
+- Exhaustive matches on the generated variant enums must also handle
+  `WorkGraphLifecycleInputVariant::Unblock` and
+  `WorkGraphLifecycleEffectVariant::Unblocked`.
+- In the WorkGraph lifecycle, inserting those variants increases each
+  following implicit Rust discriminant by one. Match by name and rebuild
+  numeric lookup tables. The affected ranges are inclusive.
+  - `WorkGraphLifecycleInput::*`, `WorkGraphLifecycleInputVariant::*` and
+    `InputKind::*` shift from `RefreshEligibility` through `SetAudience`
+    (9–26 become 10–27).
+  - `WorkGraphLifecycleEffect::*`, `WorkGraphLifecycleEffectVariant::*` and
+    `EffectKind::*` shift from `Blocked` through
+    `UnpairedAdmissionIdentityRejected` (6–22 become 7–23).
+    For both generated variant enums, the corresponding `PartialOrd`
+    positions also move by one. Existing variants keep their relative order.
+  - `WorkGraphEventKind::*` shifts from `Closed` through
+    `ExecutionTransitioned` (6–12 become 7–13).
+  - The generated WorkGraph kernel's `TransitionId::*` shifts from
+    `BlockOpen` through `SetAudienceFailed` (16–339 become 17–340).
 
 ## [0.9.27] - 2026-12-18
 

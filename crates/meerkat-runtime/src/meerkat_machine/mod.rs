@@ -2528,7 +2528,6 @@ pub struct PreparedSessionMaterialization {
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     inserted_registration: bool,
     cleanup_spawner: MachineCleanupTaskSpawner,
-    archived_resume_authorization_issued: bool,
     armed: bool,
 }
 
@@ -2601,7 +2600,7 @@ impl AuthorizedArchivedResumeCommitLease {
 /// machine. It carries the exact claim and registration identities, while
 /// [`begin_session_runtime_actor_materialization_for_archived_resume`](crate::begin_session_runtime_actor_materialization_for_archived_resume)
 /// acquires the current machine mutation gate and revalidates those identities
-/// plus the exact `Retired` lifecycle phase before actor construction starts.
+/// plus the current revival boundary before actor construction starts.
 #[must_use = "archived-resume authorization must be consumed by actor materialization"]
 pub struct ArchivedSessionActorMaterializationAuthorization {
     machine: Arc<MeerkatMachine>,
@@ -2652,21 +2651,12 @@ impl ArchivedSessionActorMaterializationAuthorization {
                 && Arc::ptr_eq(&entry.handle_teardown_gate, &self.teardown_gate)
                 && entry.provisional_materialization_claim_id == Some(self.claim_id)
                 && !entry.physical_attachment_is_live();
-            let exact_claim = self
-                .claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_unserved(self.claim_id);
-            if !exact_registration || !exact_claim {
+            if !exact_registration {
                 return Err(crate::RuntimeActorMaterializationError::RegistrationClosed);
             }
         }
 
-        crate::begin_session_runtime_actor_materialization_with_phase_policy(
-            bindings,
-            crate::RuntimeActorMaterializationPhasePolicy::RequireArchivedRevivalBoundary,
-            Some(mutation_guard),
-        )
+        crate::begin_actor_build(bindings, crate::BuildRoute::Revival, Some(mutation_guard))
     }
 }
 
@@ -6239,7 +6229,6 @@ impl PreparedSessionMaterialization {
             claim_state,
             inserted_registration,
             cleanup_spawner,
-            archived_resume_authorization_issued: false,
             armed: true,
         })
     }
@@ -6553,7 +6542,7 @@ impl PreparedSessionMaterialization {
     ///
     /// The returned token is useful only while this prepared lease still owns
     /// the same claim. Consumption revalidates the current machine entry,
-    /// provisional cleanup installation, and exact Retired phase under the
+    /// provisional cleanup installation, and the revival boundary under the
     /// session mutation gate.
     pub fn archived_resume_authorization(
         &mut self,
@@ -6562,14 +6551,6 @@ impl PreparedSessionMaterialization {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: format!(
                     "prepared materialization for session {} no longer owns archived-resume authority",
-                    self.session_id()
-                ),
-            });
-        }
-        if self.archived_resume_authorization_issued {
-            return Err(RuntimeDriverError::StaleAuthority {
-                reason: format!(
-                    "prepared materialization for session {} already issued its one-shot archived-resume authorization",
                     self.session_id()
                 ),
             });
@@ -6592,6 +6573,19 @@ impl PreparedSessionMaterialization {
                 ),
             });
         }
+        if !self
+            .claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer_revival(self.claim_id)
+        {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: format!(
+                    "session {} has no unspent archived-resume preparation",
+                    self.session_id()
+                ),
+            });
+        }
         let authorization = ArchivedSessionActorMaterializationAuthorization {
             machine: Arc::clone(&self.machine),
             session_id: self.session_id().clone(),
@@ -6601,18 +6595,16 @@ impl PreparedSessionMaterialization {
             dsl_authority: Arc::clone(&authority.dsl_authority),
             teardown_gate: Arc::clone(&authority.teardown_gate),
         };
-        self.archived_resume_authorization_issued = true;
         Ok(authorization)
     }
 
     /// Acquire the exact post-actor commit lease for archived revival.
     /// Actor construction must already have consumed the one-shot
-    /// authorization and committed the exact claim into
-    /// `ActorMaterializedPendingCommit`.
+    /// authorization and committed the exact actor to its slot.
     pub async fn acquire_archived_resume_commit_lease(
         &mut self,
     ) -> Result<PreparedArchivedResumeCommitLease, RuntimeDriverError> {
-        if !self.armed || !self.archived_resume_authorization_issued {
+        if !self.armed {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: format!(
                     "prepared materialization for session {} does not own post-actor archived-resume authority",
@@ -6639,15 +6631,9 @@ impl PreparedSessionMaterialization {
                 entry.epoch_id == *self.bindings.epoch_id()
                     && Arc::ptr_eq(&entry.materialization_claim_state, &self.claim_state)
                     && !entry.physical_attachment_is_live()
-                    && matches!(
-                        entry.control_snapshot().phase,
-                        RuntimeState::Retired | RuntimeState::Idle
-                    )
-                    && self
-                        .claim_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_built(self.claim_id)
+                    && entry
+                        .revival_step(self.session_id(), self.claim_id)
+                        .is_some()
             })
         };
         if !exact {
@@ -7230,6 +7216,30 @@ enum RuntimeLoopAttachmentSlot {
 }
 
 impl RuntimeSessionEntry {
+    /// Ask again after the store handoff. A previously observed phase
+    /// cannot carry a reset across a change to the entry.
+    fn revival_step(
+        &self,
+        session_id: &SessionId,
+        id: crate::ActorClaimId,
+    ) -> Option<crate::actor_materialization::RevivalStep> {
+        let session = self
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = crate::read_materialization_registration(
+            session_id,
+            &self.epoch_id,
+            &self.handle_teardown_gate,
+            &session,
+        )
+        .ok()?;
+        self.materialization_claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_revival(id, read)
+    }
+
     /// The winning publication of this registration, or an accepted reuse
     /// of it, completes its owner-loss reservation, which the issuing consent
     /// owner settled: the lineage's settlement is complete and the entry

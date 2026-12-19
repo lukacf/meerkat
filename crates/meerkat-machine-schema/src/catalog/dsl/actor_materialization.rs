@@ -6,6 +6,8 @@
 //! builder must return on loss, and who still owes the registration rollback.
 //! No claim survives removal or crosses a restart.
 
+use super::meerkat_machine::{MeerkatPhase, RegistrationPhase};
+
 /// One declaration for the catalog and the private runtime expansion.
 #[macro_export]
 macro_rules! actor_materialization_dsl {
@@ -20,6 +22,7 @@ macro_rules! actor_materialization_dsl {
                     current: Option<ClaimId>,
                     rollback: bool,
                     recovery: bool,
+                    revival: bool,
                     restore_retained: bool,
                     generation: u64,
                 }
@@ -27,6 +30,7 @@ macro_rules! actor_materialization_dsl {
                     current = None,
                     rollback = false,
                     recovery = false,
+                    revival = false,
                     restore_retained = false,
                     generation = 0,
                 }
@@ -43,9 +47,11 @@ macro_rules! actor_materialization_dsl {
                     Reserve { id: ClaimId, inserted: bool },
                     Recover { id: ClaimId },
                     Stage { id: ClaimId },
-                    Begin { id: ClaimId },
-                    BeginDirect { id: ClaimId, generation: u64 },
-                    Created { id: ClaimId },
+                    OfferRevival { id: ClaimId },
+                    Begin { id: ClaimId, revival: bool, session: MeerkatPhase, registration: RegistrationPhase },
+                    BeginDirect { id: ClaimId, generation: u64, revival: bool, session: MeerkatPhase, registration: RegistrationPhase },
+                    Created { id: ClaimId, session: MeerkatPhase, registration: RegistrationPhase },
+                    CheckRevival { id: ClaimId, session: MeerkatPhase, registration: RegistrationPhase },
                     BuildLost { id: ClaimId },
                     Retain { id: ClaimId },
                     EndRecovery { id: ClaimId },
@@ -61,19 +67,27 @@ macro_rules! actor_materialization_dsl {
                 }
 
                 effect ClaimEffect {
+                    RevivalOffered { id: ClaimId },
                     Build { id: ClaimId },
+                    RevivalChecked { needs_reset: bool },
                     Cleanup { rollback: bool },
                     Wake,
                 }
 
+                // The exact preparation can offer one revival. Its non-clone
+                // handoff returns via Begin, or the preparation aborts.
+                // RevivalChecked is a synchronous classification. The session
+                // owner alone can perform a reset.
                 // Build returns through Created / BuildLost under the same id.
                 // Abort supersedes that permit. Cleanup closes on the original
                 // entry via CleanupFinished or registration removal. Discard /
                 // Remove abandon any unfinished step at teardown. Wake is a
                 // local broadcast with no semantic feedback.
-                disposition Build => local seam SurfaceResultAlignment,
-                disposition Cleanup => local seam SurfaceResultAlignment,
-                disposition Wake => local seam NoOwnerRealization,
+                disposition RevivalOffered => local seam SurfaceResultAlignment,
+                disposition RevivalChecked => local seam SurfaceResultAlignment,
+                disposition Build => local seam OwnerRealizationPlusFeedback,
+                disposition Cleanup => local seam OwnerRealizationPlusFeedback,
+                disposition Wake => local seam OwnerRealizationOnly,
 
                 invariant exact_owner {
                     self.current.is_none() == (self.lifecycle_phase == Phase::Vacant
@@ -83,12 +97,26 @@ macro_rules! actor_materialization_dsl {
                 invariant recovery_has_owner {
                     !self.recovery || (self.current.is_some() && !self.rollback)
                 }
+                invariant revival_has_preparation {
+                    !self.revival || (self.current.is_some() && !self.recovery
+                        && self.lifecycle_phase != Phase::CreatingDirect)
+                }
                 invariant return_belongs_to_recovery {
                     !self.restore_retained || self.recovery
                 }
                 invariant rollback_ends_on_publication {
                     !self.rollback || (self.generation == 0 && self.lifecycle_phase != Phase::Retained
                         && self.lifecycle_phase != Phase::Removed)
+                }
+
+                // The session supplies these facts under its lock. They are
+                // never saved on the slot. Apply the same rule to the grant,
+                // to the builder's return, and to the post-build handoff.
+                helper permits_build(session: MeerkatPhase, registration: RegistrationPhase, revival: bool) -> bool {
+                    (registration == RegistrationPhase::Queuing || registration == RegistrationPhase::Active)
+                    && ((revival && (session == MeerkatPhase::Retired || session == MeerkatPhase::Idle))
+                        || (!revival && (session == MeerkatPhase::Initializing || session == MeerkatPhase::Idle
+                            || session == MeerkatPhase::Attached || session == MeerkatPhase::Running)))
                 }
 
                 // Read-only projections, scoped to the locked slot.
@@ -146,48 +174,78 @@ macro_rules! actor_materialization_dsl {
                     guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id) }
                     to Staged
                 }
+                transition OfferRevival {
+                    per_phase [Prepared, Staged]
+                    on input OfferRevival { id }
+                    guard { self.current == Some(id) && !self.recovery && !self.revival }
+                    update { self.revival = true; }
+                    to Prepared
+                    emit RevivalOffered { id: id }
+                }
                 transition BeginPrepared {
-                    on input Begin { id }
+                    on input Begin { id, revival, session, registration }
+                    guard { self.revival == revival && permits_build(session, registration, revival) }
                     guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id) }
                     to CreatingPrepared
                     emit Build { id: id }
                 }
                 transition BeginStaged {
-                    on input Begin { id }
+                    on input Begin { id, revival, session, registration }
+                    guard { self.revival == revival && permits_build(session, registration, revival) }
                     guard { self.lifecycle_phase == Phase::Staged && self.current == Some(id) }
                     to CreatingStaged
                     emit Build { id: id }
                 }
                 transition BeginDirect {
-                    on input BeginDirect { id, generation }
+                    on input BeginDirect { id, generation, revival, session, registration }
+                    guard { !revival && permits_build(session, registration, revival) }
                     guard { self.lifecycle_phase == Phase::Vacant && generation == self.generation }
                     update { self.current = Some(id); }
                     to CreatingDirect
                     emit Build { id: id }
                 }
                 transition PublishBuild {
-                    on input Created { id }
+                    on input Created { id, session, registration }
+                    guard { permits_build(session, registration, self.revival) }
                     guard { (self.lifecycle_phase == Phase::CreatingPrepared
                         || self.lifecycle_phase == Phase::CreatingStaged) && self.current == Some(id) }
                     update { self.restore_retained = self.recovery; }
                     to Built
                 }
                 transition PublishDirect {
-                    on input Created { id }
+                    on input Created { id, session, registration }
+                    guard { permits_build(session, registration, self.revival) }
                     guard { self.lifecycle_phase == Phase::CreatingDirect && self.current == Some(id) }
                     update { self.current = None; self.rollback = false; }
                     to Retained
                     emit Wake
                 }
+                transition CheckRevival {
+                    on input CheckRevival { id, session, registration }
+                    guard { self.lifecycle_phase == Phase::Built && self.current == Some(id) }
+                    guard { self.revival && permits_build(session, registration, true) }
+                    to Built
+                    emit RevivalChecked { needs_reset: session == MeerkatPhase::Retired }
+                }
                 transition ReturnPrepared {
                     on input BuildLost { id }
-                    guard { self.lifecycle_phase == Phase::CreatingPrepared && self.current == Some(id) }
+                    guard { self.lifecycle_phase == Phase::CreatingPrepared && self.current == Some(id) && !self.revival }
                     to Prepared
                 }
                 transition ReturnStaged {
                     on input BuildLost { id }
-                    guard { self.lifecycle_phase == Phase::CreatingStaged && self.current == Some(id) }
+                    guard { self.lifecycle_phase == Phase::CreatingStaged && self.current == Some(id) && !self.revival }
                     to Staged
+                }
+                // Ordinary preparations can retry. A lost revival consumed
+                // its one offer, so only compensation remains.
+                transition RevivalLost {
+                    on input BuildLost { id }
+                    guard { (self.lifecycle_phase == Phase::CreatingPrepared
+                        || self.lifecycle_phase == Phase::CreatingStaged)
+                        && self.current == Some(id) && self.revival }
+                    to Aborting
+                    emit Wake
                 }
                 transition ReleaseDirect {
                     on input BuildLost { id }
@@ -202,6 +260,7 @@ macro_rules! actor_materialization_dsl {
                     update {
                         self.current = None;
                         self.rollback = false;
+                        self.revival = false;
                         self.recovery = false;
                         self.restore_retained = false;
                     }
@@ -233,7 +292,7 @@ macro_rules! actor_materialization_dsl {
                 transition CommitComposition {
                     on input CommitComposition { id }
                     guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id)
-                        && !self.recovery }
+                        && !self.recovery && !self.revival }
                     update { self.current = None; self.rollback = false; }
                     to Vacant
                     emit Wake
@@ -260,14 +319,14 @@ macro_rules! actor_materialization_dsl {
                     on input CleanupFinished { id }
                     guard { self.lifecycle_phase == Phase::Aborting && self.current == Some(id)
                         && !self.rollback && !self.recovery }
-                    update { self.current = None; }
+                    update { self.current = None; self.revival = false; }
                     to Vacant
                     emit Wake
                 }
                 transition EndPreparation {
                     on input EndPreparation { id }
                     guard { self.lifecycle_phase == Phase::Prepared && self.current == Some(id) && !self.recovery }
-                    update { self.current = None; }
+                    update { self.current = None; self.revival = false; }
                     to Vacant
                     emit Wake
                 }
@@ -280,6 +339,7 @@ macro_rules! actor_materialization_dsl {
                     update {
                         self.current = None;
                         self.rollback = false;
+                        self.revival = false;
                         self.recovery = false;
                         self.restore_retained = false;
                         self.generation = self.generation + 1;
@@ -293,6 +353,7 @@ macro_rules! actor_materialization_dsl {
                     update {
                         self.current = None;
                         self.rollback = false;
+                        self.revival = false;
                         self.recovery = false;
                         self.restore_retained = false;
                     }
@@ -305,6 +366,7 @@ macro_rules! actor_materialization_dsl {
                     update {
                         self.current = None;
                         self.rollback = false;
+                        self.revival = false;
                         self.recovery = false;
                         self.restore_retained = false;
                     }

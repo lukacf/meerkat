@@ -94,6 +94,13 @@ A restart recovers the session through `MeerkatMachine` and creates a new
 slot. The session, registration and executor lifecycle stay in
 `MeerkatMachine`.
 
+For archived sessions the same slot issues the one-time revival offer.
+The builder and the post-build lease each present a fresh read of the
+session and registration phases. A lost revival builder can only clean
+up. After a successful build, the slot distinguishes an already idle
+session from one that still needs a reset. The session machine performs
+the reset and the slot never stores the session phase.
+
 The runtime checks production and catalog schema equality and explores
 the generated transitions to a fixed point with two claimants and two
 successive attachment changes. The model covers stale feedback,

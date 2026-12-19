@@ -1423,14 +1423,32 @@ pub fn dsl_session_persistence_version_authority_machine_production_schema() -> 
     )
 }
 
+fn registration_phase_binding() -> NamedTypeBinding {
+    NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"])
+}
+
 /// A registration-scoped handoff, outside the durable machine registry.
 /// Its private runtime expansion is checked against this catalog schema.
 pub fn actor_materialization_schema_metadata() -> MachineSchemaMetadata {
     machine_schema_metadata(
-        vec![NamedTypeBinding::type_path(
-            "ClaimId",
-            "crate::catalog::dsl::actor_materialization::ClaimId",
-        )],
+        vec![
+            NamedTypeBinding::type_path(
+                "ClaimId",
+                "crate::catalog::dsl::actor_materialization::ClaimId",
+            ),
+            NamedTypeBinding::type_path_enum(
+                "MeerkatPhase",
+                "crate::catalog::dsl::meerkat_machine::MeerkatPhase",
+                &meerkat_machine::MeerkatMachineState::schema()
+                    .state
+                    .phase
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.as_str())
+                    .collect::<Vec<_>>(),
+            ),
+            registration_phase_binding(),
+        ],
         Vec::new(),
     )
 }
@@ -2786,7 +2804,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "Provider",
                 &["Anthropic", "OpenAI", "Gemini", "SelfHosted", "Other"],
             ),
-            NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"]),
+            registration_phase_binding(),
             NamedTypeBinding::string_enum(
                 "RoutingApprovalParentKind",
                 &["SwitchTurn", "ImageOperation"],

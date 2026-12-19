@@ -4,10 +4,31 @@
 //! No machine lock crosses an await and no session is looked up here.
 
 use crate::ActorClaimId as ClaimId;
+use crate::meerkat_machine::dsl::{MeerkatPhase, RegistrationPhase};
 use crate::tokio::sync::Notify;
 use std::sync::Arc;
 
 meerkat_machine_schema::actor_materialization_dsl!("meerkat-runtime", "actor_materialization");
+
+/// Taken while holding the registration's machine lock. No copy of
+/// either fact survives the synchronous handoff.
+#[derive(Clone, Copy)]
+pub(crate) struct RegistrationRead {
+    pub(crate) session: MeerkatPhase,
+    pub(crate) registration: RegistrationPhase,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuildRoute {
+    Ordinary,
+    Revival,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RevivalStep {
+    ResetSession,
+    AlreadyIdle,
+}
 
 /// What the binding carries to Begin. A direct binding can be cloned.
 /// Acquiring the slot still requires a successful generated transition.
@@ -80,13 +101,38 @@ impl RuntimeActorMaterializationClaimState {
         self.apply(ClaimInput::Stage { id })
     }
 
-    pub(crate) fn begin(&mut self, binding: ActorBinding) -> Option<ClaimId> {
+    pub(crate) fn offer_revival(&mut self, id: ClaimId) -> bool {
+        let Ok(step) = self.owner.apply(ClaimInput::OfferRevival { id }) else {
+            return false;
+        };
+        matches!(step.effects(), [ClaimEffect::RevivalOffered { id: offered }] if *offered == id)
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        binding: ActorBinding,
+        route: BuildRoute,
+        read: RegistrationRead,
+    ) -> Option<ClaimId> {
+        let RegistrationRead {
+            session,
+            registration,
+        } = read;
+        let revival = matches!(route, BuildRoute::Revival);
         let input = match binding {
             ActorBinding::Observer => return None,
-            ActorBinding::Exact(id) => ClaimInput::Begin { id },
+            ActorBinding::Exact(id) => ClaimInput::Begin {
+                id,
+                revival,
+                session,
+                registration,
+            },
             ActorBinding::Direct(generation) => ClaimInput::BeginDirect {
                 id: ClaimId(uuid::Uuid::new_v4()),
                 generation,
+                revival,
+                session,
+                registration,
             },
         };
         let step = self.owner.apply(input).ok()?;
@@ -96,8 +142,32 @@ impl RuntimeActorMaterializationClaimState {
         Some(*id)
     }
 
-    pub(crate) fn created(&mut self, id: ClaimId) -> bool {
-        self.apply(ClaimInput::Created { id })
+    pub(crate) fn created(&mut self, id: ClaimId, read: RegistrationRead) -> bool {
+        self.apply(ClaimInput::Created {
+            id,
+            session: read.session,
+            registration: read.registration,
+        })
+    }
+
+    pub(crate) fn check_revival(
+        &mut self,
+        id: ClaimId,
+        read: RegistrationRead,
+    ) -> Option<RevivalStep> {
+        let step = self
+            .owner
+            .apply(ClaimInput::CheckRevival {
+                id,
+                session: read.session,
+                registration: read.registration,
+            })
+            .ok()?;
+        match step.effects() {
+            [ClaimEffect::RevivalChecked { needs_reset: true }] => Some(RevivalStep::ResetSession),
+            [ClaimEffect::RevivalChecked { needs_reset: false }] => Some(RevivalStep::AlreadyIdle),
+            _ => None,
+        }
     }
 
     pub(crate) fn build_lost(&mut self, id: ClaimId) {
@@ -230,7 +300,22 @@ mod tests {
             .attach_to(ActorMaterializationState::schema());
         runtime.validate().expect("validate the runtime handoff");
         assert_eq!(catalog, runtime);
+        // Build and cleanup need a return through the slot. Wake only notifies waiters.
+        for effect in &runtime.effect_dispositions {
+            let name = effect.effect_variant.as_str();
+            assert_eq!(
+                effect.seam_classification
+                    == meerkat_machine_schema::SeamClassification::OwnerRealizationPlusFeedback,
+                matches!(name, "Build" | "Cleanup"),
+                "{name}",
+            );
+        }
     }
+
+    const IDLE: RegistrationRead = RegistrationRead {
+        session: MeerkatPhase::Idle,
+        registration: RegistrationPhase::Active,
+    };
 
     fn alphabet() -> Vec<ClaimInput> {
         use ClaimInput::*;
@@ -247,8 +332,7 @@ mod tests {
                 },
                 Recover { id },
                 Stage { id },
-                Begin { id },
-                Created { id },
+                OfferRevival { id },
                 BuildLost { id },
                 Retain { id },
                 EndRecovery { id },
@@ -259,8 +343,56 @@ mod tests {
                 EndPreparation { id },
                 Attach { expected: Some(id) },
             ]);
-            for generation in 0..=2 {
-                events.push(BeginDirect { id, generation });
+            for session in [
+                MeerkatPhase::Initializing,
+                MeerkatPhase::Idle,
+                MeerkatPhase::Attached,
+                MeerkatPhase::Running,
+                MeerkatPhase::Retired,
+                MeerkatPhase::Stopped,
+                MeerkatPhase::Destroyed,
+            ] {
+                for registration in [
+                    RegistrationPhase::Queuing,
+                    RegistrationPhase::Active,
+                    RegistrationPhase::Draining,
+                ] {
+                    events.extend([
+                        Begin {
+                            id,
+                            session,
+                            registration,
+                            revival: false,
+                        },
+                        Begin {
+                            id,
+                            session,
+                            registration,
+                            revival: true,
+                        },
+                        Created {
+                            id,
+                            session,
+                            registration,
+                        },
+                        CheckRevival {
+                            id,
+                            session,
+                            registration,
+                        },
+                    ]);
+                    for generation in 0..=2 {
+                        for revival in [false, true] {
+                            events.push(BeginDirect {
+                                id,
+                                generation,
+                                revival,
+                                session,
+                                registration,
+                            });
+                        }
+                    }
+                }
             }
         }
         events
@@ -308,8 +440,10 @@ mod tests {
                         | ClaimInput::Recover { id }
                         | ClaimInput::BeginDirect { id, .. }
                         | ClaimInput::Stage { id }
-                        | ClaimInput::Begin { id }
-                        | ClaimInput::Created { id }
+                        | ClaimInput::OfferRevival { id }
+                        | ClaimInput::CheckRevival { id, .. }
+                        | ClaimInput::Begin { id, .. }
+                        | ClaimInput::Created { id, .. }
                         | ClaimInput::BuildLost { id }
                         | ClaimInput::Retain { id }
                         | ClaimInput::EndRecovery { id }
@@ -322,8 +456,53 @@ mod tests {
                         }
                     }
                 }
-                if let ClaimInput::BeginDirect { generation, .. } = event {
-                    assert_eq!(*generation, before.generation);
+                match event {
+                    ClaimInput::BeginDirect {
+                        generation,
+                        revival,
+                        ..
+                    } => {
+                        assert_eq!(*generation, before.generation);
+                        assert!(!revival);
+                    }
+                    ClaimInput::Begin { revival, .. } => assert_eq!(*revival, before.revival),
+                    ClaimInput::CheckRevival { .. } => assert!(before.revival),
+                    _ => {}
+                }
+                if let ClaimInput::Begin {
+                    session,
+                    registration,
+                    ..
+                }
+                | ClaimInput::BeginDirect {
+                    session,
+                    registration,
+                    ..
+                }
+                | ClaimInput::Created {
+                    session,
+                    registration,
+                    ..
+                }
+                | ClaimInput::CheckRevival {
+                    session,
+                    registration,
+                    ..
+                } = event
+                {
+                    assert_ne!(*registration, RegistrationPhase::Draining);
+                    assert!(!matches!(
+                        session,
+                        MeerkatPhase::Stopped | MeerkatPhase::Destroyed
+                    ));
+                    if before.revival {
+                        assert!(matches!(
+                            session,
+                            MeerkatPhase::Retired | MeerkatPhase::Idle
+                        ));
+                    } else {
+                        assert_ne!(*session, MeerkatPhase::Retired);
+                    }
                 }
                 if before.phase() == ClaimPhase::Aborting {
                     assert!(!matches!(
@@ -338,12 +517,30 @@ mod tests {
                     assert_eq!(step.effects(), &[ClaimEffect::Wake]);
                 }
                 match event {
-                    ClaimInput::Begin { id } | ClaimInput::BeginDirect { id, .. } => {
+                    ClaimInput::OfferRevival { id } => {
+                        assert_eq!(step.effects(), &[ClaimEffect::RevivalOffered { id: *id }]);
+                        assert!(!before.revival && after.revival);
+                    }
+                    ClaimInput::CheckRevival { session, .. } => {
+                        assert_eq!(before, after);
+                        assert_eq!(
+                            step.effects(),
+                            &[ClaimEffect::RevivalChecked {
+                                needs_reset: *session == MeerkatPhase::Retired
+                            }]
+                        );
+                    }
+                    ClaimInput::Begin { id, .. } | ClaimInput::BeginDirect { id, .. } => {
                         assert_eq!(step.effects(), &[ClaimEffect::Build { id: *id }]);
                         let mut lost = next.fork();
                         lost.apply(ClaimInput::BuildLost { id: *id })
                             .expect("return a lost build");
-                        assert_eq!(lost.state(), before);
+                        if before.revival {
+                            assert_eq!(lost.state().phase(), ClaimPhase::Aborting);
+                            assert!(lost.apply(event.clone()).is_err());
+                        } else {
+                            assert_eq!(lost.state(), before);
+                        }
                     }
                     ClaimInput::PlanCleanup { .. } => {
                         assert!(!before.recovery);
@@ -383,13 +580,19 @@ mod tests {
         let mut slot = Slot::for_insertion(Some(id)).expect("inserted");
         assert!(slot.reserve(id));
         assert!(slot.stage(id));
-        assert_eq!(slot.begin(ActorBinding::Exact(id)), Some(id));
+        assert_eq!(
+            slot.begin(ActorBinding::Exact(id), BuildRoute::Ordinary, IDLE),
+            Some(id)
+        );
         slot.build_lost(id);
         assert!(!slot.stage(id));
-        assert_eq!(slot.begin(ActorBinding::Exact(id)), Some(id));
+        assert_eq!(
+            slot.begin(ActorBinding::Exact(id), BuildRoute::Ordinary, IDLE),
+            Some(id)
+        );
         assert!(slot.abort(id));
         assert_eq!(slot.rollback_required(id), Some(true));
-        assert!(!slot.created(id));
+        assert!(!slot.created(id, IDLE));
         slot.build_lost(id);
         assert!(!slot.cleanup_finished(id));
         assert_eq!(slot.rollback_required(id), Some(true));
@@ -399,21 +602,70 @@ mod tests {
     }
 
     #[test]
+    fn revival_is_one_shot_and_rechecks_registration_at_every_handoff() {
+        let id = ClaimId(uuid::Uuid::from_u128(1));
+        let binding = ActorBinding::Exact(id);
+        let retired = RegistrationRead {
+            session: MeerkatPhase::Retired,
+            ..IDLE
+        };
+        let draining = RegistrationRead {
+            registration: RegistrationPhase::Draining,
+            ..IDLE
+        };
+        for staged in [false, true] {
+            let mut slot = Slot::for_insertion(Some(id)).unwrap();
+            if staged {
+                assert!(slot.stage(id));
+            }
+            assert_eq!(slot.begin(binding, BuildRoute::Ordinary, retired), None);
+            assert_eq!(slot.begin(binding, BuildRoute::Revival, retired), None);
+            assert!(slot.offer_revival(id));
+            assert!(!slot.offer_revival(id));
+            assert_eq!(slot.begin(binding, BuildRoute::Ordinary, IDLE), None);
+            assert_eq!(slot.begin(binding, BuildRoute::Revival, draining), None);
+            assert_eq!(slot.begin(binding, BuildRoute::Revival, retired), Some(id));
+            assert!(!slot.created(id, draining));
+            assert_eq!(slot.check_revival(id, retired), None);
+            assert!(slot.created(id, retired));
+            assert_eq!(slot.check_revival(id, draining), None);
+            assert_eq!(
+                slot.check_revival(id, retired),
+                Some(RevivalStep::ResetSession)
+            );
+            assert_eq!(slot.check_revival(id, IDLE), Some(RevivalStep::AlreadyIdle));
+            assert!(slot.attach(Some(id)));
+            assert_eq!(slot.check_revival(id, IDLE), None);
+            assert!(slot.reserve(id));
+            assert!(slot.offer_revival(id));
+            assert_eq!(slot.begin(binding, BuildRoute::Revival, IDLE), Some(id));
+            slot.build_lost(id);
+            assert!(slot.is_aborting());
+            assert!(!slot.offer_revival(id));
+            assert_eq!(slot.begin(binding, BuildRoute::Revival, IDLE), None);
+            assert!(slot.cleanup_finished(id));
+        }
+    }
+
+    #[test]
     fn recovery_returns_the_borrowed_slot_and_old_feedback_cannot_release_a_successor() {
         let first = ClaimId(uuid::Uuid::from_u128(1));
         let second = ClaimId(uuid::Uuid::from_u128(2));
         let mut slot = Slot::new();
         let stale = slot.direct_binding();
         assert!(slot.attach(None));
-        assert_eq!(slot.begin(stale), None);
+        assert_eq!(slot.begin(stale, BuildRoute::Ordinary, IDLE), None);
         assert!(slot.recover(first));
         assert!(!slot.abort(first));
         slot.end_recovery(first);
         assert!(slot.is_vacant());
         assert!(slot.recover(second));
-        assert_eq!(slot.begin(ActorBinding::Exact(second)), Some(second));
+        assert_eq!(
+            slot.begin(ActorBinding::Exact(second), BuildRoute::Ordinary, IDLE),
+            Some(second)
+        );
         slot.end_recovery(first);
-        assert!(slot.created(second));
+        assert!(slot.created(second, IDLE));
         slot.end_recovery(second);
         assert!(slot.is_retained());
         assert!(slot.recover(first));

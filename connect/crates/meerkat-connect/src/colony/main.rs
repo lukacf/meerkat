@@ -649,8 +649,13 @@ async fn serve(
     Ok(change)
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // A workflow can overflow a default Tokio worker after admission. Run
+    // both the main future and its workers on Core's host stack budget.
+    meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?
+}
+
+async fn colony_main() -> Result<()> {
     let cli = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)

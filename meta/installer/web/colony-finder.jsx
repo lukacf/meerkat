@@ -141,7 +141,7 @@ export function emptyPublicEndpoint(draft = {}) {
     !draft.args?.length && !draft.publicSearch && !draft.finderLead;
 }
 
-function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts, transfer }) {
+function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts, transfer, finderRequest }) {
   const service = lead ?? connector ?? hosted;
   const keywords = connector?.keywords ?? hosted?.keywords ?? terms;
   const { allow_public: allowPublic, required, optional = [] } = services;
@@ -184,7 +184,7 @@ function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts
       </Field>
       {hosted && <>
         <p>Copying won’t connect. Verify the address with the publisher before you allow Connect to list tools.</p>
-        <Action disabled={!canCopy} onClick={() => transfer(target, { url: hosted.endpoint, fromFinderEndpoint: true })}>
+        <Action disabled={!canCopy} onClick={() => transfer(target, { url: hosted.endpoint, fromFinderEndpoint: true, finderRequest })}>
           Copy public server address
         </Action>
         {target && !canCopy && <p role="status">{copied ? "Address copied. Review it below."
@@ -201,7 +201,8 @@ function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts
     </>}
     {keywords && <ul>{keywords.map((term, i) => <li key={i}>
       {allowPublic && registryKeyword(term)
-        ? <Action disabled={!canTransfer} onClick={() => transfer(target, { registry: { keyword: term, fromFinder: true } })}>
+        ? <Action disabled={!canTransfer} onClick={() => transfer(target, { registry: { keyword: term, fromFinder: true,
+            finderRequest: signInSearch ? undefined : finderRequest } })}>
           Review search for “{term}”
         </Action>
         : <bdi>{term}</bdi>}
@@ -212,13 +213,13 @@ function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts
   </div>;
 }
 
-function ReadSuggestion({ lead, values, rows, change }) {
+function ReadSuggestion({ lead, values, rows, change, finderRequest }) {
   if (lead) return <section aria-label="Suggested operation">
     <h4>Unverified operation · <code><bdi>{lead.operation}</bdi></code></h4>
     <p><bdi>{lead.rationale}</bdi></p>
     <p>Suggested documentation · <bdi>{lead.provider}</bdi> · <code><bdi>{lead.source}</bdi></code></p>
     <p>Check the publisher and read scope independently. Copying the name leaves the definition for you to review.</p>
-    <Action onClick={() => change({ operation: lead.operation })}>Copy operation name</Action>
+    <Action onClick={() => change({ operation: lead.operation, finderRequest })}>Copy operation name</Action>
   </section>;
   return <section aria-label="Suggested arguments">
     <h4>Unverified public arguments</h4>
@@ -228,7 +229,7 @@ function ReadSuggestion({ lead, values, rows, change }) {
   </section>;
 }
 
-function FinderForm({ models, providers, run, finderId, task, change, publicSearch, ...destination }) {
+function FinderForm({ models, providers, run, finderId, task, change, publicSearch, previousRequest, ...destination }) {
   const [model, setModel] = useState("");
   const [mode, setMode] = useState(task?.mode ?? "");
   const [need, setNeed] = useState("");
@@ -264,19 +265,20 @@ function FinderForm({ models, providers, run, finderId, task, change, publicSear
     if (!review || !valid) return;
     setReview(null);
     run({ action: "finder_query", review_id: review.review_id, confirm: "find" },
-      response => setResult(checkResult(response, mode, task)));
+      response => setResult({ ...checkResult(response, mode, task), finderRequest: review.need }));
   }
 
+  const offered = task ? previousRequest : publicSearch;
   return <>
     <p>Describe the read in public terms. Keep team details, private names, account IDs and credentials out.
       Finder only suggests options. You review service access separately.</p>
-    {!task && !need && publicSearch && <>
-      <p>Unverified member suggestion. Check for private details before sending.</p>
-      <pre><bdi>{publicSearch}</bdi></pre>
+    {!need && offered && <>
+      <p>{task ? "Previous public request for this read" : "Unverified member suggestion. Check for private details before sending."}</p>
+      <pre><bdi>{offered}</bdi></pre>
       <Action onClick={() => {
-        edit(setNeed)(publicSearch);
+        edit(setNeed)(offered);
         requestField.current.focus();
-      }}>Copy to public request</Action>
+      }}>{task ? "Reuse public request" : "Copy to public request"}</Action>
     </>}
     <Field ref={requestField} label="Public request" value={need} onChange={edit(setNeed)}
       placeholder={mode === "draft" ? "Station ZRH, next 5 departures" : "Find a public train timetable for Switzerland"} maxLength={256} />
@@ -332,7 +334,7 @@ export function ColonyFinder({ services, run, finderId, drafts, transfer, draft,
     services.optional?.map(scopeKey), task, draft?.permission, draft?.registry?.keyword, !!draft?.finderLead,
     requestedRead]);
   return <FinderPanel key={key} task={task} models={models} providers={providers} services={services}
-    publicSearch={requestedRead?.public_search}
+    publicSearch={requestedRead?.public_search} previousRequest={draft?.finderRequest}
     change={change} run={run} finderId={finderId} drafts={drafts} transfer={transfer} />;
 }
 

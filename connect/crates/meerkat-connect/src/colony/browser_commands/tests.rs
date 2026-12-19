@@ -180,15 +180,33 @@ async fn daily_review_round_trips_through_the_destination_calendar() {
     ] {
         assert!(daily_request(&review, time, zone, flow, params).is_err());
     }
-    let spec = daily_request(
+    let (spec, details) = daily_request(
         &review,
         "09:02",
         "Europe/Stockholm",
         "briefing",
-        r#"{"role_targets":"input only","topic":"updates"}"#,
+        r#"{"role_targets":"input only","topic":"updates","id":18446744073709551615}"#,
     )
     .unwrap();
     let params: Value = serde_json::from_str(daily::workflow(&spec.target).unwrap()).unwrap();
+    assert_eq!(details["operation"], "daily");
+    assert_eq!(details["time"], "09:02");
+    assert_eq!(details["timezone"], "Europe/Stockholm");
+    assert_eq!(details["flow"], params["request"]["flow_id"]);
+    assert_eq!(details["definition_digest"], params["definition"]);
+    assert_eq!(details["all_steps_receive_parameters"], true);
+    assert_eq!(details["steps"], review.flows.report()["briefing"]["steps"]);
+    let text = details["spec_json"].as_str().unwrap();
+    assert_eq!(details["spec"], serde_json::to_value(&spec).unwrap());
+    assert_eq!(
+        text,
+        serde_json::to_string_pretty(&details["spec"]).unwrap()
+    );
+    assert!(text.contains("18446744073709551615"));
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        details["spec"]
+    );
     assert_eq!(
         params["request"]["role_targets"]["research"],
         json!(["research:main"])
@@ -197,6 +215,14 @@ async fn daily_review_round_trips_through_the_destination_calendar() {
     let dir = tempfile::tempdir().unwrap();
     let owner = daily::calendar(dir.path(), None).await.unwrap();
     let row = owner.create(spec).await.unwrap();
+    let row = owner.get(&row.schedule_id).await.unwrap();
+    let stored: Value = serde_json::from_str(daily::workflow(&row.target).unwrap()).unwrap();
+    assert_eq!(stored, params);
+    assert_eq!(stored["request"]["params"]["id"].as_u64(), Some(u64::MAX));
+    assert_eq!(
+        details["effective_params_json"],
+        stored["request"]["params"].to_string()
+    );
     let view = schedule_view(&review, &row);
     assert_eq!(view["current"], true);
     assert_eq!(view["flow"], "briefing");
@@ -219,9 +245,11 @@ fn run_once_uses_the_reviewed_workflow_and_the_same_bounded_inputs_as_daily() {
     };
     assert_eq!(params_json, "{}");
     assert!(run_once_plan(&review, "other", "{}").is_err());
+    assert!(daily_request(&review, "09:02", "UTC", "other", "{}").is_err());
     let oversized = format!("{}{{}}", " ".repeat(16384));
     for invalid in ["[]", "null", r#"{"a":{"x":1,"x":2}}"#, &oversized] {
         assert!(run_once_plan(&review, &flow, invalid).is_err());
+        assert!(daily_request(&review, "09:02", "UTC", &flow, invalid).is_err());
     }
 
     let inputs = r#"{ "role_targets": "input only", "topic": "test" }"#;
@@ -260,9 +288,85 @@ fn run_once_uses_the_reviewed_workflow_and_the_same_bounded_inputs_as_daily() {
         json!({"producer":["producer:main"],"tester":["tester:main"]})
     );
     assert!(request.get("idempotency_key").is_none());
-    let daily = daily_request(&review, "09:02", "UTC", &flow, inputs).unwrap();
+    let (daily, details) = daily_request(&review, "09:02", "UTC", &flow, inputs).unwrap();
     let payload: Value = serde_json::from_str(daily::workflow(&daily.target).unwrap()).unwrap();
     assert_eq!(request, payload["request"]);
+    for key in [
+        "flow",
+        "params_json",
+        "effective_params_json",
+        "definition_digest",
+        "all_steps_receive_parameters",
+        "steps",
+    ] {
+        assert_eq!(details[key], plan.details[key], "{key}");
+    }
+    let (daily, details) = daily_request(&review, "09:02", "UTC", &flow, overflow).unwrap();
+    let payload: Value = serde_json::from_str(daily::workflow(&daily.target).unwrap()).unwrap();
+    assert_eq!(details["params_json"], overflow);
+    assert_eq!(
+        details["effective_params_json"],
+        payload["request"]["params"].to_string()
+    );
+    assert_eq!(
+        details["effective_params_json"],
+        changed.details["effective_params_json"]
+    );
+}
+
+#[test]
+fn daily_review_tracks_recipient_changes_even_with_the_same_workflow_digest() {
+    let mut team = PortableTeam::parse(
+        "launch-desk",
+        include_bytes!("../../../tests/fixtures/portable/briefing.json"),
+    )
+    .unwrap();
+    let schedule = |team: &PortableTeam| {
+        let review = Review {
+            flows: operator::Workflows::from_team(team).unwrap(),
+            ..Default::default()
+        };
+        let (spec, details) = daily_request(&review, "09:02", "UTC", "briefing", "{}").unwrap();
+        let payload: Value = serde_json::from_str(daily::workflow(&spec.target).unwrap()).unwrap();
+        assert_eq!(details["definition_digest"], payload["definition"]);
+        assert_eq!(details["effective_params_json"], "{}");
+        (details, payload["request"]["role_targets"].clone())
+    };
+    let (original, _) = schedule(&team);
+    let member = team
+        .roster
+        .iter_mut()
+        .find(|m| m.identity.as_str() == "research:main")
+        .unwrap();
+    member.identity =
+        meerkat_mobkit::identity_first::AgentIdentity::parse("research:other").unwrap();
+    let (reassigned, targets) = schedule(&team);
+    assert_eq!(
+        original["definition_digest"],
+        reassigned["definition_digest"]
+    );
+    assert_ne!(original["steps"], reassigned["steps"]);
+    assert_eq!(targets["research"], json!(["research:other"]));
+    assert!(
+        reassigned["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["step"] == "research" && step["member"] == "research:other")
+    );
+
+    team.definition
+        .flows
+        .values_mut()
+        .next()
+        .unwrap()
+        .description = Some("changed".into());
+    let (updated, _) = schedule(&team);
+    assert_ne!(
+        reassigned["definition_digest"],
+        updated["definition_digest"]
+    );
+    assert_eq!(reassigned["steps"], updated["steps"]);
 }
 
 #[test]

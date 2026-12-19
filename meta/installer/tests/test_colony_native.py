@@ -5,6 +5,7 @@ The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
 """
 import asyncio
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 import os
@@ -167,13 +168,44 @@ async def _exercise(tmp_path, monkeypatch, config):
         fresh = await reopened.control(team.digest, {"action": "controls"}, instance)
         assert fresh["runs"] == [] and fresh["schedules"] == []
 
-        # Review only. No schedule may activate or run as a side effect.
-        daily = {"action": "daily", "time": "12:00", "timezone": "UTC", "flow": "briefing"}
-        review = await reopened.control(team.digest, daily, instance)
-        assert review["details"]["flow"] == daily["flow"]
+        # Keep the daily occurrence well outside this isolated host's lifetime.
+        clock = (datetime.now(UTC) + timedelta(hours=6)).strftime("%H:%M")
+        daily = {"action": "daily", "time": clock, "timezone": "UTC", "flow": "briefing"}
+        invalid = {**daily, "params_json": '{"id":1,"id":2}'}
+        assert "error" in await reopened.control(team.digest, invalid, instance)
+        inputs = '{"text":"Keep this message","id":18446744073709551615}'
+        review = await reopened.control(team.digest, {**daily, "params_json": inputs}, instance)
+        details = review["details"]
+        assert details["flow"] == daily["flow"] and details["operation"] == "daily"
+        assert details["params_json"] == inputs and json.loads(details["effective_params_json"]) == json.loads(inputs)
+        assert details["steps"] == controls["workflows"]["briefing"]["steps"]
+        assert details["all_steps_receive_parameters"] is True
+        assert json.loads(details["spec_json"]) == details["spec"]
+        payload = details["spec"]["target"]["params"]
+        assert payload["request"]["params"] == json.loads(inputs)
+        assert payload["deployment"] == details["deployment"]
+        assert payload["definition"] == controls["workflows"]["briefing"]["definition_digest"]
         cancel = {"action": "cancel", "review_id": review["review_id"]}
         assert "message" in await reopened.control(team.digest, cancel, instance)
+        assert "error" in await reopened.control(team.digest, {**cancel, "action": "confirm"}, instance)
         assert (await reopened.control(team.digest, {"action": "controls"}, instance))["schedules"] == []
+        # Only a fresh confirmation saves the schedule. Consume that approval
+        # once, read back the calendar and independently approve removal.
+        proposal = await reopened.control(team.digest, {**daily, "params_json": inputs}, instance)
+        confirm = {"action": "confirm", "review_id": proposal["review_id"]}
+        assert "message" in await reopened.control(team.digest, confirm, instance)
+        assert "error" in await reopened.control(team.digest, confirm, instance)
+        state = await reopened.control(team.digest, {"action": "controls"}, instance)
+        saved, = state["schedules"]
+        assert saved["current"] and saved["flow"] == daily["flow"] and saved["time"] == clock
+        assert saved["timezone"] == "UTC" and saved["next_due_at_utc"] and not state["runs"]
+        remove = {"action": "unschedule", "id": saved["id"]}
+        offer = await reopened.control(team.digest, remove, instance)
+        assert offer["details"]["id"] == saved["id"]
+        decision = {"action": "confirm", "review_id": offer["review_id"]}
+        assert "message" in await reopened.control(team.digest, decision, instance)
+        state = await reopened.control(team.digest, {"action": "controls"}, instance)
+        assert not state["schedules"] and not state["runs"]
         if config is not None:
             await _live_run(reopened, team.digest, instance, exited)
         stopped = await reopened.control(team.digest, {"action": "stop"}, instance)

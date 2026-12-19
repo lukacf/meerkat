@@ -132,6 +132,123 @@ test("an explicit confirmation consumes the host review once and refreshes grant
   assert.ok(button("Review revocation"));
 });
 
+const dailyForm = '[aria-label="Daily schedules"]';
+const dailyFormat = dailyForm + " label:nth-child(2) select";
+function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = params_json) {
+  const workflow = controls.workflows[flow];
+  const [hour, minute] = time.split(":").map(Number);
+  const any = { kind: "any" };
+  const trigger = { type: "calendar", timezone, hour: { kind: "values", values: [hour] },
+    minute: { kind: "values", values: [minute] }, day_of_week: any, month: any, day_of_month: any };
+  const role_targets = { analyst: ["analyst:main"], editor: ["editor:main"] };
+  const spec_json = JSON.stringify({ name: flow, trigger, target: { target_kind: "host_runnable",
+    runnable: "portable.reviewed_flow", params: {
+    deployment: "digest", definition: workflow.definition_digest, request: { flow_id: flow, role_targets, params: null },
+  } } }).replace('"params":null', '"params":' + effective);
+  return { review_id: "daily", summary: "Daily run", details: {
+    ...workflow, deployment: "digest", operation: "daily", flow, time, timezone, params_json,
+    effective_params_json: effective, spec: JSON.parse(spec_json), spec_json,
+  } };
+}
+
+test("daily reviews bind recipients and inputs to the schedule the host will install", () => {
+  const command = { action: "daily", flow: "briefing", time: "07:45", timezone: "UTC" };
+  const offer = dailyOffer(command);
+  const [first, second] = offer.details.steps;
+  assert.equal(checkedReview(offer, command, controls), offer);
+  for (const change of [
+    { operation: "run_once" }, { flow: "different" }, { time: "08:45" }, { timezone: "Europe/Oslo" },
+    { spec_json: undefined }, { spec_json: "{" }, { spec_json: "{}" }, { spec: {} }, { deployment: "different" },
+    { definition_digest: "other" }, { all_steps_receive_parameters: false }, { steps: [first] },
+    { steps: [first, { ...second, member: "different" }] }, { steps: [first, { ...second, receives_outputs_from: [] }] },
+    { params_json: '{"text":"other"}' }, { effective_params_json: '{"text":"other"}' },
+  ]) {
+    assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, command, controls),
+      /Nothing was confirmed/);
+  }
+  for (const change of [target => { target.runnable = "other"; },
+    target => { delete target.params.request.role_targets; },
+    target => { target.params.request.role_targets.editor = ["another"]; },
+    target => { target.params.request.role_targets.extra = ["editor:main"]; }]) {
+    const spec = structuredClone(offer.details.spec);
+    change(spec.target);
+    const details = { ...offer.details, spec, spec_json: JSON.stringify(spec) };
+    assert.throws(() => checkedReview({ ...offer, details }, command, controls), /Nothing was confirmed/);
+  }
+  for (const change of [{ timezone: "Europe/Oslo" }, { hour: { kind: "any" } },
+    { minute: { kind: "values", values: [45, 46] } }, { day_of_week: { kind: "values", values: [1] } }]) {
+    const spec = { ...offer.details.spec, trigger: { ...offer.details.spec.trigger, ...change } };
+    const details = { ...offer.details, spec, spec_json: JSON.stringify(spec) };
+    assert.throws(() => checkedReview({ ...offer, details }, command, controls), /Nothing was confirmed/);
+  }
+  assert.throws(() => checkedReview({ error: "private detail" }, command, controls),
+    error => error.message.includes("unique keys") && !error.message.includes("private detail"));
+});
+
+test("daily messages are shared literally and reviewed with the whole recipient chain", async t => {
+  const { click, edit, calls, document, button } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return dailyOffer(command);
+  });
+  const message = 'Draft <b>news</b> for "HQ"\nKeep the numbers.';
+  await edit('input[type="time"]', "09:35");
+  await edit(dailyForm + " label:last-child select", "UTC");
+  await edit(dailyForm + " textarea", message);
+  await edit(dailyFormat, "json");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, "");
+  await edit(dailyForm + " textarea", '{"id":1234}');
+  await edit(dailyFormat, "text");
+  await click("Review daily schedule");
+  assert.deepEqual(calls[1], { action: "daily", flow: "briefing", time: "09:35", timezone: "UTC",
+    params_json: JSON.stringify({ text: message }) });
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.match(panel.textContent, /09:35 .*UTC.*analyst:main.*editor:main.*Receives collect/s);
+  assert.equal(panel.querySelector("pre").textContent, message);
+  assert.ok(!panel.querySelector("b") && button("Schedule daily run"));
+  await click("Cancel");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, message);
+  await edit(dailyFormat, "json");
+  assert.equal(document.querySelector(dailyForm + " textarea").value, '{"id":1234}');
+  assert.ok(calls.every(command => command.action !== "confirm"));
+});
+
+test("JSON-looking daily messages are distinguishable from structured inputs before approval", async t => {
+  const { click, edit, document, calls } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return dailyOffer(command);
+  });
+  const raw = '{"topic":"news"}';
+  await edit('input[type="time"]', "03:30");
+  for (const format of ["text", "json"]) {
+    await edit(dailyFormat, format);
+    await edit(dailyForm + " textarea", raw);
+    await click("Review daily schedule");
+    const panel = document.querySelector('[aria-label="Host review"]');
+    assert.equal(panel.querySelector("pre").textContent, raw);
+    assert.match(panel.textContent, format === "text" ? /Plain text sent to every step in the text field/ : /JSON inputs shared/);
+    assert.equal(calls.at(-1).params_json, format === "text" ? JSON.stringify({ text: raw }) : raw);
+    await click("Cancel");
+  }
+});
+
+test("daily review preserves both original and effective inputs when numbers round", async t => {
+  const original = '{"id":123456789012345678901234}';
+  const effective = '{"id":1.2345678901234569e23}';
+  const { click, edit, document } = await mount(t, command =>
+    command.action === "controls" ? controls : dailyOffer(command, effective));
+  await edit('input[type="time"]', "14:10");
+  await edit(dailyFormat, "json");
+  await edit(dailyForm + " textarea", original);
+  await click("Review daily schedule");
+  const panel = document.querySelector('[aria-label="Host review"]');
+  const blocks = panel.querySelectorAll(":scope > pre");
+  assert.deepEqual([...blocks].map(block => block.textContent), [original, effective]);
+  assert.match(panel.textContent, /Numbers can round/);
+  assert.ok(panel.querySelector("details pre").textContent.includes(effective));
+});
+
 test("daily schedule and removal use host reviews and show the saved calendar", async t => {
   const schedule = { id: "saved-id", flow: "briefing", time: "07:45", timezone: "UTC",
     current: true, phase: "active", next_due_at_utc: "2027-02-05T07:45:00Z" };
@@ -143,17 +260,19 @@ test("daily schedule and removal use host reviews and show the saved calendar", 
       return { message: "Saved." };
     }
     if (command.action === "cancel") return { message: "Cancelled." };
-    return { review_id: command.action, summary: "Daily run", details:
-      { deployment: "digest", ...schedule, params_json: command.params_json, spec: {} } };
+    if (command.action === "daily") return dailyOffer(command);
+    return { review_id: command.action, summary: "Remove schedule", details: { deployment: "digest", ...schedule } };
   });
   assert.ok(button("Review daily schedule").disabled);
   assert.match(text(), /Receives collect/);
   await edit('input[type="time"]', "07:45");
   await edit('[aria-label="Daily schedules"] label:last-child select', "UTC");
+  await edit(dailyFormat, "json");
   await edit('[aria-label="Daily schedules"] textarea', '{"id":9007199254740993}');
   await click("Review daily schedule");
   assert.deepEqual(calls.slice(1), [{ action: "daily", flow: "briefing", time: "07:45",
     timezone: "UTC", params_json: '{"id":9007199254740993}' }]);
+  assert.ok(text().includes("9007199254740993") && !text().includes("9007199254740992"));
   await click("Schedule daily run");
   assert.deepEqual(calls.slice(2), [{ action: "confirm", review_id: "daily" }, { action: "controls" }]);
   assert.ok(!button("Review daily schedule"));
@@ -216,9 +335,10 @@ test("cancelling a schedule keeps inputs editable without submitting any confirm
   const { click, calls, edit } = await mount(t, command => {
     if (command.action === "controls") return controls;
     if (command.action === "cancel") return { message: "Cancelled." };
-    return { ...review, details: { ...command, deployment: "digest", spec: {} } };
+    return dailyOffer(command);
   });
   await edit('input[type="time"]', "11:00");
+  await edit(dailyFormat, "json");
   await edit('[aria-label="Daily schedules"] textarea', '{"region":"EU"}');
   await click("Review daily schedule");
   await click("Cancel");

@@ -1178,7 +1178,10 @@ pub fn list_realm_dirs(state_root: &Path) -> Result<Vec<RealmDirEntry>, StoreErr
         }
         let name = name
             .ok_or_else(|| {
-                StoreError::Internal(format!("unrepresentable realm directory {dir:?}"))
+                StoreError::Internal(format!(
+                    "unrepresentable realm directory {}",
+                    dir.as_os_str().as_encoded_bytes().escape_ascii()
+                ))
             })?
             .to_owned();
         // A discovery projection keeps invalid and unsupported manifests
@@ -1803,7 +1806,10 @@ impl RealmContentSnapshot {
             .unwrap_or_default();
         self.record_unreadable(
             parent.replace(std::path::MAIN_SEPARATOR, "/"),
-            format!("cannot represent path {path:?} in a realm comparison"),
+            format!(
+                "cannot represent path {} in a realm comparison",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
         );
         None
     }

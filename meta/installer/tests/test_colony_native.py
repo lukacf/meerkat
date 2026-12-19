@@ -11,9 +11,19 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest import skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
-import pytest
+# During archive verification the fixture and this script come from the
+# checkout. The Forge client, SDK and all libraries must come from the download.
+if __name__ == "__main__":
+    if not (__debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+        raise RuntimeError("Run the archive check with python -I -S -B")
+    bundle = Path(sys.argv[1]).resolve(strict=True)
+    sys.path[:0] = [str(bundle), str(bundle / "python")]
 
 from launchkit.colony_client import ColonyClient, ColonyError
 from launchkit.local_team import selected_team
@@ -46,19 +56,19 @@ async def _running(client, digest, exited):
                     return observed
                 assert observed["status"] == "absent"
             await asyncio.sleep(0.25)
-    pytest.fail("The detached colony exited before confirming startup")
+    raise AssertionError("The detached colony exited before confirming startup")
 
 
-@pytest.mark.skipif("MEERKAT_TEST_COLONY_HOST" not in os.environ, reason="requires the native colony host")
-async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypatch):
-    await _exercise(tmp_path, monkeypatch, None)
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
+    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None)
 
 
-@pytest.mark.skipif("MEERKAT_TEST_COLONY_LIVE_CONFIG" not in os.environ, reason="requires live model access")
-async def test_packaged_workflow_reaches_both_results(tmp_path, monkeypatch):
+@skipUnless("MEERKAT_TEST_COLONY_LIVE_CONFIG" in os.environ, "requires live model access")
+async def test_packaged_workflow_reaches_both_results(tmp_path):
     config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
     assert config.is_absolute() and config.is_file()
-    await _exercise(tmp_path, monkeypatch, config)
+    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config)
 
 
 async def _live_run(client, digest, instance, exited):
@@ -90,10 +100,16 @@ async def _live_run(client, digest, instance, exited):
     assert all(row["text"].strip() for row in result["outputs"])
 
 
-async def _exercise(tmp_path, monkeypatch, config):
-    binary = Path(os.environ["MEERKAT_TEST_COLONY_HOST"])
+async def _expect_rejection(operation):
+    try:
+        await operation
+    except ColonyError:
+        return
+    raise AssertionError("Colony accepted a request that should have been rejected")
+
+
+async def _exercise(home, binary, config):
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
-    home = tmp_path.resolve()
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
     client = ColonyClient(home, binary, config, colony_env=env)
     team = _team()
@@ -110,12 +126,16 @@ async def _exercise(tmp_path, monkeypatch, config):
             children.append(process)
         return process
 
+    async def refuse_unreviewed_launch():
+        raise AssertionError("The planner permitted startup before service review")
+
     plan = await client.plan(team)
     try:
         assert [row["resource"] for row in plan.services["required"]] == ["launch-channel"]
         assert [row["resource"] for row in plan.services["optional"]] == ["release-calendar"]
-        with pytest.raises(ColonyError):
-            await plan.deploy(str(uuid4()))
+        with patch.object(subprocess, "Popen", remember_child):
+            await _expect_rejection(plan.deploy(str(uuid4()), before_launch=refuse_unreviewed_launch))
+        assert not children
 
         prepare = {"action": "prepare", "bindings": [
             {"kind": "text", "text": "Launch on Friday."}, {"kind": "skip"},
@@ -124,8 +144,7 @@ async def _exercise(tmp_path, monkeypatch, config):
         approve = {"action": "authorize", "review_id": first["review_id"],
                    "destination_sha256": first["destination_sha256"], "confirm": team.project}
         await plan.setup(prepare)
-        with pytest.raises(ColonyError):
-            await plan.setup(approve)
+        await _expect_rejection(plan.setup(approve))
         assert not plan.services["ready"]
         current = (await plan.setup(prepare))["result"]
         assert current["review"]["snapshots"][0]["data"] == {"text": "Launch on Friday."}
@@ -135,8 +154,7 @@ async def _exercise(tmp_path, monkeypatch, config):
         assert await client.control(team.digest, status) == {"status": "absent"}
 
         launch = str(uuid4())
-        with monkeypatch.context() as patch:
-            patch.setattr(subprocess, "Popen", remember_child)
+        with patch.object(subprocess, "Popen", remember_child):
             exited = await plan.deploy(launch)
         assert plan.closed and len(children) == 1
 
@@ -145,8 +163,7 @@ async def _exercise(tmp_path, monkeypatch, config):
         running = await _running(reopened, team.digest, exited)
         assert running["launch"] == launch
         instance = running["instance"]
-        with pytest.raises(ColonyError):
-            await reopened.control(team.digest, {"action": "stop"}, str(uuid4()))
+        await _expect_rejection(reopened.control(team.digest, {"action": "stop"}, str(uuid4())))
         controls = await reopened.control(team.digest, {"action": "controls"}, instance)
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
@@ -230,3 +247,16 @@ async def _exercise(tmp_path, monkeypatch, config):
                     child.kill()
                     await asyncio.to_thread(child.wait, 10)
         await plan.close()
+
+
+async def _check_download(archive_root):
+    # Use a fresh home even when run directly. Allow time before the outer
+    # build deadline for the scenario's finally block to reap a failed host.
+    with TemporaryDirectory(prefix="forge-host-") as home:
+        async with asyncio.timeout(180):
+            await _exercise(Path(home).resolve(), archive_root / "bin/meerkat-colony", None)
+
+
+if __name__ == "__main__":
+    asyncio.run(_check_download(bundle))
+    print("Packaged colony deployed, reconnected, scheduled, unscheduled and stopped.")

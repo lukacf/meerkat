@@ -109,6 +109,51 @@ async def test_finder_confirmation_only_references_the_native_preview(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+@pytest.mark.parametrize("action", ["finder_select", "finder_draft"])
+async def test_inspected_finder_previews_require_separate_confirmation(api, action):
+    review = (await api.post("plan")).json()
+
+    async def setup(command):
+        return await api.post("setup", review_id=review["review_id"], command=command)
+
+    preview = {"action": action, "url": "https://transit.example/mcp",
+               "model": "gpt-6.1-sol", "need": "show departures"}
+    operation = {"operation": "departures", "definition_sha256": "01af" * 16}
+    if action == "finder_draft":
+        preview.update(operation)
+        for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n"):
+            assert (await setup({**preview, "definition_sha256": digest})).status_code == 422
+    else:
+        assert (await setup({**preview, **operation})).status_code == 422
+    for key in preview:
+        assert (await setup({k: v for k, v in preview.items() if k != key})).status_code == 422
+        assert (await setup({**preview, key: []})).status_code == 422
+    for extra in ({"schema": {}}, {"operations": []}, {"settings": {}}, {"mode": "web"},
+                  {"provider": "other"}, {"arguments": {}}, {"confirm": "find"}):
+        assert (await setup({**preview, **extra})).status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=preview)).status_code == 422
+    api.plan.setup.assert_not_called()
+
+    finder_id = str(uuid4())
+    result = {"finder": {"review_id": finder_id}}
+    api.plan.setup.return_value = {"result": result}
+    assert (await setup(preview)).json() == {**review, "result": result}
+    api.plan.setup.assert_awaited_once_with(preview)
+    assert (await api.get()).json() == review
+
+    query = {"action": "finder_query", "review_id": finder_id}
+    assert (await setup(query)).status_code == 422
+    query["confirm"] = "find"
+    for key in preview.keys() - {"action"}:
+        assert (await setup({**query, key: preview[key]})).status_code == 422
+    api.plan.setup.assert_awaited_once_with(preview)
+    api.plan.setup.return_value = {"result": {}}
+    assert (await setup(query)).status_code == 200
+    api.plan.setup.assert_awaited_with(query)
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_request_shape_does_not_select_a_process_or_authority(api):
     for changes in [
         {"version": True}, {"version": 0}, {"version": "1"}, {"version": 2**63},

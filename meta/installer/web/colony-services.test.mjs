@@ -787,6 +787,229 @@ test("removing a no-argument lead restores an untouched optional read and keeps 
   assert.ok(button("Choose again"));
 });
 
+const chooseOperation = "Help me choose an operation";
+const draftArguments = "Help me draft arguments";
+const listed = { url: endpoint, operations: [operation, "list_trails"] };
+const inputs = { type: "object", required: ["id"], additionalProperties: false,
+  properties: { id: { type: "string", description: "<img src=x>" }, count: { type: "integer" }, open: { type: "boolean" } } };
+const inspected = { operation, definition_sha256, input_schema: inputs };
+const selectionReview = { ...finderReview("select").finder, ...listed };
+const argumentsReview = { ...finderReview("draft").finder, operation, definition_sha256, input_schema_json: JSON.stringify(inputs, null, 2) };
+const publicArguments = { id: "001", count: 0, open: false };
+
+async function listForFinder(ui) {
+  await ui.edit("Source", "public");
+  await ui.edit("Public HTTPS MCP endpoint", endpoint);
+  assert.ok(!ui.button(chooseOperation) && !ui.button(draftArguments));
+  await ui.edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await ui.click("List tools at maps.example", listed);
+  assert.ok(ui.button(chooseOperation) && !ui.button(draftArguments));
+}
+
+async function openReadFinder(ui, action) {
+  await ui.click(action);
+  const form = ui.document.querySelector(`[aria-label="${action}"]`);
+  assert.ok([...form.querySelectorAll("input, select")].every(input => !input.value));
+  assert.equal(form.querySelectorAll("select").length, 1);
+  assert.match(form.textContent, /Web search is off/);
+  assert.ok(ui.button("Review Finder request").disabled);
+  await ui.edit("Finder model", finderModel);
+  await ui.edit("Public request", needText);
+  return form;
+}
+
+test("reviewed operation and argument help only copy exact, editable values on request", async t => {
+  const ui = await mount(t, { ...finderServices, optional: [{ ...scope, tool: "other" }] });
+  const { calls, edit, click, button, document, ready } = ui;
+  await edit("Source", "oauth", 1);
+  await edit("Verified account subject ID", "private-account");
+  await listForFinder(ui);
+  const selection = await openReadFinder(ui, chooseOperation);
+  await click("Review Finder request", { finder: selectionReview });
+  assert.deepEqual(calls.at(-1), { action: "finder_select", url: endpoint, model: finderModel, need: needText });
+  assert.deepEqual([...selection.querySelectorAll("pre")].map(node => node.textContent), [needText, JSON.stringify(listed, null, 2)]);
+  assert.doesNotMatch(selection.textContent, /private-account|writer:main|trail-map/);
+  await click("Send to model", { lead: suggestion });
+  assert.deepEqual(calls.at(-1), { action: "finder_query", review_id: "once", confirm: "find" });
+  assert.ok(!button("Send to model") && button("Review tool definition").disabled);
+  assert.ok(!selection.querySelector("a"));
+  assert.doesNotMatch(selection.textContent, /north/);
+  await click("Copy operation name");
+  assert.ok(!button("Copy operation name") && !button("Review tool definition").disabled);
+  assert.equal(calls.length, 3);
+  await click("Review tool definition", { url: endpoint, ...inspected, description: "unshared provider description" });
+  assert.deepEqual(calls.at(-1), { action: "inspect", url: endpoint, operation });
+  assert.ok(!button(chooseOperation) && button(draftArguments));
+  const drafting = await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: argumentsReview });
+  assert.deepEqual(calls.at(-1), { action: "finder_draft", url: endpoint, operation, definition_sha256,
+    model: finderModel, need: needText });
+  assert.deepEqual([...drafting.querySelectorAll("pre")].map(node => node.textContent),
+    [needText, argumentsReview.input_schema_json]);
+  assert.match(drafting.textContent, /Operation · get_map/);
+  assert.doesNotMatch(drafting.textContent, /private-account|writer:main|trail-map|unshared provider|maps.example/);
+  assert.ok(!document.querySelector("img"));
+  await click("Send to model", { public_arguments: publicArguments });
+  assert.deepEqual(calls.at(-1), { action: "finder_query", review_id: "once", confirm: "find" });
+  assert.ok(!button("Remove") && !button("Send to model"));
+  await click("Fill public arguments");
+  assert.ok(!button("Fill public arguments") && !button(draftArguments));
+  const check = document.querySelector('[type="checkbox"]');
+  assert.equal(check.checked, false);
+  await click("Review service access");
+  assert.equal(calls.length, 6);
+  await edit("Value", "002");
+  await edit("Source", "", 1);
+  await act(async () => check.click());
+  await click("Review service access", new Error("Host declined"));
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "public", url: endpoint,
+    operation, definition_sha256, public_arguments: { ...publicArguments, id: "002" }, confirm: "read" }, { kind: "skip" }] });
+  assert.deepEqual(ready, [false]);
+});
+
+test("Finder rejects changed listings, unlisted operations and mismatched schema reviews", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, button, document } = ui;
+  await listForFinder(ui);
+  await openReadFinder(ui, chooseOperation);
+  for (const changed of [{ url: "https://other.example/" }, { operations: [operation] },
+    { operations: [...listed.operations].reverse() }, { mode: "web" }, { context: "extra" }]) {
+    await click("Review Finder request", { finder: { ...selectionReview, ...changed } });
+    assert.ok(!button("Send to model"));
+    assert.match(document.body.textContent, /different Finder request/);
+  }
+  await click("Review Finder request", { finder: selectionReview });
+  await click("Send to model", { lead: { ...suggestion, operation: "GET_MAP" } });
+  assert.ok(!button("Copy operation name") && button("Review tool definition").disabled);
+  await edit("Operation reported by the server", operation);
+  await click("Review tool definition", { ...inspected, url: endpoint });
+  await openReadFinder(ui, draftArguments);
+  for (const changed of [{ definition_sha256: "a".repeat(64) }, { operation: "GET_MAP" }, { url: endpoint },
+    { input_schema_json: JSON.stringify({ ...inputs, required: [] }) }, { input_schema_json: inputs },
+    { input_schema_json: "{" }, { input_schema: inputs }, { provider: "other" }, { need: "other" }]) {
+    await click("Review Finder request", { finder: { ...argumentsReview, ...changed } });
+    assert.ok(!button("Send to model"));
+    assert.match(document.body.textContent, /different Finder request/);
+  }
+  for (const public_arguments of [null, [], {}, { id: ["nested"] }, { id: "bad value" }, { id: 1 },
+    { count: 1 }, { ...publicArguments, extra: false }]) {
+    await click("Review Finder request", { finder: argumentsReview });
+    await click("Send to model", { public_arguments });
+    assert.ok(!button("Fill public arguments") && !button("Remove"));
+    assert.match(document.body.textContent, /No usable arguments/);
+  }
+  await click("Review Finder request", { finder: argumentsReview });
+  await click("Send to model", { finder_error: "No matching arguments." });
+  assert.match(document.body.textContent, /No matching arguments/);
+  assert.ok(!button("Send to model") && !button("Fill public arguments"));
+});
+
+test("draft review preserves host JSON numbers and shows hidden characters as valid JSON escapes", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, button, edit } = ui;
+  await listForFinder(ui);
+  await edit("Operation reported by the server", operation);
+  const input_schema_json = '{\n  "type": "object",\n  "description": "a\u202eb\u200bc\u2028d\u2029e\u{e0001}",\n' +
+    '  "properties": {"id": {"maximum": 18446744073709551615}}\n}';
+  const input_schema = JSON.parse(input_schema_json);
+  await click("Review tool definition", { ...inspected, url: endpoint, input_schema });
+  const drafting = await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: { ...argumentsReview, input_schema_json } });
+  const displayed = drafting.querySelectorAll("pre")[1].textContent;
+  assert.equal(displayed, input_schema_json.replace("a\u202eb\u200bc\u2028d\u2029e\u{e0001}",
+    "a\\u202eb\\u200bc\\u2028d\\u2029e\\udb40\\udc01"));
+  assert.deepEqual(JSON.parse(displayed), input_schema);
+  assert.ok(button("Send to model"));
+});
+
+test("schemas allowing only empty arguments keep manual review without a paid draft", async t => {
+  const ui = await mount(t, finderServices);
+  const { edit, button, click, calls } = ui;
+  await edit("Source", "public");
+  await edit("Public HTTPS MCP endpoint", endpoint);
+  for (const input_schema of [{ maxProperties: 0, properties: { id: {} } },
+    { properties: {}, additionalProperties: false }, { additionalProperties: false }]) {
+    await inspectPublic(ui, operation, input_schema);
+    assert.ok(!button(draftArguments) && button("Add argument") && button("Review service access"));
+    await click("Choose again");
+  }
+  await inspectPublic(ui, operation, { properties: {}, additionalProperties: false, patternProperties: { "^id": {} } });
+  assert.ok(button(draftArguments));
+  assert.ok(calls.every(({ action }) => action === "discover" || action === "inspect"));
+});
+
+test("the host can validate a draft key allowed by a property pattern", async t => {
+  const ui = await mount(t, finderServices);
+  const schema = { patternProperties: { "^id": { type: "string" } }, additionalProperties: false };
+  await listForFinder(ui);
+  await ui.edit("Operation reported by the server", operation);
+  await ui.click("Review tool definition", { ...inspected, url: endpoint, input_schema: schema });
+  await openReadFinder(ui, draftArguments);
+  await ui.click("Review Finder request", { finder: { ...argumentsReview, input_schema_json: JSON.stringify(schema) } });
+  await ui.click("Send to model", { public_arguments: { id2: "001" } });
+  await ui.click("Fill public arguments");
+  assert.ok(ui.button("Remove"));
+  assert.equal(ui.document.querySelector('[type="checkbox"]').checked, false);
+  await ui.click("Review service access");
+  assert.equal(ui.calls.length, 4);
+});
+
+test("only the latest Finder review can be sent across service discovery and a listed read", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, calls, document } = ui;
+  await listForFinder(ui);
+  const selection = await openReadFinder(ui, chooseOperation);
+  await click("Review Finder request", { finder: selectionReview });
+  assert.match(selection.textContent, /Send to model/);
+  await openFinder(ui, "keywords");
+  await click("Review Finder request", { finder: { ...finderReview("keywords").finder, review_id: "new" } });
+  assert.doesNotMatch(selection.textContent, /Send to model/);
+  assert.equal(document.querySelectorAll('[aria-label="Finder request review"]').length, 1);
+  await click("Send to model", { keywords: ["transit"] });
+  assert.deepEqual(calls.at(-1), { action: "finder_query", review_id: "new", confirm: "find" });
+  assert.equal(document.querySelectorAll('[aria-label="Finder request review"]').length, 0);
+});
+
+test("read assistance releases stale reviews and never overwrites manual entries or confirmation", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, edit, button, document, render } = ui;
+  await listForFinder(ui);
+  await openReadFinder(ui, chooseOperation);
+  await click("Review Finder request", { finder: selectionReview });
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [] });
+  assert.ok(!button("Send to model"));
+  await openReadFinder(ui, chooseOperation);
+  await click("Review Finder request", { finder: selectionReview });
+  await click("Send to model", { lead: suggestion });
+  await edit("Operation reported by the server", "list_trails");
+  assert.ok(!button("Copy operation name"));
+  await edit("Operation reported by the server", operation);
+  await click("Review tool definition", { ...inspected, url: endpoint });
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: argumentsReview });
+  await edit("Public request", "Other public need");
+  assert.ok(!button("Send to model"));
+  await edit("Public request", needText);
+  await click("Review Finder request", { finder: argumentsReview });
+  await click("Send to model", { public_arguments: publicArguments });
+  await click("Add argument");
+  await edit("Name", "mine");
+  assert.ok(!button("Fill public arguments") && !button(draftArguments));
+  await click("Remove");
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: argumentsReview });
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  assert.ok(!button("Send to model") && !button(draftArguments));
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await openReadFinder(ui, draftArguments);
+  await click("Review Finder request", { finder: argumentsReview });
+  await render({ ...finderServices, finder_providers: { [finderModel]: "other" } });
+  assert.ok(!button("Send to model"));
+  await render(services);
+  assert.ok(!button(draftArguments) && button("Add argument"));
+});
+
 const savedExcerpt = { ...need, tool: "map", operator_reviewed: false, kind: "excerpt" };
 const savedReport = { ...need, member: "researcher:main", resource: "alerts", tool: "alerts",
   operator_reviewed: false, kind: "report", max_age_seconds: 3600 };

@@ -38,6 +38,18 @@ pub(super) enum Action {
         mode: finder::Mode,
         need: String,
     },
+    FinderSelect {
+        model: String,
+        need: String,
+        url: String,
+    },
+    FinderDraft {
+        model: String,
+        need: String,
+        url: String,
+        operation: Id,
+        definition_sha256: ContentDigest,
+    },
     FinderQuery {
         review_id: Uuid,
         confirm: String,
@@ -567,14 +579,37 @@ impl Review {
                 Err("Public inspection is disabled by the destination host.".into())
             }
             Action::FinderPreview { model, mode, need } => {
-                let preview = finder::Question::preview(team, config, model, mode, need)?;
-                let result = json!({"finder":preview});
-                self.question = Some(preview);
-                Ok(result)
+                self.review_question(finder::Question::preview(team, config, model, mode, need)?)
+            }
+            Action::FinderSelect { model, need, url } => {
+                let inventory = self
+                    .inventory
+                    .as_ref()
+                    .filter(|i| i.endpoint() == url)
+                    .ok_or("List operations at this endpoint before asking Finder.")?;
+                self.review_question(finder::Question::select(
+                    team, config, model, need, inventory,
+                )?)
+            }
+            Action::FinderDraft {
+                model,
+                need,
+                url,
+                operation,
+                definition_sha256,
+            } => {
+                let inspection = self
+                    .inspected
+                    .get(&(url, operation.clone()))
+                    .filter(|i| i.definition_digest() == &definition_sha256)
+                    .ok_or("Inspect this exact definition before asking Finder.")?;
+                self.review_question(finder::Question::draft(
+                    team, config, model, need, operation, inspection,
+                )?)
             }
             Action::FinderQuery { review_id, confirm } => {
                 let preview = question.ok_or("Review the public question first.")?;
-                Box::pin(preview.query(team, config, review_id, confirm)).await
+                Box::pin(preview.query(team, config, review_id, confirm, self)).await
             }
             Action::Registry {
                 keyword,

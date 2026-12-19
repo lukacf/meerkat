@@ -138,6 +138,26 @@ Verify the address independently, list its tools and review the operation.
 If the inputs match, you can copy the suggested arguments into the form.
 Check every value before requesting access.
 
+For an account-free public server, choose **Public MCP service or registry**.
+Check the address and confirm the hostname to list its tools. If you need
+help choosing among them, select **Help me choose an operation**. Enter
+the public task and select a team model. **Review Finder request** shows
+the endpoint and operation names the model will receive. Check them before
+you choose **Send to model**. **Copy operation name** selects the suggestion
+for review.
+
+Choose **Review tool definition**. For help filling in the inputs, choose
+**Help me draft arguments** before entering values. Include only the exact
+public values the read should use. For example, ask to search Microsoft
+Learn for the exact term `AzureFunctions`. Review the operation and input
+schema for private data before sending this separate request. Check each
+suggested value before choosing **Fill public arguments**.
+
+Both requests use fresh model sessions with web search off and may incur
+charges. You can also choose the operation and enter arguments yourself.
+Confirm that the read is limited to the intended resource before reviewing
+access.
+
 Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name

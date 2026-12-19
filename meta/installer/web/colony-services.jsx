@@ -4,7 +4,7 @@ import {
   matchesInputs, prepareReads, registryKeyword, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
 } from "./colony-services.mjs";
 import { Action, Field } from "./colony-services-fields.jsx";
-import { ColonyFinder } from "./colony-finder.jsx";
+import { ColonyFinder, visibleJson } from "./colony-finder.jsx";
 
 function Arguments({ rows = [], change }) {
   const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
@@ -117,7 +117,7 @@ function LinkedSuggestion({ draft, change }) {
   </section>;
 }
 
-function PublicRead({ draft, change, inventory, discover, run, selectUrl, registryRemaining }) {
+function PublicRead({ draft, change, inventory, discover, run, selectUrl, services, finderId }) {
   const { url, profile, operation, inspection } = draft;
   const domain = endpointHost(url);
   const confirm = `inspect ${domain}`;
@@ -125,7 +125,7 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, regist
   return <>
     {profile ? <p><code>{url}</code> · <strong>{operation}</strong>
       <br />Expected definition SHA-256 <code>{profile.definition_sha256}</code></p> : <>
-      <Registry run={run} select={selectUrl} registry={draft.registry} url={url} remaining={registryRemaining}
+      <Registry run={run} select={selectUrl} registry={draft.registry} url={url} remaining={services.registry_remaining}
         update={registry => change({ registry, confirmed: draft.confirmed })} />
       <Field label="Public HTTPS MCP endpoint" value={url} onChange={selectUrl} maxLength={2048} />
     </>}
@@ -160,10 +160,12 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, regist
     {inspection && <>
       <h4>{operation}</h4>
       <p>Untrusted provider description and input schema</p>
-      <pre>{JSON.stringify({ description: inspection.description, audience: inspection.audience, input_schema: inspection.input_schema }, null, 2)}</pre>
+      <pre>{visibleJson(JSON.stringify({ description: inspection.description, audience: inspection.audience, input_schema: inspection.input_schema }, null, 2))}</pre>
       <p>Definition SHA-256 <code>{inspection.definition_sha256}</code></p>
       <Action onClick={() => change({ inspection: null, operation: profile?.operation, args: [] })}>Choose again</Action>
     </>}
+    {!services.interrupted && !services.addition?.retry_sha256 &&
+      <ColonyFinder services={services} run={run} finderId={finderId} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
   </>;
 }
@@ -203,7 +205,7 @@ function Source({ scope, services, draft, replace, optional, ...actions }) {
       <Field label="Absolute path on the host" value={draft.path} onChange={path => change({ path })} />
       <Field label="Maximum age in seconds (1–604800)" inputMode="numeric" value={draft.age} onChange={age => change({ age })} />
     </>}
-    {kind === "public" && <PublicRead {...actions} draft={draft} change={change} registryRemaining={services.registry_remaining}
+    {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services}
       selectUrl={url => replace({ kind, source: "public", url, registry: draft.registry, finderLead: draft.finderLead })} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
@@ -382,7 +384,8 @@ function ServiceEditor({ services, request, busy, onReady }) {
     try {
       const result = await request(command);
       accept?.(result);
-      if (command.action === "finder_preview") setFinderId(result?.finder?.review_id);
+      if (["finder_preview", "finder_select", "finder_draft"].includes(command.action))
+        setFinderId(result?.finder?.review_id);
       if (command.action === "authorize" || command.action === "skip") {
         setPrepared(null);
         setInventory(null);
@@ -413,7 +416,7 @@ function ServiceEditor({ services, request, busy, onReady }) {
 
   function source(scope, optional) {
     const key = scopeKey(scope);
-    return <Source key={key} scope={scope} services={services} optional={optional}
+    return <Source key={key} scope={scope} services={choices} optional={optional} finderId={finderId}
       draft={drafts[key] ?? {}} run={run} inventory={inventory?.key === key ? inventory : null}
       discover={command => run(command, result => setInventory({ ...result, key }))}
       replace={draft => {

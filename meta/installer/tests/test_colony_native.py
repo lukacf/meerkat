@@ -3,6 +3,8 @@
 Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
+With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
+Microsoft Learn and sends two reviewed requests to the team model.
 """
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -106,6 +108,51 @@ async def _expect_rejection(operation):
     except ColonyError:
         return
     raise AssertionError("Colony accepted a request that should have been rejected")
+
+
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_FINDER") == "1", "requires live Finder opt-in")
+async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
+    home = tmp_path.resolve()
+    config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    plan = await client.plan(_team())
+
+    async def setup(action, **fields):
+        return (await plan.setup({"action": action, **fields}))["result"]
+
+    url = "https://learn.microsoft.com/api/mcp"
+    model = "claude-opus-5-5"
+    need = "Search Microsoft Learn documentation for the exact query AzureFunctions"
+    try:
+        listed = await setup("discover", url=url, confirm="inspect learn.microsoft.com")
+        selection = {"url": url, "need": need, "model": model}
+        await _expect_rejection(setup("finder_select", **{**selection, "url": url + "/other"}))
+        review = (await setup("finder_select", **selection))["finder"]
+        challenge = {"review_id": review["review_id"]}
+        assert review == {**challenge, **selection, "mode": "select", "provider": "anthropic",
+                          "operations": listed["operations"]}
+        result = await setup("finder_query", **challenge, confirm="find")
+        operation = result["lead"]["operation"]
+        assert operation == "microsoft_docs_search" and operation in listed["operations"]
+        await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
+
+        inspected = await setup("inspect", url=url, operation=operation)
+        draft = {**selection, "operation": operation, "definition_sha256": inspected["definition_sha256"]}
+        await _expect_rejection(setup("finder_draft", **{**draft, "definition_sha256": "0" * 64}))
+        review = (await setup("finder_draft", **draft))["finder"]
+        challenge = {"review_id": review["review_id"]}
+        assert json.loads(review.pop("input_schema_json")) == inspected["input_schema"]
+        assert review == {**challenge, "mode": "draft", "need": need, "model": model, "provider": "anthropic",
+                          "operation": operation,
+                          "definition_sha256": inspected["definition_sha256"]}
+        result = await setup("finder_query", **challenge, confirm="find")
+        assert result == {"public_arguments": {"query": "AzureFunctions"}}
+        await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
+        assert not plan.services["authorized"] and not plan.services["ready"]
+        assert plan.services["registry_remaining"] == 8
+    finally:
+        await plan.close()
 
 
 async def _exercise_revocation(client, digest, instance):

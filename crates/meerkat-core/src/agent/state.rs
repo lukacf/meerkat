@@ -8363,11 +8363,15 @@ where
                     turn_count += 1;
                 }
                 TurnPhase::DrainingBoundary | TurnPhase::Extracting => {
-                    // Wait for any pending events to be processed
-                    let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                        run_id: run_id.clone(),
-                    })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    // The consumer of the model reply or tool round must settle
+                    // its own boundary. A phase alone supplies neither a
+                    // prepared answer nor an extraction result.
+                    let error = AgentError::InternalError(
+                        "turn loop resumed without its boundary or extraction result".into(),
+                    );
+                    self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
+                        .await?;
+                    return Err(error);
                 }
                 TurnPhase::Cancelling => {
                     // Handle cancellation
@@ -34996,6 +35000,54 @@ mod tests {
 
         assert!(matches!(error, AgentError::Cancelled));
         assert_eq!(AgentErrorClass::from(&error), AgentErrorClass::Cancelled);
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_boundary_phase_without_its_reply_cannot_authorize_success() {
+        use crate::agent::test_turn_state_handle::TestTurnStateHandle;
+        use crate::handles::TurnStateHandle;
+        use crate::{TurnExecutionInput, TurnPhase};
+
+        for extracting in [false, true] {
+            let run_id = crate::lifecycle::RunId::new();
+            let mut steps = vec![TurnExecutionInput::LlmReturnedTerminal {
+                run_id: run_id.clone(),
+            }];
+            if extracting {
+                steps.push(TurnExecutionInput::EnterExtraction {
+                    run_id: run_id.clone(),
+                    max_retries: 1,
+                });
+            }
+            let handle = Arc::new(TestTurnStateHandle::with_after_primitive(steps));
+            handle
+                .start_conversation_run(
+                    run_id,
+                    TurnPrimitiveKind::ConversationTurn,
+                    ContentShape::Conversation,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            let mut agent = AgentBuilder::new()
+                .with_turn_state_handle(handle.clone())
+                .with_runtime_execution_kind_for_test(
+                    crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+                )
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            let error = agent.run("hello".to_string().into()).await.unwrap_err();
+            assert!(matches!(error, AgentError::InternalError(_)), "{error:?}");
+            assert_eq!(handle.run_completed_effect_count(), 0);
+            assert_eq!(handle.run_failed_effect_count(), 1);
+            assert_eq!(handle.snapshot().turn_phase, TurnPhase::Failed);
+        }
     }
 
     #[cfg(feature = "workspace-tests")]

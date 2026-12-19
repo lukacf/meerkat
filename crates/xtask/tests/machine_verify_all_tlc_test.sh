@@ -868,7 +868,14 @@ if [[ ! -x "${no_action_declaration_audit}" ]]; then
   echo "error: no-action declaration audit runner is missing from workspace runfiles: ${no_action_declaration_audit}" >&2
   exit 1
 fi
+turn_boundary_audit="${workspace_root}/specs/machines/meerkat_machine/turn_boundary_audit.sh"
+if [[ ! -x "${turn_boundary_audit}" ]]; then
+  echo "error: turn boundary audit runner is missing from workspace runfiles: ${turn_boundary_audit}" >&2
+  exit 1
+fi
 if run_part audits-av; then
+  echo "running bounded turn boundary TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${turn_boundary_audit}" "${TURN_BOUNDARY_AUDIT_MAX_STEPS:-11}"
   echo "running bounded no-action declaration TLC audit"
   TLC_WORKERS="${tlc_workers}" "${no_action_declaration_audit}" "${NO_ACTION_DECLARATION_AUDIT_MAX_STEPS:-10}" --mutants
 fi
@@ -2543,8 +2550,8 @@ run_machine_verify() {
 # the 720 s a shard is sized to and under the pull request budget: the shard
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
-# audits-av = the no-action declaration audit with --mutants, alone:
-# forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
+# audits-av = the turn boundary audit and the no-action declaration audit
+# with --mutants. The latter accounts for forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
 # It has not run on a hosted runner. An estimate, not a measurement: about
 # 350-580 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
 # audits-ax = the recovery discarded cursor and owner reload audits, both

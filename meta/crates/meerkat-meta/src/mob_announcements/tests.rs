@@ -3616,9 +3616,14 @@ async fn a_burst_while_paused_is_delivered_once_on_resume() {
     assert_eq!(batch.state.tag(), BatchStateTag::Delivered);
     let observed = harness.service.observe_delivery(&batch.id).await.unwrap();
     assert!(matches!(observed.native, NativeObservation::Applied { .. }));
-    assert!(
-        observed.input.is_some(),
-        "the admitted input's own state is reported"
+    assert_eq!(
+        observed.input,
+        Some(input_reading(
+            "consumed",
+            serde_json::json!({ "outcome_type": "consumed" }),
+            serde_json::Value::Null,
+        )),
+        "delivery inspection projects the receipt-less native observation",
     );
 
     let again = harness.service.run_round().await.unwrap();

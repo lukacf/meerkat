@@ -507,6 +507,8 @@ pub enum NativeObservation {
 pub struct DeliveryObservation {
     pub batch: Batch,
     pub native: NativeObservation,
+    /// Read-only presentation of the native observation. The handling
+    /// owner consumes the typed reading directly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
     pub handling: Option<BatchHandling>,
@@ -2806,7 +2808,7 @@ impl AnnouncementService {
                 input_id,
                 ..
             } => match self.inner.native.input(&batch, session_id, input_id).await {
-                Ok(input) => input,
+                Ok(input) => input.map(InputReading::into_frame),
                 Err(error) => Some(serde_json::json!({ "unavailable": error.0 })),
             },
             _ => None,

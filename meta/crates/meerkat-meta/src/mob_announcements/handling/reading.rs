@@ -7,53 +7,17 @@ use meerkat_runtime::{
     CompletionClass, InputAbandonReason as Reason, InputLifecycleState as Phase,
     InputTerminalOutcome as End, terminal_status::InputTerminalReceiptObservation,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::machine::HandlingInput as Input;
-
-/// The tags on the peer protocol. Core intentionally gives one pending
-/// class to either callback shape. Older peers can send both spellings.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Tag {
-    Completed,
-    CompletedWithoutResult,
-    #[serde(alias = "callback_batch_pending")]
-    CallbackPending,
-    Cancelled,
-    Abandoned,
-    AbandonedWithError,
-    CompletedWithFinalizationFailure,
-    RuntimeTerminated,
-    OutcomeUnknown,
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Receipt {
     Without,
     Pending,
     Unavailable,
-    Known(Tag),
+    Known(CompletionClass),
     Unknown,
-}
-
-impl From<CompletionClass> for Receipt {
-    fn from(class: CompletionClass) -> Self {
-        use CompletionClass as C;
-        Self::Known(match class {
-            C::Completed => Tag::Completed,
-            C::CompletedWithoutResult => Tag::CompletedWithoutResult,
-            C::CallbackPending => Tag::CallbackPending,
-            C::Cancelled => Tag::Cancelled,
-            C::Abandoned => Tag::Abandoned,
-            C::AbandonedWithError => Tag::AbandonedWithError,
-            C::CompletedWithFinalizationFailure => Tag::CompletedWithFinalizationFailure,
-            C::RuntimeTerminated => Tag::RuntimeTerminated,
-            C::OutcomeUnknown => Tag::OutcomeUnknown,
-            _ => return Self::Unknown,
-        })
-    }
 }
 
 /// Evidence returned by a native delivery host. Construct from the native
@@ -82,7 +46,7 @@ impl InputReading {
                 Self::ended(terminal, Receipt::Without)
             }
             Observation::Finalized(summary) => {
-                Self::ended(summary.terminal().clone(), summary.class().into())
+                Self::ended(summary.terminal().clone(), Receipt::Known(summary.class()))
             }
             _ => Self::unsupported(),
         }
@@ -124,7 +88,12 @@ impl InputReading {
                 _ => Receipt::Unknown,
             },
             Some(Value::Object(error)) if error.contains_key("unavailable") => Receipt::Unavailable,
-            Some(value) => serde_json::from_value(value).map_or(Receipt::Unknown, Receipt::Known),
+            // The peer supplies one type tag. Serde can also decode
+            // unit variants from objects, which are not completion tags.
+            Some(value @ Value::String(_)) => {
+                serde_json::from_value(value).map_or(Receipt::Unknown, Receipt::Known)
+            }
+            Some(_) => Receipt::Unknown,
         };
         Self {
             phase,
@@ -149,11 +118,13 @@ impl InputReading {
         }
     }
 
-    pub(in crate::mob_announcements) fn into_peer_frame(self) -> Value {
+    /// One presentation for the peer and delivery inspection. The
+    /// handling owner never reads back a frame to recover a local fact.
+    pub(in crate::mob_announcements) fn into_frame(self) -> Value {
         let Ok(terminal) = self.terminal else {
             return json!({"terminal_outcome":{"outcome_type":"unknown"}});
         };
-        // This redundant field is only for the existing peer protocol.
+        // The frame includes a phase for presentation.
         // Core already returned the exact terminal in both final shapes.
         let phase = self.phase.or_else(|| match terminal.as_ref()? {
             End::Consumed => Some(Phase::Consumed),
@@ -166,7 +137,7 @@ impl InputReading {
             Receipt::Without => Value::Null,
             Receipt::Pending if terminal.is_none() => Value::Null,
             Receipt::Pending => json!({"unavailable":"receipt pending"}),
-            Receipt::Known(tag) => json!(tag),
+            Receipt::Known(class) => json!(class),
             Receipt::Unknown => json!("unknown"),
             Receipt::Unavailable => json!({"unavailable":"receipt unavailable"}),
         };
@@ -219,26 +190,31 @@ impl InputReading {
             Receipt::Pending => (Input::PendingReceipt, None),
             Receipt::Unavailable => (Input::Unavailable, None),
             Receipt::Unknown => (Input::Unsupported, None),
-            Receipt::Known(tag) => match tag {
-                Tag::Completed | Tag::CompletedWithoutResult => {
+            Receipt::Known(class) => match class {
+                CompletionClass::Completed | CompletionClass::CompletedWithoutResult => {
                     (Input::Success { opaque, resumed }, None)
                 }
-                Tag::CallbackPending => (Input::CallbackPending, None),
-                Tag::OutcomeUnknown => (Input::OutcomeUnknown, Some("outcome_unknown")),
-                Tag::Cancelled => (Input::Failure { opaque, resumed }, Some("cancelled")),
-                Tag::Abandoned => (Input::Failure { opaque, resumed }, Some("abandoned")),
-                Tag::AbandonedWithError => (
+                CompletionClass::CallbackPending => (Input::CallbackPending, None),
+                CompletionClass::OutcomeUnknown => (Input::OutcomeUnknown, Some("outcome_unknown")),
+                CompletionClass::Cancelled => {
+                    (Input::Failure { opaque, resumed }, Some("cancelled"))
+                }
+                CompletionClass::Abandoned => {
+                    (Input::Failure { opaque, resumed }, Some("abandoned"))
+                }
+                CompletionClass::AbandonedWithError => (
                     Input::Failure { opaque, resumed },
                     Some("abandoned_with_error"),
                 ),
-                Tag::CompletedWithFinalizationFailure => (
+                CompletionClass::CompletedWithFinalizationFailure => (
                     Input::Failure { opaque, resumed },
                     Some("completed_with_finalization_failure"),
                 ),
-                Tag::RuntimeTerminated => (
+                CompletionClass::RuntimeTerminated => (
                     Input::Failure { opaque, resumed },
                     Some("runtime_terminated"),
                 ),
+                _ => (Input::Unsupported, None),
             },
         }
     }
@@ -259,7 +235,7 @@ mod reading_tests {
                 .unwrap()
         };
         let local = probe(input);
-        let wire = InputReading::from_peer(input.clone().into_peer_frame());
+        let wire = InputReading::from_peer(input.clone().into_frame());
         assert_eq!(probe(&wire), local, "peer projection drifted for {input:?}");
         local
     }
@@ -347,9 +323,10 @@ mod reading_tests {
     }
 
     #[test]
-    fn body_free_classes_and_legacy_frames_reach_the_same_owner() {
+    fn body_free_classes_and_peer_frames_reach_the_same_owner() {
         use CompletionClass as C;
-        let observe = |terminal, class: C| classify(&InputReading::ended(terminal, class.into()));
+        let observe =
+            |terminal, class: C| classify(&InputReading::ended(terminal, Receipt::Known(class)));
         for (class, tag) in [
             (C::Completed, "completed"),
             (C::CompletedWithoutResult, "completed_without_result"),
@@ -364,16 +341,16 @@ mod reading_tests {
             (C::OutcomeUnknown, "outcome_unknown"),
             (C::CallbackPending, "callback_pending"),
         ] {
-            let reading = InputReading::ended(End::Consumed, class.into());
-            let frame = reading.clone().into_peer_frame();
+            let reading = InputReading::ended(End::Consumed, Receipt::Known(class));
+            let frame = reading.clone().into_frame();
             assert_eq!(frame["completion"], tag);
             assert_eq!(frame["phase"], "consumed");
-            let legacy = InputReading::from_peer(json!({
+            let peer = InputReading::from_peer(json!({
                 "phase": "consumed",
                 "terminal_outcome": {"outcome_type": "consumed"},
                 "completion": tag,
             }));
-            assert_eq!(classify(&reading), classify(&legacy));
+            assert_eq!(classify(&reading), classify(&peer));
         }
         let batch = InputReading::from_peer(json!({
             "phase":"consumed", "completion":"callback_batch_pending"
@@ -395,6 +372,26 @@ mod reading_tests {
                 held: true
             })
         );
+    }
+
+    #[test]
+    fn a_peer_cannot_supply_a_completion_class_as_an_object() {
+        for completion in [
+            json!({"completed": null}),
+            json!({"callback_batch_pending": null}),
+            json!(["completed"]),
+            json!("unrecognized_completion"),
+        ] {
+            let frame = json!({
+                "phase": "consumed",
+                "terminal_outcome": {"outcome_type": "consumed"},
+                "completion": completion,
+            });
+            assert_eq!(
+                classify(&InputReading::from_peer(frame)),
+                Probe::Record(HandlingRead::Unknown),
+            );
+        }
     }
 
     #[test]

@@ -1949,7 +1949,7 @@ impl MobNativeDelivery {
     ) -> Result<Option<Value>, NativeUnavailable> {
         self.admitted_input(session_id, input_id)
             .await
-            .map(|reading| reading.map(InputReading::into_peer_frame))
+            .map(|reading| reading.map(InputReading::into_frame))
     }
 
     async fn admitted_input(

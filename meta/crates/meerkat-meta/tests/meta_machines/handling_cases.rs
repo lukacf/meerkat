@@ -189,6 +189,10 @@ fn the_service_and_the_item_transaction_consume_generated_dispositions() {
     );
     assert!(!read.contains(".input_terminal_completion(") && !read.contains(".input_state("));
     assert!(!native.contains("to_value(outcome)"));
+    let reading = include_str!("../../src/mob_announcements/handling/reading.rs");
+    assert!(reading.contains("Known(CompletionClass)"));
+    assert!(reading.contains("Receipt::Known(summary.class())"));
+    assert!(!reading.contains("enum Tag"));
 }
 
 #[test]

@@ -92,7 +92,9 @@ once**, choose the workflow and enter a message or a JSON object. Choose
 steps receive their predecessors’ full outputs. Check the recipients and
 inputs before choosing **Run once**. This can incur model charges. It leaves
 your schedules unchanged. If the start is uncertain, check **Recent workflow
-runs** before trying again to avoid duplicate work.
+runs**. The list can be incomplete and include scheduled runs of the same
+workflow. If a duplicate would cause harm, wait until you can verify the
+outcome before starting another run.
 
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows

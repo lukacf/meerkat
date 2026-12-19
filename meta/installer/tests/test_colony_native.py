@@ -515,6 +515,11 @@ async def _exercise(home, binary, config, *, extend=False):
         instance = running["instance"]
         await _expect_rejection(reopened.control(team.digest, {"action": "stop"}, str(uuid4())))
         controls = await reopened.control(team.digest, {"action": "controls"}, instance)
+        # Local excerpts have no public service receipt. A member selection
+        # cannot turn a transcript into a general history endpoint.
+        assert controls["public_read_tools"] == []
+        assert "error" in await reopened.control(
+            team.digest, {"action": "recent_public_reads", "identity": "editor:main"}, instance)
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
         assert controls["runs"] == [] and controls["runs_complete"]

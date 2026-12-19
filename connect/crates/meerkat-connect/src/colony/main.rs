@@ -627,8 +627,19 @@ async fn serve(
         } else {
             Default::default()
         };
+        let roster = operator::Roster::reviewed(&team, destination)?;
+        let public_reads = roster
+            .required_tools()
+            .map(|(_, name)| name)
+            .chain(optional_reads.iter().map(|row| row.name.as_str()))
+            .filter_map(|name| {
+                destination
+                    .public_read(name)
+                    .map(|read| (name.to_owned(), read))
+            })
+            .collect();
         Some(Arc::new(operator::Review {
-            roster: operator::Roster::reviewed(&team, destination)?,
+            roster,
             #[cfg(unix)]
             read_proposals: if inputs.browser() {
                 Some(meerkat_connect::portable::local::LocalReadProposals::new(
@@ -646,15 +657,7 @@ async fn serve(
             finder,
             names,
             publications: publication_requests,
-            public_reads: optional_reads
-                .iter()
-                .filter_map(|row| {
-                    let name = row.name.as_str();
-                    destination
-                        .public_read(name)
-                        .map(|read| (name.to_owned(), read))
-                })
-                .collect(),
+            public_reads,
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,

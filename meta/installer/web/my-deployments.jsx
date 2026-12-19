@@ -9,6 +9,18 @@ import { SignInRecovery } from './sign-in-recovery.jsx';
 import { isSignInRequired } from './sign-in-recovery.mjs';
 import './my-deployments.css';
 
+// Only skip the record chooser for one unambiguous local deployment.
+// The key includes both the revision and the exact team digest.
+function soleColony(entries) {
+  return entries.length === 1 && entries[0].receiptKnown && entries[0].colony ? entries[0] : null;
+}
+
+function colonyReview(detail, entry) {
+  const ownsSelection = detail.selectionScope.capture(detail.state);
+  return ownsSelection && { title: entry.label, version: entry.colony.version, currentVersion: detail.state.version,
+    file: { portable_team_sha256: entry.colony.sha256 }, ownsSelection };
+}
+
 export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequired = false,
   onCheckSignIn, onSignInRequired, Icon, browserColony = false }) {
   const dialog = useRef(null), heading = useRef(null), lifetime = useRef(null);
@@ -17,14 +29,20 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
   const [revision, setRevision] = useState(0), [selected, setSelected] = useState(null);
   const [view, setView] = useState({ loading: true, setups: [], rows: {}, error: '' });
   const [detail, setDetail] = useState(null);
+  const requestedColony = useRef(null);
   const [colony, setColony] = useState(null);
   const dismissColony = useCallback(() => setColony(null), []);
   const [authFailure, setAuthFailure] = useState(false);
   const authRequired = signInRequired || authFailure;
   // Retire action closures synchronously, before React unmounts their controls.
-  const retire = () => { lifetime.current = null; setColony(null); };
+  const retire = () => { requestedColony.current = null; lifetime.current = null; setColony(null); };
   const close = () => { retire(); onClose(); };
-  const choose = setup => { retire(); setDetail(null); setSelected(setup); };
+  const choose = setup => {
+    retire();
+    requestedColony.current = soleColony(view.rows[setup.id])?.kind;
+    setDetail(null);
+    setSelected(setup);
+  };
   const back = () => { retire(); setSelected(null); setDetail(null); setRevision(value => value + 1); };
   const requireSignIn = () => { retire(); setAuthFailure(true); onSignInRequired?.(); };
   async function checkSignIn() {
@@ -85,7 +103,12 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
           if (!current() || guide?.id !== owner.id || token !== undefined && token !== owner) return null;
           return current;
         } };
-        setDetail({ state, selectionScope, entries });
+        const requested = requestedColony.current;
+        requestedColony.current = null;
+        const fresh = soleColony(entries);
+        const checked = { state, selectionScope, entries };
+        setDetail({ ...checked, changed: !!requested && fresh?.kind !== requested });
+        if (requested && fresh?.kind === requested) setColony(colonyReview(checked, fresh));
       } catch (failure) {
         if (current() && isSignInRequired(failure)) {
           controller.abort(); requireSignIn(); return;
@@ -118,19 +141,19 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
       {detail?.state && !detail.entries.length && <div className="my-deployments-empty" role="status">
         <h2>No saved deployments</h2><p>Forge has no saved deployment for this setup in your workspace. Return to its conversation to review the next step.</p>
       </div>}
+      {detail?.changed && <p role="status">The deployment records changed. Check the current selection below before continuing.</p>}
       {detail?.entries?.some(entry => entry.receiptKnown === false) && <div role="status" className="deployment-warning">
         <strong>Some deployment records could not be checked</strong>
         <p>This does not establish whether an installation exists. Refresh the records to try again.</p>
         <ul>{detail.entries.filter(entry => entry.receiptKnown === false).map(entry => <li key={entry.kind}>{entry.label}: status unknown</li>)}</ul>
       </div>}
-      {detail?.entries?.filter(entry => entry.colony).map(({ kind, label, destination, colony }) =>
-        <article className="my-deployment-card" key={kind}>
-          <h2>{label}</h2>
-          <p><code>{destination}</code></p>
+      {detail?.entries?.filter(entry => entry.colony).map(entry =>
+        <article className="my-deployment-card" key={entry.kind}>
+          <h2>{entry.label}</h2>
+          <p><code>{entry.destination}</code></p>
           <button type="button" className="setup-action" onClick={() => {
-            const ownsSelection = detail.selectionScope.capture(detail.state);
-            if (ownsSelection) setColony({ title: label, version: colony.version, currentVersion: detail.state.version,
-              file: { portable_team_sha256: colony.sha256 }, ownsSelection });
+            const review = colonyReview(detail, entry);
+            if (review) setColony(review);
           }}>Manage colony</button>
         </article>)}
       {colony && colony.ownsSelection() && <BrowserColonySetup key={colony.plan ? 'setup' : 'management'}
@@ -157,9 +180,10 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
           <strong>{entry.label}</strong><span className={entry.unknown ? 'deployment-warning' : 'my-deployment-status'}>{entry.status}</span>
           {entry.receiptKnown && <code>{entry.destination}</code>}{entry.removal && <p>{entry.removal}</p>}
         </li>)}</ul>
-        <button type="button" className="setup-action primary" onClick={() => choose(setup)}>{view.rows[setup.id].some(entry => entry.receiptKnown) ? 'Open and manage' : 'Check deployment records'}</button>
+        <button type="button" className="setup-action primary" onClick={() => choose(setup)}>
+          {soleColony(view.rows[setup.id]) ? 'Manage colony' : view.rows[setup.id].some(entry => entry.receiptKnown) ? 'Open and manage' : 'Check deployment records'}</button>
       </article>)}
-      {shown.length > 0 && <p className="deployment-note">Status reflects the latest check in this view. Open and manage checks the saved deployment status again before offering actions.</p>}
+      {shown.length > 0 && <p className="deployment-note">Forge checks the saved deployment records again before opening controls.</p>}
     </>}
   </dialog>;
 }

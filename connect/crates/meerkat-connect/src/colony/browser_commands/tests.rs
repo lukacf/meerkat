@@ -28,6 +28,7 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         &daily,
         &json!({"action":"run_once","flow":"briefing"}),
         &json!({"action":"controls"}),
+        &json!({"action":"recent_public_reads","identity":"research:main"}),
     ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [

@@ -22,6 +22,7 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     let results = json!({"action":"run_results","run_id":Uuid::new_v4()});
     for valid in [
         &results,
+        &json!({"action":"run_status","run_id":Uuid::new_v4()}),
         &review,
         &decision,
         &daily,
@@ -53,6 +54,10 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
         json!({"action":"confirm"}),
         json!({"action":"run_results","run_id":"unknown"}),
+        json!({"action":"run_status"}),
+        json!({"action":"run_status","run_id":"unknown"}),
+        json!({"action":"run_status","run_id":Uuid::new_v4(),"flow":"briefing"}),
+        json!({"action":"run_status","run_id":Uuid::new_v4(),"outputs":true}),
         json!({"action":"run_once","flow":"briefing","params_json":{}}),
         json!({"action":"run_once","flow":"briefing","time":"09:00"}),
         json!({"action":"run_once","flow":"briefing","run_id":Uuid::new_v4()}),

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { accessOperations, buildSelection, canViewResults, checkedBuildReview, checkedControls, checkedReview,
-  checkedRunResults, dailyReview, publicationOptions, runOnceReview } from "./colony-reviews.mjs";
+  checkedRunResults, checkedRunStatus, dailyReview, publicationOptions, runOnceReview } from "./colony-reviews.mjs";
 
 const actions = {
   grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
@@ -157,7 +157,10 @@ function RunTime({ value }) {
   return <time dateTime={value}>{new Date(value).toLocaleString(undefined, { timeZoneName: "short" })}</time>;
 }
 
-function RecentRuns({ controls, disabled, perform, results, hide }) {
+function RecentRuns({ controls, disabled, perform, results, hide, found, clear }) {
+  const [query, setQuery] = useState("");
+  const id = query.trim().toLowerCase();
+  const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
   if (!Object.keys(controls.workflows).length) return null;
   const { runs, runs_complete } = controls;
   function row(run) {
@@ -187,15 +190,38 @@ function RecentRuns({ controls, disabled, perform, results, hide }) {
   }
   return <section className="portable-workflows" aria-label="Recent workflow runs">
     <h3>Recent workflow runs</h3>
-    {!runs_complete && <p role="alert">{runs.length
-      ? "Run history is incomplete. The host lists up to 12 recent runs."
-      : "Run history is unavailable. Refresh to check again."}</p>}
-    {!runs.length && runs_complete && <p>No runs recorded yet.</p>}
-    {runs.length > 0 && <ul>{runs.slice(0, 3).map(row)}</ul>}
-    {runs.length > 3 && <details>
-      <summary>Earlier runs ({runs.length - 3})</summary>
-      <ul>{runs.slice(3).map(row)}</ul>
-    </details>}
+    <details>
+      <summary>Find a run by ID</summary>
+      <p>Paste the run ID from this team’s start receipt to check its status, including older runs.</p>
+      <div className="portable-daily-fields">
+        <label>Workflow run ID
+          <input type="search" autoComplete="off" disabled={disabled} value={query}
+            aria-invalid={Boolean(id) && !valid} onChange={event => {
+              setQuery(event.target.value);
+              if (found) clear();
+            }} />
+        </label>
+        <button type="button" className="setup-action" disabled={disabled || !valid}
+          onClick={() => perform({ action: "run_status", run_id: id })}>Find run</button>
+      </div>
+      {id && !valid && <p>Enter the full run ID, including hyphens.</p>}
+    </details>
+    {found ? <>
+      <p role="status">Run ID · <code>{found.run_id}</code></p>
+      <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => { setQuery(""); clear(); }}>Back to recent runs</button>
+      <ul>{row(found)}</ul>
+    </> : <>
+      {!runs_complete && <p role="alert">{runs.length
+        ? "Run history is incomplete. The host lists up to 12 recent runs."
+        : "Run history is unavailable. Refresh to check again."}</p>}
+      {!runs.length && runs_complete && <p>No runs recorded yet.</p>}
+      {runs.length > 0 && <ul>{runs.slice(0, 3).map(row)}</ul>}
+      {runs.length > 3 && <details>
+        <summary>Earlier runs ({runs.length - 3})</summary>
+        <ul>{runs.slice(3).map(row)}</ul>
+      </details>}
+    </>}
   </section>;
 }
 
@@ -326,6 +352,7 @@ export function ColonyReviews({ deploymentId, teamSha256, request, busy }) {
 function RunningControls({ teamSha256, request, busy }) {
   const [controls, setControls] = useState(null);
   const [pending, setPending] = useState(null);
+  const [found, setFound] = useState(null);
   const [results, setResults] = useState(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
@@ -346,13 +373,22 @@ function RunningControls({ teamSha256, request, busy }) {
     const decision = action === "confirm" || action === "cancel";
     if (busy || locked.current || (pending && !decision)) return;
     locked.current = true;
+    if (action !== "run_results") setFound(null);
     setResults(null);
     setError("");
     setMessage("");
     try {
+      if (action === "run_status") {
+        setProgress("Checking workflow run…");
+        const reply = await request(command);
+        if (panel.current) setFound(checkedRunStatus(reply, command.run_id, controls));
+        return;
+      }
       if (action === "run_results") {
-        const run = controls.runs.find(row => row.run_id === command.run_id);
-        if (!canViewResults(run)) throw new Error("Refresh to check this run before viewing results.");
+        const run = found ?? controls.runs.find(row => row.run_id === command.run_id);
+        if (run?.run_id !== command.run_id || !canViewResults(run)) {
+          throw new Error("Refresh to check this run before viewing results.");
+        }
         setProgress("Loading workflow results…");
         const reply = await request(command);
         if (panel.current) setResults(checkedRunResults(reply, run));
@@ -433,6 +469,7 @@ function RunningControls({ teamSha256, request, busy }) {
       {workflows.length > 0 && <RunOnce key={workflowKey(workflows)}
         workflows={controls.workflows} disabled={editingDisabled} review={perform} />}
       <RecentRuns controls={controls} disabled={editingDisabled} perform={perform}
+        found={found} clear={() => { setFound(null); setResults(null); }}
         results={results} hide={() => setResults(null)} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>

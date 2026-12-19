@@ -69,6 +69,12 @@ function checkedRuns({ workflows, runs, runs_complete }) {
   return { runs: rows, runs_complete: runs_complete === true && rows.length === runs.length };
 }
 
+export function checkedRunStatus(value, id, controls) {
+  const [run] = checkedRuns({ workflows: controls.workflows, runs: [value] }).runs;
+  if (!run || run.run_id !== id) throw new Error("The host could not verify this run for this team. Check the run ID.");
+  return run;
+}
+
 export function canViewResults(run) {
   return run?.status === "completed" && run.steps.some(row => row.status === "completed") &&
     run.steps.every(row => row.status === "completed" || row.status === "skipped");

@@ -185,7 +185,10 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
     assert (await api.post("control", instance=str(uuid4()), command={"action": "console"})).status_code == 409
 
     output = {"run_id": str(uuid4()), "step": "edit", "resource": "brief", "member": "editor", "purpose": "share"}
-    for name in ("delivery", "publish", "run_results"):
+    for invalid in ("invalid", 42, output["run_id"].replace("-", "")):
+        lookup = {"action": "run_status", "run_id": invalid}
+        assert (await api.post("control", instance=host["instance"], command=lookup)).status_code == 422
+    for name in ("delivery", "publish", "run_status", "run_results"):
         command = {**output, "action": name, "path": "/private"}
         assert (await api.post("control", instance=host["instance"], command=command)).status_code == 422
     once = {"action": "run_once", "flow": "briefing"}
@@ -196,6 +199,7 @@ async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
     # Preserve the original JSON, including duplicates, for the host's strict parser.
     for command in (once, {**once, "params_json": '{"text":"a","text":"b"}'},
                     {"action": "delivery", **output}, {"action": "publish", **output},
+                    {"action": "run_status", "run_id": output["run_id"]},
                     {"action": "run_results", "run_id": output["run_id"]},
                     {"action": "console"}, {"action": "controls"}, {"action": "confirm", "review_id": str(uuid4())},
                     {"action": "daily", "time": "09:45", "timezone": "Europe/Stockholm", "flow": "briefing",

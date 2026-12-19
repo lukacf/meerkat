@@ -31,6 +31,11 @@ const BRIDGES: &[Bridge] = &[
         consumers: &[("step", 1)],
     },
     Bridge {
+        path: "mob_announcements/handling.rs",
+        machines: &["AnnouncementHandlingMachine"],
+        consumers: &[("handling_step", 1)],
+    },
+    Bridge {
         path: "mob_announcements/decision.rs",
         machines: &["AnnouncementBatchMachine"],
         consumers: &[("step", 1)],

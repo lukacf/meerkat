@@ -6,7 +6,6 @@
 //! an operator's remedy changes only what the batch still holds.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::types::{AnnouncementStoreError, Result};
 
@@ -16,7 +15,7 @@ pub const MAX_REDELIVERIES: u32 = 2;
 
 /// How many inputs a superseded or coalesced input is followed through to
 /// the input that absorbed it.
-pub(crate) const MAX_FOLLOW: usize = 4;
+pub(crate) const MAX_FOLLOW: u64 = 4;
 
 /// A delivered batch's handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,30 +112,6 @@ impl BatchHandling {
         }
     }
 
-    /// The move one read makes. Only a pending handling moves: a final one
-    /// is never read again.
-    pub(crate) fn after_read(&self, read: &HandlingRead, now_ms: u64) -> Result<Self> {
-        if self.state.is_final() {
-            return Err(AnnouncementStoreError::Invalid(format!(
-                "a batch whose handling is {} is not read again",
-                self.state
-            )));
-        }
-        let mut next = self.clone();
-        next.read_at_ms = now_ms;
-        match read {
-            HandlingRead::Again { .. } => {}
-            HandlingRead::Handled => next.state = HandlingState::Handled,
-            HandlingRead::HandledUnverified => next.state = HandlingState::HandledUnverified,
-            HandlingRead::Unhandled { cause, .. } => {
-                next.state = HandlingState::Unhandled;
-                next.cause = Some(cause.clone());
-            }
-            HandlingRead::Unknown => next.state = HandlingState::Unknown,
-        }
-        Ok(next)
-    }
-
     /// Whether an operator's remedy applies: an unhandled batch that holds
     /// items.
     pub(crate) fn holds_items(&self) -> bool {
@@ -165,236 +140,231 @@ pub enum HandlingRead {
     Unknown,
 }
 
-/// The abandon reason of an input bound by a resumed run whose resumed
-/// dispatch the runtime refused before the session's turn started. The
-/// runtime stores the reason on the input and leaves the run's failure
-/// receipt as it is. The run had committed at least one round with the
-/// input before it failed, so a replay could mislead.
-const RESUMED_RUN_FAILED: &str = "resumed_run_failed";
+mod machine;
+mod reading;
 
-/// Every abandon reason this Meta knows, by the name each serializes
-/// under: the runtime's, `resumed_run_failed` among them. An abandoned input
-/// whose reason is none of them is read closed, as unknown.
-const KNOWN_ABANDON_REASONS: [&str; 11] = [
-    "retired",
-    "reset",
-    "stopped",
-    "destroyed",
-    "cancelled",
-    "max_attempts_exhausted",
-    "never_executed",
-    "tool_process_interrupted",
-    "requeue_expired",
-    "resume_refused",
-    RESUMED_RUN_FAILED,
-];
+use super::sources::UnhandledPolicy;
+use machine::{
+    AnnouncementHandlingMachineAuthority as Authority, AnnouncementHandlingMachineMutator,
+    AnnouncementHandlingMachineState as State, HandlingEffect as Effect, HandlingInput as Input,
+    HandlingPhase as Phase,
+};
+use meerkat_core::lifecycle::InputId;
+pub use reading::InputReading;
 
-/// What one reading of an admitted input says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Classified {
-    Pending,
-    Handled,
-    HandledUnverified,
-    Unhandled {
-        cause: String,
-        held: bool,
-    },
-    /// Superseded or coalesced: the absorbing input's reading decides.
-    Follow {
-        input_id: String,
-    },
-    /// The read did not answer: read again.
-    Unreadable,
-    Unknown,
+fn malformed() -> AnnouncementStoreError {
+    AnnouncementStoreError::Invalid(
+        "inconsistent announcement handling evidence or disposition".into(),
+    )
 }
 
-/// Classify one reading `{phase, terminal_outcome, completion}` of an
-/// admitted input: the terminal receipt first, the terminal outcome and its
-/// abandon reason only when there is no receipt.
-///
-/// One abandon reason is read beside the receipt too: `resumed_run_failed`.
-/// A receipt that says the turn ended before completing still names the
-/// cause, and the item is held for an operator whatever the receipt would
-/// have decided alone. A receipt that says the turn completed contradicts
-/// that reason, and the reading is unknown.
-///
-/// An abandon reason this Meta does not know is a typed fact it does not
-/// have, and so is an outcome type it does not know. No receipt that says
-/// how the turn ended is read beside either: the reading is unknown, as it
-/// is without a receipt. A receipt that says the run's outcome is unknown
-/// holds the item whatever stands beside it, and a receipt that waits on a
-/// callback is read again.
-pub(crate) fn classify(reading: &Value) -> Classified {
-    if reading.get("unavailable").is_some() {
-        return Classified::Unreadable;
-    }
-    let abandon = abandoned_for(reading);
-    let failed_on_resume = abandon == Abandoned::For(RESUMED_RUN_FAILED);
-    let not_known = abandon == Abandoned::ForAReasonNotKnown || outcome_type_not_known(reading);
-    match reading.get("completion") {
-        Some(Value::String(completion)) => {
-            return match completion.as_str() {
-                "completed"
-                | "completed_without_result"
-                | "abandoned_with_error"
-                | "abandoned"
-                | "cancelled"
-                | "runtime_terminated"
-                | "completed_with_finalization_failure"
-                    if not_known =>
-                {
-                    Classified::Unknown
-                }
-                "completed" | "completed_without_result" if failed_on_resume => Classified::Unknown,
-                "completed" | "completed_without_result" => Classified::Handled,
-                "abandoned_with_error"
-                | "abandoned"
-                | "cancelled"
-                | "runtime_terminated"
-                | "completed_with_finalization_failure" => Classified::Unhandled {
-                    cause: completion.clone(),
-                    held: failed_on_resume,
-                },
-                // `outcome_unknown`: a recovery committed the boundary that
-                // consumed the input without a receipt, so what its run did
-                // for it is not known, and only an operator knows whether its
-                // work was done.
-                "outcome_unknown" => Classified::Unhandled {
-                    cause: completion.clone(),
-                    held: true,
-                },
-                "callback_pending" | "callback_batch_pending" => Classified::Pending,
-                _ => Classified::Unknown,
-            };
-        }
-        // The receipt could not be read: what the outcome says alone would
-        // decide without it.
-        Some(Value::Object(_)) => return Classified::Unreadable,
-        _ => {}
-    }
-    // Without a receipt too: an abandon reason or an outcome type this Meta
-    // does not know is not read by the phase.
-    if not_known {
-        return Classified::Unknown;
-    }
-    let outcome = reading.get("terminal_outcome");
-    match outcome
-        .and_then(|outcome| outcome.get("outcome_type"))
-        .and_then(Value::as_str)
-    {
-        Some("consumed") => Classified::HandledUnverified,
-        Some("superseded") => follow(outcome.and_then(|outcome| outcome.get("superseded_by"))),
-        Some("coalesced") => follow(outcome.and_then(|outcome| outcome.get("aggregate_id"))),
-        Some("abandoned") => match outcome
-            .and_then(|outcome| outcome.get("reason"))
-            .and_then(abandon_reason)
-            .as_deref()
+fn handling_step(owner: &mut Authority, input: Input) -> Result<Effect> {
+    let [effect] = <[_; 1]>::try_from(owner.apply(input).map_err(|_| malformed())?.into_effects())
+        .map_err(|_| malformed())?;
+    Ok(effect)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Probe {
+    Follow(InputId),
+    Record(HandlingRead),
+}
+
+/// Keep the same owner across all the native reads for one proposal.
+/// The observation supplies evidence. Only the owner can issue another lookup.
+pub(super) struct HandlingProbe {
+    owner: Authority,
+    expired: bool,
+    next_read_at_ms: u64,
+}
+
+impl HandlingProbe {
+    pub(super) fn begin(peer: bool, expired: bool, next_read_at_ms: u64) -> Result<Self> {
+        let mut owner = Authority::new();
+        if handling_step(
+            &mut owner,
+            Input::BeginProbe {
+                peer,
+                limit: MAX_FOLLOW,
+            },
+        )? != Effect::Read
         {
-            // `requeue_expired`: a graceful stop kept the input for the next
-            // start, which found it past the stop's requeue max age and ended
-            // it before its turn finished.
-            Some(
-                cause @ ("retired"
-                | "destroyed"
-                | "cancelled"
-                | "stopped"
-                | "never_executed"
-                | "max_attempts_exhausted"
-                | "requeue_expired"),
-            ) => Classified::Unhandled {
-                cause: cause.to_string(),
-                held: false,
+            return Err(malformed());
+        }
+        Ok(Self {
+            owner,
+            expired,
+            next_read_at_ms,
+        })
+    }
+
+    pub(super) fn observe(&mut self, reading: &InputReading) -> Result<Probe> {
+        let (evidence, cause) = reading.evidence();
+        let effect = match handling_step(&mut self.owner, evidence)? {
+            Effect::Wait => handling_step(
+                &mut self.owner,
+                Input::Recheck {
+                    expired: self.expired,
+                },
+            )?,
+            effect => effect,
+        };
+        Ok(Probe::Record(match effect {
+            Effect::Follow => {
+                return Ok(Probe::Follow(
+                    reading.absorber().ok_or_else(malformed)?.clone(),
+                ));
+            }
+            Effect::Repeat => HandlingRead::Again {
+                next_read_at_ms: self.next_read_at_ms,
             },
-            // `resume_refused`: a turn a restart left open was settled
-            // instead of resumed, and only an operator knows whether its
-            // work was done.
-            // `resumed_run_failed`: the input's run failed when it was
-            // resumed, and may have run before that.
-            Some(
-                cause @ ("reset"
-                | "tool_process_interrupted"
-                | "resume_refused"
-                | RESUMED_RUN_FAILED),
-            ) => Classified::Unhandled {
-                cause: cause.to_string(),
-                held: true,
+            Effect::Confirmed => HandlingRead::Handled,
+            Effect::Unverified => HandlingRead::HandledUnverified,
+            Effect::Opaque => HandlingRead::Unknown,
+            Effect::Failed | Effect::HeldFailure => HandlingRead::Unhandled {
+                cause: cause.ok_or_else(malformed)?.to_owned(),
+                held: effect == Effect::HeldFailure,
             },
-            _ => Classified::Unknown,
-        },
-        Some(_) => Classified::Unknown,
-        None => match reading.get("phase").and_then(Value::as_str) {
-            Some("consumed") => Classified::HandledUnverified,
-            Some("abandoned" | "superseded" | "coalesced") | None => Classified::Unknown,
-            Some(_) => Classified::Pending,
-        },
+            _ => return Err(malformed()),
+        }))
     }
 }
 
-fn follow(input_id: Option<&Value>) -> Classified {
-    match input_id.and_then(Value::as_str) {
-        Some(input_id) => Classified::Follow {
-            input_id: input_id.to_string(),
-        },
-        None => Classified::Unknown,
+/// The durable update and index change must be committed together.
+pub struct HandlingDecision {
+    pub record: BatchHandling,
+    pub next_read_at_ms: Option<u64>,
+}
+
+/// Facts read in the settlement transaction for one delivered item.
+pub enum ItemEvidence {
+    NoLongerOwed,
+    NotRetained,
+    Retained {
+        policy: UnhandledPolicy,
+        redeliveries: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemDisposition {
+    Leave,
+    RecordGap,
+    Hold,
+    Requeue,
+}
+
+/// A capability local to this settlement transaction. There is no constructor
+/// for a previously committed failure.
+pub struct OutstandingItems<'a> {
+    owner: &'a mut Authority,
+}
+
+impl OutstandingItems<'_> {
+    pub fn decide(&mut self, evidence: ItemEvidence) -> Result<ItemDisposition> {
+        let input = match evidence {
+            ItemEvidence::NoLongerOwed => Input::Gone,
+            ItemEvidence::NotRetained => Input::NotRetained,
+            ItemEvidence::Retained {
+                policy,
+                redeliveries,
+            } => match policy {
+                UnhandledPolicy::Report => Input::Report,
+                UnhandledPolicy::Hold => Input::Hold,
+                UnhandledPolicy::Redeliver => Input::Redeliver {
+                    count: u64::from(redeliveries),
+                    limit: u64::from(MAX_REDELIVERIES),
+                },
+            },
+        };
+        match handling_step(self.owner, input)? {
+            Effect::Skip => Ok(ItemDisposition::Leave),
+            Effect::Gap => Ok(ItemDisposition::RecordGap),
+            Effect::HoldItem => Ok(ItemDisposition::Hold),
+            Effect::Requeue => Ok(ItemDisposition::Requeue),
+            _ => Err(malformed()),
+        }
     }
 }
 
-/// Every outcome type this Meta knows, by the name each serializes under:
-/// the runtime's. A reading whose outcome names another, or none this Meta
-/// can read, is read closed, as unknown.
-const KNOWN_OUTCOME_TYPES: [&str; 4] = ["consumed", "superseded", "coalesced", "abandoned"];
-
-/// Whether a reading's terminal outcome is there and names no outcome type
-/// this Meta knows: another type, or none it can read. An outcome that is
-/// not there is not one: the receipt and the phase read it.
-fn outcome_type_not_known(reading: &Value) -> bool {
-    match reading.get("terminal_outcome") {
-        None | Some(Value::Null) => false,
-        Some(outcome) => !outcome
-            .get("outcome_type")
-            .and_then(Value::as_str)
-            .is_some_and(|outcome_type| KNOWN_OUTCOME_TYPES.contains(&outcome_type)),
+impl HandlingState {
+    fn phase(self) -> Phase {
+        match self {
+            Self::Pending => Phase::Pending,
+            Self::Handled => Phase::Handled,
+            Self::HandledUnverified => Phase::Unverified,
+            Self::Unhandled => Phase::Unhandled,
+            Self::Unknown => Phase::Unknown,
+        }
     }
 }
 
-/// What a reading's terminal outcome says of an abandon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Abandoned {
-    /// The input was not abandoned, or its outcome is not there to read.
-    Not,
-    /// Abandoned for this reason, one of [`KNOWN_ABANDON_REASONS`].
-    For(&'static str),
-    /// Abandoned for a reason this Meta does not know, or for none it can
-    /// read.
-    ForAReasonNotKnown,
-}
-
-/// The abandon a reading's terminal outcome carries.
-fn abandoned_for(reading: &Value) -> Abandoned {
-    let Some(outcome) = reading.get("terminal_outcome") else {
-        return Abandoned::Not;
-    };
-    if outcome.get("outcome_type").and_then(Value::as_str) != Some("abandoned") {
-        return Abandoned::Not;
+impl BatchHandling {
+    /// Apply a generated read at the current durable revision in the same
+    /// transaction as the item movements. A duplicate returns None. Only
+    /// Finish after a successful callback can publish an unhandled result.
+    pub fn decide(
+        &self,
+        read: &HandlingRead,
+        now_ms: u64,
+        items: impl FnOnce(&str, OutstandingItems<'_>) -> Result<(u32, u32)>,
+    ) -> Result<Option<HandlingDecision>> {
+        let mut owner = Authority::recover_from_state(State {
+            lifecycle_phase: self.state.phase(),
+            held_cause: false,
+            remaining: 0,
+        })
+        .map_err(|_| malformed())?;
+        match handling_step(&mut owner, Input::BeginCommit)? {
+            Effect::Unchanged => return Ok(None),
+            Effect::Accept => {}
+            _ => return Err(malformed()),
+        }
+        let input = match read {
+            HandlingRead::Again { .. } => Input::Again,
+            HandlingRead::Handled => Input::RecordHandled,
+            HandlingRead::HandledUnverified => Input::RecordUnverified,
+            HandlingRead::Unhandled { held, .. } => Input::RecordFailure { held: *held },
+            HandlingRead::Unknown => Input::RecordUnknown,
+        };
+        let mut record = self.clone();
+        let mut next_read_at_ms = None;
+        record.read_at_ms = now_ms;
+        match (handling_step(&mut owner, input)?, read) {
+            (
+                Effect::Schedule,
+                HandlingRead::Again {
+                    next_read_at_ms: at,
+                },
+            ) => next_read_at_ms = Some(*at),
+            (Effect::InspectItems, HandlingRead::Unhandled { cause, .. }) => {
+                let (redelivered, held) = items(cause, OutstandingItems { owner: &mut owner })?;
+                if handling_step(&mut owner, Input::Finish)? != Effect::Save {
+                    return Err(malformed());
+                }
+                record.cause = Some(cause.clone());
+                record.redelivered = redelivered;
+                record.held = held;
+            }
+            (Effect::Save, _) => {}
+            _ => return Err(malformed()),
+        }
+        record.state = match owner.state().lifecycle_phase {
+            Phase::Pending => HandlingState::Pending,
+            Phase::Handled => HandlingState::Handled,
+            Phase::Unverified => HandlingState::HandledUnverified,
+            Phase::Unhandled => HandlingState::Unhandled,
+            Phase::Unknown => HandlingState::Unknown,
+            _ => return Err(malformed()),
+        };
+        Ok(Some(HandlingDecision {
+            record,
+            next_read_at_ms,
+        }))
     }
-    let name = outcome.get("reason").and_then(abandon_reason);
-    KNOWN_ABANDON_REASONS
-        .into_iter()
-        .find(|known| name.as_deref() == Some(*known))
-        .map_or(Abandoned::ForAReasonNotKnown, Abandoned::For)
 }
 
-/// An abandon reason's name: a unit reason is its string, a reason with
-/// fields its one key.
-fn abandon_reason(reason: &Value) -> Option<String> {
-    match reason {
-        Value::String(name) => Some(name.clone()),
-        Value::Object(fields) if fields.len() == 1 => fields.keys().next().cloned(),
-        _ => None,
-    }
-}
-
-/// The words a redelivery notice uses for how a turn ended.
+/// Display labels for the durable record. These never choose a retry.
 pub(crate) fn ended(cause: &str) -> &'static str {
     match cause {
         "abandoned_with_error" => "with an error",
@@ -422,7 +392,18 @@ pub(crate) fn ended(cause: &str) -> &'static str {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn classify(wire: &Value) -> HandlingRead {
+        let Probe::Record(read) = HandlingProbe::begin(false, false, 42)
+            .unwrap()
+            .observe(&InputReading::from_peer(wire.clone()))
+            .unwrap()
+        else {
+            panic!("unexpected lookup")
+        };
+        read
+    }
 
     fn reading(phase: &str, outcome: Value, completion: Value) -> Value {
         json!({ "phase": phase, "terminal_outcome": outcome, "completion": completion })
@@ -436,7 +417,7 @@ mod tests {
         let consumed = json!({ "outcome_type": "consumed" });
         assert_eq!(
             classify(&reading("consumed", consumed.clone(), json!("completed"))),
-            Classified::Handled
+            HandlingRead::Handled
         );
         assert_eq!(
             classify(&reading(
@@ -444,18 +425,20 @@ mod tests {
                 consumed.clone(),
                 json!("abandoned_with_error")
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "abandoned_with_error".into(),
                 held: false
             }
         );
         assert_eq!(
             classify(&reading("consumed", consumed.clone(), Value::Null)),
-            Classified::HandledUnverified
+            HandlingRead::HandledUnverified
         );
         assert_eq!(
             classify(&reading("queued", Value::Null, Value::Null)),
-            Classified::Pending
+            HandlingRead::Again {
+                next_read_at_ms: 42
+            }
         );
         assert_eq!(
             classify(&reading(
@@ -463,7 +446,7 @@ mod tests {
                 json!({ "outcome_type": "abandoned", "reason": "reset" }),
                 Value::Null
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "reset".into(),
                 held: true
             }
@@ -475,20 +458,41 @@ mod tests {
                         "reason": { "max_attempts_exhausted": { "attempts": 3 } } }),
                 Value::Null
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "max_attempts_exhausted".into(),
                 held: false
             }
         );
+        let absorbed = reading(
+            "superseded",
+            json!({"outcome_type":"superseded","superseded_by":"00000000-0000-0000-0000-000000000002"}),
+            Value::Null,
+        );
+        let typed = InputReading::from_peer(absorbed);
+        let mut local = HandlingProbe::begin(false, false, 42).unwrap();
+        for _ in 0..MAX_FOLLOW {
+            assert_eq!(
+                local.observe(&typed).unwrap(),
+                Probe::Follow(InputId(uuid::Uuid::from_u128(2)))
+            );
+        }
+        assert_eq!(
+            local.observe(&typed).unwrap(),
+            Probe::Record(HandlingRead::Unknown)
+        );
+        assert!(local.observe(&typed).is_err());
+        let mut peer = HandlingProbe::begin(true, false, 42).unwrap();
+        assert_eq!(
+            peer.observe(&typed).unwrap(),
+            Probe::Record(HandlingRead::Unknown)
+        );
         assert_eq!(
             classify(&reading(
                 "superseded",
-                json!({ "outcome_type": "superseded", "superseded_by": "input-2" }),
+                json!({"outcome_type":"superseded","superseded_by":"not-an-input"}),
                 Value::Null
             )),
-            Classified::Follow {
-                input_id: "input-2".into()
-            }
+            HandlingRead::Unknown
         );
         assert_eq!(
             classify(&reading(
@@ -496,15 +500,19 @@ mod tests {
                 consumed.clone(),
                 json!({ "unavailable": "the receipt store is busy" })
             )),
-            Classified::Unreadable
+            HandlingRead::Again {
+                next_read_at_ms: 42
+            }
         );
         assert_eq!(
             classify(&json!({ "unavailable": "no runtime" })),
-            Classified::Unreadable
+            HandlingRead::Again {
+                next_read_at_ms: 42
+            }
         );
         assert_eq!(
             classify(&reading("consumed", consumed, json!("a_new_kind"))),
-            Classified::Unknown
+            HandlingRead::Unknown
         );
     }
 
@@ -520,7 +528,7 @@ mod tests {
                 abandoned("requeue_expired"),
                 Value::Null
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "requeue_expired".into(),
                 held: false
             }
@@ -531,7 +539,7 @@ mod tests {
                 abandoned("resume_refused"),
                 Value::Null
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "resume_refused".into(),
                 held: true
             }
@@ -554,7 +562,7 @@ mod tests {
         let consumed = json!({ "outcome_type": "consumed" });
         assert_eq!(
             classify(&reading("consumed", consumed, json!("outcome_unknown"))),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "outcome_unknown".into(),
                 held: true
             }
@@ -593,7 +601,7 @@ mod tests {
                     abandoned("resumed_run_failed"),
                     json!(receipt)
                 )),
-                Classified::Unhandled {
+                HandlingRead::Unhandled {
                     cause: receipt.into(),
                     held: true
                 },
@@ -626,7 +634,7 @@ mod tests {
         for receipt in FAILURE_RECEIPTS {
             assert_eq!(
                 classify(&reading("consumed", consumed.clone(), json!(receipt))),
-                Classified::Unhandled {
+                HandlingRead::Unhandled {
                     cause: receipt.into(),
                     held: false
                 },
@@ -639,7 +647,7 @@ mod tests {
                         json!({ "outcome_type": "abandoned", "reason": reason }),
                         json!(receipt)
                     )),
-                    Classified::Unhandled {
+                    HandlingRead::Unhandled {
                         cause: receipt.into(),
                         held: false
                     },
@@ -659,7 +667,7 @@ mod tests {
                 abandoned("resumed_run_failed"),
                 Value::Null
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "resumed_run_failed".into(),
                 held: true
             }
@@ -689,7 +697,7 @@ mod tests {
                     abandoned("resumed_run_failed"),
                     json!(receipt)
                 )),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{receipt}"
             );
         }
@@ -708,7 +716,7 @@ mod tests {
                     abandoned("a_reason_of_a_later_runtime"),
                     json!(receipt)
                 )),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{receipt}"
             );
         }
@@ -718,7 +726,7 @@ mod tests {
                 abandoned("a_reason_of_a_later_runtime"),
                 Value::Null
             )),
-            Classified::Unknown
+            HandlingRead::Unknown
         );
     }
 
@@ -735,7 +743,7 @@ mod tests {
                     abandoned("a_reason_of_a_later_runtime"),
                     json!(receipt)
                 )),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{receipt}"
             );
         }
@@ -746,7 +754,9 @@ mod tests {
                     abandoned("a_reason_of_a_later_runtime"),
                     json!(receipt)
                 )),
-                Classified::Pending,
+                HandlingRead::Again {
+                    next_read_at_ms: 42
+                },
                 "{receipt}"
             );
         }
@@ -758,7 +768,7 @@ mod tests {
                 json!({ "outcome_type": "abandoned" }),
                 json!("completed")
             )),
-            Classified::Unknown
+            HandlingRead::Unknown
         );
     }
 
@@ -773,7 +783,7 @@ mod tests {
                 abandoned("a_reason_of_a_later_runtime"),
                 json!("outcome_unknown")
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "outcome_unknown".into(),
                 held: true
             }
@@ -803,7 +813,7 @@ mod tests {
             for receipt in ["completed", "completed_without_result"] {
                 assert_eq!(
                     classify(&reading("abandoned", outcome.clone(), json!(receipt))),
-                    Classified::Handled,
+                    HandlingRead::Handled,
                     "{reason}, {receipt}"
                 );
             }
@@ -813,7 +823,7 @@ mod tests {
                     outcome.clone(),
                     json!("outcome_unknown")
                 )),
-                Classified::Unhandled {
+                HandlingRead::Unhandled {
                     cause: "outcome_unknown".into(),
                     held: true
                 },
@@ -834,20 +844,20 @@ mod tests {
         for receipt in ["completed", "completed_without_result"] {
             assert_eq!(
                 classify(&reading("consumed", outcome.clone(), json!(receipt))),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{receipt}"
             );
         }
         for receipt in FAILURE_RECEIPTS {
             assert_eq!(
                 classify(&reading("consumed", outcome.clone(), json!(receipt))),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{receipt}"
             );
         }
         assert_eq!(
             classify(&reading("consumed", outcome.clone(), Value::Null)),
-            Classified::Unknown,
+            HandlingRead::Unknown,
             "without a receipt"
         );
         assert_eq!(
@@ -856,7 +866,7 @@ mod tests {
                 outcome.clone(),
                 json!("outcome_unknown")
             )),
-            Classified::Unhandled {
+            HandlingRead::Unhandled {
                 cause: "outcome_unknown".into(),
                 held: true
             }
@@ -864,7 +874,9 @@ mod tests {
         for receipt in ["callback_pending", "callback_batch_pending"] {
             assert_eq!(
                 classify(&reading("consumed", outcome.clone(), json!(receipt))),
-                Classified::Pending,
+                HandlingRead::Again {
+                    next_read_at_ms: 42
+                },
                 "{receipt}"
             );
         }
@@ -877,13 +889,13 @@ mod tests {
     fn a_receipt_beside_a_known_outcome_type_reads_as_before() {
         let known = [
             json!({ "outcome_type": "consumed" }),
-            json!({ "outcome_type": "superseded", "superseded_by": "input-2" }),
-            json!({ "outcome_type": "coalesced", "aggregate_id": "input-2" }),
+            json!({ "outcome_type": "superseded", "superseded_by": "00000000-0000-0000-0000-000000000002" }),
+            json!({ "outcome_type": "coalesced", "aggregate_id": "00000000-0000-0000-0000-000000000002" }),
         ];
         for outcome in &known {
             assert_eq!(
                 classify(&reading("consumed", outcome.clone(), json!("completed"))),
-                Classified::Handled,
+                HandlingRead::Handled,
                 "{outcome}"
             );
             assert_eq!(
@@ -892,7 +904,7 @@ mod tests {
                     outcome.clone(),
                     json!("abandoned_with_error")
                 )),
-                Classified::Unhandled {
+                HandlingRead::Unhandled {
                     cause: "abandoned_with_error".into(),
                     held: false
                 },
@@ -902,7 +914,7 @@ mod tests {
         // An outcome that is not there names no type: the receipt reads it.
         assert_eq!(
             classify(&reading("consumed", Value::Null, json!("completed"))),
-            Classified::Handled
+            HandlingRead::Handled
         );
     }
 
@@ -917,20 +929,20 @@ mod tests {
         let untyped = [
             json!({}),
             json!({ "outcome_type": 7 }),
-            json!({ "superseded_by": "input-2" }),
+            json!({ "superseded_by": "00000000-0000-0000-0000-000000000002" }),
             json!("consumed"),
         ];
         for outcome in &untyped {
             for receipt in ["completed", "abandoned_with_error"] {
                 assert_eq!(
                     classify(&reading("consumed", outcome.clone(), json!(receipt))),
-                    Classified::Unknown,
+                    HandlingRead::Unknown,
                     "{outcome}, {receipt}"
                 );
             }
             assert_eq!(
                 classify(&reading("consumed", outcome.clone(), Value::Null)),
-                Classified::Unknown,
+                HandlingRead::Unknown,
                 "{outcome}, without a receipt"
             );
             assert_eq!(
@@ -939,7 +951,7 @@ mod tests {
                     outcome.clone(),
                     json!("outcome_unknown")
                 )),
-                Classified::Unhandled {
+                HandlingRead::Unhandled {
                     cause: "outcome_unknown".into(),
                     held: true
                 },
@@ -951,7 +963,9 @@ mod tests {
                     outcome.clone(),
                     json!("callback_pending")
                 )),
-                Classified::Pending,
+                HandlingRead::Again {
+                    next_read_at_ms: 42
+                },
                 "{outcome}, callback_pending"
             );
         }
@@ -962,26 +976,53 @@ mod tests {
     fn a_final_handling_is_never_read_again() {
         let pending = BatchHandling::pending(1);
         let again = pending
-            .after_read(
+            .decide(
                 &HandlingRead::Again {
                     next_read_at_ms: 10,
                 },
                 5,
+                |_, _| panic!("retry must not move any items"),
             )
-            .unwrap();
+            .unwrap()
+            .unwrap()
+            .record;
         assert_eq!(again.state, HandlingState::Pending);
         assert_eq!(again.read_at_ms, 5);
         let unhandled = again
-            .after_read(
+            .decide(
                 &HandlingRead::Unhandled {
                     cause: "cancelled".into(),
                     held: false,
                 },
                 6,
+                |_, _| Ok((1, 0)),
             )
-            .unwrap();
+            .unwrap()
+            .unwrap()
+            .record;
         assert_eq!(unhandled.state, HandlingState::Unhandled);
         assert_eq!(unhandled.cause.as_deref(), Some("cancelled"));
-        assert!(unhandled.after_read(&HandlingRead::Handled, 7).is_err());
+        assert!(
+            unhandled
+                .decide(&HandlingRead::Handled, 7, |_, _| panic!(
+                    "duplicate cannot move items"
+                ))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unhandled.redelivered, 1);
+        assert!(
+            pending
+                .decide(
+                    &HandlingRead::Unhandled {
+                        cause: "cancelled".into(),
+                        held: false
+                    },
+                    8,
+                    |_, _| Err(AnnouncementStoreError::Storage("interrupted".to_owned()))
+                )
+                .is_err()
+        );
+        assert_eq!(pending.state, HandlingState::Pending);
     }
 }

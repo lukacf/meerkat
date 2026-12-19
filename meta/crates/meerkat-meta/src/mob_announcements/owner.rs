@@ -25,7 +25,7 @@ use super::escalations::{
     Escalation, EscalationEvent, EscalationEventKind, EscalationNotice, EscalationPass,
     EscalationSubject, MemberRead, StatusCounts,
 };
-use super::handling::{BatchHandling, Classified, HandlingRead, MAX_FOLLOW, classify};
+use super::handling::{BatchHandling, HandlingProbe, HandlingRead, InputReading, Probe};
 pub use super::native::AdmittedInput;
 use super::native::{
     MemberMobScan, MemberProblem, MemberRoute, MobOrigin, MobPresence, NativeDelivery,
@@ -3958,12 +3958,7 @@ impl AnnouncementService {
         else {
             return Ok(());
         };
-        // A route that contradicts its member is never read.
-        let read = if self.route_refusal(batch).is_some() {
-            HandlingRead::Unknown
-        } else {
-            self.handling_read(batch, session_id, input_id, now).await
-        };
+        let read = self.handling_read(batch, session_id, input_id, now).await?;
         self.inner
             .store
             .record_handling(&batch.id, read, self.inner.config.on_unhandled, now)
@@ -3982,40 +3977,31 @@ impl AnnouncementService {
         session_id: &str,
         input_id: &str,
         now: u64,
-    ) -> HandlingRead {
+    ) -> Result<HandlingRead, AnnouncementError> {
         let expired = now.saturating_sub(batch.updated_at_ms) > self.inner.config.retention_ms;
-        let again = if expired {
-            HandlingRead::Unknown
-        } else {
-            HandlingRead::Again {
-                next_read_at_ms: now.saturating_add(self.settle_pause_ms(batch, now)),
-            }
-        };
-        let mut input_id = input_id.to_string();
-        for _ in 0..=MAX_FOLLOW {
-            let reading = match self.inner.native.input(batch, session_id, &input_id).await {
-                Ok(Some(reading)) => reading,
-                Ok(None) | Err(_) => return again,
+        let next = now.saturating_add(self.settle_pause_ms(batch, now));
+        let peer = batch.route == MemberRoute::Peer;
+        let mut input_id = input_id.to_owned();
+        let mut probe = HandlingProbe::begin(peer, expired, next)?;
+        loop {
+            let reading = if self.route_refusal(batch).is_some() {
+                InputReading::unsupported()
+            } else {
+                self.inner
+                    .native
+                    .input(batch, session_id, &input_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(InputReading::unavailable)
             };
-            match classify(&reading) {
-                Classified::Pending | Classified::Unreadable => return again,
-                Classified::Handled => return HandlingRead::Handled,
-                Classified::HandledUnverified => return HandlingRead::HandledUnverified,
-                Classified::Unhandled { cause, held } => {
-                    return HandlingRead::Unhandled { cause, held };
-                }
-                Classified::Unknown => return HandlingRead::Unknown,
-                Classified::Follow { input_id: next } => {
-                    // A peer answers for the batch's own input only: the
-                    // input that absorbed it is not readable there.
-                    if batch.route == MemberRoute::Peer {
-                        return HandlingRead::Unknown;
-                    }
-                    input_id = next;
+            match probe.observe(&reading)? {
+                Probe::Record(read) => return Ok(read),
+                Probe::Follow(id) => {
+                    input_id = id.to_string();
                 }
             }
         }
-        HandlingRead::Unknown
     }
 
     fn settle_pause_ms(&self, batch: &Batch, now: u64) -> u64 {

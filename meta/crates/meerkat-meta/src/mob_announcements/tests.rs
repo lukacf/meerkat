@@ -3184,12 +3184,13 @@ impl NativeDelivery for ScriptedNative {
         batch: &Batch,
         _: &str,
         input_id: &str,
-    ) -> std::result::Result<Option<serde_json::Value>, NativeUnavailable> {
+    ) -> std::result::Result<Option<super::handling::InputReading>, NativeUnavailable> {
+        use super::handling::InputReading;
         self.ledger.lock().unwrap().input_reads += 1;
         if let Some(reading) = self.input_ids.lock().unwrap().get(input_id) {
-            return Ok(Some(reading.clone()));
+            return Ok(Some(InputReading::from_peer(reading.clone())));
         }
-        Ok(Some(
+        Ok(Some(InputReading::from_peer(
             self.inputs
                 .lock()
                 .unwrap()
@@ -3197,7 +3198,7 @@ impl NativeDelivery for ScriptedNative {
                 .cloned()
                 .or_else(|| self.input_default.lock().unwrap().clone())
                 .unwrap_or_else(|| serde_json::json!({ "phase": "consumed" })),
-        ))
+        )))
     }
 }
 
@@ -18392,17 +18393,15 @@ async fn a_batch_holding_nothing_refuses_an_operator_remedy_as_not_held() {
 async fn a_superseded_input_is_classified_as_the_input_that_absorbed_it() {
     let harness = harness_with(ScriptedNative::new());
     let service = &harness.service;
-    harness
-        .native
-        .input_ids
-        .lock()
-        .unwrap()
-        .insert("input-2".to_string(), consumed_with("completed"));
+    harness.native.input_ids.lock().unwrap().insert(
+        "00000000-0000-0000-0000-000000000002".to_string(),
+        consumed_with("completed"),
+    );
     let batch = a_is_delivered_an_inbox_item(
         &harness,
         input_reading(
             "superseded",
-            serde_json::json!({ "outcome_type": "superseded", "superseded_by": "input-2" }),
+            serde_json::json!({ "outcome_type": "superseded", "superseded_by": "00000000-0000-0000-0000-000000000002" }),
             serde_json::Value::Null,
         ),
     )

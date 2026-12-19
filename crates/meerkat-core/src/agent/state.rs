@@ -1037,6 +1037,18 @@ enum CallingLlmGate<T> {
     Done(Result<RunResult, AgentError>),
 }
 
+/// Where to take the result text if the turn requests completion hooks.
+enum BoundaryText {
+    Assistant(String),
+    DeclaredNoAction,
+}
+
+/// Carries the terminal effects and only a machine-confirmed result.
+struct BoundarySettlement {
+    transition: TurnExecutionTransition,
+    completed: Option<RunResult>,
+}
+
 /// Terminal outcome of one CallingLlm boundary.
 enum CallingLlmStep {
     /// Re-enter the loop without advancing the turn counter (boundary
@@ -3604,10 +3616,6 @@ where
         Ok(handle)
     }
 
-    fn turn_active_run_id(&self) -> Result<Option<RunId>, AgentError> {
-        Ok(self.runtime_turn_authority_snapshot()?.active_run_id)
-    }
-
     pub(super) fn turn_phase(&self) -> Result<TurnPhase, AgentError> {
         Ok(self.runtime_turn_authority()?.turn_phase())
     }
@@ -3620,13 +3628,6 @@ where
     /// `TurnPhase` locally.
     pub(super) fn turn_terminal(&self) -> Result<bool, AgentError> {
         Ok(self.runtime_turn_authority_snapshot()?.turn_terminal)
-    }
-
-    fn turn_cancel_after_boundary(&self) -> Result<bool, AgentError> {
-        Ok(self
-            .runtime_turn_authority()?
-            .scalars()
-            .cancel_after_boundary)
     }
 
     fn turn_has_barrier_ops(&self) -> Result<bool, AgentError> {
@@ -5088,6 +5089,8 @@ where
             TurnExecutionEffect::RunStarted { .. }
             | TurnExecutionEffect::BoundaryApplied { .. }
             | TurnExecutionEffect::CheckCompaction
+            | TurnExecutionEffect::BoundaryCompletionPlanned { .. }
+            | TurnExecutionEffect::ExtractionEntered { .. }
             | TurnExecutionEffect::LlmFailureRecoveryClassified { .. }
             | TurnExecutionEffect::AssistantOutputClassified { .. }
             | TurnExecutionEffect::CallTimeoutClassified { .. } => return Ok(()),
@@ -7274,30 +7277,14 @@ where
                 requested = true;
             }
         }
-        if !requested {
-            return Ok(());
+        if requested {
+            // Route by the addressed run, then let its owner observe the
+            // command atomically. No sampled phase or flag can tell whether
+            // the command is still actionable when it reaches the machine.
+            self.apply_turn_input(TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: run_id.clone(),
+            })?;
         }
-
-        if self.turn_active_run_id()?.as_ref() != Some(run_id)
-            || self.turn_cancel_after_boundary()?
-        {
-            return Ok(());
-        }
-
-        match self.turn_phase()? {
-            TurnPhase::ApplyingPrimitive
-            | TurnPhase::CallingLlm
-            | TurnPhase::WaitingForOps
-            | TurnPhase::DrainingBoundary
-            | TurnPhase::Extracting
-            | TurnPhase::ErrorRecovery => {
-                self.apply_turn_input(TurnExecutionInput::CancelAfterBoundary {
-                    run_id: run_id.clone(),
-                })?;
-            }
-            _ => {}
-        }
-
         Ok(())
     }
 
@@ -7468,6 +7455,105 @@ where
         Ok(())
     }
 
+    /// Ask the owner for a plan before preparing hooks, a result or
+    /// extraction. This plan cannot authorize success publication.
+    fn plan_boundary_completion(
+        &mut self,
+        run_id: &RunId,
+        source: BoundaryText,
+    ) -> Result<Option<BoundaryText>, AgentError> {
+        let plan = self.apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+            run_id: run_id.clone(),
+        })?;
+        match plan.effects.as_slice() {
+            [
+                TurnExecutionEffect::BoundaryCompletionPlanned {
+                    run_id: planned,
+                    run_hooks,
+                },
+            ] if planned == run_id => Ok(run_hooks.then_some(source)),
+            _ => Err(AgentError::InternalError(
+                "PlanBoundaryCompletion did not return this run's hook plan".into(),
+            )),
+        }
+    }
+
+    /// Only the matching BoundaryComplete effects let us publish the
+    /// prepared result. Both ordinary answers and declarations close here.
+    async fn complete_terminal_boundary(
+        &mut self,
+        run_id: &RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+        plan: Option<BoundaryText>,
+    ) -> Result<BoundarySettlement, AgentError> {
+        let prepared = if let Some(source) = plan {
+            let text = match source {
+                BoundaryText::Assistant(text) => text,
+                BoundaryText::DeclaredNoAction => {
+                    let (text, id) = self
+                        .session
+                        .latest_tool_round_assistant_text()
+                        .unwrap_or_default();
+                    self.run_result_assistant_message = id;
+                    text
+                }
+            };
+            let mut result = RunResult {
+                text,
+                session_id: self.session.id().clone(),
+                usage: self.reported_session_usage(),
+                run_usage: self.run_usage_delta(),
+                request_usage: self.run_request_usage.clone(),
+                reasoning_effort: self.run_reasoning_effort.clone(),
+                turns: turn_count + 1,
+                tool_calls: tool_call_count,
+                terminal_cause_kind: None,
+                structured_output: None,
+                extraction_error: None,
+                schema_warnings: None,
+                skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            };
+            self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
+                .await?;
+            // A hook can itself enqueue cancellation.
+            self.observe_cancel_after_boundary_request(run_id)?;
+            Some(result)
+        } else {
+            None
+        };
+
+        let transition = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+            run_id: run_id.clone(),
+        })?;
+        let completed = match transition.effects.as_slice() {
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCompleted { run_id: ended },
+            ] if applied == run_id && ended == run_id => Some(prepared.ok_or_else(|| {
+                AgentError::InternalError("BoundaryComplete completed without its hook plan".into())
+            })?),
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCancelled { run_id: ended },
+            ] if applied == run_id && ended == run_id => None,
+            _ => {
+                return Err(AgentError::InternalError(
+                    "BoundaryComplete did not settle the requested run".into(),
+                ));
+            }
+        };
+        Ok(BoundarySettlement {
+            transition,
+            completed,
+        })
+    }
+
     /// End the turn whose tool batch declared no action, at the boundary the
     /// batch reached, without another model request.
     ///
@@ -7510,44 +7596,16 @@ where
         tool_call_count: u32,
         event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<RunResult, AgentError> {
-        if self.turn_cancel_after_boundary()? {
-            // A cancel observed at this boundary wins: the machine ends the
-            // turn cancelled and drops the declaration with it.
-            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                run_id: run_id.clone(),
-            })?;
-            self.execute_turn_effects(&t, turn_count, event_tx).await?;
+        let plan = self.plan_boundary_completion(run_id, BoundaryText::DeclaredNoAction)?;
+        let end = self
+            .complete_terminal_boundary(run_id, turn_count, tool_call_count, event_tx, plan)
+            .await?;
+        self.execute_turn_effects(&end.transition, turn_count, event_tx)
+            .await?;
+        let Some(result) = end.completed else {
             self.save_session_best_effort(run_id).await?;
             return self.build_result(turn_count + 1, tool_call_count).await;
-        }
-
-        let (text, assistant_message_id) = self
-            .session
-            .latest_tool_round_assistant_text()
-            .unwrap_or_default();
-        self.run_result_assistant_message = assistant_message_id;
-        let mut result = RunResult {
-            text,
-            session_id: self.session.id().clone(),
-            usage: self.reported_session_usage(),
-            run_usage: self.run_usage_delta(),
-            request_usage: self.run_request_usage.clone(),
-            reasoning_effort: self.run_reasoning_effort.clone(),
-            turns: turn_count + 1,
-            tool_calls: tool_call_count,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
         };
-        self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
-            .await?;
-
-        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-            run_id: run_id.clone(),
-        })?;
-        self.execute_turn_effects(&t, turn_count, event_tx).await?;
 
         // The one record of this run's declared end, from the machine's
         // fact, written in the save that removes the run cursor: it becomes
@@ -8305,11 +8363,15 @@ where
                     turn_count += 1;
                 }
                 TurnPhase::DrainingBoundary | TurnPhase::Extracting => {
-                    // Wait for any pending events to be processed
-                    let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                        run_id: run_id.clone(),
-                    })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    // The consumer of the model reply or tool round must settle
+                    // its own boundary. A phase alone supplies neither a
+                    // prepared answer nor an extraction result.
+                    let error = AgentError::InternalError(
+                        "turn loop resumed without its boundary or extraction result".into(),
+                    );
+                    self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
+                        .await?;
+                    return Err(error);
                 }
                 TurnPhase::Cancelling => {
                     // Handle cancellation
@@ -12734,6 +12796,40 @@ where
             .await?;
         Ok(CallingLlmStep::NextTurn)
     }
+
+    /// A pending cancellation can win the handoff to extraction, on
+    /// both the first reply and a subsequent extraction reply.
+    async fn enter_extraction_at_boundary(
+        &mut self,
+        ctx: &CallingLlmTurnCtx<'_>,
+    ) -> Result<Option<CallingLlmStep>, AgentError> {
+        self.observe_cancel_after_boundary_request(ctx.run_id)?;
+        let transition = self.apply_turn_input(TurnExecutionInput::EnterExtraction {
+            run_id: ctx.run_id.clone(),
+            max_retries: self.config.structured_output_retries,
+        })?;
+        match transition.effects.as_slice() {
+            [TurnExecutionEffect::ExtractionEntered { run_id }] if run_id == ctx.run_id => Ok(None),
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCancelled { run_id: ended },
+            ] if applied == ctx.run_id && ended == ctx.run_id => {
+                self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
+                    .await?;
+                self.save_session_best_effort(ctx.run_id).await?;
+                Ok(Some(CallingLlmStep::Done(
+                    self.build_result(ctx.turn_count + 1, ctx.tool_call_count)
+                        .await,
+                )))
+            }
+            _ => Err(AgentError::InternalError(
+                "EnterExtraction did not settle the requested boundary".into(),
+            )),
+        }
+    }
+
     /// Extraction turn: schema validation with authority-owned retry.
     async fn run_calling_llm_extraction_phase(
         &mut self,
@@ -12779,13 +12875,9 @@ where
                 .await,
             ));
         }
-        self.observe_cancel_after_boundary_request(ctx.run_id)?;
-
-        // Authority: DrainingBoundary -> Extracting for validation
-        self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-            run_id: ctx.run_id.clone(),
-            max_retries: self.config.structured_output_retries,
-        })?;
+        if let Some(end) = self.enter_extraction_at_boundary(ctx).await? {
+            return Ok(end);
+        }
 
         let Some(output_schema) = self.config.output_schema.as_ref() else {
             return Ok(CallingLlmStep::Done(
@@ -13007,8 +13099,10 @@ where
         }
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
 
-        // Check if we need to perform extraction turn for structured output
-        if let Some(output_schema) = self.config.output_schema.clone()
+        let plan =
+            self.plan_boundary_completion(ctx.run_id, BoundaryText::Assistant(final_text))?;
+        if let Some(BoundaryText::Assistant(final_text)) = plan.as_ref()
+            && let Some(output_schema) = self.config.output_schema.clone()
             && !self.turn_in_extraction_flow()?
         {
             // Compile schema and capture warnings BEFORE emitting
@@ -13033,21 +13127,6 @@ where
                 }
             };
 
-            emit_phase_event!(
-                self,
-                ctx,
-                AgentEvent::TurnCompleted {
-                    stop_reason,
-                    usage: usage.clone(),
-                    assistant_message_id,
-                }
-            );
-
-            // The main agentic turn has committed. Extraction
-            // is a separate post-run validation phase.
-            self.extraction_state.reset();
-            self.extraction_state.set_primary_output(final_text.clone());
-
             let mut result = RunResult {
                 text: final_text.clone(),
                 session_id: self.session.id().clone(),
@@ -13070,6 +13149,24 @@ where
                 ctx.event_tx,
             )
             .await?;
+            if let Some(end) = self.enter_extraction_at_boundary(ctx).await? {
+                return Ok(end);
+            }
+            emit_phase_event!(
+                self,
+                ctx,
+                AgentEvent::TurnCompleted {
+                    stop_reason,
+                    usage: usage.clone(),
+                    assistant_message_id,
+                }
+            );
+
+            // The main agentic turn has committed. Extraction
+            // is a separate post-run validation phase.
+            self.extraction_state.reset();
+            self.extraction_state.set_primary_output(final_text.clone());
+
             self.emit_run_completed_event(&result, true, ctx.event_tx.as_ref())
                 .await;
             self.run_completed_event_emitted = true;
@@ -13095,18 +13192,12 @@ where
             // validate-first existed.
             if let Ok(super::extraction::ExtractionValidation::Passed(normalized)) =
                 super::extraction::validate_response_text(
-                    &final_text,
+                    final_text,
                     &output_schema,
                     &compiled.schema,
                     super::extraction::FormatAssertion::Asserted,
                 )
             {
-                // Authority: DrainingBoundary -> Extracting -> Completed,
-                // the same completion the extraction phase takes.
-                self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-                    run_id: ctx.run_id.clone(),
-                    max_retries: self.config.structured_output_retries,
-                })?;
                 return self
                     .complete_extraction_validation_passed(
                         ctx,
@@ -13124,11 +13215,6 @@ where
                 .unwrap_or_else(|| super::extraction::DEFAULT_EXTRACTION_PROMPT.to_string());
             self.session.push(Message::User(UserMessage::text(prompt)));
 
-            // Authority: DrainingBoundary -> Extracting -> CallingLlm
-            self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-                run_id: ctx.run_id.clone(),
-                max_retries: self.config.structured_output_retries,
-            })?;
             let t = self.apply_turn_input(TurnExecutionInput::ExtractionStart {
                 run_id: ctx.run_id.clone(),
             })?;
@@ -13137,60 +13223,37 @@ where
             return Ok(CallingLlmStep::NextTurn);
         }
 
-        if self.turn_cancel_after_boundary()? {
-            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                run_id: ctx.run_id.clone(),
-            })?;
-            self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                .await?;
+        let end = self
+            .complete_terminal_boundary(
+                ctx.run_id,
+                ctx.turn_count,
+                ctx.tool_call_count,
+                ctx.event_tx,
+                plan,
+            )
+            .await?;
+        // Preserve the order of the turn and run events. Neither may
+        // announce success before BoundaryComplete has chosen the end.
+        if end.completed.is_some() {
+            emit_phase_event!(
+                self,
+                ctx,
+                AgentEvent::TurnCompleted {
+                    stop_reason,
+                    usage,
+                    assistant_message_id,
+                }
+            );
+        }
+        self.execute_turn_effects(&end.transition, ctx.turn_count, ctx.event_tx)
+            .await?;
+        let Some(result) = end.completed else {
             self.save_session_best_effort(ctx.run_id).await?;
             return Ok(CallingLlmStep::Done(
                 self.build_result(ctx.turn_count + 1, ctx.tool_call_count)
                     .await,
             ));
-        }
-
-        let mut result = RunResult {
-            text: final_text,
-            session_id: self.session.id().clone(),
-            usage: self.reported_session_usage(),
-            run_usage: self.run_usage_delta(),
-            request_usage: self.run_request_usage.clone(),
-            reasoning_effort: self.run_reasoning_effort.clone(),
-            turns: ctx.turn_count + 1,
-            tool_calls: ctx.tool_call_count,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
         };
-        self.run_completed_hooks_before_terminal(
-            &mut result,
-            ctx.run_id,
-            ctx.turn_count,
-            ctx.event_tx,
-        )
-        .await?;
-
-        // Emit turn completed only after all terminal hooks accept
-        // and boundary side effects are committed.
-        emit_phase_event!(
-            self,
-            ctx,
-            AgentEvent::TurnCompleted {
-                stop_reason,
-                usage,
-                assistant_message_id,
-            }
-        );
-
-        // No extraction needed - complete normally
-        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-            run_id: ctx.run_id.clone(),
-        })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
 
         // Save session. A permanent routing request staged by this run is
         // promoted into the committed handoff log first, so it lands in the
@@ -34941,6 +35004,54 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
+    async fn a_boundary_phase_without_its_reply_cannot_authorize_success() {
+        use crate::agent::test_turn_state_handle::TestTurnStateHandle;
+        use crate::handles::TurnStateHandle;
+        use crate::{TurnExecutionInput, TurnPhase};
+
+        for extracting in [false, true] {
+            let run_id = crate::lifecycle::RunId::new();
+            let mut steps = vec![TurnExecutionInput::LlmReturnedTerminal {
+                run_id: run_id.clone(),
+            }];
+            if extracting {
+                steps.push(TurnExecutionInput::EnterExtraction {
+                    run_id: run_id.clone(),
+                    max_retries: 1,
+                });
+            }
+            let handle = Arc::new(TestTurnStateHandle::with_after_primitive(steps));
+            handle
+                .start_conversation_run(
+                    run_id,
+                    TurnPrimitiveKind::ConversationTurn,
+                    ContentShape::Conversation,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            let mut agent = AgentBuilder::new()
+                .with_turn_state_handle(handle.clone())
+                .with_runtime_execution_kind_for_test(
+                    crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+                )
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            let error = agent.run("hello".to_string().into()).await.unwrap_err();
+            assert!(matches!(error, AgentError::InternalError(_)), "{error:?}");
+            assert_eq!(handle.run_completed_effect_count(), 0);
+            assert_eq!(handle.run_failed_effect_count(), 1);
+            assert_eq!(handle.snapshot().turn_phase, TurnPhase::Failed);
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
     async fn post_llm_boundary_cancel_does_not_return_success() {
         use crate::agent::{CancelAfterBoundaryCommand, CancelAfterBoundarySender};
         use crate::hooks::{
@@ -35718,6 +35829,79 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
+    async fn cancellation_inside_completion_hooks_precedes_plain_or_structured_success() {
+        for structured in [false, true] {
+            let (mut agent, client, _, run_id) = boundary_cancel_agent().await;
+            // Use the fixture's text reply directly. A structured run would
+            // need another request to extract the answer.
+            *client.calls.lock().unwrap() = 1;
+            if structured {
+                agent.config.output_schema = Some(crate::types::OutputSchema::new(
+                    serde_json::json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})
+                ).unwrap());
+            }
+            let hook = Arc::new(CancelAtHookPoint {
+                point: crate::hooks::HookPoint::RunCompleted,
+                sender: agent.cancel_after_boundary_handle(),
+                cancel_run_id: Some(run_id),
+                invoked: Mutex::new(0),
+            });
+            agent.hook_engine = Some(hook.clone());
+            let (tx, mut rx) = mpsc::channel::<crate::event::AgentEvent>(64);
+            let error = agent
+                .run_with_events("prompt".to_string().into(), tx)
+                .await
+                .expect_err("the hook queued cancellation");
+            assert!(
+                matches!(error, AgentError::Cancelled),
+                "{structured}: {error:?}"
+            );
+            assert_eq!(*hook.invoked.lock().unwrap(), 1);
+            assert_eq!(*client.calls.lock().unwrap(), 2, "no extraction request");
+            assert_eq!(agent.turn_phase().unwrap(), crate::TurnPhase::Cancelled);
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    !matches!(
+                        event,
+                        crate::event::AgentEvent::TurnCompleted { .. }
+                            | crate::event::AgentEvent::RunCompleted { .. }
+                    ),
+                    "unexpected success for structured={structured}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn cancellation_inside_completion_hooks_discards_a_resumed_declaration() {
+        let mut agent = build_agent(Arc::new(StaticLlmClient)).await;
+        let run_id = start_test_conversation_turn(agent.turn_state_handle.as_deref().unwrap());
+        let hook = Arc::new(CancelAtHookPoint {
+            point: crate::hooks::HookPoint::RunCompleted,
+            sender: agent.cancel_after_boundary_handle(),
+            cancel_run_id: Some(run_id.clone()),
+            invoked: Mutex::new(0),
+        });
+        agent.hook_engine = Some(hook.clone());
+        let error = agent
+            .end_resumed_declared_no_action(
+                &run_id,
+                crate::no_action::KnownNoActionReason::AlreadyDone,
+                1,
+                1,
+                &None,
+            )
+            .await
+            .expect_err("a cancelled run cannot declare no action");
+        assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+        assert_eq!(*hook.invoked.lock().unwrap(), 1);
+        assert!(agent.session.no_action_record().is_none());
+        assert_eq!(agent.turn_phase().unwrap(), crate::TurnPhase::Cancelled);
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
     async fn typed_cancel_after_boundary_command_observed_once_at_boundary() {
         use crate::agent::CancelAfterBoundaryCommand;
 
@@ -35738,8 +35922,10 @@ mod tests {
         );
         assert!(
             !agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "fixture must start with no boundary-cancel request observed"
         );
 
@@ -35756,8 +35942,10 @@ mod tests {
 
         assert!(
             agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "the typed command must be observed once and applied to the machine"
         );
 
@@ -35801,8 +35989,10 @@ mod tests {
 
         assert!(
             !agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "a command for an old run must not cancel its successor"
         );
         assert!(matches!(

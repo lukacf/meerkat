@@ -1204,6 +1204,16 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "RecordOperationLeftAtOwnerReloadRunning",
     "RecordOperationLeftAtOwnerReloadRetired",
     "RecordOperationLeftAtOwnerReloadStopped",
+    // The turn driver's queued command and pre-terminal plan.
+    "ObserveBoundaryCancellation",
+    "ObserveBoundaryCancellationInertInitializing",
+    "ObserveBoundaryCancellationInertIdle",
+    "ObserveBoundaryCancellationInertAttached",
+    "ObserveBoundaryCancellationInertRetired",
+    "ObserveBoundaryCancellationInertStopped",
+    "ObserveBoundaryCancellationInertDestroyed",
+    "PlanBoundaryCompletion",
+    "EnterExtractionCancelled",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

@@ -183,6 +183,17 @@ fn map_generated_turn_effect(
                 run_id: parse_effect_run_id(&run_id, context)?,
             }
         }
+        mm_dsl::MeerkatMachineEffect::TurnBoundaryCompletionPlanned { run_id, run_hooks } => {
+            TurnExecutionEffect::BoundaryCompletionPlanned {
+                run_id: parse_effect_run_id(&run_id, context)?,
+                run_hooks,
+            }
+        }
+        mm_dsl::MeerkatMachineEffect::TurnExtractionEntered { run_id } => {
+            TurnExecutionEffect::ExtractionEntered {
+                run_id: parse_effect_run_id(&run_id, context)?,
+            }
+        }
         mm_dsl::MeerkatMachineEffect::TurnCheckCompaction => TurnExecutionEffect::CheckCompaction,
         mm_dsl::MeerkatMachineEffect::LlmFailureRecoveryClassified { recovery } => {
             TurnExecutionEffect::LlmFailureRecoveryClassified {
@@ -374,6 +385,16 @@ impl RuntimeTurnStateHandle {
             TurnExecutionInput::CancelNow { run_id } => mm_dsl::MeerkatMachineInput::CancelNow {
                 run_id: mm_dsl::RunId::from_domain(&run_id),
             },
+            TurnExecutionInput::ObserveBoundaryCancellation { run_id } => {
+                mm_dsl::MeerkatMachineInput::ObserveBoundaryCancellation {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                }
+            }
+            TurnExecutionInput::PlanBoundaryCompletion { run_id } => {
+                mm_dsl::MeerkatMachineInput::PlanBoundaryCompletion {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                }
+            }
             TurnExecutionInput::CancelAfterBoundary { run_id } => {
                 mm_dsl::MeerkatMachineInput::RequestCancelAfterBoundary {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
@@ -1716,6 +1737,122 @@ mod tests {
         );
         assert!(!snapshot.cancel_after_boundary);
         assert_eq!(snapshot.active_run_id, None);
+    }
+
+    #[test]
+    fn queued_boundary_cancellation_is_total_but_does_not_mask_handle_failure() {
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        let run = RunId::new();
+        let stale = RunId::new();
+        let observe = |id: &RunId| {
+            handle.apply_turn_input(TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: id.clone(),
+            })
+        };
+        observe(&run).unwrap();
+        assert!(!handle.snapshot().cancel_after_boundary);
+        assert!(handle.request_cancel_after_boundary(run.clone()).is_err());
+        handle
+            .start_conversation_run(
+                run.clone(),
+                TurnPrimitiveKind::ConversationTurn,
+                ContentShape::Conversation,
+                false,
+                false,
+                0,
+            )
+            .unwrap();
+        observe(&stale).unwrap();
+        assert!(!handle.snapshot().cancel_after_boundary);
+        assert!(handle.request_cancel_after_boundary(stale).is_err());
+        handle
+            .apply_turn_input(TurnExecutionInput::CancelNow {
+                run_id: run.clone(),
+            })
+            .unwrap();
+        observe(&run).unwrap();
+        assert_eq!(handle.turn_phase(), TurnPhase::Cancelling);
+        assert!(!handle.snapshot().cancel_after_boundary);
+        handle.dsl.teardown_gate.close();
+        assert!(
+            observe(&run).is_err(),
+            "a closed owner is not a stale command"
+        );
+    }
+
+    #[test]
+    fn boundary_cancellation_overtakes_the_plan_for_completion_or_extraction() {
+        for extract in [false, true] {
+            let handle = RuntimeTurnStateHandle::ephemeral();
+            let run = RunId::new();
+            let plan = || {
+                handle.apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+                    run_id: run.clone(),
+                })
+            };
+            handle
+                .start_conversation_run(
+                    run.clone(),
+                    TurnPrimitiveKind::ConversationTurn,
+                    ContentShape::Conversation,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            handle.primitive_applied(run.clone()).unwrap();
+            assert!(plan().is_err(), "no completion outside the boundary");
+            handle.llm_returned_terminal(run.clone()).unwrap();
+            assert!(
+                handle
+                    .apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+                        run_id: RunId::new(),
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                plan().unwrap(),
+                [TurnExecutionEffect::BoundaryCompletionPlanned {
+                    run_id: run.clone(),
+                    run_hooks: true,
+                }]
+            );
+            let command = TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: run.clone(),
+            };
+            for _ in 0..2 {
+                handle.apply_turn_input(command.clone()).unwrap();
+                assert_eq!(
+                    plan().unwrap(),
+                    [TurnExecutionEffect::BoundaryCompletionPlanned {
+                        run_id: run.clone(),
+                        run_hooks: false,
+                    }]
+                );
+            }
+            let end = if extract {
+                TurnExecutionInput::EnterExtraction {
+                    run_id: run.clone(),
+                    max_retries: 1,
+                }
+            } else {
+                TurnExecutionInput::BoundaryComplete {
+                    run_id: run.clone(),
+                }
+            };
+            let effects = handle.apply_turn_input(end).unwrap();
+            assert!(matches!(
+                effects.as_slice(),
+                [TurnExecutionEffect::BoundaryApplied { run_id: applied, .. },
+                 TurnExecutionEffect::RunCancelled { run_id: cancelled }]
+                    if applied == &run && cancelled == &run
+            ));
+            handle.apply_turn_input(command).unwrap();
+            let snapshot = handle.snapshot();
+            assert_eq!(snapshot.turn_phase, TurnPhase::Cancelled);
+            assert!(!snapshot.cancel_after_boundary);
+            assert!(plan().is_err());
+        }
     }
 
     #[test]

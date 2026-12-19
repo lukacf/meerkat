@@ -629,6 +629,25 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 machine_anchor(
+                    "meerkat_turn_boundary_cancellation",
+                    "MeerkatMachine",
+                    "crates/meerkat-core/src/agent/state.rs",
+                    "observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ObserveBoundaryCancellation",
+                            "ObserveBoundaryCancellationInertInitializing",
+                            "ObserveBoundaryCancellationInertIdle",
+                            "ObserveBoundaryCancellationInertAttached",
+                            "ObserveBoundaryCancellationInertRetired",
+                            "ObserveBoundaryCancellationInertStopped",
+                            "ObserveBoundaryCancellationInertDestroyed",
+                            "PlanBoundaryCompletion",
+                            "EnterExtractionCancelled",
+                        ])
+                        .effects(&["TurnBoundaryCompletionPlanned", "TurnExtractionEntered"]),
+                ),
+                machine_anchor(
                     "meerkat_recovered_operation_a_job_record_tells",
                     "MeerkatMachine",
                     "crates/meerkat-runtime/src/ops_lifecycle.rs",

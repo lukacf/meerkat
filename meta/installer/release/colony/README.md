@@ -127,7 +127,10 @@ and confirm to stop the host. Scheduled work requires a running host.
 A next run time only confirms the schedule. In **Manage colony**, choose
 **Refresh** and check **Recent workflow runs** for outcomes. Forge shows
 up to 12 recent runs that match the reviewed team and workflow, including
-runs from previous starts. Expand **Steps and run ID** to see which step
+runs from previous starts. To check an older run, choose **Find a run by ID**
+and paste the run ID from its start receipt. The host checks the run against
+the current team and workflow. This lookup never starts a run or sends its
+outputs to the browser. Expand **Steps and run ID** to see which step
 failed and which members were skipped. For a completed run, **View results**
 shows the members’ responses as plain text. Review any code before using it.
 This action does not approve a file or run the code.

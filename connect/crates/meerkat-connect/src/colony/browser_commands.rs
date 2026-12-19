@@ -36,6 +36,9 @@ const UNCONFIRMED: &str =
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Controls {},
+    RunStatus {
+        run_id: meerkat_mob::RunId,
+    },
     RunResults {
         run_id: meerkat_mob::RunId,
     },
@@ -168,6 +171,10 @@ impl Commands {
 
     pub(super) async fn execute(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
         match request {
+            Request::RunStatus { run_id } => {
+                host.check()?;
+                runs::status(host, run_id).await
+            }
             Request::RunResults { run_id } => {
                 host.check()?;
                 runs::results(host, run_id).await

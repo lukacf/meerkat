@@ -8,6 +8,9 @@ use std::time::Duration;
 
 const UNAVAILABLE: &str =
     "Could not verify completed results for this team. Refresh the workflow runs.";
+const STATUS_UNAVAILABLE: &str =
+    "Could not verify a workflow run with this ID for the current team.";
+const SUMMARY_BYTES: usize = 256 * 1024;
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) async fn list(host: &Host<'_>) -> Option<Vec<MobRun>> {
@@ -20,13 +23,13 @@ pub(super) async fn list(host: &Host<'_>) -> Option<Vec<MobRun>> {
         .ok()
 }
 
-fn summary(review: &Review, run: &MobRun) -> Option<Value> {
+fn summary(review: &Review, id: &RunId, run: &MobRun) -> Option<Value> {
     let flow = review.flows.reviewed.get(run.flow_id.as_str())?;
     // A dependent step can receive its input before Core commits the
-    // producer's completion. Use Core's status projection for the list.
+    // producer's completion. Use Core's status projection for both views.
     // Keep the stricter output checks in the separate results request.
     let record = serde_json::to_value(run.public_status_value().ok()?).ok()?;
-    let status = flow.status(&run.run_id, &record)?;
+    let status = flow.status(id, &record)?;
     let snapshot = run.step_status_snapshot().ok()?;
     let steps: Vec<_> = flow
         .steps()
@@ -53,10 +56,10 @@ pub(super) fn recent(review: &Review, runs: Option<&mut [MobRun]>) -> (Vec<Value
             .then_with(|| b.run_id.cmp(&a.run_id))
     });
     let mut rows = Vec::new();
-    let mut remaining = 256 * 1024_usize;
+    let mut remaining = SUMMARY_BYTES;
     let mut complete = runs.len() <= 12;
     for run in runs.iter().take(12) {
-        let Some(row) = summary(review, run) else {
+        let Some(row) = summary(review, &run.run_id, run) else {
             complete = false;
             continue;
         };
@@ -69,7 +72,7 @@ pub(super) fn recent(review: &Review, runs: Option<&mut [MobRun]>) -> (Vec<Value
     (rows, complete)
 }
 
-pub(super) async fn results(host: &Host<'_>, id: RunId) -> Result<Value> {
+async fn lookup(host: &Host<'_>, id: &RunId, unavailable: &'static str) -> Result<MobRun> {
     let run = tokio::time::timeout(
         READ_LIMIT,
         host.runtime.mob_handle().flow_status(id.clone()),
@@ -78,8 +81,22 @@ pub(super) async fn results(host: &Host<'_>, id: RunId) -> Result<Value> {
     .ok()
     .and_then(std::result::Result::ok)
     .flatten()
-    .ok_or(UNAVAILABLE)?;
+    .ok_or(unavailable)?;
     host.check()?;
+    Ok(run)
+}
+
+pub(super) async fn status(host: &Host<'_>, id: RunId) -> Result<Value> {
+    let run = lookup(host, &id, STATUS_UNAVAILABLE).await?;
+    // Verify against the requested ID, even when the returned record is
+    // otherwise a valid run of the same reviewed workflow.
+    summary(host.review, &id, &run)
+        .filter(|row| row.to_string().len() <= SUMMARY_BYTES)
+        .ok_or(STATUS_UNAVAILABLE)
+}
+
+pub(super) async fn results(host: &Host<'_>, id: RunId) -> Result<Value> {
+    let run = lookup(host, &id, UNAVAILABLE).await?;
     let record = release_run::projection(&run).map_err(|_| UNAVAILABLE)?;
     let statuses = run.step_status_snapshot().map_err(|_| UNAVAILABLE)?;
     outputs(host.review, &id, &record, &statuses)
@@ -122,8 +139,7 @@ mod tests {
     use meerkat_mob::run::flow_run;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn a_failed_run_reports_only_reviewed_step_states() {
+    fn failed_run() -> (Review, RunId, MobRun) {
         let (review, id, mut record) = fixture();
         let mut state = flow_run::State::default();
         state
@@ -142,8 +158,50 @@ mod tests {
             json!([{"step_id":"build","timestamp":when,"reason":"private failure"}]);
         record["step_ledger"] = json!([]);
         record["root_step_outputs"] = json!({});
-        let mut run: MobRun = serde_json::from_value(record).unwrap();
-        let view = summary(&review, &run).unwrap();
+        (review, id, serde_json::from_value(record).unwrap())
+    }
+
+    #[test]
+    fn exact_status_matches_the_list_and_rejects_a_different_run_or_definition() {
+        let (review, id, mut run) = failed_run();
+        let view = summary(&review, &id, &run).unwrap();
+        assert_eq!(
+            recent(&review, Some(std::slice::from_mut(&mut run))),
+            (vec![view], true)
+        );
+        assert!(summary(&review, &RunId::new(), &run).is_none());
+        let mut other_team = run.clone();
+        other_team.mob_id = "another-team".into();
+        assert!(summary(&review, &id, &other_team).is_none());
+        let mut unbound = run.clone();
+        unbound.role_targets = None;
+        assert!(summary(&review, &id, &unbound).is_none());
+        run.flow_definition_digest = Some("changed".into());
+        assert!(summary(&review, &id, &run).is_none());
+    }
+
+    #[test]
+    fn an_older_run_keeps_its_summary_after_it_leaves_recent_history() {
+        let (review, id, mut run) = failed_run();
+        let mut history = vec![run.clone(); 12];
+        for newer in &mut history {
+            newer.run_id = RunId::new();
+        }
+        run.created_at = "2026-12-18T00:00:00Z".parse().unwrap();
+        history.push(run.clone());
+        let (rows, complete) = recent(&review, Some(&mut history));
+        assert!(!complete);
+        assert_eq!(rows.len(), 12);
+        let view = summary(&review, &id, &run).unwrap();
+        assert_eq!(view["run_id"], json!(id));
+        assert!(!rows.iter().any(|row| row["run_id"] == view["run_id"]));
+        assert!(!view.to_string().contains("private"));
+    }
+
+    #[test]
+    fn a_failed_run_reports_only_reviewed_step_states() {
+        let (review, id, mut run) = failed_run();
+        let view = summary(&review, &id, &run).unwrap();
         assert_eq!(view["run_id"], json!(id));
         assert_eq!(view["status"], "failed");
         assert_eq!(
@@ -168,7 +226,7 @@ mod tests {
             json!({"mk--producer_cmain":"private work in progress"}),
         );
         assert!(release_run::projection(&run).is_err());
-        let active = summary(&review, &run).unwrap();
+        let active = summary(&review, &id, &run).unwrap();
         assert_eq!(active["status"], "running");
         assert_eq!(active["steps"][1]["status"], "dispatched");
         assert!(!active.to_string().contains("private"));

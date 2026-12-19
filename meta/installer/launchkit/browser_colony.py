@@ -45,6 +45,7 @@ _COMMANDS = {
     },
     "control": {
         "controls": set(),
+        "run_status": {"run_id"},
         "run_results": {"run_id"},
         "run_once": {"flow"},
         "review": {"operation", "identity", "tool"},
@@ -77,6 +78,8 @@ def _command(action, command, origin):
     for key in fields:
         if not isinstance(command[key], list if key == "bindings" else str):
             raise ValueError
+    if name == "run_status" and not _uuid(command["run_id"]):
+        raise ValueError
     if name == "console":
         command["origin"] = origin
 

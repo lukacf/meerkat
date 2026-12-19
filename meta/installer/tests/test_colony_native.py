@@ -80,6 +80,7 @@ async def _live_run(client, digest, instance, exited):
                     assert run["status"] == "completed"
                     break
             await asyncio.sleep(1)
+    assert await request("run_status", run_id=run["run_id"]) == run
     result = await request("run_results", run_id=run["run_id"])
     assert result["run_id"] == run["run_id"] and result["flow"] == "briefing"
     assert {(row["step"], row["member"]) for row in result["outputs"]} == {
@@ -149,8 +150,9 @@ async def _exercise(tmp_path, monkeypatch, config):
         assert "briefing" in controls["workflows"]
         assert controls["schedules"] == []
         assert controls["runs"] == [] and controls["runs_complete"]
-        missing = await reopened.control(team.digest, {"action": "run_results", "run_id": str(uuid4())}, instance)
-        assert set(missing) == {"error"} and "Could not verify" in missing["error"]
+        for action in ("run_status", "run_results"):
+            missing = await reopened.control(team.digest, {"action": action, "run_id": str(uuid4())}, instance)
+            assert set(missing) == {"error"} and "Could not verify" in missing["error"]
 
         # Reviewing and cancelling a run must leave both ledgers untouched.
         once = {"action": "run_once", "flow": "briefing", "params_json": '{"text":"hello"}'}

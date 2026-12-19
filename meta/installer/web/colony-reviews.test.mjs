@@ -368,6 +368,61 @@ test("failed, canceled, pending and running records identify the reported step s
   assert.deepEqual(calls, [{ action: "controls" }]);
 });
 
+test("look up older runs separately from loading outputs and restore recent history", async t => {
+  const history = { ...runs, runs: [], runs_complete: false };
+  const { calls, click, edit, button, text, document } = await mount(t, command => {
+    if (command.action === "controls") return history;
+    if (command.action === "run_status") return { ...run, outputs };
+    return results;
+  });
+  const field = '[aria-label="Recent workflow runs"] input';
+  await edit(field, "invalid");
+  assert.ok(button("Find run").disabled);
+  assert.equal(calls.length, 1);
+  await edit(field, " " + run.run_id.toUpperCase() + " ");
+  await click("Find run");
+  assert.deepEqual(calls[1], { action: "run_status", run_id: run.run_id });
+  assert.equal(calls.length, 2);
+  assert.ok(!text().includes(html) && text().includes(run.run_id));
+  assert.doesNotMatch(text(), /Run history is unavailable/);
+  await click("View results");
+  assert.deepEqual(calls[2], { action: "run_results", run_id: run.run_id });
+  assert.equal(document.querySelector('[aria-label="Recent workflow runs"] pre').textContent, html);
+  await edit(field, "");
+  assert.ok(!text().includes(html) && !button("View results"));
+  await edit(field, run.run_id);
+  await click("Find run");
+  await click("Back to recent runs");
+  assert.match(text(), /Run history is unavailable/);
+  assert.equal(document.querySelector(field).value, "");
+  assert.equal(calls.length, 4);
+});
+
+test("lookup discards stale results and rejects mismatched summaries", async t => {
+  let record = run;
+  const { calls, click, edit, button, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, runs: [] };
+    return command.action === "run_status" ? record : results;
+  });
+  await edit('[aria-label="Recent workflow runs"] input', run.run_id);
+  await click("Find run");
+  await click("View results");
+  assert.ok(text().includes(html));
+  for (record of [{ ...run, run_id: "another" }, { ...run, flow: "other" },
+    { ...run, steps: [run.steps[0], { ...run.steps[1], member: "other" }] }, { error: "missing" }]) {
+    await click("Find run");
+    assert.match(text(), /could not verify this run/);
+    assert.ok(!button("View results") && !text().includes(html));
+  }
+  record = { ...run, status: "canceled" };
+  await click("Find run");
+  assert.match(text(), /canceled/);
+  assert.ok(!button("View results"));
+  await click("Refresh");
+  assert.ok(!button("Back to recent runs"));
+  assert.equal(calls.filter(command => command.action !== "run_status" && command.action !== "controls").length, 1);
+});
+
 test("results must match every completed step and producer of the selected run, excluding skipped steps", () => {
   const [first, second] = outputs;
   for (const changed of [{ run_id: "other" }, { flow: "other" }, { outputs: null }, { outputs: [] },

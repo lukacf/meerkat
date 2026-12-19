@@ -115,21 +115,14 @@ impl InputReading {
                 .map_err(|_| ()),
         };
         let receipt = match fields.remove("completion") {
-            // Older peers sent just a phase while waiting and could report
-            // consumption without the separate outcome. Decode that shape
-            // only here. Native reads never infer a receipt from a phase.
-            None | Some(Value::Null) if matches!(terminal, Ok(None)) => match phase {
-                Some(Phase::Consumed) => return Self::ended(End::Consumed, Receipt::Without),
-                Some(
-                    Phase::Accepted
-                    | Phase::Queued
-                    | Phase::Staged
-                    | Phase::Applied
-                    | Phase::AppliedPendingConsumption,
-                ) => Receipt::Pending,
+            // The peer contract pairs a terminal with an explicit null
+            // when no receipt can follow. Neither a phase nor an absent
+            // field proves that pair. The owner bounds further reads.
+            Some(Value::Null) if matches!(terminal, Ok(Some(_))) => Receipt::Without,
+            None | Some(Value::Null) => match &terminal {
+                Ok(end) if end.is_some() || phase.is_some() => Receipt::Pending,
                 _ => Receipt::Unknown,
             },
-            None | Some(Value::Null) => Receipt::Without,
             Some(Value::Object(error)) if error.contains_key("unavailable") => Receipt::Unavailable,
             Some(value) => serde_json::from_value(value).map_or(Receipt::Unknown, Receipt::Known),
         };
@@ -402,10 +395,33 @@ mod reading_tests {
                 held: true
             })
         );
-        assert_eq!(
-            classify(&InputReading::from_peer(json!({"phase":"consumed"}))),
-            Probe::Record(HandlingRead::HandledUnverified)
-        );
+    }
+
+    #[test]
+    fn a_phase_cannot_attest_the_absence_of_a_receipt() {
+        for frame in [
+            json!({"phase": "consumed"}),
+            json!({"phase": "consumed", "completion": null}),
+            json!({"phase": "consumed", "terminal_outcome": {"outcome_type": "consumed"}}),
+            json!({"phase": "superseded", "terminal_outcome": {
+                "outcome_type": "superseded", "superseded_by": input_id(3)
+            }}),
+        ] {
+            let input = InputReading::from_peer(frame);
+            assert_eq!(
+                classify(&input),
+                Probe::Record(HandlingRead::Again {
+                    next_read_at_ms: 42
+                })
+            );
+            assert_eq!(
+                HandlingProbe::begin(true, true, 42)
+                    .unwrap()
+                    .observe(&input)
+                    .unwrap(),
+                Probe::Record(HandlingRead::Unknown)
+            );
+        }
         assert_eq!(
             classify(&InputReading::from_peer(json!({"phase":"future"}))),
             Probe::Record(HandlingRead::Unknown)

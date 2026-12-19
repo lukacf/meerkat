@@ -147,6 +147,11 @@ bodies stay out of the observation. The peer adapter
 `InputReading::from_peer` also accepts both older callback tags. Current
 senders report `callback_pending` for one or more callbacks.
 
+A peer proves an end without a receipt by providing a typed
+`terminal_outcome` and an explicit `null` completion. A phase alone
+cannot settle a batch. Meta asks again until the retention deadline
+and reports `unknown` if the answer is still incomplete.
+
 In `record_handling`, call
 `BatchHandling::decide` on the current record in the item transaction.
 Only its callback can obtain the item decisions. A duplicate final

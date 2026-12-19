@@ -3197,7 +3197,13 @@ impl NativeDelivery for ScriptedNative {
                 .get(batch.id.as_str())
                 .cloned()
                 .or_else(|| self.input_default.lock().unwrap().clone())
-                .unwrap_or_else(|| serde_json::json!({ "phase": "consumed" })),
+                .unwrap_or_else(|| {
+                    input_reading(
+                        "consumed",
+                        serde_json::json!({ "outcome_type": "consumed" }),
+                        serde_json::Value::Null,
+                    )
+                }),
         )))
     }
 }

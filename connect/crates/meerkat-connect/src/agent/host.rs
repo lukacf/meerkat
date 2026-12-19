@@ -5,7 +5,7 @@ use clap::Args;
 use meerkat::{AgentBuildConfig, DynAgent, SystemPromptOverride};
 use meerkat_connect::provisioning::research::{exa, registry::Registry};
 use meerkat_connect::provisioning::{
-    Catalog, Connector, ConnectorTools, acquisition::Installation, http::HttpOffer,
+    Catalog, Connector, ConnectorTools, ContentDigest, acquisition::Installation, http::HttpOffer,
     http_routes::HttpRoutes, live::LiveSession, proposal::LocalSetup, workbook,
 };
 use meerkat_core::{
@@ -156,18 +156,42 @@ struct Session<'a> {
     catalog: Arc<RwLock<Catalog>>,
     candidates: Vec<Candidate>,
     writer: LocalSetup,
+    public_source: Option<PublicSource>,
+}
+
+struct PublicSource {
+    tool: String,
+    digest: ContentDigest,
+    text: String,
 }
 
 // Hash the exact UTF-8 text delivered through Core. No reformatting,
 // joining multiple blocks, or following URLs from the tool output.
-fn text_digest(
-    result: &meerkat_core::types::ToolResult,
-) -> Option<meerkat_connect::provisioning::ContentDigest> {
+fn text_digest(result: &meerkat_core::types::ToolResult) -> Option<(ContentDigest, &str)> {
     let [meerkat_core::types::ContentBlock::Text { text }] = result.content.as_slice() else {
         return None;
     };
     (!result.is_error && result.settlement_failures.is_empty())
-        .then(|| meerkat_connect::provisioning::ContentDigest::of_bytes(text.as_bytes()))
+        .then(|| (ContentDigest::of_bytes(text.as_bytes()), text.as_str()))
+}
+
+// Offer checked copies only for text that fits a single literal Source column.
+// Extra columns (including repeated headings) count against the writer's budget.
+fn fits_source_column(text: &str) -> bool {
+    if text.len() > 512 * 1024
+        || text
+            .chars()
+            .any(|c| matches!(c, '\0'..='\x08' | '\x0b'..='\x1f' | '\u{fffe}' | '\u{ffff}'))
+    {
+        return false;
+    }
+    let rows: Vec<_> = text.split('\n').take(1001).map(|line| [line]).collect();
+    rows.len() <= 1000
+        && rows
+            .iter()
+            .all(|[line]| line.encode_utf16().count() <= 4096)
+        && serde_json::to_vec(&serde_json::json!({"headers":["Source"],"rows":rows}))
+            .is_ok_and(|wire| wire.len() <= 512 * 1024)
 }
 
 impl<'a> Session<'a> {
@@ -212,7 +236,7 @@ impl<'a> Session<'a> {
         ));
         let mut candidates = Vec::new();
         if let Some(output) = &options.workbook_output {
-            candidates.push(Candidate::workbook(output, root)?);
+            candidates.push(Candidate::workbook(output, root, None)?);
         }
         for pair in options.recipe.chunks_exact(2) {
             candidates.push(Candidate::reviewed_recipe(
@@ -330,6 +354,7 @@ impl<'a> Session<'a> {
             catalog,
             candidates,
             writer,
+            public_source: None,
         })
     }
 
@@ -455,10 +480,30 @@ impl<'a> Session<'a> {
     ) -> Result<prepare::AfterAcceptance> {
         self.select_node(terminal).await?;
         let candidate = if command == "/workbook" {
-            let directory = terminal
-                .ask("Private directory for a new report.xlsx")
-                .await?;
-            Candidate::workbook(Path::new(&directory), self.root)?
+            let prompt = "Private directory for a new report.xlsx";
+            if let Some(PublicSource {
+                tool: name, digest, ..
+            }) = &self.public_source
+            {
+                eprintln!(
+                    "Enter /verify to let the writer copy {name:?} text SHA-256 {digest} into Source and optional Heading. Confirmation stages public text in a private session file. Other columns remain unchecked. The file path and digest are visible in public settings and process arguments."
+                );
+            }
+            let mut directory = terminal.ask(prompt).await?;
+            let source = if directory == "/verify" {
+                let snapshot = self
+                    .public_source
+                    .as_ref()
+                    .ok_or("No eligible public text in the last turn")?;
+                terminal
+                    .confirm(&format!("verify {}", snapshot.digest))
+                    .await?;
+                directory = terminal.ask(prompt).await?;
+                Some(snapshot.text.as_str())
+            } else {
+                None
+            };
+            Candidate::workbook(Path::new(&directory), self.root, source)?
         } else {
             let file = terminal.ask("Reviewed recipe path").await?;
             let pin = terminal.ask("Approved recipe SHA-256").await?;
@@ -773,6 +818,7 @@ impl<'a> Session<'a> {
         // Publishing an offer does not reserve a tool name. A built-in
         // could still own it until the router checks collisions at attach.
         let attached = self.routes.router().active_server_names().await;
+        self.public_source = None;
         let start = self.agent.session().messages().len();
         let reply = tokio::select! {
             biased;
@@ -782,7 +828,7 @@ impl<'a> Session<'a> {
         // Report only the tool and outcome from paired Core messages. Keep
         // inputs, service data and diagnostics out of the operator receipt.
         if let Some(messages) = self.agent.session().messages().get(start..) {
-            self.report_results(messages, &attached);
+            self.public_source = self.report_results(messages, &attached);
         }
         if self.options.report_model_usage {
             let requests: Vec<_> = reply
@@ -805,8 +851,13 @@ impl<'a> Session<'a> {
         self.list()
     }
 
-    fn report_results(&self, messages: &[meerkat_core::Message], attached: &[String]) {
+    fn report_results(
+        &self,
+        messages: &[meerkat_core::Message],
+        attached: &[String],
+    ) -> Option<PublicSource> {
         use meerkat_core::Message;
+        let mut source = None;
         let mut calls = std::collections::BTreeMap::new();
         for message in messages {
             match message {
@@ -838,9 +889,26 @@ impl<'a> Session<'a> {
                                 && let Candidate::Http(http) = candidate
                                 && http.account().is_none()
                                 && http.definition_digest().is_some()
-                                && let Some(digest) = text_digest(result)
+                                && let Some((digest, text)) = text_digest(result)
                             {
                                 eprintln!("Public result {name:?} text SHA-256 {digest}");
+                                source = if self.options.keep_installed.is_some() {
+                                    eprintln!(
+                                        "Checked copy unavailable with --keep-installed. The public source file lasts only for this session."
+                                    );
+                                    None
+                                } else if fits_source_column(text) {
+                                    Some(PublicSource {
+                                        tool: name.to_string(),
+                                        digest,
+                                        text: text.to_owned(),
+                                    })
+                                } else {
+                                    eprintln!(
+                                        "Checked copy unavailable. Source needs LF lines of up to 4096 UTF-16 units, at most 1000 rows and a table under 512 KiB without unsupported control characters."
+                                    );
+                                    None
+                                };
                             }
                         }
                     }
@@ -848,6 +916,7 @@ impl<'a> Session<'a> {
                 _ => {}
             }
         }
+        source
     }
 
     async fn close(&self) -> Result<()> {
@@ -938,7 +1007,8 @@ mod tests {
     fn text_digest_needs_one_successful_block_and_preserves_exact_bytes() {
         use meerkat_core::types::ToolResult;
         let mut result = ToolResult::new("first".into(), "Zürich\r\n".into(), false);
-        let digest = super::text_digest(&result).unwrap();
+        let (digest, text) = super::text_digest(&result).unwrap();
+        assert!(!super::fits_source_column(text));
         assert_eq!(
             digest,
             meerkat_connect::provisioning::ContentDigest::of_bytes("Zürich\r\n".as_bytes())
@@ -950,6 +1020,18 @@ mod tests {
         assert!(super::text_digest(&result).is_none());
         result.content.clear();
         assert!(super::text_digest(&result).is_none());
+    }
+
+    #[test]
+    fn checked_copy_requires_representable_lines() {
+        use super::fits_source_column;
+        assert!(fits_source_column("Zürich\t\n\n"));
+        assert!(fits_source_column(&"🚂".repeat(2048)));
+        assert!(!fits_source_column(&"🚂".repeat(2049)));
+        assert!(fits_source_column(&"\n".repeat(999)));
+        assert!(!fits_source_column(&"\n".repeat(1000)));
+        assert!(!fits_source_column("bad\0cell"));
+        assert!(!fits_source_column(&("\t".repeat(1024) + "\n").repeat(256)));
     }
 
     #[test]

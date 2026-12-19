@@ -57,6 +57,16 @@ fn metadata(
 /// the private output directory and its own mirror that will hold SHA256.mcpb.
 /// Do not take either path from the agent. Only the catalog offer is public.
 pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), WorkbookError> {
+    package_with_source(output, mirror, None)
+}
+
+/// Pin a single public text snapshot in operator configuration. The checked
+/// archive contains the verifier, never the snapshot or its digest.
+pub fn package_with_source(
+    output: &Path,
+    mirror: &Path,
+    source: Option<&ContentDigest>,
+) -> Result<(Recipe, Vec<u8>), WorkbookError> {
     for path in [output, mirror] {
         if !path.is_absolute()
             || path
@@ -82,8 +92,39 @@ pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), Workbo
     }
     let output = output.to_str().ok_or(WorkbookError::Path)?.to_owned();
     let invalid = |_| WorkbookError::Package;
-    let manifest: serde_json::Value = serde_json::from_slice(MANIFEST).map_err(invalid)?;
-    let tool: serde_json::Value = serde_json::from_slice(TOOL).map_err(invalid)?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(MANIFEST).map_err(invalid)?;
+    let mut tool: serde_json::Value = serde_json::from_slice(TOOL).map_err(invalid)?;
+    let mut arguments = vec![output.clone()];
+    let mut configuration = BTreeMap::from([("output".to_owned(), output)]);
+    if let Some(pin) = source {
+        manifest["user_config"]["source_sha256"] = serde_json::json!({
+            "type": "string", "title": "Public text SHA-256", "required": true
+        });
+        manifest["user_config"]["source_file"] = serde_json::json!({
+            "type": "string", "title": "Temporary public text file", "required": true
+        });
+        manifest["server"]["mcp_config"]["args"]
+            .as_array_mut()
+            .ok_or(WorkbookError::Package)?
+            .extend([
+                serde_json::json!("${user_config.source_sha256}"),
+                serde_json::json!("${user_config.source_file}"),
+            ]);
+        let requirement = "Use null in every Source cell. The writer fills the reviewed public text in order, one row per line. For a repeated first line use null in Heading and omit the heading row. Literal copies must match exactly. Other columns are unchecked.";
+        for data in [&mut manifest, &mut tool] {
+            let description = data["description"].as_str().ok_or(WorkbookError::Package)?;
+            data["description"] = format!("{description} {requirement}").into();
+        }
+        arguments.push(pin.to_string());
+        configuration.insert("source_sha256".into(), pin.to_string());
+        let file = mirror
+            .join("source.txt")
+            .to_str()
+            .ok_or(WorkbookError::Path)?
+            .to_owned();
+        arguments.push(file.clone());
+        configuration.insert("source_file".into(), file);
+    }
     let mut script = b"const tool = ".to_vec();
     script.extend(canonical_json(&tool).map_err(invalid)?);
     script.extend_from_slice(
@@ -93,10 +134,16 @@ pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), Workbo
             "\n",
             include_str!("../../examples/workbook/save.mjs"),
             "\n",
-            include_str!("../../examples/workbook/stdio.mjs"),
         )
         .as_bytes(),
     );
+    if source.is_some() {
+        script.extend_from_slice(include_bytes!("../../examples/workbook/verify-source.mjs"));
+        script.extend_from_slice(
+            b"\ninvoke.checkSource = args => prepareSource(args, process.argv[3], process.argv[4]);\n",
+        );
+    }
+    script.extend_from_slice(include_bytes!("../../examples/workbook/stdio.mjs"));
     let archive = pack_node_mcpb(&canonical_json(&manifest).map_err(invalid)?, &script)
         .map_err(|_| WorkbookError::Package)?;
     let archive_digest = ContentDigest::of_bytes(&archive);
@@ -116,8 +163,8 @@ pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), Workbo
         archive_url: archive_url.into(),
         archive_digest,
         entrypoint: "server.mjs".into(),
-        arguments: vec![output.clone()],
-        configuration: BTreeMap::from([("output".to_owned(), output)]),
+        arguments,
+        configuration,
         tool: setup.tool,
         operation: setup.operation,
         schema_digest: ContentDigest::of_bytes(
@@ -213,6 +260,90 @@ mod tests {
         assert!(a.requires_mirror());
         assert!(package(Path::new("relative"), &root).is_err());
         assert!(package(&root.join("missing"), &root).is_err());
+    }
+
+    #[test]
+    fn checked_writer_binds_one_public_digest_without_embedding_it_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let a = ContentDigest::of_bytes(b"one");
+        let b = ContentDigest::of_bytes(b"two");
+        let (plain, _) = package(&root, &root).unwrap();
+        let (first, bytes) = package_with_source(&root, &root, Some(&a)).unwrap();
+        let (second, other) = package_with_source(&root, &root, Some(&b)).unwrap();
+        assert_eq!(bytes, other);
+        assert_ne!(plain.archive_digest, first.archive_digest);
+        assert_eq!(first.configuration["source_sha256"], a.to_string());
+        assert_eq!(first.arguments[1], a.to_string());
+        assert_ne!(
+            first.documents().unwrap().offer.id(),
+            second.documents().unwrap().offer.id()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Node 22.2+"]
+    fn packaged_writer_refuses_a_transcription_error_before_creating_any_file() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        use toolkit_package::local_artifacts::inspect_zip_selection;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let output = root.join("output");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = ContentDigest::of_bytes(b"Results\nA 1\nB 2");
+        let (recipe, bytes) = package_with_source(&output, &root, Some(&pin)).unwrap();
+        let source = &recipe.configuration["source_file"];
+        std::fs::write(source, b"Results\nA 1\nB 2").unwrap();
+        std::fs::set_permissions(source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let entry = recipe.entrypoint.clone();
+        let selected = inspect_zip_selection(
+            &bytes,
+            &[entry.clone()].into(),
+            &Default::default(),
+            65536,
+            65536,
+        )
+        .unwrap();
+        let script = root.join(&entry);
+        std::fs::write(&script, &selected.files[&entry]).unwrap();
+        let invoke = |line: Option<&str>| {
+            let node = std::env::var_os("CONNECT_FIXTURE_NODE").unwrap_or_else(|| "node".into());
+            let mut child = Command::new(node)
+                .arg(&script)
+                .args(&recipe.arguments)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            for request in [
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"save_workbook",
+                    "arguments":{"headers":["Heading","Source"],"rows":[[null,null],[null,line]]}}}),
+            ] {
+                writeln!(input, "{request}").unwrap();
+            }
+            drop(input);
+            let response = child.wait_with_output().unwrap();
+            assert!(response.status.success());
+            let wire = String::from_utf8(response.stdout).unwrap();
+            let reply: serde_json::Value =
+                serde_json::from_str(wire.lines().nth(1).unwrap()).unwrap();
+            assert_eq!(reply["id"], 2);
+            reply
+        };
+        let rejected = invoke(Some("B  2"));
+        assert_eq!(rejected["result"]["isError"], true);
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
+        let accepted = invoke(None);
+        assert!(accepted["result"]["content"].is_array());
+        assert!(output.join("report.xlsx").is_file());
     }
 
     #[test]

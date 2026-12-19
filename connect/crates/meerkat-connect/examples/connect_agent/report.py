@@ -13,7 +13,8 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
-BUILTIN_ARCHIVE = "b8b8ce3a95569844e072919f92bb352ed11b8ca9d773807ea4f2719cafd32a33"
+BUILTIN_ARCHIVE = "a04c9b93e819ab6bb1c27504301d84846b8efd6462121e384e4fd9177e6bf408"
+CHECKED_ARCHIVE = "13c6d0ead1706cee2bd9befbc7acd7ba03436941592213aa4ea2dc9b30802644"
 DIRECTORY = b"Private directory for a new report.xlsx > "
 RUNTIME = b"Trusted Node executable (absolute path) or cancel > "
 CONFIRM_NODE = b"Type use node > "
@@ -84,6 +85,7 @@ class Report:
         self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
         self.output = folder / "output/report.xlsx"
         self.builtin = builtin
+        self.source = None
         if builtin:
             self.output.parent.mkdir(parents=True, mode=0o700)
             self.archive = BUILTIN_ARCHIVE
@@ -103,6 +105,12 @@ class Report:
                 ". Put one number per row and include a final row summing Views. "
                 "Use the writer's built-in totals.")
 
+    def require_source(self, digest):
+        if not self.builtin or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("Expected a public text receipt for the built-in writer")
+        self.source = digest
+        self.archive = CHECKED_ARCHIVE
+
     def offer(self, send, *, wrong_pin=False):
         if self.builtin:
             if self.pending_node is not None:
@@ -113,7 +121,19 @@ class Report:
                 prompt = send("/workbook", (DIRECTORY, RUNTIME))
                 if not prompt.endswith(DIRECTORY.decode()):
                     raise AssertionError("Unexpected second runtime review")
+            if self.source:
+                confirmation = "verify " + self.source
+                send("/verify", f"Type {confirmation} > ".encode())
+                if wrong_pin:
+                    other = "0" * 64 if self.source != "0" * 64 else "1" * 64
+                    if "Cancelled" not in send("verify " + other) or self.output.exists():
+                        raise AssertionError("Accepted a different public text digest")
+                    return
+                send(confirmation, DIRECTORY)
             review = send(str(self.output.parent), b"Type offer excel > ")
+            if self.source and (f'"source_sha256": "{self.source}"' not in review or
+                                '"source_file": "' not in review):
+                raise AssertionError("Missing the selected public source pin")
             if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
                 raise AssertionError("Unexpected built-in writer or output")
             return
@@ -132,7 +152,7 @@ class Report:
         verify(self.output, self.numbers, reply)
 
     def install_and_write(self, send, *, single_request):
-        if not self.builtin:
+        if not self.builtin or self.source:
             self.offer(send, wrong_pin=True)
         self.offer(send)
         send("cancel")
@@ -223,8 +243,13 @@ def verify_departures(cells, digest):
     heading = cells.get("D2")
     if not isinstance(heading, str) or not re.fullmatch(r"Departures from Bern, [^\n]+:", heading):
         raise AssertionError("Missing the original Bern board heading")
+    # The live service can return more departures than its requested limit.
+    # The paired Core digest fixes the complete ordered result independently.
+    count = sum(key.startswith("C") and key != "C1" for key in cells)
+    if not 4 <= count <= 1000:
+        raise AssertionError("Expected at least four departures within the workbook limit")
     original = [heading]
-    for row in range(2, 6):
+    for row in range(2, count + 2):
         source = cells.get(f"C{row}")
         if not isinstance(source, str):
             raise AssertionError("Missing a source line")
@@ -235,17 +260,19 @@ def verify_departures(cells, digest):
                          f"C{row}": source, f"D{row}": heading})
         original.append(source)
     if cells != expected:
-        raise AssertionError("Workbook differs from the four printed departures")
+        columns = sorted({key[0] for key in cells.keys() | expected.keys()
+                          if cells.get(key) != expected.get(key)})
+        raise AssertionError(f"Workbook differs from the printed departures in columns {columns}")
 
     def matches(lines):
         return hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest
 
     if not matches(original):
-        # These four rows are fixed by the reviewed read. Diagnose a reorder
-        # without logging service data or accepting an alternative digest.
-        if any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
+        # Bound this diagnostic to 24 permutations, regardless of response size.
+        if count == 4 and any(matches((heading, *rows)) for rows in itertools.permutations(original[1:])):
             raise AssertionError("Workbook changed the order of the four departures")
         raise AssertionError("Workbook did not preserve the Core result byte for byte")
+    return count
 
 
 def verify(path, numbers, reply):

@@ -17,15 +17,17 @@ ENDPOINT = "https://transport.opendata.ch/mcp"
 # The server omits UI visibility. Core projects this as model_and_app.
 DEFINITION = "41855f17f9e296b2fc65e5c7d1e475158977ea165e6411df7c4e97f190b3d42b"
 TASK = (
-    "I'd like the next four departures from Bern station in Switzerland in Excel. "
-    "One row per departure, with columns Time, Destination, Source, Heading. "
+    "I'd like a complete live departures board from Bern station in Switzerland in Excel. "
+    "Request a limit of four departures. If the service returns more, include every one. "
+    "Use one row per returned departure, with columns Time, Destination, Source, Heading. "
     "Copy the time as HH:MM and destination as printed. In Source copy the whole "
     "original departure line verbatim including its leading dash, and in Heading "
     "repeat the exact original board heading including the date and punctuation. "
     "Use the live board once and keep that snapshot for the workbook. "
     "Keep the original row order even for tied times and repeated services. "
-    "Before the single write, compare each source line and heading with the "
-    "tool result, including spacing, accents, punctuation and all suffixes."
+    "Use the writer's automatic copy with null in each Source and Heading cell. "
+    "For Destination copy the full place name between ' to ' and the carrier, "
+    "excluding the carrier in parentheses. Keep the accents."
 )
 
 
@@ -72,7 +74,7 @@ def select(send, first):
         scope.insert(0, '"arrivals": Bool(false)')
         del selectors["arrivals"]
     if selectors != {"limit": 4, "station": "Bern"} or type(selectors["limit"]) is not int:
-        raise AssertionError("Expected exactly four departures from Bern")
+        raise AssertionError("Expected the approved limit of four from Bern")
     offer = send("use", b"Type accept rail > ")
     require(r'^No account on "' + re.escape(ENDPOINT) +
             r'"\. Inspected tool definition SHA-256 ' + DEFINITION + r'\r?$', offer)
@@ -137,13 +139,14 @@ def exercise(binary, config, model, root, *, choose_node=False):
             outputs.append(exchange(*fields))
             return outputs[-1]
 
+        writer.require_source(digest)
         writer.install_and_write(track, single_request=True)
         if len(re.findall(r'^Connector "rail_departures" ', "\n".join(outputs), re.M)) != 1:
             raise AssertionError("Expected a single snapshot across both grants")
         if not providers:
             raise AssertionError("No recorded provider")
-        verify_departures(workbook_cells(writer.output), digest)
-        print("Verified all four times, destinations and the complete source against Core.", flush=True)
+        count = verify_departures(workbook_cells(writer.output), digest)
+        print(f"Verified all {count} times, destinations and the complete source against Core.", flush=True)
 
 
 if __name__ == "__main__":

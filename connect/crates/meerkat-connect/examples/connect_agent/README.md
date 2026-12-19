@@ -519,7 +519,9 @@ Add `--choose-node` to start without `--node`. This checks cancellation,
 relative path refusal, the named confirmation and reuse after canceling an
 offer. It then verifies the same live snapshot and spreadsheet.
 
-One request asks for the next four departures from Bern station in Excel.
+One request asks for the complete Bern departure board in Excel. The
+approved read specifies a limit of four. The service sometimes returns
+more departures. Every returned line must be present in the same order.
 The agent starts without either tool. It looks up a public transport service
 in the MCP Registry, chooses the operation from the inspected listing and
 requests access. Each reply must have request records for the chosen model
@@ -534,12 +536,15 @@ For a public HTTP read, `--public-result-digests` prints a SHA-256 fingerprint
 of the exact UTF-8 text in the paired Core result. This requires a pinned
 account-free operation, successful settlement and one text block. Use this
 only for public data. Someone who can guess the content can check it against
-the digest. The exercise reconstructs the original board from the workbook,
-compares its fingerprint and checks each time and destination. It needs no
-second timetable request. The fingerprint checks fidelity to the returned
-text. It cannot establish whether the timetable itself is accurate.
-The model supplies the cells. Even a successful write can change a line
-or reorder departures with the same time. Either fails verification.
+the digest. The exercise selects [a checked copy](../workbook/README.md#require-a-faithful-copy-of-public-text)
+with `/verify` at the directory prompt. It confirms a different digest is
+refused before offering the writer with the original digest. The writer
+fills the Source and Heading cells from the approved public snapshot.
+It checks the file and the resulting source columns before saving.
+The exercise independently reconstructs the original board from the saved
+cells, compares its fingerprint and checks each time and destination.
+It needs no second timetable request. These checks establish fidelity to
+the returned text. Timetable accuracy still depends on the service.
 Run `python3 -B "$sample/check_report.py"` to check these cases offline.
 
 ### Use an actual public service

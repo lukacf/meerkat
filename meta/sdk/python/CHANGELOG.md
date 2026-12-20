@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.29
+
 ### Added
 
 - Set `webrtc_camera=True` on `builder.console_voice(config, ...)` or

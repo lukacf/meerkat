@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.29
+
 ### Added
 
 - Set `webrtcCamera: true` on `builder.consoleVoice` or `builder.openaiLive`

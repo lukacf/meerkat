@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-20
+
 ### Added
 
 - Set `console_voice.webrtc_camera` to `true` on the gateway to select

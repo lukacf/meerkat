@@ -15,6 +15,10 @@ mod batch_handling;
 mod batch_handling_cases;
 #[path = "../src/runtime/delivery/machine.rs"]
 mod calls;
+#[path = "../src/identity_first/held_bootstrap/setup.rs"]
+mod held;
+#[path = "meta_machines/held_cases.rs"]
+mod held_cases;
 #[path = "../src/runtime/gating/notice.rs"]
 mod notice;
 #[path = "meta_machines/owners.rs"]
@@ -274,6 +278,7 @@ fn current_machine_artifacts() {
         batch::AnnouncementBatchMachineState::schema(),
         relay::OrderRelayMachineState::schema(),
         transaction::TopologyTransactionMachineState::schema(),
+        held::HeldSetupMachineState::schema(),
         lifecycle_schema(),
         registration_cases::schema(),
     ]

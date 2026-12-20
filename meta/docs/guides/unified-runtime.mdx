@@ -742,12 +742,22 @@ match start {
 }
 ```
 
-The add runs under the same bootstrap controller as every roster pass, so a
-pass waits for it, and it has the same one terminal decision: the deadline
-first, then the caller's loss, then the host's completion. It registers and
-embodies that identity only; it never reconciles the roster and never
-changes the managed peer edges, so refresh the topology afterwards when your
-topology provider wires the member. Freshness is Core's member history,
+A roster pass and a held add share the bootstrap controller. Each uses
+one `HeldSetupMachine` to decide when the host may start and whether to
+release the members. Once a pass aborts, its original reason stays visible.
+If the callback has started, `settled()` waits for its return and cleanup.
+The callback can finish successfully after the abort. That return settles
+the callback alone. Core still decides each member's own activation.
+
+If the host unwinds while creating or polling its future, the pass reports
+`HeldBootstrapRefusal::HostInterrupted` unless an earlier abort or the
+deadline has already decided the outcome. The separate callback result is
+`HeldCompletionOutcome::Interrupted`. A process that aborts on panic
+cannot report a settlement.
+
+The add registers and embodies just that identity. Refresh the topology
+afterwards when your topology provider wires the member. Freshness is
+Core's member history,
 read as for a held roster bootstrap: an identity Core spawned since the
 latest mob reset, live or retired, or one a first-boot row names, is refused
 (`ExistingContinuity`), and a failed read of that history is never taken as

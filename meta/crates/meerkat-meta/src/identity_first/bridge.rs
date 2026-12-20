@@ -11004,7 +11004,7 @@ impl SessionBridge for MobSessionBridge {
             held.controller_route_report().clone(),
         );
         match pass.wait_decision().await {
-            super::held_bootstrap::HeldDecision::Activate => {
+            Ok(super::held_bootstrap::HeldDecision::Activate) => {
                 #[cfg(test)]
                 {
                     super::held_bootstrap::held_activation_park(
@@ -11028,7 +11028,13 @@ impl SessionBridge for MobSessionBridge {
                     .await;
                 }
             }
-            super::held_bootstrap::HeldDecision::Abort => {
+            Err(error) => {
+                let cleanup = held.abort().await;
+                return Err(BridgeError::Mob(format!(
+                    "the held setup of {identity} could not read its decision: {error}, cleanup: {cleanup:?}"
+                )));
+            }
+            Ok(super::held_bootstrap::HeldDecision::Abort) => {
                 return Err(BridgeError::Mob(match held.abort().await {
                     Ok(()) => format!("the held member of {identity} was aborted by its producer"),
                     Err(error) => format!(

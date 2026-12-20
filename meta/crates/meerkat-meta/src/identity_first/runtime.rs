@@ -2936,9 +2936,9 @@ impl IdentityFirstRuntimeContext {
     {
         let context = Arc::clone(self);
         let roster = roster.to_vec();
-        self.start_held_setup(terminal, prelude, move |terminal, abandonment| async move {
+        self.start_held_setup(terminal, prelude, move |terminal| async move {
             context
-                .bootstrap_roster_held_owned(&roster, terminal, complete, abandonment)
+                .bootstrap_roster_held_owned(&roster, terminal, complete)
                 .await
         })
         .await
@@ -3018,9 +3018,9 @@ impl IdentityFirstRuntimeContext {
         self.start_held_setup(
             Arc::new(super::held_bootstrap::HeldTerminal::new(deadline)),
             None,
-            move |terminal, abandonment| async move {
+            move |terminal| async move {
                 context
-                    .add_member_held_owned(spec, terminal, complete, abandonment)
+                    .add_member_held_owned(spec, terminal, complete)
                     .await
             },
         )
@@ -3037,12 +3037,7 @@ impl IdentityFirstRuntimeContext {
         setup: S,
     ) -> Result<super::held_bootstrap::HeldBootstrapStart, IdentityRuntimeError>
     where
-        S: FnOnce(
-                Arc<super::held_bootstrap::HeldTerminal>,
-                super::held_bootstrap::HeldAbandonment,
-            ) -> SFut
-            + Send
-            + 'static,
+        S: FnOnce(Arc<super::held_bootstrap::HeldTerminal>) -> SFut + Send + 'static,
         SFut: std::future::Future<
                 Output = Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>,
             > + Send
@@ -3055,14 +3050,11 @@ impl IdentityFirstRuntimeContext {
         // the pass and settles the bootstrap generation. Once `Activate` has
         // been recorded, abandonment changes nothing and nothing is rolled
         // back retroactively.
-        use super::held_bootstrap::{
-            AbandonOnDrop, HeldAbandonment, HeldBootstrapSettlement, HeldBootstrapStart,
-        };
-        let abandonment = HeldAbandonment::new();
+        use super::held_bootstrap::{AbandonOnDrop, HeldBootstrapSettlement, HeldBootstrapStart};
         // The caller's loss before the start returns is the setup's terminal
         // `Abort`: whatever setup step is entered then runs to its end, and
         // no later one starts.
-        let guard = AbandonOnDrop::new(abandonment.clone(), Arc::clone(&terminal));
+        let guard = AbandonOnDrop::new(Arc::clone(&terminal));
         let owned_terminal = Arc::clone(&terminal);
         // Admission into the tracked owner is bounded by the same terminal
         // decision (deadline first) and by the runtime's closure: the start
@@ -3076,12 +3068,9 @@ impl IdentityFirstRuntimeContext {
                     if let Some(prelude) = prelude {
                         prelude.await?;
                     }
-                    setup(owned_terminal, abandonment).await
+                    setup(owned_terminal).await
                 },
-                async {
-                    terminal.aborted().await;
-                    IdentityRuntimeError::HeldBootstrapRefused(terminal.abort_refusal())
-                },
+                terminal.aborted(),
             )
             .await?;
         // The caller waits for the pass's terminal decision (deadline first),
@@ -3089,7 +3078,7 @@ impl IdentityFirstRuntimeContext {
         // tracked operation, observed through the returned settlement.
         let settled = tokio::select! {
             biased;
-            () = terminal.aborted() => None,
+            _ = terminal.aborted() => None,
             settled = &mut result => Some(settled),
         };
         guard.settled();
@@ -3110,7 +3099,6 @@ impl IdentityFirstRuntimeContext {
         roster: &[DurableAgentSpec],
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3120,7 +3108,7 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         let result = self
-            .bootstrap_roster_held_controlled(roster, terminal, complete, abandonment)
+            .bootstrap_roster_held_controlled(roster, terminal, complete)
             .await;
         // The side effects of the pass's steps run in the lifecycle
         // projection, with the bootstrap controller released, whatever the
@@ -3134,7 +3122,6 @@ impl IdentityFirstRuntimeContext {
         roster: &[DurableAgentSpec],
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3144,7 +3131,7 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCreatePass, HeldDecision};
+        use super::held_bootstrap::HeldCreatePass;
         let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         if self.bootstrap_mode.is_lazy() {
             return Err(refused(Refusal::LazyMode));
@@ -3157,9 +3144,7 @@ impl IdentityFirstRuntimeContext {
         // A setup whose terminal decision is already `Abort` (its deadline
         // passed, or its caller went away, while the setup before this pass
         // ran) starts no bootstrap generation and no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         // The freshness decision is made under the runtime's one bootstrap
         // controller, as part of the controlled pass itself, so no other
         // controlled bootstrap can embody a roster member in between. A
@@ -3208,8 +3193,7 @@ impl IdentityFirstRuntimeContext {
         // A setup whose terminal decision is already `Abort` (its deadline
         // passed, or its caller went away, while the controller and the
         // roster's continuity were read) starts no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            let error = refused(terminal.abort_refusal());
+        if let Err(error) = terminal.check_pending() {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
@@ -3238,7 +3222,6 @@ impl IdentityFirstRuntimeContext {
         }
         self.join_held_pass(
             &pass,
-            abandonment,
             complete,
             self.apply_roster_controlled(generation, roster),
         )
@@ -3250,7 +3233,6 @@ impl IdentityFirstRuntimeContext {
         spec: DurableAgentSpec,
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3260,14 +3242,12 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCreatePass, HeldDecision};
+        use super::held_bootstrap::HeldCreatePass;
         let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         if let Some(refusal) = held_spec_refusal(&spec) {
             return Err(refused(refusal));
         }
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         // The freshness decision is made under the runtime's one bootstrap
         // controller, so no roster pass and no other held setup runs between
         // it and the member's held creation. A member embodied outside the
@@ -3309,9 +3289,7 @@ impl IdentityFirstRuntimeContext {
         self.run_held_after_freshness_hook().await;
         // A terminal `Abort` recorded while the controller and the
         // continuity were read starts no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         let pass = Arc::new(HeldCreatePass::new(terminal, [identity.clone()], 1));
         self.install_held_create_pass(&pass)?;
         // The added member owes its host this add's completion until the
@@ -3327,7 +3305,6 @@ impl IdentityFirstRuntimeContext {
         }
         self.join_held_pass(
             &pass,
-            abandonment,
             complete,
             super::orchestrator::add_member_flow(&self.runtime, &spec, self.customizer.as_deref()),
         )
@@ -3379,7 +3356,6 @@ impl IdentityFirstRuntimeContext {
     async fn join_held_pass<F, Fut, B>(
         &self,
         pass: &super::held_bootstrap::HeldCreatePass,
-        abandonment: super::held_bootstrap::HeldAbandonment,
         complete: F,
         body: B,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
@@ -3393,65 +3369,12 @@ impl IdentityFirstRuntimeContext {
                 Output = Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>,
             >,
     {
-        use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCompletion, HeldCompletionOutcome, deadline_reached};
-        let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         let bootstrap = async {
             let result = body.await;
             pass.end();
             result
         };
-        let producer = async {
-            // Every member held, deadline first (also when all are already
-            // held), or the caller's loss.
-            let held = tokio::select! {
-                biased;
-                held = pass.wait_held() => held,
-                () = abandonment.abandoned() => Err(Refusal::CallerAbandoned),
-            };
-            let members = match held {
-                // A caller lost meanwhile already recorded the terminal
-                // `Abort`: the host is not asked.
-                Ok(_) if pass.terminal().is_aborted() => {
-                    return Err((
-                        pass.terminal().abort_refusal(),
-                        HeldCompletionOutcome::NotAsked,
-                    ));
-                }
-                Ok(members) => members,
-                Err(refusal) => {
-                    return Err((
-                        pass.terminal().abort_with(refusal),
-                        HeldCompletionOutcome::NotAsked,
-                    ));
-                }
-            };
-            let mut completion =
-                std::pin::pin!(complete(members, HeldCompletion::new(pass.terminal())));
-            // The host's answer, deadline first by the clock, then the
-            // caller's loss. Recording `Activate` before the deadline
-            // linearizes the pass's choice, not each member's native
-            // activation (Core accepts or expires that per member): an `Ok`
-            // recorded at or after it is an `Abort`, and the callback's
-            // settlement is kept apart.
-            let ended = tokio::select! {
-                biased;
-                () = deadline_reached(pass.deadline()) => Refusal::DeadlineElapsed,
-                () = abandonment.abandoned() => Refusal::CallerAbandoned,
-                answered = &mut completion => return pass.terminal().settle_answer(answered),
-            };
-            // The pass ended before the host answered: its terminal decision
-            // is `Abort` (the members abort meanwhile), under the cause that
-            // recorded it first, and the host's still running callback is
-            // joined here, never dropped, so its actual settlement is what
-            // gets recorded.
-            let ended = pass.terminal().abort_with(ended);
-            let settled = match completion.await {
-                Ok(()) => HeldCompletionOutcome::Completed,
-                Err(reason) => HeldCompletionOutcome::Refused(reason),
-            };
-            Err((ended, settled))
-        };
+        let producer = pass.complete(complete);
         let (result, produced) = futures::join!(bootstrap, producer);
         *self
             .runtime
@@ -3460,20 +3383,14 @@ impl IdentityFirstRuntimeContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         match produced {
             Ok(()) => result,
-            Err((refusal, completion)) => {
-                if let Err(error) = &result {
+            Err(error) => {
+                if let Err(body_error) = &result {
                     tracing::warn!(
-                        %error,
+                        %body_error,
                         "the held identity bootstrap pass also failed after its refusal"
                     );
                 }
-                Err(match completion {
-                    HeldCompletionOutcome::NotAsked => refused(refusal),
-                    completion => IdentityRuntimeError::HeldBootstrapAborted {
-                        refusal,
-                        completion,
-                    },
-                })
+                Err(error)
             }
         }
     }

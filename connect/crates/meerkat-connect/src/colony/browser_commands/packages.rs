@@ -107,6 +107,7 @@ struct Selection {
     scope: Scope,
     tool: String,
     deployment: String,
+    live_revision: usize,
     node: PathBuf,
     offered: Instant,
     stage: Stage,
@@ -117,6 +118,7 @@ impl Selection {
         host.check()?;
         if self.offered.elapsed() >= REVIEW_TTL
             || self.deployment != host.review.flows.binding
+            || self.live_revision != host.review.live_revision
             || node().as_ref() != Some(&self.node)
             || self.scope.tool(host.review)? != self.tool
         {
@@ -172,6 +174,7 @@ impl Packages {
                 tool,
                 node,
                 deployment: host.review.flows.binding.clone(),
+                live_revision: host.review.live_revision,
                 offered: Instant::now(),
                 stage: Stage::Inspect,
             });
@@ -385,6 +388,7 @@ mod tests {
             scope: parsed,
             tool: "connect_live_test_01".into(),
             deployment: "test".into(),
+            live_revision: 0,
             node: PathBuf::from("/test/node"),
             offered: Instant::now(),
             stage: Stage::Installed(json!({"tool":"connect_live_test_01","receipt_sha256":pin,

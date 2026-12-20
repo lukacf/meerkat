@@ -785,7 +785,7 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
     assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
     drop(runtime);
 
-    let mut stopped = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let stopped = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
     let view = stopped.view(&team, &config)?;
     assert_eq!(
         view["addition"]["epoch"],
@@ -853,6 +853,35 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Review the current stopped team again.");
+    // Retirement and re-approval can restore the exact same active scopes
+    // without restoring the previously reviewed tool or event revision.
+    {
+        let host = stopped.deployment(project, &bytes, &config, &files, None)?;
+        let resumed = Box::pin(
+            host.resume_selected(root, &local.selection, |_| panic!("unexpected account")),
+        )
+        .await?;
+        let live = resumed.live_reads.unwrap();
+        let old = live.rows()[0].clone();
+        live.retire(old.clone()).await?;
+        let replacement = live.preview(
+            "researcher:main",
+            "documents.read",
+            "project-documents",
+            "decision-context",
+            old["source"].clone(),
+        )?;
+        assert_ne!(old["tool"], replacement["tool"]);
+        live.commit(replacement).await?;
+        assert_eq!(live.rows().len(), 2);
+    }
+    assert!(
+        Box::pin(stopped.checked_live_revision(project, &bytes, &config, root))
+            .await
+            .is_err()
+    );
+    let mut stopped = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    assert_eq!(stopped.live_revision(), 4);
     let duplicate = Action::ExtendRead {
         member: Id::new("researcher:main")?,
         operation: Id::new("documents.read")?,

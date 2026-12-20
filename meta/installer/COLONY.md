@@ -1,7 +1,7 @@
 # Run Forge and Connect from source
 
-The browser workflow targets 0.9.29. Adding reads while a colony runs
-is in development for 0.9.30. For 0.9.28, use the
+The browser workflow targets 0.9.29. Adding and retiring reads while a colony
+runs are in development for 0.9.30. For 0.9.28, use the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
@@ -549,15 +549,15 @@ in [workflow results](#when-the-original-plan-has-no-matching-read).
 The destination host decides which options are available. Restarting an
 older deployment does not enable these controls. Use the
 [stop and restart review](#stop-and-restart-for-service-setup) if the
-controls are missing or the new source needs sign-in, a choice of search
-phrases, a report or an excerpt.
+controls you need are missing or the new source needs sign-in, a report
+or an excerpt.
 
 While the colony runs, you can add **up to 16 reads per member** in total
 across public servers and installed packages. These additions survive
 restart and leave the saved Guide plan and existing schedules unchanged.
-You cannot replace a configured source, change its arguments or turn it
-into a required startup read here. Revoking access keeps the read in
-place, so it still counts toward the limit.
+Each addition permanently uses one tool name, even if you later retire
+the read. To change a source or its arguments, [retire the read](#retire-a-read-without-stopping)
+and review a new addition. The new read remains optional.
 
 **Public server without an account**
 
@@ -571,13 +571,19 @@ place, so it still counts toward the limit.
    Confirm the read within five minutes of listing and before the registry
    window resets. If the listing expires, repeat the registry search if
    needed, then list and inspect the tool again.
-3. Enter **Fixed public arguments**. Members and models can see these
-   values. Check the result limit of 16 or 64 KiB. Verify that the operation
-   is read-only and that its inputs restrict results to the intended
+3. Enter any **Fixed public arguments**. To let the member choose among
+   exact queries, choose **Add public search phrases** if available.
+   Enter the search parameter from the tool definition and one to eight
+   distinct public phrases, one per line. Leave that parameter out of the
+   fixed arguments. Members and models can see every value. The host can
+   send one approved phrase per call alongside up to 15 fixed arguments.
+4. Check the result limit of 16 or 64 KiB. Verify that the operation is
+   read-only and that every allowed input restricts results to the intended
    resource. Tick the confirmation and choose **Review public read** for
    the member.
-4. Check the member, scope, host tool, address, operation, definition
-   digest, arguments and result limit. Choose **Add public read**.
+5. Check the member, scope, host tool, address, operation, definition
+   digest, fixed arguments and result limit. Verify the search parameter
+   and every phrase if you added them. Choose **Add public read**.
 
 **Node MCPB package**
 
@@ -602,6 +608,29 @@ member’s reads before retrying. Review the member, scope and duration,
 then confirm the grant. Core checks access. Follow the host’s receipt
 if the member needs a rebuild. Adding the read and granting access do
 not repeat the workflow.
+
+### Retire a read without stopping
+
+Use **Manage colony** → **Service access** for reads added while the colony
+was running. The host doesn’t offer retirement for sources configured
+during startup. If you only need to stop access temporarily, revoke the
+grant and keep the read configured.
+
+1. Find the member and tool. For each active direct grant, choose **Review
+   revocation**, check the grant ID and choose **Revoke access**. Refresh
+   if the grant list is incomplete. The host also checks for other grants
+   covering the tool before it offers or confirms retirement.
+2. Choose **Review retirement**. Check the member, scope, tool name,
+   fixed arguments and server or installation receipt. Choose **Cancel**
+   to keep the read or **Retire read** to remove it permanently.
+   Schedules continue. Past results and installed software stay in place.
+   If you lose the receipt, choose **Refresh** and check **Service access**.
+3. To replace the source, [add a read](#add-a-read-without-stopping) with
+   the same member, operation, resource and purpose. A read from the
+   original plan reappears under **Optional reads awaiting setup**. For a
+   new scope, return to the workflow results. Review the source again,
+   check the new tool name and grant access separately. The old name
+   counts toward the limit of 16 even after restart.
 
 ### Stop and restart for service setup
 
@@ -740,7 +769,7 @@ A member who needs an unplanned service can propose a new read in a
 completed workflow. Open **View results** and check the member, operation,
 resource and purpose. Treat all suggested text as untrusted. If the member
 is quoting an earlier step, check which member needs direct access. For
-a fixed public or package read, [add the read without stopping](#add-a-read-without-stopping)
+a public or package read, [add the read without stopping](#add-a-read-without-stopping)
 when offered. Otherwise **Review stop for proposed read** opens a
 confirmation. After a confirmed stop, stay in
 this window, review the restart and choose **Copy to new read**. Correct

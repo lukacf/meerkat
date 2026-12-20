@@ -125,10 +125,16 @@ impl Entry {
 
 // A reservation owns its name even while unavailable. This lets Core
 // reject collisions before a live binding is published or after withdrawal.
+struct Reservation {
+    pending: Arc<ToolDef>,
+    // Shared by all sessions. Retirement can never be undone by a resolver.
+    retired: OnceLock<()>,
+}
+
 enum Slot {
     Fixed(Entry),
     Reserved {
-        pending: Arc<ToolDef>,
+        reservation: Arc<Reservation>,
         entry: OnceLock<Entry>,
     },
 }
@@ -137,7 +143,10 @@ impl Slot {
     fn get(&self) -> Option<&Entry> {
         match self {
             Self::Fixed(entry) => Some(entry),
-            Self::Reserved { entry, .. } => entry.get(),
+            Self::Reserved { reservation, entry } if reservation.retired.get().is_none() => {
+                entry.get()
+            }
+            Self::Reserved { .. } => None,
         }
     }
 
@@ -148,9 +157,9 @@ impl Slot {
                     .live()
                     .then(|| ToolCatalogEntry::session_inline(entry.definition.clone(), true));
             }
-            Self::Reserved { pending, entry } => match entry.get() {
+            Self::Reserved { reservation, .. } => match self.get() {
                 Some(entry) => (entry.definition.clone(), entry.live()),
-                None => (pending.clone(), false),
+                None => (reservation.pending.clone(), false),
             },
         };
         Some(ToolCatalogEntry::session_inline(tool, callable))
@@ -362,17 +371,20 @@ impl AgentToolDispatcher for Reads {
         if context.origin_session_id() != Some(&self.session) {
             return Err(denied());
         }
-        let entry = self
-            .entries
-            .get(call.name)
-            .and_then(Slot::get)
-            .ok_or_else(denied)?;
+        let slot = self.entries.get(call.name).ok_or_else(denied)?;
+        let entry = slot.get().ok_or_else(denied)?;
         let entered = context.enter_reviewed_effect(call, None)?;
         let caller = entered.as_ref().unwrap_or(context);
         if !entry.owner.permits(caller) || !entry.live() {
             return Err(denied());
         }
-        let result = entry.owner.read(entry.revision, call, caller).await?;
+        let result = entry.owner.read(entry.revision, call, caller).await;
+        // A host read may finish after retirement or a revision change.
+        // Withhold both the returned data and any adapter error in that case.
+        if !slot.get().is_some_and(Entry::live) {
+            return Err(denied());
+        }
+        let result = result?;
         Ok(ToolResult::new(call.id.to_owned(), result.to_string(), false).into())
     }
 }

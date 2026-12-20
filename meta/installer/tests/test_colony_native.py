@@ -395,6 +395,9 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
     try:
         await restart(None)
         check = {"action": "check_installation", **read}
+        baseline, = (await client.control(team.digest, {"action": "controls"}, instance))["reads"]
+        assert "can_retire" not in baseline
+        assert "error" in await client.control(team.digest, {"action": "retire_live_read", **read}, instance)
         expected = {**read, "receipt_sha256": binding["receipt_sha256"], "verified": True}
         assert await client.control(team.digest, check, instance) == expected
         for extra in ({"tool": "other"}, {"identity": "editor:main"}, {"receipt_sha256": "0" * 64}):
@@ -496,6 +499,7 @@ async def test_running_installed_read_requires_separate_install_binding_and_gran
         bound = await command("controls")
         assert bound["missing_reads"] == [] and bound["public_read_tools"] == []
         row, = bound["reads"]
+        assert row["can_retire"] is True
         assert row["gated"] and row["complete"] and row["active"] == []
         assert row["installed_read"] == {"member": read["identity"], "tool": read["tool"],
                                         "operation": scope["read_operation"], "resource": scope["resource"],
@@ -531,12 +535,81 @@ async def test_running_installed_read_requires_separate_install_binding_and_gran
             assert await command("check_installation", **read) == verified
             assert "error" in await command("add_installed_read", **binding)
             await _exercise_revocation(client, team.digest, instance, read)
+            await _retire_running_read(command, row, before)
+            assert "error" in await command("add_installed_read", **binding)
+            assert "error" in await command("begin_live_package", **{**scope, "purpose": "other"})
+
+            # The original declaration can be filled again only with a fresh
+            # software review, a new tool name, a new binding and a new grant.
+            selected, replacement, _ = await _install_running_package(command, fixture, scope)
+            assert selected["tool"] != read["tool"] and selected["selection_id"] != binding["selection_id"]
+            fresh = {"identity": read["identity"], "tool": selected["tool"]}
+            updated = {**binding, "selection_id": selected["selection_id"],
+                       "receipt_sha256": replacement["receipt_sha256"]}
+            assert "error" in await command("review", operation="grant", **fresh)
+            offer = await command("add_installed_read", **updated)
+            assert offer["details"]["tool"] == fresh["tool"] and offer["review_id"] != review["review_id"]
+            assert "message" in await command("confirm", review_id=offer["review_id"])
+            replaced = await command("controls")
+            new_row, = replaced["reads"]
+            assert new_row["can_retire"] is True and new_row["tool"] == fresh["tool"]
+            assert not replaced["missing_reads"] and not new_row["active"]
+            assert "error" in await command("review", operation="grant", **read)
+            await _exercise_revocation(client, team.digest, instance, fresh)
+            assert (await client.control(team.digest, {"action": "status"}))["instance"] == running["instance"]
+            await stop()
         finally:
             await restored.close()
+
+        replay = await client.plan(team)
+        try:
+            assert replay.services["ready"]
+            sources = replay.services["saved_sources"]
+            assert [entry["tool"] for entry in sources if entry["kind"] == "installed"] == [fresh["tool"]]
+            exited = await replay.deploy(str(uuid4()))
+            instance = (await _running(client, team.digest, exited))["instance"]
+            assert (await command("controls"))["reads"] == [new_row]
+            assert "error" in await command("retire_live_read", **read)
+            assert "error" in await command("review", operation="grant", **read)
+        finally:
+            await replay.close()
     finally:
         if instance is not None:
             await stop()
         await startup.close()
+
+
+async def _retire_running_read(command, row, before):
+    read = {"identity": row["identity"], "tool": row["tool"]}
+    if "installed_read" in row:
+        source = {k: row["installed_read"][k] for k in ("receipt_sha256", "raw_operation", "public_arguments")}
+    else:
+        source = {k: v for k, v in row["public_read"].items() if k != "server"}
+    current = await command("controls")
+    for invalid in ({"identity": "editor:main"}, {"tool": "other"}, {"grant_id": str(uuid4())},
+                    {"source": {}}, {"confirm": "retire"}):
+        assert "error" in await command("retire_live_read", **{**read, **invalid})
+    cancelled = await command("retire_live_read", **read)
+    details = cancelled["details"]
+    assert details["deployment"] and len(details["row_sha256"]) == 64
+    assert details == {"operation": "retire_live_read", "member": row["identity"], "tool": row["tool"],
+                       "read_operation": row["operation"], "resource": row["resource"], "purpose": row["purpose"],
+                       "source": source, "deployment": details["deployment"], "row_sha256": details["row_sha256"]}
+    assert "message" in await command("cancel", review_id=cancelled["review_id"])
+    assert "error" in await command("confirm", review_id=cancelled["review_id"])
+    assert (await command("controls"))["reads"] == current["reads"]
+    offer = await command("retire_live_read", **read)
+    assert offer["review_id"] != cancelled["review_id"] and offer["details"] == details
+    assert (await command("controls"))["reads"] == current["reads"]
+    assert "message" in await command("confirm", review_id=offer["review_id"])
+    assert "error" in await command("confirm", review_id=offer["review_id"])
+    assert "error" in await command("retire_live_read", **read)
+    assert "error" in await command("review", operation="grant", **read)
+    assert "error" in await command("check_installation", **read)
+    after = await command("controls")
+    assert after["runs"] == current["runs"]
+    for key in ("reads", "missing_reads", "public_read_tools", "workflows", "schedules"):
+        assert after[key] == before[key]
 
 
 async def _install_running_package(command, fixture, scope):
@@ -1157,6 +1230,7 @@ async def _exercise_revocation(client, digest, instance, read, *, restart=None, 
     after = datetime.now(UTC).timestamp()
     assert ("24 hours" if restart else "ten minutes") in receipt["message"]
     active, = await current()
+    assert "error" in await command("retire_live_read", **read)
     assert "error" in await command("review", operation="grant", grant_window="1h", **read)
     assert await current() == [active]
     seconds = 24 * 3600 if restart else 600
@@ -1385,6 +1459,7 @@ async def _preview_running(client, digest, instance, before, *, call_tool=False)
     assert state["public_read_tools"] == [{**read, "result_kib": 16}]
     assert [row for row in state["reads"] if row["tool"] != tool] == before["reads"]
     row, = (row for row in state["reads"] if row["tool"] == tool)
+    assert row["can_retire"] is True
     assert row["identity"] == read["identity"] and row["operation"] == addition["read_operation"]
     assert row["resource"] == addition["resource"] and row["purpose"] == addition["purpose"]
     assert row["gated"] and row["complete"] and row["active"] == []
@@ -1603,9 +1678,14 @@ async def _exercise(home, binary, config, *, extend=False, preview=False):
                     assert _read_bindings(snapshot["reads"]) == _read_bindings(retained["reads"])
                     for key in ("public_read_tools", "workflows", "schedules", "runs"):
                         assert snapshot[key] == retained[key]
-                    public, = snapshot["public_read_tools"]
+                    public, = (row for row in snapshot["reads"] if row.get("public_read"))
+
+                    async def command(action, **fields):
+                        return await reopened.control(team.digest, {"action": action, **fields}, new_instance)
+
                     await _exercise_revocation(reopened, team.digest, new_instance,
                                                {"identity": public["identity"], "tool": public["tool"]})
+                    await _retire_running_read(command, public, before_add)
                 assert "Summarize the launch date." not in json.dumps(snapshot)
                 await reopened.control(team.digest, {"action": "stop"}, new_instance)
                 assert await asyncio.to_thread(restarted.wait, 10)

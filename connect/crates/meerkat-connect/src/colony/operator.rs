@@ -616,6 +616,12 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Clone, Default)]
 pub(super) struct Review {
     pub live_reads: Option<meerkat_connect::portable::live::LiveReads>,
+    // Only the serialized browser loop projects live bindings onto the
+    // original read inventory. Never infer provenance from a tool prefix.
+    #[cfg(unix)]
+    pub live_rows: BTreeMap<String, Value>,
+    #[cfg(unix)]
+    pub live_revision: usize,
     pub roster: Roster,
     #[cfg(unix)]
     pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,

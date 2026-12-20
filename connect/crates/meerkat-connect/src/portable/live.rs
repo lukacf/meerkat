@@ -4,14 +4,19 @@
 
 mod store;
 
+use store::Event;
+
 use super::{
     PortableTeam,
-    destination::{DestinationReads, InstalledReadSource, ReadPermits, live_adapter},
+    destination::{
+        DestinationReads, InstalledReadSource, ReadPermits, live_adapter, validate_retired_source,
+    },
     local::Result,
     selection::ContentDigest,
 };
 use crate::embedded::{
-    Id, LiveCatalog, PreparedRead, ReadIntent, ReadPlan, ReadResolver, ServiceAccess,
+    Id, LiveCatalog, ReadIntent, ReadPlan, ReadResolver, ServiceAccess, SnapshotCatalog,
+    SnapshotScope,
 };
 use meerkat_core::SessionId;
 use serde_json::{Value, json};
@@ -46,6 +51,7 @@ struct Member {
     used: usize,
     bound: BTreeSet<ServiceAccess>,
     missing: BTreeMap<ServiceAccess, Id>,
+    retired: BTreeMap<ServiceAccess, Id>,
     optional: Vec<Value>,
 }
 
@@ -58,8 +64,6 @@ impl Member {
     }
 }
 
-type Resolve = dyn Fn(&SessionId) -> Option<Arc<dyn PreparedRead>> + Send + Sync;
-
 struct CheckedScope {
     member: Id,
     tool: String,
@@ -70,7 +74,7 @@ struct CheckedScope {
 
 struct Binding {
     scope: CheckedScope,
-    resolve: Arc<Resolve>,
+    adapter: Arc<SnapshotCatalog>,
 }
 
 struct Registry {
@@ -78,7 +82,8 @@ struct Registry {
     permits: ReadPermits,
     installed_source: Option<Arc<dyn InstalledReadSource>>,
     members: BTreeMap<String, Member>,
-    rows: Vec<Value>,
+    events: Vec<Event>,
+    active: Vec<(Value, Binding)>,
 }
 
 impl Registry {
@@ -102,6 +107,7 @@ impl Registry {
                     used: 0,
                     bound: BTreeSet::new(),
                     missing: BTreeMap::new(),
+                    retired: BTreeMap::new(),
                     optional: Vec::new(),
                 },
             );
@@ -152,7 +158,8 @@ impl Registry {
             permits: existing.permits.clone(),
             installed_source: existing.installed_source.clone(),
             members,
-            rows: Vec::new(),
+            events: Vec::new(),
+            active: Vec::new(),
         })
     }
 
@@ -172,7 +179,13 @@ impl Registry {
         let purpose = id(purpose)?;
         let target = self.members.get(member.as_str()).ok_or(INVALID)?;
         let tool = target.next(member.as_str())?;
-        if target.bound.contains(&access) || access.operation.as_str() == "build.publish" {
+        if target.bound.contains(&access)
+            || access.operation.as_str() == "build.publish"
+            || target
+                .retired
+                .get(&access)
+                .is_some_and(|old| old != &purpose)
+        {
             return Err(INVALID.into());
         }
         let declaration = if let Some(expected) = target.missing.get(&access) {
@@ -217,10 +230,53 @@ impl Registry {
             self.permits.clone(),
             self.installed_source.clone(),
         )?;
+        Ok(Binding { scope, adapter })
+    }
+
+    // A later stopped-file declaration may now fill the same scope. Check
+    // historical names and sources without mounting them or requiring old
+    // package approvals, and count only active reads against today's plan.
+    fn restore_retired(&mut self, row: &Value) -> Result<()> {
+        let field = |key: &str| row[key].as_str().ok_or(INVALID);
+        let name = field("member")?;
+        let member = self.members.get_mut(name).ok_or(INVALID)?;
+        let tool = field("tool")?;
+        let access = ServiceAccess {
+            operation: Id::new(field("operation")?)?,
+            resource: Id::new(field("resource")?)?,
+        };
+        let purpose = Id::new(field("purpose")?)?;
+        if member.next(name)? != tool
+            || access.operation.as_str() == "build.publish"
+            || member
+                .retired
+                .get(&access)
+                .is_some_and(|old| old != &purpose)
+            || member
+                .missing
+                .get(&access)
+                .is_some_and(|expected| expected != &purpose)
+        {
+            return Err(INVALID.into());
+        }
+        let plan = json!({"schema_version":1, "project":self.project, "needs":[],
+                          "may_request":[declaration(name, &access, &purpose)]});
+        ReadPlan::parse(self.project.as_str(), &serde_json::to_vec(&plan)?)?;
+        validate_retired_source(row)?;
+        member.catalog.restore_retired(tool)?;
+        member.retired.insert(access, purpose);
+        member.used += 1;
+        Ok(())
+    }
+
+    fn publish(&mut self, row: Value, binding: Binding) -> Result<()> {
+        let scope = &binding.scope;
+        let member = self.members.get_mut(scope.member.as_str()).ok_or(INVALID)?;
         let project = self.project.clone();
         let identity = scope.member.clone();
         let access = scope.access.clone();
         let purpose = scope.purpose.clone();
+        let adapter = binding.adapter.clone();
         let resolve = Arc::new(move |session: &SessionId| {
             adapter.operator_reviewed(ReadIntent {
                 project: &project,
@@ -230,21 +286,40 @@ impl Registry {
                 purpose: &purpose,
             })
         });
-        Ok(Binding { scope, resolve })
-    }
-
-    fn publish(&mut self, row: Value, binding: Binding) -> Result<()> {
-        let Binding { scope, resolve } = binding;
-        let member = self.members.get_mut(scope.member.as_str()).ok_or(INVALID)?;
         member
             .catalog
             .append(&scope.tool, scope.access.clone(), resolve)?;
-        member.bound.insert(scope.access);
+        member.bound.insert(scope.access.clone());
         member.used += 1;
-        if let Some(request) = scope.declaration {
-            member.optional.push(request);
+        if let Some(request) = &scope.declaration {
+            member.optional.push(request.clone());
         }
-        self.rows.push(row);
+        self.active.push((row, binding));
+        Ok(())
+    }
+
+    fn withdraw(&mut self, index: usize) -> Result<()> {
+        let (_, binding) = self.active.get(index).ok_or(INVALID)?;
+        let scope = &binding.scope;
+        let member = self.members.get_mut(scope.member.as_str()).ok_or(INVALID)?;
+        let snapshot = SnapshotScope {
+            project: self.project.clone(),
+            member: scope.member.clone(),
+            access: scope.access.clone(),
+            purpose: scope.purpose.clone(),
+            operator_reviewed: true,
+        };
+        member.catalog.retire(&scope.tool, &scope.access, || {
+            binding.adapter.revoke(&snapshot)
+        })?;
+        member.bound.remove(&scope.access);
+        member
+            .retired
+            .insert(scope.access.clone(), scope.purpose.clone());
+        if let Some(request) = &scope.declaration {
+            member.optional.retain(|other| other != request);
+        }
+        self.active.remove(index);
         Ok(())
     }
 }
@@ -270,10 +345,26 @@ impl LiveReads {
         existing: &DestinationReads,
     ) -> Result<Self> {
         let mut registry = Registry::new(team, existing)?;
-        for row in store::load(&store, generation).await? {
-            let binding = registry.check(&row)?;
-            registry.publish(row, binding)?;
+        let events = store::load(&store, generation).await?;
+        // Store validation has already paired each retirement with exactly
+        // one earlier binding and proved that no name was used twice.
+        let retired = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Retire { tool, .. } => Some(tool.as_str()),
+                Event::Add(_) => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for event in &events {
+            let Event::Add(row) = event else { continue };
+            if retired.contains(row["tool"].as_str().ok_or(INVALID)?) {
+                registry.restore_retired(row)?;
+            } else {
+                let binding = registry.check(row)?;
+                registry.publish(row.clone(), binding)?;
+            }
         }
+        registry.events = events;
         Ok(Self(Arc::new(Inner {
             store,
             generation,
@@ -291,14 +382,26 @@ impl LiveReads {
             .map(|m| m.catalog.clone())
     }
 
-    /// Ordered operator inventory. These rows contain reviewed call arguments.
+    /// One revision per durable change, including retirements.
+    pub fn revision(&self) -> usize {
+        self.0
+            .registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .events
+            .len()
+    }
+
+    /// Active operator inventory in approval order, including reviewed call arguments.
     pub fn rows(&self) -> Vec<Value> {
         self.0
             .registry
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .rows
-            .clone()
+            .active
+            .iter()
+            .map(|(row, _)| row.clone())
+            .collect()
     }
 
     /// Check the scope and return its next available name for host review.
@@ -317,7 +420,7 @@ impl LiveReads {
             .tool)
     }
 
-    /// Assign the next name and validate a fixed public or installed read.
+    /// Assign the next name and validate a public or installed read.
     /// The host must present this whole row for explicit operator review.
     pub fn preview(
         &self,
@@ -343,16 +446,47 @@ impl LiveReads {
     pub async fn commit(&self, row: Value) -> Result<()> {
         let (previous, binding) = {
             let registry = self.0.registry.read().map_err(|_| UNCONFIRMED)?;
-            (registry.rows.clone(), registry.check(&row)?)
+            (registry.events.clone(), registry.check(&row)?)
         };
-        store::append(&self.0.store, self.0.generation, &previous, row.clone()).await?;
+        self.change(previous, Event::Add(row.clone()), move |registry| {
+            registry.publish(row, binding)
+        })
+        .await
+    }
+
+    /// Permanently withdraw this exact live binding across all sessions.
+    /// The old name remains occupied. A subsequent read requires a new
+    /// review and a fresh gate. The host handles grant reviews separately.
+    pub async fn retire(&self, row: Value) -> Result<()> {
+        let (previous, index) = {
+            let registry = self.0.registry.read().map_err(|_| UNCONFIRMED)?;
+            let index = registry
+                .active
+                .iter()
+                .position(|(active, _)| active == &row)
+                .ok_or(INVALID)?;
+            (registry.events.clone(), index)
+        };
+        self.change(previous, Event::retirement(&row)?, move |registry| {
+            registry.withdraw(index)
+        })
+        .await
+    }
+
+    async fn change(
+        &self,
+        previous: Vec<Event>,
+        event: Event,
+        publish: impl FnOnce(&mut Registry) -> Result<()>,
+    ) -> Result<()> {
+        store::append(&self.0.store, self.0.generation, &previous, event.clone()).await?;
         let mut registry = self.0.registry.write().map_err(|_| UNCONFIRMED)?;
-        if registry.rows != previous {
+        if registry.events != previous {
             return Err(UNCONFIRMED.into());
         }
-        registry
-            .publish(row, binding)
-            .map_err(|_| UNCONFIRMED.into())
+        publish(&mut registry).map_err(|_| UNCONFIRMED)?;
+        registry.events.push(event);
+        Ok(())
     }
 }
 
@@ -432,6 +566,71 @@ mod tests {
                 Err(ToolError::AccessDenied { .. })
             ));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_search_keeps_exact_choices_and_gate_on_commit_and_replay() -> Result<()> {
+        use meerkat_core::{ToolCallView, ToolDispatchContext, ToolError};
+
+        let root = tempfile::tempdir()?;
+        let (team, existing) = setup()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let tool = &names(MEMBER)[0];
+        let phrases = json!(["Release notes", "Setup guide"]);
+        let mut approved = source();
+        approved["public_arguments"] = json!({"locale":"en"});
+        approved["public_search"] = json!({"parameter":"query","phrases":phrases});
+        for replay in [false, true] {
+            let live = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+            let session = SessionId::new();
+            let mut build = SessionBuildOptions::default();
+            live.catalog(MEMBER)
+                .ok_or(INVALID)?
+                .install(session.clone(), &mut build)?;
+            assert!(
+                build
+                    .grant_gated_tools
+                    .ok_or(INVALID)?
+                    .tools
+                    .contains(tool.as_str())
+            );
+            if !replay {
+                let row =
+                    live.preview(MEMBER, "docs.read", "guides", "research", approved.clone())?;
+                live.commit(row).await?;
+            }
+            assert_eq!(live.rows()[0]["source"], approved);
+            let dispatch = build.host_tools.ok_or(INVALID)?;
+            let tools = dispatch.tools();
+            assert_eq!(tools[0].name.as_str(), tool);
+            assert_eq!(
+                tools[0].input_schema,
+                json!({
+                    "type":"object","properties":{"choice":{"type":"string","enum":phrases}},
+                    "required":["choice"],"additionalProperties":false
+                })
+            );
+            let context = ToolDispatchContext::default().with_runtime_identity(session, None);
+            for invalid in [
+                json!({}),
+                json!({"choice":"setup guide"}),
+                json!({"query":"Setup guide"}),
+                json!({"choice":"Setup guide","locale":"fr"}),
+            ] {
+                let args = serde_json::value::to_raw_value(&invalid)?;
+                let call = ToolCallView {
+                    id: "test",
+                    name: tool,
+                    args: &args,
+                };
+                assert!(matches!(
+                    dispatch.dispatch_with_context(call, &context).await,
+                    Err(ToolError::InvalidArguments { .. })
+                ));
+            }
         }
         Ok(())
     }
@@ -540,16 +739,21 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (team, existing) = setup()?;
         let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
-        for bad in ["tool", "source", "member"] {
+        for bad in ["tool", "source", "member", "collision", "null"] {
             let generation = Uuid::new_v4();
             let live = LiveReads::open(store.clone(), generation, &team, &existing).await?;
             let mut row = live.preview(MEMBER, "docs.read", "guides", "research", source())?;
             match bad {
                 "tool" => row["tool"] = json!(names(MEMBER)[1]),
                 "source" => row["source"]["account"] = json!("unexpected"),
+                "collision" => {
+                    row["source"]["public_search"] =
+                        json!({"parameter":"query","phrases":["Override"]})
+                }
+                "null" => row["source"]["public_search"] = Value::Null,
                 _ => row["member"] = json!("unknown:main"),
             }
-            store::append(&store, generation, &[], row).await?;
+            store::append(&store, generation, &[], Event::Add(row)).await?;
             assert!(
                 LiveReads::open(store.clone(), generation, &team, &existing)
                     .await
@@ -574,7 +778,7 @@ mod tests {
         let winner = live.preview(MEMBER, "docs.read", "guides", "research", source())?;
         let other = live.preview(MEMBER, "docs.read", "notes", "research", source())?;
         // Simulate an interrupted commit after SQLite accepted the row.
-        store::append(&store, generation, &[], winner.clone()).await?;
+        store::append(&store, generation, &[], Event::Add(winner.clone())).await?;
         assert!(live.commit(other).await.is_err());
         assert!(live.rows().is_empty());
         assert!(tools.tools().is_empty());
@@ -616,6 +820,100 @@ mod tests {
             source(),
         )?;
         live.commit(existing).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retire_and_review_a_fresh_read_on_the_same_build() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (team, existing) = setup()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let live = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+        let mut build = SessionBuildOptions::default();
+        live.catalog(MEMBER)
+            .ok_or(INVALID)?
+            .install(SessionId::new(), &mut build)?;
+        let tools = build.host_tools.ok_or(INVALID)?;
+        let slots = names(MEMBER);
+        let first = live.preview(MEMBER, "docs.read", "guides", "research", source())?;
+        live.commit(first.clone()).await?;
+        let other = live.preview(MEMBER, "docs.read", "notes", "research", source())?;
+        live.commit(other.clone()).await?;
+        let mut changed = first.clone();
+        changed["source"]["public_arguments"]["query"] = json!("other");
+        assert!(live.retire(changed.clone()).await.is_err());
+        assert_eq!(live.revision(), 2);
+        assert_eq!(tools.tools().len(), 2);
+        live.retire(first.clone()).await?;
+        assert_eq!(live.revision(), 3);
+        assert_eq!(live.rows(), [other.clone()]);
+        assert_eq!(tools.tools().len(), 1);
+        assert_eq!(tools.tools()[0].name.as_str(), slots[1]);
+        assert_eq!(tools.execution_binding_epoch(&slots[0]), 0);
+        assert!(live.retire(first.clone()).await.is_err());
+        assert!(live.commit(first.clone()).await.is_err());
+        assert!(live.commit(changed.clone()).await.is_err());
+        assert!(
+            live.next_tool(MEMBER, "docs.read", "guides", "other")
+                .is_err()
+        );
+
+        let second = live.preview(
+            MEMBER,
+            "docs.read",
+            "guides",
+            "research",
+            changed["source"].clone(),
+        )?;
+        assert_eq!(second["tool"], slots[2]);
+        live.commit(second.clone()).await?;
+        assert!(live.retire(first).await.is_err());
+        assert_eq!(tools.tools().len(), 2);
+        assert_eq!(tools.tools()[1].name.as_str(), slots[2]);
+        assert_eq!(live.revision(), 4);
+        drop(live);
+
+        let restored = LiveReads::open(store, generation, &team, &existing).await?;
+        assert_eq!(restored.revision(), 4);
+        assert_eq!(restored.rows(), [other, second]);
+        let mut rebuilt = SessionBuildOptions::default();
+        restored
+            .catalog(MEMBER)
+            .ok_or(INVALID)?
+            .install(SessionId::new(), &mut rebuilt)?;
+        let tools = rebuilt.host_tools.ok_or(INVALID)?;
+        assert_eq!(tools.tools().len(), 2);
+        assert_eq!(tools.tools()[0].name.as_str(), slots[1]);
+        assert_eq!(tools.tools()[1].name.as_str(), slots[2]);
+        assert_eq!(
+            restored.next_tool(MEMBER, "docs.read", "more", "research")?,
+            slots[3]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_retirement_recovers_without_publishing_the_old_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (team, existing) = setup()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let live = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+        let first = live.preview(MEMBER, "docs.read", "guides", "research", source())?;
+        live.commit(first.clone()).await?;
+        let prior = store::load(&store, generation).await?;
+        store::append(&store, generation, &prior, Event::retirement(&first)?).await?;
+        assert!(live.retire(first.clone()).await.is_err());
+        drop(live);
+        let live = LiveReads::open(store, generation, &team, &existing).await?;
+        assert_eq!(live.revision(), 2);
+        assert!(live.rows().is_empty());
+        assert_eq!(
+            live.next_tool(MEMBER, "docs.read", "guides", "research")?,
+            names(MEMBER)[1]
+        );
+        assert!(live.commit(first).await.is_err());
         Ok(())
     }
 

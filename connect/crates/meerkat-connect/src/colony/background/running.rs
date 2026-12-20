@@ -34,7 +34,7 @@ async fn dispatch(
 
 pub(crate) async fn run_browser(
     runtime: &Arc<UnifiedRuntime>,
-    mut review: Arc<operator::Review>,
+    baseline: Arc<operator::Review>,
     inputs: &reload::Inputs<'_>,
     accounts: Option<&http::Accounts<'_>>,
     scheduler: Option<&daily::Daily>,
@@ -47,7 +47,7 @@ pub(crate) async fn run_browser(
     let console = console::Server::start(runtime).await?;
     // Scheduler and workflow identity stay fixed. The browser projects new
     // durable bindings on its next serialized request, including after restart.
-    let mut visible = 0;
+    let mut review = Arc::clone(&baseline);
     let health = async {
         loop {
             if actor.has_ended()
@@ -70,7 +70,7 @@ pub(crate) async fn run_browser(
         biased;
         lost = health => lost,
         result = control.serve_browser(shutdown, async |command| {
-            if let Err(message) = browser_commands::refresh_reads(&mut review, &mut visible) {
+            if let Err(message) = browser_commands::refresh_reads(&baseline, &mut review) {
                 return json!({"error":message});
             }
             let host = browser_commands::Host {runtime,review:&review,inputs,accounts,scheduler,context};

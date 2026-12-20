@@ -1483,6 +1483,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::panic,
+        reason = "the test injects a host panic after suspension"
+    )]
     async fn unwinding_in_construction_and_during_poll_both_close_the_host_call() {
         for during_construction in [true, false] {
             let pass = pass_until(in_a_minute(), [], 1);

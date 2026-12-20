@@ -13,30 +13,55 @@ import time
 import uuid
 
 
-def script(source, *args):
-    return subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-", *args],
-                          input="ObjC.import('CoreServices');\n" + source,
-                          text=True, capture_output=True, check=True).stdout.strip()
+# Query the effective application for a real HTML file. A fresh runner can
+# resolve a viewer without having an explicit public.html role preference.
+def compile_helper(folder):
+    subprocess.run(["/usr/bin/clang", "-framework", "AppKit", "-framework", "CoreServices",
+                    "-fobjc-arc", "-x", "objective-c", "-", "-o", folder / "viewer"], input=r"""
+#import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
 
-
-def set_handler(identifier):
-    script("""
-    function run(argv) {
-      if ($.LSSetDefaultRoleHandlerForContentType($('public.html'), 2, $(argv[0])) !== 0)
-        throw Error('Cannot select HTML viewer');
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc != 3) return 2;
+        NSString *value = [NSString stringWithUTF8String:argv[2]];
+        NSURL *url = [NSURL fileURLWithPath:value];
+        if (!strcmp(argv[1], "register"))
+            return LSRegisterURL((__bridge CFURLRef)url, true) != noErr;
+        if (!strcmp(argv[1], "set"))
+            return LSSetDefaultRoleHandlerForContentType(CFSTR("public.html"), kLSRolesViewer,
+                (__bridge CFStringRef)value) != noErr;
+        if (strcmp(argv[1], "get")) return 2;
+        NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:url];
+        NSString *identifier = app ? [NSBundle bundleWithURL:app].bundleIdentifier : nil;
+        if (!identifier.length) return 1;
+        puts(identifier.UTF8String);
+        return 0;
     }
-    """, identifier)
-    if handler().casefold() != identifier.casefold():
-        raise RuntimeError("Launch Services did not select the requested HTML viewer")
+}
+""", text=True, check=True)
 
 
-def handler():
-    return script("ObjC.unwrap($.LSCopyDefaultRoleHandlerForContentType($('public.html'), 2));")
+def viewer(folder, action, value):
+    return subprocess.run([folder / "viewer", action, value], text=True,
+                          stdout=subprocess.PIPE, check=True, timeout=20).stdout.strip()
+
+
+def set_handler(folder, identifier):
+    viewer(folder, "set", identifier)
+    for _ in range(50):
+        if viewer(folder, "get", folder / "check.html").casefold() == identifier.casefold():
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Launch Services did not select the requested HTML viewer")
 
 
 def prepare(folder):
     folder.mkdir(mode=0o700)
-    previous = handler()
+    compile_helper(folder)
+    probe = folder / "check.html"
+    probe.write_text("<title>Browser check</title>")
+    previous = viewer(folder, "get", probe)
     if not previous or not all(c.isalnum() or c in ".-_" for c in previous):
         raise RuntimeError("Cannot identify the existing HTML viewer")
     app = folder / "ColonyViewer.app"
@@ -58,18 +83,11 @@ def prepare(folder):
         {"CFBundleTypeName": "HTML", "CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.html"]}])
     info.write_bytes(plistlib.dumps(data))
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
-    script("""
-    function run(argv) {
-      if ($.LSRegisterURL($.NSURL.fileURLWithPath(argv[0]), true) !== 0)
-        throw Error('Cannot register viewer');
-    }
-    """, str(app))
+    viewer(folder, "register", app)
     (folder / "previous").write_text(previous)
-    set_handler(identifier)
+    set_handler(folder, identifier)
 
-    # Resolve registration and file associations before any model access.
-    probe = folder / "check.html"
-    probe.write_text("<title>Browser check</title>")
+    # Check the exact file URI launch before providing any model access.
     home = folder / "test-home"
     home.mkdir(mode=0o700)
     subprocess.run(["/usr/bin/open", probe.as_uri()], check=True, timeout=15,
@@ -80,7 +98,6 @@ def prepare(folder):
     for _ in range(150):
         if opened.is_file() and Path(opened.read_text()).resolve() == probe:
             opened.unlink()
-            probe.unlink()
             return
         time.sleep(0.1)
     raise RuntimeError("The HTML viewer did not receive the test document")
@@ -94,6 +111,6 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["prepare"]:
         prepare(root)
     elif sys.argv[1:] == ["restore"]:
-        set_handler((root / "previous").read_text())
+        set_handler(root, (root / "previous").read_text())
     else:
         sys.exit("Expected prepare or restore")

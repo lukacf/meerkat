@@ -1,4 +1,4 @@
-//! Append reviewed reads to the existing dispatcher of one member.
+//! Append and retire reviewed reads in the existing dispatcher of one member.
 //! Core remains the authority for opening each reserved grant gate.
 
 use super::*;
@@ -30,11 +30,11 @@ struct Registry {
 
 /// One member's predeclared optional tool names. Share the catalog across
 /// builds of that member only. The host retains the durable, immutable
-/// binding of each name to one reviewed scope and replays it on restart.
-/// An append makes the read available to Core. It issues no grant.
+/// binding of each name to one reviewed scope or its permanent retirement
+/// and replays it on restart. No operation here issues or revokes a Core grant.
 #[derive(Clone)]
 pub struct LiveCatalog {
-    names: Arc<BTreeMap<String, Arc<ToolDef>>>,
+    names: Arc<BTreeMap<String, Arc<Reservation>>>,
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -51,7 +51,13 @@ impl LiveCatalog {
                 "Awaiting read setup",
                 json!({"type":"object","additionalProperties":false}),
             );
-            reserved.insert(name, Arc::new(pending));
+            reserved.insert(
+                name,
+                Arc::new(Reservation {
+                    pending: Arc::new(pending),
+                    retired: OnceLock::new(),
+                }),
+            );
         }
         if reserved.is_empty() {
             return Err(RegistrationError::InvalidCatalog);
@@ -82,7 +88,7 @@ impl LiveCatalog {
             .map_err(|_| RegistrationError::UnavailableRead)?;
         let mut entries = BTreeMap::new();
         let mut gated = GrantGatedTools::default();
-        for (name, pending) in self.names.iter() {
+        for (name, reservation) in self.names.iter() {
             let entry = match registry.bindings.get(name) {
                 Some(binding) => OnceLock::from(binding.entry(name, &session)?),
                 None => OnceLock::new(),
@@ -90,7 +96,7 @@ impl LiveCatalog {
             entries.insert(
                 name.clone(),
                 Slot::Reserved {
-                    pending: pending.clone(),
+                    reservation: reservation.clone(),
                     entry,
                 },
             );
@@ -119,7 +125,10 @@ impl LiveCatalog {
             .registry
             .lock()
             .map_err(|_| RegistrationError::UnavailableRead)?;
-        if !self.names.contains_key(name)
+        if self
+            .names
+            .get(name)
+            .is_none_or(|r| r.retired.get().is_some())
             || registry.bindings.contains_key(name)
             || registry
                 .bindings
@@ -145,6 +154,57 @@ impl LiveCatalog {
                 .map_err(|_| RegistrationError::InvalidCatalog)?;
         }
         Ok(())
+    }
+
+    /// Permanently close a name and free its scope for a different reserved
+    /// name. The host must withdraw the exact adapter across all sessions.
+    /// Like resolution, withdrawal runs under the registry lock and must
+    /// be synchronous and non-reentrant. A failed withdrawal retains the
+    /// binding and does not release its scope.
+    pub fn retire(
+        &self,
+        name: &str,
+        access: &ServiceAccess,
+        withdraw: impl FnOnce() -> bool,
+    ) -> Result<(), RegistrationError> {
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| RegistrationError::UnavailableRead)?;
+        let reservation = self
+            .names
+            .get(name)
+            .ok_or(RegistrationError::InvalidCatalog)?;
+        if registry.bindings.get(name).map(|b| &b.access) != Some(access) {
+            return Err(RegistrationError::InvalidCatalog);
+        }
+        if !withdraw() {
+            return Err(RegistrationError::UnavailableRead);
+        }
+        reservation
+            .retired
+            .set(())
+            .map_err(|_| RegistrationError::InvalidCatalog)?;
+        registry.bindings.remove(name);
+        Ok(())
+    }
+
+    /// Replay a durable retirement without resolving the old adapter.
+    /// An active binding must instead be withdrawn via [`Self::retire`].
+    pub fn restore_retired(&self, name: &str) -> Result<(), RegistrationError> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| RegistrationError::UnavailableRead)?;
+        if registry.bindings.contains_key(name) {
+            return Err(RegistrationError::InvalidCatalog);
+        }
+        self.names
+            .get(name)
+            .ok_or(RegistrationError::InvalidCatalog)?
+            .retired
+            .set(())
+            .map_err(|_| RegistrationError::InvalidCatalog)
     }
 }
 
@@ -199,7 +259,10 @@ mod tests {
     fn install(catalog: &LiveCatalog, session: &SessionId) -> Arc<dyn AgentToolDispatcher> {
         let mut build = SessionBuildOptions::default();
         catalog.install(session.clone(), &mut build).unwrap();
-        assert!(build.grant_gated_tools.unwrap().tools.contains("history"));
+        let gated = build.grant_gated_tools.unwrap();
+        for name in catalog.names.keys() {
+            assert!(gated.tools.contains(name.as_str()));
+        }
         build.host_tools.unwrap()
     }
 
@@ -324,6 +387,154 @@ mod tests {
                 .append("history", scope("other").access, Arc::new(|_| None))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retirement_keeps_the_old_name_gated_but_releases_its_scope() {
+        let names = vec!["history".into(), "news".into()];
+        let catalog = LiveCatalog::new(names.clone()).unwrap();
+        let existing = install(&catalog, &SessionId::new());
+        let row = scope("launch");
+        let (owner, resolve) = source("history", Arc::new(true.into()));
+        catalog
+            .append("history", row.access.clone(), resolve)
+            .unwrap();
+        let attached = install(&catalog, &SessionId::new());
+        let (_, replacement) = source("news", Arc::new(true.into()));
+
+        assert!(catalog.restore_retired("history").is_err());
+        assert!(
+            catalog
+                .retire("history", &scope("other").access, || panic!())
+                .is_err()
+        );
+        assert!(catalog.retire("news", &row.access, || panic!()).is_err());
+        assert!(matches!(
+            catalog.retire("history", &row.access, || false),
+            Err(RegistrationError::UnavailableRead)
+        ));
+        assert!(
+            catalog
+                .append("news", row.access.clone(), replacement.clone())
+                .is_err()
+        );
+        assert_eq!(existing.tools()[0].name, "history");
+
+        catalog
+            .clone()
+            .retire("history", &row.access, || owner.revoke(&row))
+            .unwrap();
+        assert!(catalog.retire("history", &row.access, || panic!()).is_err());
+        let rebuilt = install(&catalog, &SessionId::new());
+        let replay = LiveCatalog::new(names).unwrap();
+        replay.restore_retired("history").unwrap();
+        assert!(replay.restore_retired("history").is_err());
+        assert!(replay.restore_retired("unknown").is_err());
+        let reopened = install(&replay, &SessionId::new());
+        for member in [&catalog, &replay] {
+            assert!(matches!(
+                member.append("history", scope("other").access, Arc::new(|_| panic!())),
+                Err(RegistrationError::InvalidCatalog)
+            ));
+            member
+                .append("news", row.access.clone(), replacement.clone())
+                .unwrap();
+        }
+        for tools in [
+            existing,
+            attached,
+            rebuilt,
+            reopened,
+            install(&catalog, &SessionId::new()),
+        ] {
+            let entries = tools.tool_catalog();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].tool.name, "history");
+            assert!(!entries[0].currently_callable());
+            assert_eq!(tools.execution_binding_epoch("history"), 0);
+            assert_eq!(tools.tools().len(), 1);
+            assert_eq!(tools.tools()[0].name, "news");
+            assert!(entries[1].currently_callable());
+        }
+    }
+
+    // Simulate a provider that has already acquired its response and
+    // returns it even when withdrawal races with loading.
+    struct Pending {
+        live: AtomicBool,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl PreparedRead for Pending {
+        fn definition(&self) -> ToolDef {
+            ToolDef::new("history", "Read history", json!({"type":"object"}))
+        }
+
+        fn current_revision(&self) -> Option<u64> {
+            self.live.load(Ordering::SeqCst).then_some(1)
+        }
+
+        fn permits(&self, _: &ToolDispatchContext) -> bool {
+            true
+        }
+
+        async fn read(
+            &self,
+            _: u64,
+            _: ToolCallView<'_>,
+            _: &ToolDispatchContext,
+        ) -> Result<Value, ToolError> {
+            self.release.notified().await;
+            Ok(json!("late result"))
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_results_require_both_a_live_adapter_and_an_active_slot() {
+        for retire in [false, true] {
+            let catalog = LiveCatalog::new(vec!["history".into()]).unwrap();
+            let session = SessionId::new();
+            let tools = install(&catalog, &session);
+            let context = ToolDispatchContext::default().with_runtime_identity(session, None);
+            let owner = Arc::new(Pending {
+                live: true.into(),
+                release: tokio::sync::Notify::new(),
+            });
+            let resolve = owner.clone();
+            let access = scope("launch").access;
+            catalog
+                .append(
+                    "history",
+                    access.clone(),
+                    Arc::new(move |_| Some(resolve.clone())),
+                )
+                .unwrap();
+            let call = ToolCallView {
+                id: "read",
+                name: "history",
+                args: serde_json::from_str("{}").unwrap(),
+            };
+            let mut pending = tools.dispatch_with_context(call, &context);
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            if retire {
+                // The catalog must close even if the adapter still reports
+                // the revision it held when the read started.
+                catalog.retire("history", &access, || true).unwrap();
+            } else {
+                owner.live.store(false, Ordering::SeqCst);
+            }
+            owner.release.notify_one();
+            assert!(matches!(pending.await, Err(ToolError::AccessDenied { .. })));
+            assert!(tools.tools().is_empty());
+            owner.release.notify_one();
+            assert!(tools.dispatch_with_context(call, &context).await.is_err());
+        }
     }
 
     #[test]

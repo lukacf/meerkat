@@ -46,11 +46,15 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         &json!({"action":"inspect","url":"https://example.org/mcp","operation":"read","inventory_id":Uuid::new_v4()}),
         &json!({"action":"recent_public_reads","identity":"research:main"}),
         &json!({"action":"check_installation","identity":"research:main","tool":"minutes"}),
+        &json!({"action":"retire_live_read","identity":"research:main","tool":"minutes"}),
         &json!({"action":"public_read_fingerprints","identity":"research:main"}),
     ] {
         serde_json::from_value::<Request>(valid.clone()).unwrap();
         for field in [
             "missing_reads",
+            "row_sha256",
+            "source",
+            "can_retire",
             "receipt_sha256",
             "public_arguments",
             "verified",

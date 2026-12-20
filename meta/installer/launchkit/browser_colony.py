@@ -79,6 +79,7 @@ _COMMANDS = {
         **_PACKAGE_REVIEWS,
         "add_installed_read": _LIVE_READ_SCOPE | {"selection_id", "receipt_sha256", "raw_operation",
                                                   "arguments_json"},
+        "retire_live_read": {"identity", "tool"},
         "check_installation": {"identity", "tool"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
@@ -101,6 +102,24 @@ _COMMANDS = {
 
 def _uuid(value):
     return isinstance(value, str) and str(UUID(value)) == value
+
+
+def _validate_public_search(search, fixed):
+    # Match Connect's PublicSearch without rewriting the reviewed phrases.
+    if not isinstance(search, dict) or set(search) != {"parameter", "phrases"}:
+        raise ValueError
+    parameter, phrases = search["parameter"], search["phrases"]
+    if (not isinstance(parameter, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,63}", parameter)
+            or parameter in fixed or len(fixed) >= 16):
+        raise ValueError
+    if not isinstance(phrases, list) or not 1 <= len(phrases) <= 8:
+        raise ValueError
+    for phrase in phrases:
+        if (not isinstance(phrase, str) or not 1 <= len(phrase) <= 120
+                or not all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9._+-]*", word) for word in phrase.split(" "))):
+            raise ValueError
+    if len(set(phrases)) != len(phrases):
+        raise ValueError
 
 
 def _command(action, command, origin):
@@ -129,10 +148,15 @@ def _command(action, command, origin):
         fields = fields | {"grant_window"}
     if name in ("daily", "run_once") and "params_json" in command:
         fields = fields | {"params_json"}
-    if set(command) != fields | {"action"}:
+    expected = fields | {"action"}
+    if name == "add_public_read" and "public_search" in command:
+        expected.add("public_search")
+    if set(command) != expected:
         raise ValueError
     for key in fields:
         if not isinstance(command[key], list if key in ("bindings", "package_ids") else str):
+            raise ValueError
+        if name == "retire_live_read" and not command[key].strip():
             raise ValueError
         if key in ("inventory_id", "selection_id"):
             identifier = UUID(command[key])
@@ -165,6 +189,8 @@ def _command(action, command, origin):
         arguments = _json(raw)
         if not isinstance(arguments, dict):
             raise ValueError
+        if "public_search" in command:
+            _validate_public_search(command["public_search"], arguments)
         # Check nested Unicode and finite numbers, then relay the original text unchanged.
         json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode()
     if "receipt_sha256" in fields and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):

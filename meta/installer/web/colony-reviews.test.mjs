@@ -31,6 +31,91 @@ const installed = { member: read.identity, tool: read.tool, operation: read.oper
   purpose: read.purpose, receipt_sha256: "b".repeat(64), raw_operation: "get_events", public_arguments: { day: "Monday" } };
 const installedRow = { ...read, installed_read: installed };
 
+const retire = { action: "retire_live_read", identity: read.identity, tool: read.tool };
+const liveInstalled = { ...installedRow, can_retire: true };
+const installedSource = { receipt_sha256: installed.receipt_sha256, raw_operation: installed.raw_operation,
+  public_arguments: installed.public_arguments };
+const publicSource = { url: "https://example.org/mcp", raw_operation: "get_events", public_result_kib: 16,
+  public_arguments: installed.public_arguments, public_definition_sha256: "f".repeat(64) };
+const livePublic = { ...read, can_retire: true, public_read: { server: read.tool, ...publicSource } };
+const retirement = { review_id: "retire-one", summary: "Retire this read.", details: { deployment: "digest",
+  operation: retire.action, member: read.identity, tool: read.tool, read_operation: read.operation,
+  resource: read.resource, purpose: read.purpose, row_sha256: "a".repeat(64), source: installedSource } };
+
+test("retirement binds one live tool to its grant-free scope and exact source", () => {
+  for (const [row, source] of [[liveInstalled, installedSource], [livePublic, publicSource]]) {
+    const check = (change = {}, reads = [row], command = retire) =>
+      checkedReview({ ...retirement, details: { ...retirement.details, source, ...change } }, command, { ...controls, reads });
+    assert.ok(check());
+    for (const change of [{ operation: "revoke" }, { member: "other:main" }, { tool: "other" }, { resource: "other" },
+      { purpose: "other" }, { read_operation: "other.read" }, { grant_id: grant.grant_id }, { row_sha256: "wrong" },
+      { source: null }, { source: { ...source, public_arguments: {} } }, { source: { ...source, raw_operation: "other" } },
+      { source: { ...source, receipt_sha256: "d".repeat(64) } }, { source: { ...source, url: "https://other.org/mcp" } }])
+      assert.throws(() => check(change));
+    for (const change of [{ can_retire: undefined }, { can_retire: "true" }, { can_retire: false }, { server: "elsewhere" },
+      { gated: false }, { complete: false }, { active: [grant] }, { target: { kind: "tool", name: "other" } }])
+      assert.throws(() => check({}, [{ ...row, ...change }]));
+    assert.throws(() => check({}, [row, row]));
+    assert.throws(() => check({}, [row], { ...retire, grant_id: grant.grant_id }));
+  }
+});
+
+test("revoke, cancel retirement and confirm a fresh decision without automatically adding a replacement", async t => {
+  const active = { ...liveInstalled, active: [grant] };
+  let reads = [active], attempt = 0;
+  const { calls, click, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads };
+    if (command.action === "review") return { ...revocation, details: { ...revocation.details, grant_id: grant.grant_id, read: active } };
+    if (command.action === "retire_live_read") return { ...retirement, review_id: "retire-" + ++attempt };
+    if (command.action === "confirm") reads = command.review_id === revocation.review_id ? [liveInstalled] : [];
+    return { message: "Decision recorded." };
+  });
+  assert.ok(!button("Review retirement"));
+  assert.match(text(), /Revoke each active grant/);
+  await click("Review revocation");
+  await click("Revoke access");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: revocation.review_id }, { action: "controls" }]);
+  await click("Review retirement");
+  assert.deepEqual(calls.at(-1), retire);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.match(panel.textContent, /permanently retires.*16 additions.*schedules continue.*grant access separately/s);
+  assert.match(panel.textContent, /package stays on disk/);
+  assert.ok(panel.textContent.includes(installed.receipt_sha256) && panel.textContent.includes("Monday"));
+  await click("Cancel");
+  await click("Review retirement");
+  await click("Retire read");
+  assert.deepEqual(calls.slice(-5), [{ action: "cancel", review_id: "retire-1" }, { action: "controls" },
+    retire, { action: "confirm", review_id: "retire-2" }, { action: "controls" }]);
+  assert.ok(!button("Review retirement") && !button("Review 10-minute grant"));
+  assert.match(text(), /No optional reads configured/);
+});
+
+test("a stale public retirement closes access controls and a lost decision cannot be retried", async t => {
+  let reads = [installedRow], source = installedSource;
+  const { calls, click, button, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads };
+    if (command.action === "retire_live_read") return { ...retirement, details: { ...retirement.details, source } };
+    throw new Error("Connection lost.");
+  });
+  for (reads of [[installedRow], [livePublic, livePublic], [{ ...livePublic, complete: false }],
+    [{ ...livePublic, gated: false }], [{ ...livePublic, can_retire: "true" }]]) {
+    await click("Refresh");
+    assert.ok(!button("Review retirement"));
+  }
+  reads = [livePublic];
+  await click("Refresh");
+  await click("Review retirement");
+  assert.ok(!button("Retire read") && !button("Review 10-minute grant"));
+  assert.match(text(), /Refresh.*Nothing was confirmed/s);
+  source = publicSource;
+  await click("Refresh");
+  await click("Review retirement");
+  assert.ok(text().includes(publicSource.url));
+  await click("Retire read");
+  assert.ok(!button("Retire read") && !button("Review retirement") && button("Refresh"));
+  assert.deepEqual(calls.filter(row => row.action === "confirm"), [{ action: "confirm", review_id: retirement.review_id }]);
+});
+
 test("an installed grant shows the fixed call and cannot switch packages during review", async t => {
   const offer = candidate => ({ ...review, details: { ...review.details, read: candidate } });
   const snapshot = { ...controls, reads: [installedRow] };
@@ -3488,9 +3573,11 @@ function liveOffer({ action, operation, ...fields }) {
 }
 
 async function liveControls(t, { snapshot = liveSnapshot, output = results, inspection = inspected,
-  offer = liveOffer, canStop = true } = {}) {
+  offer = liveOffer, canStop = true, respond, savedRead = { url: mapDetails.url, public_result_kib: 64 } } = {}) {
   let current = snapshot;
   return mount(t, command => {
+    const response = respond?.(command, current);
+    if (response) return response;
     switch (command.action) {
       case "controls": return current;
       case "run_results": return output;
@@ -3501,7 +3588,7 @@ async function liveControls(t, { snapshot = liveSnapshot, output = results, insp
       case "cancel": return { message: "Review canceled." };
       case "confirm":
         current = { ...current, missing_reads: [], reads: [{ ...read, ...missing, tool: "map_read",
-          target: { kind: "tool", name: "map_read" }, public_read: { url: mapDetails.url, public_result_kib: 64 } }] };
+          target: { kind: "tool", name: "map_read" }, public_read: savedRead }] };
         return { message: "Saved the optional read." };
       default: assert.fail(command.action);
     }
@@ -3520,6 +3607,40 @@ async function inspectLive({ edit, click }, section = '[aria-label="Optional rea
 
 const verifyRead = ui => act(async () => ui.document.querySelector(preview + " input[type=checkbox]").click());
 
+test("replacing a retired read requires fresh inspection, binding and grant decisions", async t => {
+  const old = { ...livePublic, ...missing };
+  const snapshot = { ...liveSnapshot, reads: [old], missing_reads: [] };
+  const ui = await liveControls(t, { snapshot, respond(command, current) {
+    if (command.action === "retire_live_read") return { ...retirement, details: { ...retirement.details,
+      read_operation: old.operation, resource: old.resource, purpose: old.purpose, source: publicSource } };
+    if (command.action === "confirm" && command.review_id === retirement.review_id) {
+      current.reads = [];
+      current.missing_reads = [missing];
+      return { message: "Read retired." };
+    }
+    if (command.action === "review") return { ...review, details: { ...review.details, read: current.reads[0] } };
+    if (command.action === "confirm" && command.review_id === review.review_id) {
+      current.reads = [{ ...current.reads[0], active: [grant] }];
+      return { message: "Access granted." };
+    }
+  } });
+  await ui.click("Review retirement");
+  await ui.click("Retire read");
+  assert.deepEqual(ui.calls, [{ action: "controls" }, retire, { action: "confirm", review_id: retirement.review_id },
+    { action: "controls" }]);
+  await inspectLive(ui);
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.deepEqual(ui.calls.at(-1), liveCommand);
+  await ui.click("Add public read");
+  assert.deepEqual(ui.calls.slice(-2), [{ action: "confirm", review_id: "review-public" }, { action: "controls" }]);
+  await ui.click("Review 10-minute grant");
+  assert.deepEqual(ui.calls.at(-1), { action: "review", operation: "grant", identity: missing.identity, tool: "map_read" });
+  await ui.click("Grant access");
+  assert.deepEqual(ui.calls.slice(-2), [{ action: "confirm", review_id: review.review_id }, { action: "controls" }]);
+  assert.ok(ui.button("Review revocation"));
+});
+
 test("a declared read uses exact fixed arguments and the host's separate live review, then reloads access", async t => {
   const ui = await liveControls(t, { inspection: { ...inspected,
     input_schema: { ...inspected.input_schema, required: ["query"] },
@@ -3527,6 +3648,7 @@ test("a declared read uses exact fixed arguments and the host's separate live re
   const { click, edit, button, document, calls } = ui;
   await inspectLive(ui);
   assert.ok(button(liveButton).disabled && button("Review stop for setup"));
+  assert.ok(!button("Add public search phrases") && !ui.text().includes("approve exact search phrases"));
   await verifyRead(ui);
   assert.ok(button(liveButton).disabled);
   await click("Fill required fields");
@@ -3557,6 +3679,115 @@ test("a declared read uses exact fixed arguments and the host's separate live re
   assert.ok(document.querySelector('[aria-label="Service access for analyst:main · map_read"]').textContent.includes("No active direct grant"));
   assert.ok(button("Review 10-minute grant") && ui.text().includes("daily-map"));
   assert.ok(!button("Add public read") && !button("Review stop for setup"));
+});
+
+const searchSnapshot = { ...liveSnapshot, live_public_search: true };
+const routeSearch = { parameter: "query", phrases: ["Road works", "road works"] };
+const addSearch = "Add public search phrases";
+const searchName = preview + " input[autocapitalize=none]";
+const searchPhrases = preview + " textarea";
+
+test("a running public read reviews each exact phrase and keeps fixed arguments and access separate", async t => {
+  const ui = await liveControls(t, { snapshot: searchSnapshot, canStop: false,
+    inspection: { ...inspected,
+      input_schema: { type: "object", required: ["query", "area"], properties: {
+        query: { type: "string", enum: routeSearch.phrases }, area: { type: "string" } } },
+      fields: ["query", "area"].map(name => ({ name, type: "string", required: true })) },
+    savedRead: { url: mapDetails.url, public_arguments: { area: "north" }, public_search: routeSearch } });
+  const { click, edit, document, button, calls, text } = ui;
+  assert.ok(!button(addSearch) && text().includes("approve exact search phrases"));
+  await inspectLive(ui);
+  await click("Add argument");
+  const fields = preview + " .portable-daily-fields ";
+  await edit(fields + "input", "area");
+  await edit(fields + "label:nth-of-type(3) input", "north");
+  await click(addSearch);
+  await edit(searchName, "area");
+  await edit(searchPhrases, "Road works");
+  assert.match(text(), /different from every fixed argument/);
+  await edit(searchName, "query");
+  for (const invalid of ["Road works\nRoad works", "Road works\n", "Road works\nOther"]) {
+    await edit(searchPhrases, invalid);
+    await verifyRead(ui);
+    assert.ok(button(liveButton).disabled);
+  }
+  await edit(searchPhrases, "Road works");
+  await verifyRead(ui);
+  assert.ok(!button(liveButton).disabled);
+  await edit(searchPhrases, routeSearch.phrases.join("\n"));
+  assert.ok(button(liveButton).disabled);
+  assert.deepEqual(calls.map(c => c.action), ["controls", "registry", "discover", "inspect"]);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), { ...liveCommand, arguments_json: '{"area":"north"}', public_search: routeSearch });
+  const review = document.querySelector('[aria-label="Host review"]');
+  assert.equal(review.querySelector("pre").textContent, '{"area":"north"}');
+  assert.ok(review.textContent.includes("as query to " + mapDetails.url));
+  assert.deepEqual([...review.querySelectorAll("ol li")].map(li => li.textContent), routeSearch.phrases);
+  await click("Add public read");
+  assert.deepEqual(calls.slice(5), [{ action: "confirm", review_id: "review-public" }, { action: "controls" }]);
+  const access = document.querySelector('[aria-label="Service access for analyst:main · map_read"]');
+  assert.deepEqual([...access.querySelectorAll("ol li")].map(li => li.textContent), routeSearch.phrases);
+  assert.ok(button("Review 10-minute grant") && text().includes("daily-map"));
+});
+
+test("a model hint cannot populate live phrases and removing a search requires fresh verification", async t => {
+  const ui = await liveControls(t, { snapshot: searchSnapshot, output: withProposal({ ...hint, resource: "routes" }) });
+  await ui.click("View results");
+  await inspectLive(ui, '[aria-label="Proposed service read"]');
+  await ui.click(addSearch);
+  assert.equal(ui.document.querySelector(searchName).value, "");
+  assert.equal(ui.document.querySelector(searchPhrases).value, "");
+  await ui.edit(searchName, "query");
+  await ui.edit(searchPhrases, "Parks");
+  await verifyRead(ui);
+  await ui.click("Remove public search phrases");
+  assert.ok(ui.button(liveButton).disabled);
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.deepEqual(ui.calls.at(-1), { ...liveCommand, resource: "routes" });
+  assert.ok(!JSON.stringify(ui.calls).includes(hint.public_search));
+});
+
+test("a changed live search cannot be approved and the operator can retry the original phrases", async t => {
+  let changed = true;
+  const ui = await liveControls(t, { snapshot: searchSnapshot,
+    offer: command => liveOffer(changed ? { ...command, public_search: { ...routeSearch, phrases: ["Substituted"] } } : command) });
+  await inspectLive(ui);
+  await ui.click(addSearch);
+  await ui.edit(searchName, routeSearch.parameter);
+  await ui.edit(searchPhrases, routeSearch.phrases.join("\n"));
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.ok(!ui.button("Add public read") && ui.button(liveButton).disabled);
+  assert.ok(ui.text().includes("Nothing was confirmed") && !ui.text().includes("Substituted"));
+  assert.equal(ui.document.querySelector(searchPhrases).value, routeSearch.phrases.join("\n"));
+  changed = false;
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.deepEqual(ui.calls.slice(-2), Array(2).fill({ ...liveCommand, public_search: routeSearch }));
+  assert.ok(ui.button("Add public read"));
+});
+
+test("live search offers require a capable host and the exact validated set of phrases in order", () => {
+  const command = { ...liveCommand, public_search: routeSearch };
+  const offer = liveOffer(command);
+  assert.equal(checkedReview(offer, command, searchSnapshot), offer);
+  for (const live_public_search of [undefined, false, "true"]) {
+    assert.throws(() => checkedReview(offer, command, { ...searchSnapshot, live_public_search }));
+  }
+  assert.throws(() => checkedReview(offer, liveCommand, searchSnapshot));
+  assert.throws(() => checkedReview(liveOffer(liveCommand), command, searchSnapshot));
+  for (const public_search of [{ ...routeSearch, phrases: routeSearch.phrases.toReversed() },
+    { ...routeSearch, parameter: "other" }, { ...routeSearch, phrases: ["Road works"] }]) {
+    assert.throws(() => checkedReview(liveOffer({ ...command, public_search }), command, searchSnapshot));
+  }
+  for (const patch of [{ public_search: null }, { public_search: { ...routeSearch, extra: true } },
+    { public_search: { ...routeSearch, phrases: ["Bad  phrase"] } }, { arguments_json: '{"query":"fixed"}' },
+    { arguments_json: "bad" }]) {
+    const invalid = { ...command, ...patch };
+    assert.throws(() => checkedReview(liveOffer(invalid), invalid, searchSnapshot));
+  }
 });
 
 test("a proposed read keeps its exact member and scope, excludes model search text and can be canceled", async t => {
@@ -3700,7 +3931,7 @@ test("refresh retires a live inspection and a substituted review exposes no conf
   assert.deepEqual(ui.calls.at(-1), liveCommand);
 });
 
-const packageSnapshot = { ...liveSnapshot, live_installed_reads: true, reads: [] };
+const packageSnapshot = { ...searchSnapshot, live_installed_reads: true, reads: [] };
 const packageScope = { member: missing.identity, read_operation: missing.operation, resource: missing.resource, purpose: missing.purpose };
 const selectedPackage = { ...packageScope, selection_id: "d018eb31-c95d-4233-b47e-f068b5685488", tool: "live_minutes" };
 const launch = { review_id: "8c0115e0-423a-4d23-a9b8-3ea6a5432f1b", review_sha256: "1".repeat(64),
@@ -3812,7 +4043,7 @@ test("a running registry package requires distinct launch, installation, binding
   assert.deepEqual(calls.at(-1), { action: "install_package", review_id: install.review_id,
     review_sha256: install.review_sha256, confirm: "install and allow launch" });
   assert.ok(!text().includes("after deployment") && !button("Add installed read") && !button("Grant access"));
-  assert.ok(!ui.field("Result text limit per read"));
+  assert.ok(!ui.field("Result text limit per read") && !button(addSearch));
   await verify();
   assert.ok(button(reviewPackage).disabled);
   await click("Fill required fields");

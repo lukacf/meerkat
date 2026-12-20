@@ -260,6 +260,18 @@ impl<S: serde::de::DeserializeOwned> LiveRow<S> {
     }
 }
 
+// Validate a tombstoned source without consulting software or creating
+// adapters. A retired installation may no longer exist on this host.
+#[cfg(feature = "colony-host")]
+pub(super) fn validate_retired_source(row: &Value) -> Result<(), DestinationError> {
+    if row["source"].get("receipt_sha256").is_some() {
+        InstalledRead::live(row)?;
+    } else {
+        Route::live_public(row)?;
+    }
+    Ok(())
+}
+
 /// Bind a host-assigned optional read under the destination's dispatch
 /// policy. The session binding and Core's grant gate apply independently.
 #[cfg(feature = "colony-host")]

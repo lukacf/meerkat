@@ -1,14 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
-import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, requiredArgumentRows, slackAddress,
+import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
-import { Arguments, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
+import { Arguments, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
 import { visibleJson } from "./colony-finder.jsx";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
   checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
-  readConflict, replacementAvailable, replacementDraft, revisionCommand, runOnceReview, validInventoryId, validListedOperation,
+  readConflict, replacementAvailable, replacementDraft, retirementSource, revisionCommand, runOnceReview, validInventoryId, validListedOperation,
   validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
 
 const actions = {
@@ -19,6 +19,7 @@ const actions = {
 };
 const decisions = {
   add_public_read: "Add public read", add_installed_read: "Add installed read",
+  retire_live_read: "Retire read",
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
   verify_inputs: "Check service inputs",
@@ -65,7 +66,7 @@ function InstallationCheck({ row, disabled, perform, verified }) {
   </div>;
 }
 
-function ReadAccess({ row, disabled, review, windows, rowRef, canCheck, verified }) {
+function ReadAccess({ row, disabled, review, windows, rowRef, unique, verified }) {
   const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
   const operations = accessOperations(row);
   return <li ref={rowRef} tabIndex={-1} aria-label={`Service access for ${identity} · ${tool}`}>
@@ -75,7 +76,7 @@ function ReadAccess({ row, disabled, review, windows, rowRef, canCheck, verified
     {row.origin && <p>Service origin · <code>{row.origin}</code></p>}
     {row.public_read && <p>{publicResultLimit(row.public_read)}</p>}
     <InstalledReadNotice read={row.installed_read} />
-    {canCheck && <InstallationCheck row={row} disabled={disabled} perform={review} verified={verified} />}
+    {unique && row.installed_read && <InstallationCheck row={row} disabled={disabled} perform={review} verified={verified} />}
     <PublicSearchDetails read={row.public_read} />
     <details>
       <summary>Exact read scope</summary>
@@ -124,6 +125,13 @@ function ReadAccess({ row, disabled, review, windows, rowRef, canCheck, verified
           Review {grantHours[duration]}-hour grant</button>)}
       </div>
     </details>}
+    {unique && row.can_retire === true && active.length > 0 &&
+      <p>Revoke each active grant before reviewing retirement of this read.</p>}
+    {unique && retirementSource(row) && <button type="button" className="setup-action" disabled={disabled}
+      aria-label={`Review retirement for ${identity} · ${tool}`}
+      onClick={() => review({ action: "retire_live_read", identity, tool })}>
+      Review retirement
+    </button>}
   </li>;
 }
 
@@ -161,12 +169,13 @@ function RecentPublicReads({ tools, disabled, perform, observation, clear }) {
 
 function SetupNotice({ canPrepare }) {
   const lookup = React.useContext(RunningRegistry);
-  if (lookup?.livePackages) return <p>Add a fixed read from {lookup.live ? "a public server or " : ""}a Node MCPB package
-    without stopping the colony. Review software separately from the read, then grant access under Service access.
+  if (lookup?.live || lookup?.livePackages) return <p>
+    {lookup.live && <>Inspect a public server and add a read without stopping the colony.
+      {lookup.canSearch ? " You can approve exact search phrases alongside fixed arguments." : " Use fixed arguments."} </>}
+    {lookup.livePackages && <>Add a fixed read from a Node MCPB package without stopping the colony.
+      Review the software separately from the read. </>}
+    Grant access separately under Service access.
     {canPrepare && " For other sources, review stopping the colony for setup."}</p>;
-  if (lookup?.live) return <p>Find a public server and inspect a read with fixed arguments
-    to add it without stopping.{canPrepare && " For other sources, review stopping the colony for setup."}
-    Grant access separately under Service access.</p>;
   return <p>Setup requires stopping the colony. Review the source and grant access separately.
     {canPrepare && " The next step opens the stop review only."}</p>;
 }
@@ -181,7 +190,8 @@ function ListingDeadline() {
     received the tool list, or sooner if the registry resets. Inspecting the tool does not restart the clock.</p>;
 }
 
-function LiveRead({ scope, definition, run, installed }) {
+function LiveRead({ scope, definition, run, installed, canSearch }) {
+  const [search, setSearch] = useState();
   const [rows, setRows] = useState([]);
   const [limit, setLimit] = useState("16");
   const [confirmed, setConfirmed] = useState(false);
@@ -193,8 +203,14 @@ function LiveRead({ scope, definition, run, installed }) {
     const values = fixedArguments(rows);
     // Catch simple errors on host-projected schemas before consuming a review.
     // The host always checks the full schema.
-    if (required && !matchesInputs(input_schema, values)) error = "Check the required argument names, types and values.";
-    else args = JSON.stringify(values);
+    if (search) error = publicSearchError(search, values);
+    if (!error && required) {
+      const matches = search
+        ? search.phrases.every(phrase => matchesInputs(input_schema, { ...values, [search.parameter]: phrase }))
+        : matchesInputs(input_schema, values);
+      if (!matches) error = "Check the required argument names, types and values.";
+    }
+    if (!error) args = JSON.stringify(values);
   }
   catch (failure) { error = failure.message; }
   function review() {
@@ -204,15 +220,18 @@ function LiveRead({ scope, definition, run, installed }) {
       run({ action: "add_installed_read", selection_id: definition.selection_id, ...fields,
         receipt_sha256: installed.receipt_sha256, raw_operation: installed.software.raw_operation }, installed);
     } else {
-      run({ action: "add_public_read", inventory_id, url, operation, definition_sha256, ...fields, result_kib: limit });
+      run({ action: "add_public_read", inventory_id, url, operation, definition_sha256, ...fields, result_kib: limit,
+        ...(search && { public_search: search }) });
     }
   }
   return <>
     <h4>{installed ? "Add an installed read" : "Add a public read"} without stopping</h4>
     <LiveReadNotice />
     {!installed && <ListingDeadline />}
-    <Arguments rows={rows} required={!rows.length && required}
+    <Arguments rows={rows} searching={!!search} required={!search && !rows.length && required}
       change={next => { setRows(next); setConfirmed(false); }} />
+    {canSearch && <PublicSearch search={search} full={rows.length === 16}
+      change={next => { setSearch(next); setConfirmed(false); }} />}
     {error && <p role="alert">{error}</p>}
     {!installed && <ResultLimit value={limit} change={next => { setLimit(next); setConfirmed(false); }} />}
     <ReadOnlyCheck resource={resource} confirmed={confirmed} change={setConfirmed} />
@@ -223,7 +242,7 @@ function LiveRead({ scope, definition, run, installed }) {
 // A preview belongs only to the open listing. Neither this definition nor
 // the confirmation crosses a stop or a new inspection.
 function PublicPreview({ url, scope }) {
-  const { inventoryId, live, run } = React.useContext(RunningRegistry);
+  const { inventoryId, live, canSearch, run } = React.useContext(RunningRegistry);
   const [permission, setPermission] = useState("");
   const [listing, setListing] = useState(null);
   const [operation, setOperation] = useState("");
@@ -273,7 +292,7 @@ function PublicPreview({ url, scope }) {
       <p>Untrusted service description and inputs for <bdi>{operation}</bdi></p>
       <pre>{visibleJson(JSON.stringify({ description: definition.description, input_schema: definition.input_schema }, null, 2))}</pre>
       <p>Definition SHA-256 <code>{definition.definition_sha256}</code></p>
-      {live ? <LiveRead scope={scope} definition={definition} run={run} /> :
+      {live ? <LiveRead scope={scope} definition={definition} run={run} canSearch={canSearch} /> :
         <p>Only the address carries over. After stopping, list the tools again and review the current definition before adding a read.</p>}
     </>}
   </details>;
@@ -884,6 +903,20 @@ function LiveReadReview({ details }) {
     <p><strong><bdi>{details.member}</bdi></strong> · <bdi>{details.read_operation}</bdi> on <bdi>{details.resource}</bdi>
       {" for "}<bdi>{details.purpose}</bdi></p>
     <p>Host tool · <code>{details.tool}</code></p>
+    {details.operation === "retire_live_read" ? <>
+      <p>This permanently retires the tool name. It still counts toward this member’s limit of 16 additions.
+        Existing schedules continue.</p>
+      <p>For a replacement, check Optional reads awaiting setup or return to workflow results.
+        Review the new source and grant access separately.</p>
+      {details.source.receipt_sha256 && <p>The installed package stays on disk.</p>}
+      <p>Source to retire</p>
+      <pre tabIndex={0}>{JSON.stringify(details.source, null, 2)}</pre>
+    </> : <AdditionDetails details={details} />}
+  </>;
+}
+
+function AdditionDetails({ details }) {
+  return <>
     {details.operation === "add_installed_read" ? <>
       <Software software={details.software} />
       <p>Installation receipt · <code>{details.receipt_sha256}</code></p>
@@ -895,6 +928,7 @@ function LiveReadReview({ details }) {
       <p>Fixed public arguments · Result text limit {details.result_kib} KiB per read</p>
     </>}
     <pre tabIndex={0}>{details.arguments_json}</pre>
+    <PublicSearchDetails read={details} />
     <LiveReadNotice />
   </>;
 }
@@ -914,7 +948,8 @@ function Decision({ pending, disabled, decide, replacement }) {
   const confirmLabel = duration ? `Grant access for ${duration}` : signInAgain ? "Sign in again" : decisions[pending.operation];
   return <section className="portable-workflows" aria-label="Host review">
     <h4 ref={heading} tabIndex={-1}>{redundant ?? pending.summary}</h4>
-    {["add_public_read", "add_installed_read"].includes(pending.operation) && <LiveReadReview details={pending.details} />}
+    {["add_public_read", "add_installed_read", "retire_live_read"].includes(pending.operation) &&
+      <LiveReadReview details={pending.details} />}
     {redundant ? <p>Member grants stay unchanged.</p>
       : phase && <p>Local account · <strong>{accountPhases[phase]}</strong></p>}
     {slackSecretReview(pending) && <p>{pending.details.read.slack_prompt
@@ -1053,7 +1088,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     const addingInstalled = action === "add_installed_read";
     const addingRead = action === "add_public_read" || addingInstalled;
     if (action === "add_public_read" && (controls?.live_public_reads !== true ||
-        controls.preview_public !== true || command.inventory_id !== inventoryId)) return;
+        controls.preview_public !== true || command.inventory_id !== inventoryId ||
+        (command.public_search && controls.live_public_search !== true))) return;
     if ((packageStep || addingInstalled) && controls?.live_installed_reads !== true) return;
     if ((addingInstalled || action === "inspect_package" || action === "preview_package_listing") &&
         (!packageSelection || command.selection_id !== packageSelection.selection_id)) return;
@@ -1063,8 +1099,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     const comparing = action === "public_read_fingerprints";
     const checkingInstallation = action === "check_installation";
     const previewing = action === "discover" || action === "inspect";
-    if (action === "controls") setInventoryId(null);
-    if (["controls", "begin_live_package", "review", "add_public_read", "run_once", "daily", "unschedule",
+    if (action === "controls" || action === "retire_live_read") setInventoryId(null);
+    if (["controls", "begin_live_package", "review", "add_public_read", "retire_live_read", "run_once", "daily", "unschedule",
       "publish", "revise_build", "confirm", "cancel"].includes(action)) setPackageSelection(null);
     // Leave the live editor mounted until a matching host offer arrives.
     // A rejected argument can be corrected against the same inspection.
@@ -1283,7 +1319,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       if (addingRead) {
         setError(addingInstalled
           ? "Could not verify the host review. Check the installed read and fixed arguments. If the selection expired, close package setup and start again. Nothing was confirmed."
-          : "Could not verify the host review. Check the read and fixed arguments. If the listing expired, list and inspect the tool again. Nothing was confirmed.");
+          : "Could not verify the host review. Check the read, fixed arguments and any search phrases. If the listing expired, list and inspect the tool again. Nothing was confirmed.");
         return;
       }
       const detail = pending?.operation === "revise_build"
@@ -1294,7 +1330,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setKept(new Map());
         setControls(null);
       }
-      if (action === "review" && (command.operation === "revoke" || accountOperations.includes(command.operation))) {
+      if (action === "retire_live_read") {
+        setControls(current => current && { ...current, reads: null, missing_reads: undefined });
+        setError("Could not verify retirement. Choose Refresh to check the read and its grants. Nothing was confirmed.");
+      } else if (action === "review" && (command.operation === "revoke" || accountOperations.includes(command.operation))) {
         // The host may have observed a different account or grant list.
         // Keep the calendar available while the operator refreshes access.
         setControls(current => current && { ...current, reads: null, missing_reads: undefined });
@@ -1379,7 +1418,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
               if (node) accessRows.current.set(row, node);
               else accessRows.current.delete(row);
             }}
-            canCheck={!!row.installed_read && configuredRead(controls, row.identity, row.tool) === row}
+            unique={configuredRead(controls, row.identity, row.tool) === row}
             verified={installation?.row === row ? installation.verified : undefined}
             row={row} windows={grantWindows(controls)} disabled={editingDisabled} review={perform} />)}</ul>
         </> : <p>No optional reads configured.</p>}
@@ -1421,7 +1460,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   const livePackages = controls?.live_installed_reads === true;
   const registry = livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
     ? { remaining: controls.registry_remaining, preview: controls.preview_public === true,
-      live, livePackages, canStop: !!onPrepareRead, inventoryId, run: perform, kept, keep,
+      live, livePackages, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
+      inventoryId, run: perform, kept, keep,
       selected: packageSelection, closePackage: () => setPackageSelection(null) } : null;
   return <RunningRegistry.Provider value={registry}>
     {reviews}{renderBackground?.(controls)}

@@ -687,6 +687,10 @@ async fn serve(
             .collect();
         Some(Arc::new(operator::Review {
             live_reads,
+            #[cfg(unix)]
+            live_rows: Default::default(),
+            #[cfg(unix)]
+            live_revision: 0,
             installed_reads,
             roster,
             #[cfg(unix)]

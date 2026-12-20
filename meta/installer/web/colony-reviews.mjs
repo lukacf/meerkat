@@ -555,9 +555,19 @@ export const validListedOperation = name => typeof name === "string" && /^[A-Za-
 function matchesPublicAddition(details, command, controls) {
   const fields = ["inventory_id", "url", "definition_sha256", "member", "read_operation", "resource",
     "purpose", "arguments_json", "result_kib"];
+  const search = Object.hasOwn(command, "public_search");
+  const expected = search ? [...fields, "public_search"] : fields;
+  if (search) {
+    if (controls?.live_public_search !== true) return false;
+    let fixed;
+    try { fixed = JSON.parse(command.arguments_json); }
+    catch { return false; }
+    if (publicSearchError(details.public_search, fixed) ||
+        canonicalJson(details.public_search) !== canonicalJson(command.public_search)) return false;
+  }
   return controls?.live_public_reads === true && controls.preview_public === true &&
-    exactFields(command, ["action", "operation", ...fields]) &&
-    exactFields(details, ["deployment", "operation", "raw_operation", "tool", ...fields]) &&
+    exactFields(command, ["action", "operation", ...expected]) &&
+    exactFields(details, ["deployment", "operation", "raw_operation", "tool", ...expected]) &&
     details.operation === command.action && validTool(details.tool) &&
     validListedOperation(command.operation) && details.raw_operation === command.operation &&
     fields.every(key => text(command[key]) && details[key] === command[key]) &&
@@ -595,8 +605,38 @@ function matchesInstalledAddition(details, command, controls, selection) {
     new TextEncoder().encode(command.arguments_json).length <= 16 * 1024;
 }
 
+// Only the running host can mark a binding as a live addition. Check its
+// source projection as well as the member and tool before offering removal.
+export function retirementSource(row) {
+  if (row?.can_retire !== true || row.server !== null || !row.complete || !row.gated || row.active.length ||
+      !exactFields(row.target, ["kind", "name"]) || row.target.kind !== "tool" || row.target.name !== row.tool) return;
+  if (row.installed_read) {
+    if (!exactFields(row.installed_read, ["member", "operation", "resource", "purpose", "tool",
+      "receipt_sha256", "raw_operation", "public_arguments"])) return;
+    const { receipt_sha256, raw_operation, public_arguments } = row.installed_read;
+    return { receipt_sha256, raw_operation, public_arguments };
+  }
+  const read = row.public_read;
+  if (!exactFields(read, ["server", "url", "raw_operation", "public_arguments", "public_definition_sha256", "public_result_kib"]) ||
+      read.server !== row.tool || !endpointHost(read.url) || !validListedOperation(read.raw_operation) ||
+      !object(read.public_arguments) || !sha256(read.public_definition_sha256) || ![16, 64].includes(read.public_result_kib)) return;
+  const { server, ...source } = read;
+  return source;
+}
+
+function matchesRetirement(details, command, controls) {
+  const row = configuredRead(controls, command.identity, command.tool);
+  const source = retirementSource(row);
+  return !!source && exactFields(command, ["action", "identity", "tool"]) &&
+    exactFields(details, ["deployment", "operation", "tool", ...packageScope, "source", "row_sha256"]) &&
+    details.operation === command.action && details.member === row.identity && details.tool === row.tool &&
+    details.read_operation === row.operation && details.resource === row.resource && details.purpose === row.purpose &&
+    sha256(details.row_sha256) && canonicalJson(details.source) === canonicalJson(source);
+}
+
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls, selection) {
+  if (command.action === "retire_live_read") return matchesRetirement(details, command, controls);
   if (command.action === "add_installed_read") return matchesInstalledAddition(details, command, controls, selection);
   if (command.action === "add_public_read") return matchesPublicAddition(details, command, controls);
   if (command.action === "review") {

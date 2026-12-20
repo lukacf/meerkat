@@ -347,12 +347,29 @@ mod tests {
         }
         let current = Host::new(&file);
         let existing = records(current.clone(), true)?;
-        let restored = LiveReads::open(store, generation, &team, &existing).await?;
-        assert_eq!(restored.rows(), [row]);
+        let restored = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+        assert_eq!(restored.rows(), [row.clone()]);
         let output = dispatch_live(&restored, member, &tool).await?;
         assert_eq!(output.result.text_content(), r#"{"status":"ready"}"#);
         assert_eq!(current.calls.load(Ordering::SeqCst), 1);
         assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+        restored.retire(row).await?;
+        drop(restored);
+        // The package can be removed after the last binding is withdrawn.
+        // It must not be reopened, invoked, or implicitly authorized again.
+        let retired = LiveReads::open(store, generation, &team, &absent).await?;
+        assert!(retired.rows().is_empty());
+        assert_eq!(retired.revision(), 2);
+        assert_eq!(
+            retired.next_tool(member, operation, resource, purpose)?,
+            names(member)[1]
+        );
+        assert!(
+            retired
+                .preview(member, operation, resource, purpose, installed_source())
+                .is_err()
+        );
+        assert_eq!(current.calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

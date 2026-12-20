@@ -170,6 +170,7 @@ impl Selection {
             Box::new(Holding {
                 review_id,
                 offered: Instant::now(),
+                live_revision: host.review.live_revision,
                 held,
             }),
             prompt,
@@ -180,6 +181,7 @@ impl Selection {
 pub(super) struct Holding {
     review_id: Uuid,
     offered: Instant,
+    live_revision: usize,
     held: release::Held,
 }
 
@@ -193,7 +195,11 @@ impl Holding {
     }
 
     pub(super) async fn decide(self, host: &Host<'_>, id: Uuid, approve: bool) -> Result<Value> {
-        if self.review_id != id || self.expired() || host.check().is_err() {
+        if self.review_id != id
+            || self.expired()
+            || self.live_revision != host.review.live_revision
+            || host.check().is_err()
+        {
             Box::pin(self.withdraw(host.runtime))
                 .await
                 .map_err(|_| UNCONFIRMED)?;

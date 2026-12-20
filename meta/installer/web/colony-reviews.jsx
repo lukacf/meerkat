@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { WorkbookExport } from "./colony-workbook.jsx";
+import { SlackHistoryWorkbook, WorkbookExport } from "./colony-workbook.jsx";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
 import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit, SlackRegistration } from "./colony-services.jsx";
 import { finderAvailable, LiveFinder, visibleJson } from "./colony-finder.jsx";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
-import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
+import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canReadSlackHistory, canViewResults, checkedBuildReview, checkedControls, checkedSlackHistory,
   checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, liveAccounts, nextRunAt, publicationOptions,
   readConflict, replacementAvailable, replacementDraft, retirementSource, revisionCommand, runOnceReview, validInventoryId, validListedOperation,
   validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
@@ -23,6 +23,7 @@ const decisions = {
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
   verify_inputs: "Check service inputs",
+  slack_history: "Read history and threads",
   set_slack: "Set Slack secret", reload_slack: "Reload Slack secret",
   run_once: "Run once", revise_build: "Run revision once", daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
 };
@@ -63,6 +64,18 @@ function InstallationCheck({ row, disabled, perform, verified }) {
     {verified === false && <p role="alert">The host could not verify this installation.
       Check or restore the approved installation and runtime. You can still revoke existing grants.</p>}
     {verified === null && <p role="alert">Installation check unavailable. Try again.</p>}
+  </div>;
+}
+
+function SlackHistoryAction({ row, disabled, review }) {
+  if (!canReadSlackHistory(row)) return null;
+  return <div>
+    <p>Need older messages and replies for Excel? Review a separate, one-time read of
+      {" "}<code>{row.public_arguments.channel_id}</code>. The host sends the messages to this browser only.</p>
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => review({ action: "review", operation: "slack_history", identity: row.identity, tool: row.tool })}>
+      Review Slack history
+    </button>
   </div>;
 }
 
@@ -128,6 +141,7 @@ function ReadAccess({ row, disabled, review, windows, rowRef, unique, verified }
           Review {grantHours[duration]}-hour grant</button>)}
       </div>
     </details>}
+    {unique && <SlackHistoryAction row={row} disabled={disabled} review={review} />}
     {unique && server === null && row.can_retire === true && active.length > 0 &&
       <p>Revoke each active grant before reviewing retirement of this read.</p>}
     {unique && retirementSource(row) && <button type="button" className="setup-action" disabled={disabled}
@@ -657,7 +671,7 @@ function ProposedRead({ runId, output, inputs, proposals, disabled, onPrepareRea
   </section>;
 }
 
-function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess, proposals }) {
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess, proposals, review }) {
   const access = accessRequestRead(controls, output.member, output.access_request);
   return <div>
     <h4>{output.step} · {output.member}</h4>
@@ -674,6 +688,7 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, co
         Showing access makes no changes.</p>
       <button type="button" className="setup-action" disabled={disabled}
         onClick={() => showAccess(access)}>Show service access</button>
+      <SlackHistoryAction row={access} disabled={disabled} review={review} />
     </section>}
     {output.missing_read && <section aria-label="Suggested service read">
       <h4>Member suggestion · Unconfigured optional read</h4>
@@ -732,7 +747,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
         return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} proposals={proposals} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
+          inputs={inputs} proposals={proposals} history={history} disabled={disabled} controls={controls} review={perform} showAccess={row => showAccess(row, source)}
           onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;
@@ -979,6 +994,7 @@ function Decision({ pending, disabled, decide, replacement }) {
   const revision = pending.operation === "revise_build";
   const workflow = revision || pending.operation === "run_once" || pending.operation === "daily";
   const slackPage = workflow && pending.details.slack_page;
+  const history = pending.operation === "slack_history" && pending.details.history;
   const phase = accountOperations.includes(pending.operation) && pending.details.read.account_phase;
   const redundant = pending.operation === "login" && phase === "authorized" ? "Already signed in"
     : pending.operation === "logout" && phase === "authorization_required" ? "Already signed out" : null;
@@ -1008,6 +1024,17 @@ function Decision({ pending, disabled, decide, replacement }) {
     {pending.operation === "verify_inputs" && <p>The host will list tools on <code>{pending.details.read.server}</code> with
       your signed-in account to check the saved operation and arguments. It won’t run the operation or grant access.
       A match does not guarantee the tool will be available later.</p>}
+    {history && <>
+      <p>Read available history and thread replies from public channel <code>{history.channel_id}</code> once
+        with the signed-in Slack account. The member’s own read stays limited to one page.</p>
+      <p>The host calls <code>slack_read_channel</code> and <code>slack_read_thread</code> using parent message
+        timestamps from this channel. Up to {history.limit} messages per page, {history.max_requests} requests,
+        {" "}{history.max_messages} messages and {history.max_bytes / 1024} KiB in total. If coverage is incomplete,
+        Forge won’t offer a workbook.</p>
+      <p>The original messages go to this browser for local Excel review. No model receives them.
+        This fresh read can differ from a previous run. It does not extend the grant or schedule anything.</p>
+      <p><GrantDetails grant={pending.details.read.active[0]} /></p>
+    </>}
     {pending.operation === "grant" && <GrantNotice duration={duration ?? "10 minutes"} />}
     {pending.operation === "revoke" && <>
       <p><GrantDetails grant={pending.details.read.active.find(grant => grant.grant_id === pending.details.grant_id)} /></p>
@@ -1099,6 +1126,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   const [accessRun, setAccessRun] = useState(null);
   const original = accessRun ?? previous;
   const [observation, setObservation] = useState(null);
+  const [slackHistory, setSlackHistory] = useState(null);
   const [installation, setInstallation] = useState(null);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
@@ -1173,6 +1201,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       setResults(null);
     }
     setObservation(null);
+    setSlackHistory(null);
     setInstallation(null);
     setError("");
     setMessage("");
@@ -1303,9 +1332,17 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           setProgress("Complete sign-in in your browser. Waiting for the host…");
         else if (action === "confirm" && pending.operation === "verify_inputs")
           setProgress("Checking service inputs with the host…");
+        else if (action === "confirm" && pending.operation === "slack_history")
+          setProgress("Reading Slack history and thread replies…");
         else setProgress("Sending your decision…");
         const result = await request(command);
         if (!panel.current) return;
+        if (action === "confirm" && pending.operation === "slack_history") {
+          const history = checkedSlackHistory(result, pending);
+          if (!history) throw new Error();
+          setSlackHistory(history);
+          return;
+        }
         if (typeof result?.message !== "string" || !result.message.trim()) {
           throw new Error("The host did not return a receipt.");
         }
@@ -1428,7 +1465,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setControls(null);
       }
       const liveGrant = command.operation === "grant" && configuredRead(controls, command.identity, command.tool)?.live_account;
-      if (action === "retire_live_read") {
+      if (pending?.operation === "slack_history" || command.operation === "slack_history") {
+        setControls(null);
+        setError(action === "confirm"
+          ? "Slack history could not be verified. The read may have started. No workbook is available. Refresh before reviewing another read."
+          : "The host could not verify this Slack history review. Refresh to check the account and grant.");
+      } else if (action === "retire_live_read") {
         setControls(current => current && { ...current, reads: null, missing_reads: undefined });
         setError("Could not verify retirement. Choose Refresh to check the read and its grants. Nothing was confirmed.");
       } else if (action === "review" && (liveGrant || command.operation === "revoke" || accountOperations.includes(command.operation))) {
@@ -1477,6 +1519,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     {progress && <p role="status">{progress}</p>}
     {message && <p ref={error ? null : feedback} tabIndex={-1} role="status">{message}</p>}
     {error && <p ref={feedback} tabIndex={-1} role="alert">{error}</p>}
+    {slackHistory && <SlackHistoryWorkbook history={slackHistory} disabled={disabled} onClose={() => perform({ action: "controls" })} />}
     {pending && <Decision pending={pending} disabled={disabled} replacement={replacement}
       decide={(action, prepareReplacement) => perform({ action, review_id: pending.review_id }, { prepareReplacement })} />}
     {controls && <div hidden={Boolean(pending)}>

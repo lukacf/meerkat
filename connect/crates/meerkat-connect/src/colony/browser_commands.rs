@@ -11,6 +11,7 @@ pub(super) use live::refresh_reads;
 mod publication;
 mod receipts;
 mod runs;
+mod slack_history;
 
 use super::{
     browser_registry::{Search, Window},
@@ -168,6 +169,7 @@ enum Operation {
     Logout {},
     Account {},
     VerifyInputs {},
+    SlackHistory {},
 }
 
 fn selected_window<'de, D: serde::Deserializer<'de>>(
@@ -256,6 +258,7 @@ enum Effect<'a> {
     Respawn(&'a Read, String, String),
     Account(&'a super::Id, AccountAction),
     VerifyInputs(&'a super::Id),
+    SlackHistory(Box<slack_history::Collection<'a>>),
     RunOnce(&'a ReviewedWorkflow, Value),
     Create(Box<CreateScheduleRequest>),
     Remove(ScheduleId, ScheduleRevision),
@@ -474,6 +477,9 @@ impl Commands {
                     .await?;
                 let effect = pending.validate(plan)?;
                 host.check()?;
+                if let Effect::SlackHistory(collection) = effect {
+                    return Ok(Box::pin(collection.execute(host, review_id)).await);
+                }
                 if matches!(
                     effect,
                     Effect::AddPublicRead(_)
@@ -823,8 +829,9 @@ impl<'a> Host<'a> {
                     slack_action(accounts, server, &mut view).await;
                     // Refresh only observes local status. Never list tools or
                     // start a login while rendering the service controls.
-                    if let Ok(phase) = accounts.phase(server).await {
-                        show_account(&mut view, &phase, accounts.optional_account(server));
+                    if let Ok(status) = accounts.status(server).await {
+                        show_account(&mut view, &status.phase, accounts.optional_account(server));
+                        slack_history::project(accounts, row, &status, &mut view);
                     }
                 })
                 .await;
@@ -999,6 +1006,7 @@ impl<'a> Host<'a> {
                 )
             }
             Operation::Login {}
+            | Operation::SlackHistory {}
             | Operation::Logout {}
             | Operation::Account {}
             | Operation::VerifyInputs {}
@@ -1010,6 +1018,10 @@ impl<'a> Host<'a> {
                 let slack = slack_action(accounts, server, &mut view).await;
                 let prompt = accounts.slack_prompt(server);
                 show_account(&mut view, &status.phase, accounts.optional_account(server));
+                slack_history::project(accounts, row, &status, &mut view);
+                if matches!(operation, Operation::SlackHistory {}) {
+                    return slack_history::review(row, status, view);
+                }
                 account = Some(Box::new(status));
                 if matches!(operation, Operation::VerifyInputs {}) {
                     if view["can_verify_inputs"] != true {
@@ -1065,6 +1077,7 @@ impl<'a> Host<'a> {
 
     async fn apply(&self, effect: Effect<'_>) -> Result<String> {
         let message = match effect {
+            Effect::SlackHistory(_) => return Err(STALE),
             Effect::AddAccountRead(row) => {
                 let slack = row["source"].get("slack").is_some();
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;

@@ -391,7 +391,7 @@ export const accountPhases = {
 // The running host emits only true flags. A missing prompt flag on a reload
 // means the operator approved a private file, a different source of the secret.
 const slackFlags = ["slack_prompt", "can_set_slack", "can_reload_slack"];
-const accountReviewFields = new Set([...readFields, ...slackFlags, "can_verify_inputs", "tool", "target", "server", "public_arguments",
+const accountReviewFields = new Set([...readFields, ...slackFlags, "can_verify_inputs", "can_read_slack_history", "tool", "target", "server", "public_arguments",
   "origin", "account_phase", "live_account", "gated", "running_build", "complete", "active"]);
 
 function slackAction(row) {
@@ -416,6 +416,77 @@ function canVerifyInputs(row) {
 }
 
 export const accountOperations = ["account", "login", "logout", "set_slack", "reload_slack", "verify_inputs"];
+
+// This offer is separate from the member's one-page read. A signed-in
+// account, a grant or a member suggestion alone cannot enable the button.
+export function canReadSlackHistory(row) {
+  const args = row?.public_arguments;
+  return row?.can_read_slack_history === true && row.origin === "https://mcp.slack.com" &&
+    slackAction(row) === "reload_slack" && canVerifyInputs(row) &&
+    row.complete === true && row.gated === true && row.active?.length === 1 &&
+    validGrants(row.active) && exactFields(row.active[0], ["grant_id", "expires_at_ms"]) &&
+    exactFields(args, ["channel_id", "limit"]) && typeof args.channel_id === "string" &&
+    /^C[A-Z0-9]{1,63}$/.test(args.channel_id) && Number.isInteger(args.limit) && args.limit >= 1 && args.limit <= 100;
+}
+
+function matchesSlackHistory(details, command, controls) {
+  const row = configuredRead(controls, command.identity, command.tool);
+  return canReadSlackHistory(row) &&
+    exactFields(command, ["action", "operation", "identity", "tool"]) &&
+    exactFields(details, ["deployment", "operation", "read", "history"]) &&
+    details.operation === command.operation && canonicalJson(row) === canonicalJson(details.read) &&
+    canonicalJson(details.history) === canonicalJson({
+      ...row.public_arguments, max_requests: 100, max_messages: 1000, max_bytes: 524288,
+      operations: ["slack_read_channel", "slack_read_thread"],
+    });
+}
+
+const incompleteHistory = {
+  unsupported: "The service did not offer the required channel and thread operations.",
+  provider: "Slack could not complete a request.",
+  invalid_page: "The host could not verify a page returned by Slack.",
+  coverage_gap: "The host could not account for every message and thread reply.",
+  request_limit: "The read reached its request limit.",
+  message_limit: "The read reached its message limit.",
+  byte_limit: "The read reached its size limit.",
+  timeout: "The read ran out of time.",
+  authority_changed: "The host could no longer confirm access.",
+};
+
+// Only the response to this confirmation may supply workbook rows. Never
+// accept Slack content from a workflow output, a pasted list or another read.
+export function checkedSlackHistory(value, pending) {
+  const { read, history } = pending.details;
+  const result = value?.slack_history;
+  if (!exactFields(value, ["slack_history"]) ||
+      !exactFields(result, ["review_id", "identity", "tool", "channel_id", "complete", "reason", "requests", "messages"]) ||
+      result.review_id !== pending.review_id || result.identity !== read.identity || result.tool !== read.tool ||
+      result.channel_id !== history.channel_id || !Number.isInteger(result.requests) ||
+      result.requests < 0 || result.requests > history.max_requests || !Array.isArray(result.messages) ||
+      result.messages.length > history.max_messages) return null;
+  if (result.complete === false && result.messages.length === 0 && typeof result.reason === "string" &&
+      Object.hasOwn(incompleteHistory, result.reason)) return { ...result, problem: incompleteHistory[result.reason] };
+  if (result.complete !== true || result.reason !== "exhausted" || result.requests < 1 ||
+      new TextEncoder().encode(JSON.stringify(result.messages)).length > history.max_bytes) return null;
+  const parents = new Set();
+  const threads = new Set();
+  let previous = "";
+  for (const message of result.messages) {
+    const reply = object(message) && Object.hasOwn(message, "thread_ts");
+    if (!exactFields(message, reply ? ["id", "text", "thread_ts"] : ["id", "text"]) ||
+        typeof message.id !== "string" || !/^[1-9][0-9]{9}\.[0-9]{6}$/.test(message.id) ||
+        message.id <= previous || typeof message.text !== "string" ||
+        (reply && !parents.has(message.thread_ts))) return null;
+    if (reply) threads.add(message.thread_ts);
+    else parents.add(message.id);
+    previous = message.id;
+  }
+  // Each thread request must also return its parent once, and the channel
+  // and each distinct thread require separate calls.
+  if (result.requests < 1 + threads.size ||
+      result.messages.length + threads.size > result.requests * history.limit) return null;
+  return result;
+}
 
 // An absent or unfamiliar offer keeps the original ten-minute command.
 // Never infer support for a longer grant from a review reply.
@@ -693,6 +764,7 @@ function matchesSelection(details, command, controls, selection) {
   if (command.action === "add_installed_read") return matchesInstalledAddition(details, command, controls, selection);
   if (command.action === "add_public_read") return matchesPublicAddition(details, command, controls);
   if (command.action === "review") {
+    if (command.operation === "slack_history") return matchesSlackHistory(details, command, controls);
     return details.operation === command.operation && readScope(details.read) &&
       matchesAccessFields(details, command, controls) &&
       details.read.identity === command.identity && details.read.tool === command.tool &&

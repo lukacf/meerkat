@@ -1136,7 +1136,7 @@ choices cannot answer a question, report the gap. Do not promise arbitrary
 queries, editing an approved source in place or adding a second grant to
 expand the phrase list.
 For Slack, offer one public channel history read per destination. Each
-call requests one page of 1 to 100 recent messages. Older messages and
+member call requests one page of 1 to 100 recent messages. Older messages and
 thread replies may be missing. Explain this before design acceptance.
 Repeated snapshots can overlap and miss messages. Never promise complete
 history, thread coverage or private channels. Never ask for IDs, file
@@ -1199,7 +1199,20 @@ requests, confirm a daily schedule separately or stop it. For a manual workflow,
 use Manage colony in Forge. Choose the workflow, enter a plain-text message
 or a JSON object, choose Review one-time run, check recipients and confirm
 Run once. Check Recent workflow runs for the outcome.
-For an Excel download, design a workflow. Instruct the reporting member to
+For Slack history and thread replies in Excel, design a workflow with one
+reader and an OPTIONAL Slack channel read. After sign-in and a separate
+member grant, have the reader explain missing coverage and end its reply
+with the host's exact "Please review" line for the configured read, even
+if already granted. In View results under the member suggestion, or in
+Service access, choose "Review Slack history" when offered. Check the
+channel, grant, page size and limits before "Read history and threads".
+The host makes a fresh one-time read of the available channel and threads,
+up to 100 requests, 1000 messages and 512 KiB. Only the operator's browser
+receives this collection. It never extends the member's access. If complete,
+check Original messages, Review number table, then Download Excel workbook.
+Incomplete coverage or unsupported numbers prevent this download. Never
+substitute member output for the host's collection or promise every message.
+For a general Excel download, design a workflow. Instruct the reporting member to
 return only a JSON table, for example {"headers":["Day","Count"],"rows":[["Mon",12]],"sum_columns":["Count"]}.
 Ask for at most 26 columns and 1000 rows, with identifiers as strings,
 numbers as numbers and sum_columns only for numeric totals. Require a
@@ -1208,7 +1221,7 @@ invent observations. In View results the operator chooses Review Excel
 download, checks the member output, then downloads the workbook. Prose
 exports as text lines. This does not grant a write to the team, update
 a cloud workbook or automatically publish files on scheduled runs.
-For numbers in Slack or other messages, one reader is enough. Ask it to
+For numbers in a one-page excerpt or other messages, one reader is enough. Ask it to
 return only JSON like {"messages":[{"id":"007","text":"Sale -3 and -3"}],"gaps":[]}.
 Copy each original ID or timestamp as a string and the entire message text
 once, in order, including line breaks. Keep duplicates. Report missing IDs,

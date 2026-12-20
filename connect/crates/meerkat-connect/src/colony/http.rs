@@ -392,6 +392,24 @@ impl<'a> Accounts<'a> {
         self.optional_binding(server).is_some()
     }
 
+    // Only the registered optional read can underpin a separate, one-shot
+    // operator collection. A generic MCP route with the same URL is insufficient.
+    pub(super) fn slack_history_binding(&self, server: &Id) -> Option<HttpBinding> {
+        let app = self.slack_app()?;
+        let binding = self.optional_binding(server)?;
+        (Arc::ptr_eq(&binding.read, &app.settings.binding.read)
+            && binding.read.identity().expected_account() == Some(app.profile.account()))
+        .then_some(binding)
+    }
+
+    pub(super) fn slack_history_resolver(
+        &self,
+        server: &Id,
+    ) -> Option<Arc<dyn meerkat_mcp::McpAuthResolver>> {
+        self.slack_history_binding(server)?;
+        Some(Arc::new(self.auth.mcp_oauth_authority().ok()?))
+    }
+
     // Listing tools contacts the provider. Only execute after confirmation,
     // with the same stored account and host policy as the selected read.
     pub(super) async fn verify_optional_inputs(&self, server: &Id) -> &'static str {

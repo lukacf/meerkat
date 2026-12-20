@@ -121,14 +121,23 @@ impl PreparedRead for Guidance {
         };
         let permits = registry.permits.clone();
         let arguments = route.read.public_arguments().clone();
+        let slack = route.read.identity().server_url() == crate::provisioning::slack::ENDPOINT;
         drop(registry);
         if !permits(&scope, context) {
             return Err(denied());
         }
-        Ok(json!({
+        let mut response = json!({
             "tool": lookup.tool, "operation": scope.access.operation,
             "resource": scope.access.resource, "purpose": scope.purpose,
             "public_arguments": arguments,
-        }))
+        });
+        if slack {
+            response["guidance"] = json!(crate::portable::http::SLACK_GUIDANCE);
+            response["review_line"] = json!(format!(
+                "Please review {} on {} for {} ({}).",
+                scope.access.operation, scope.access.resource, scope.purpose, self.member
+            ));
+        }
+        Ok(response)
     }
 }

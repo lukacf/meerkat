@@ -2578,6 +2578,7 @@ for (const optional of [false, true]) {
     const startup = /sign in before choosing Deploy/;
     const later = /After deployment, open Service access and choose Review Slack secret setup/;
     assert.match(text, optional ? later : startup);
+    assert.equal(text.includes("one-time host review of channel history and threads"), optional);
     assert.doesNotMatch(text, optional ? startup : later);
     assert.ok(!button("Set Slack secret") && !button("Sign in"));
     assert.deepEqual(calls, []);

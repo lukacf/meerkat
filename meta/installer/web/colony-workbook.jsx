@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { downloadWorkbook, reviewPipeTable, reviewWorkbook, workbookSourceText } from "./colony-workbook.mjs";
-import { readerNumbers } from "./colony-numbers.mjs";
+import { messageNumbers, readerNumbers } from "./colony-numbers.mjs";
 import { NumberCheck, numberTable } from "./colony-number-check.jsx";
 
 const pageSize = 10;
@@ -104,6 +104,41 @@ export function WorkbookExport({ output, disabled, history, inputs }) {
       inputs={preview.inputs} disabled={disabled}>
       {(selected, blocked, origin) => <WorkbookTable key={origin} report={selected} disabled={disabled || blocked} close={close} />}
     </NumberCheck> : <WorkbookTable report={table} disabled={disabled} close={close} rawExtract={!!extract || !!columns} />)}
+  </section>;
+}
+
+// A fresh host read has its own preview. Do not send it through the
+// editable comparison or the member reply's text fallback.
+export function SlackHistoryWorkbook({ history, disabled, onClose }) {
+  const [preview, setPreview] = useState(false);
+  const { messages, channel_id, identity, tool, requests, complete, problem } = history;
+  const extract = React.useMemo(() => complete ?
+    messageNumbers(JSON.stringify(messages.map(({ id, text }) => ({ id, text })))) : null, [complete, messages]);
+  const replies = messages.filter(row => row.thread_ts).length;
+  const close = <button type="button" className="setup-action" disabled={disabled} onClick={onClose}>Close Slack history</button>;
+  return <section className="portable-workflows" aria-label="Slack history for Excel">
+    <h4>Slack history for Excel · <code>{channel_id}</code></h4>
+    <p>{identity} · <code>{tool}</code> · {requests} Slack {requests === 1 ? "request" : "requests"}</p>
+    {!complete ? <p role="alert">Incomplete Slack history. {problem} No workbook is available.</p> : <>
+      <p role="status">The host finished reading the available channel history and threads.
+        {" "}{messages.length} {messages.length === 1 ? "message" : "messages"} including {replies} thread {replies === 1 ? "reply" : "replies"}.</p>
+      <p>This fresh read can differ from earlier workflow results. Slack may omit deleted or inaccessible content.
+        Closing this preview discards the messages from Forge.</p>
+      <details>
+        <summary>Original messages</summary>
+        <pre tabIndex={0}>{JSON.stringify(messages, null, 2)}</pre>
+      </details>
+      {extract.error ? <p role="alert">Cannot build a number table. {extract.error}</p> : <>
+        <p>Forge calculated {extract.report.rows} {extract.report.rows === 1 ? "row" : "rows"} locally.
+          Each row keeps the message timestamp as its ID, the full text and one signed decimal.
+          Repeated numbers count, as do digits in dates, mentions and links. Commas split numbers,
+          so 1,000 gives 1 and 0, and 5-10 gives 5 and -10. Messages without numbers have no rows.</p>
+        {preview ? <WorkbookTable report={extract.report} disabled={disabled} close={close} /> :
+          <button type="button" className="setup-action primary" disabled={disabled}
+            onClick={() => setPreview(true)}>Review number table</button>}
+      </>}
+    </>}
+    {!preview && close}
   </section>;
 }
 

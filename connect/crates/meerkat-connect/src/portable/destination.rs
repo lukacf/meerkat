@@ -1307,11 +1307,10 @@ mod tests {
         let mut gate = GrantGatedTools::default();
         gate.mcp_servers
             .extend(account_names(member).map(|(name, _)| name));
-        let profile = || {
-            let mut build = SessionBuildOptions::default();
-            build.grant_gated_tools = Some(gate.clone());
-            build.resume_session = Some(session.clone());
-            build
+        let profile = || SessionBuildOptions {
+            grant_gated_tools: Some(gate.clone()),
+            resume_session: Some(session.clone()),
+            ..Default::default()
         };
         let mut empty = profile();
         source.install(member, &mut empty)?;

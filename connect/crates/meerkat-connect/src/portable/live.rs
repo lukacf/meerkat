@@ -1220,7 +1220,7 @@ mod tests {
         assert_eq!(tools.tools().len(), 2);
         live.retire(first.clone()).await?;
         assert_eq!(live.revision(), 3);
-        assert_eq!(live.rows(), [other.clone()]);
+        assert_eq!(live.rows(), std::slice::from_ref(&other));
         assert_eq!(tools.tools().len(), 1);
         assert_eq!(tools.tools()[0].name.as_str(), slots[1]);
         assert_eq!(tools.execution_binding_epoch(&slots[0]), 0);

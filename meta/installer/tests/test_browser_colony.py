@@ -227,6 +227,13 @@ async def test_finder_confirmation_only_references_the_native_preview(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+def _invalid_package_ids():
+    digest = "ab01" * 16
+    record = {"id": digest, "archive_url": "https://example.org/transit.mcpb"}
+    return (None, digest, [], [f"{n:064x}" for n in range(17)], [digest, digest], [record], [None], [1],
+            ["a" * 63], ["a" * 65], ["g" * 64], ["A" * 64], ["a" * 64 + "\n"])
+
+
 async def test_package_finder_only_accepts_distinct_registry_ids(api):
     review = (await api.post("plan")).json()
     ids = [f"{n:064x}" for n in reversed(range(16))]
@@ -237,8 +244,7 @@ async def test_package_finder_only_accepts_distinct_registry_ids(api):
         return await api.post("setup", review_id=review["review_id"], command={**preview, **changes})
 
     record = {"id": ids[0], "archive_url": "https://example.org/transit.mcpb"}
-    for invalid in (None, ids[0], [], ids + ["a" * 64], [ids[0], ids[0]], [record], [None], [1],
-                    ["a" * 63], ["a" * 65], ["g" * 64], ["A" * 64], ["a" * 64 + "\n"]):
+    for invalid in _invalid_package_ids():
         assert (await setup(package_ids=invalid)).status_code == 422
     for extra in ({"packages": [record]}, {"url": record["archive_url"]}, {"records": [record]}):
         assert (await setup(**extra)).status_code == 422
@@ -407,6 +413,7 @@ async def test_running_finder_rejects_unreviewed_inputs_before_contacting_the_ho
     question = {"model": "gpt-6.1-sol", "need": "show departures"}
     preview = {"action": "finder_preview", "mode": "keywords", **question}
     select = {"action": "finder_select", "url": "https://transit.example/mcp", "inventory_id": identifier, **question}
+    packages = {"action": "finder_packages", "package_ids": ["ab01" * 16], **question}
     draft = {**select, "action": "finder_draft", "operation": "departures", "definition_sha256": "ab01" * 16}
     query = {"action": "finder_query", "review_id": identifier, "confirm": "find"}
     instance = str(uuid4())
@@ -414,12 +421,12 @@ async def test_running_finder_rejects_unreviewed_inputs_before_contacting_the_ho
     async def reject(command):
         assert (await api.post("control", instance=instance, command=command)).status_code == 422
 
-    for command in (preview, select, draft, query):
+    for command in (preview, select, packages, draft, query):
         for field in command:
             await reject({k: v for k, v in command.items() if k != field})
             for invalid in (True, [], " "):
                 await reject({**command, field: invalid})
-        for field, value in {**preview, **draft, **query}.items():
+        for field, value in {**preview, **packages, **draft, **query}.items():
             if field not in command:
                 await reject({**command, field: value})
         for extra in ({"provider": "openai"}, {"schema": {}}, {"input_schema_json": "{}"}, {"inventory": []},
@@ -433,11 +440,17 @@ async def test_running_finder_rejects_unreviewed_inputs_before_contacting_the_ho
         await reject({**preview, "mode": mode})
     for invalid in ("é" * 129, "extra ", "two\nlines"):
         await reject({**preview, "need": invalid})
+        await reject({**packages, "need": invalid})
+    for invalid in _invalid_package_ids():
+        await reject({**packages, "package_ids": invalid})
+    for extra in ({"tool": "departures"}, {"selection_id": identifier}, {"packages": [{"name": "transit"}]},
+                  {"archive_url": "https://example.org/transit.mcpb"}):
+        await reject({**packages, **extra})
     for invalid in ("a" * 63, "A" * 64, "g" * 64):
         await reject({**draft, "definition_sha256": invalid})
     for invalid in ("Find", "find ", "search"):
         await reject({**query, "confirm": invalid})
-    for command in (select, draft):
+    for command in (select, packages, draft):
         assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
     api.client.control.assert_not_called()
     api.plan.setup.assert_not_called()
@@ -446,6 +459,9 @@ async def test_running_finder_rejects_unreviewed_inputs_before_contacting_the_ho
 @pytest.mark.parametrize("action,answer", [
     ("finder_preview", {"keywords": ["transit"]}),
     ("finder_select", {"lead": {"operation": "departures"}}),
+    ("finder_packages", {"package": {"name": "org.example/transit", "version": "1.0.0",
+                                     "archive_url": "https://example.org/transit.mcpb", "archive_sha256": "ab" * 32},
+                         "rationale": "Lists departures."}),
     ("finder_draft", {"public_arguments": {"station": "Montréal"}}),
 ])
 async def test_running_finder_requires_separate_confirmation_on_the_selected_instance(api, action, answer):
@@ -455,16 +471,19 @@ async def test_running_finder_requires_separate_confirmation_on_the_selected_ins
     fields = {
         "finder_preview": {"mode": "keywords"},
         "finder_select": source,
+        "finder_packages": {"package_ids": ["ab01" * 16]},
         "finder_draft": {**source, "operation": "departures", "definition_sha256": "ab01" * 16},
     }
     preview = {"action": action, "model": model, "need": "départs de Montréal", **fields[action]}
     review = {"finder": {"review_id": str(uuid4()), "provider": "openai", "model": model, "need": preview["need"]}}
+    if action == "finder_packages":
+        review["finder"].update(mode="packages", packages=[answer["package"]])
     query = {"action": "finder_query", "review_id": review["finder"]["review_id"], "confirm": "find"}
 
     async def control(command):
         return await api.post("control", instance=host["instance"], command=command)
 
-    controls = {"finder_models": [model], "finder_providers": {model: "openai"}}
+    controls = {"finder_models": [model], "finder_providers": {model: "openai"}, "live_package_finder": True}
     api.client.control.side_effect = [host, controls]
     assert (await control({"action": "controls"})).json() == controls
     for command in (preview, query):

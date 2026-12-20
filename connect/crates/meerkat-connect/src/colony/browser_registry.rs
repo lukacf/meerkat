@@ -320,6 +320,15 @@ impl Window {
         Ok(inventory)
     }
 
+    // Package records are append-only. A query borrows the window exclusively,
+    // so only expiry can invalidate its records while the model is answering.
+    pub(super) fn package_registry(&mut self) -> Result<&Registry> {
+        self.refresh(Instant::now());
+        self.started
+            .map(|_| &self.registry)
+            .ok_or("Choose packages from a current registry search.")
+    }
+
     pub(super) fn inspection(
         &mut self,
         inventory_id: Uuid,
@@ -387,14 +396,15 @@ impl Window {
         let now = Instant::now();
         self.refresh(now);
         let receipt = search.lookup(&self.registry).await?;
-        Ok(self.record(now, receipt))
+        self.record(now, receipt)
     }
 
-    fn record(&mut self, now: Instant, mut receipt: Receipt) -> Value {
+    fn record(&mut self, now: Instant, mut receipt: Receipt) -> Result<Value> {
         // Only a charged attempt starts the window, including a failed one.
         self.started.get_or_insert(now);
         receipt.result["registry_remaining"] = json!(receipt.remaining);
-        receipt.result
+        crate::startup_review::finder::identify_packages(receipt.result)
+            .map_err(|_| "Registry evidence unavailable")
     }
 }
 
@@ -467,6 +477,50 @@ mod tests {
             Preview::take(&mut slot, id, URL, String::as_str).err(),
             Some(MISSING_INVENTORY)
         );
+    }
+
+    #[test]
+    fn package_ids_bind_the_returned_page_without_extending_the_registry_window() {
+        use meerkat_connect::provisioning::research::registry::PackageListing;
+
+        let mut window = Window::default();
+        assert!(window.package_registry().is_err());
+        let first = Instant::now();
+        let package = PackageListing {
+            name: "org.example/manual".into(),
+            version: "1".into(),
+            archive_url: "https://example.org/manual.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"manual"),
+        };
+        let id =
+            ContentDigest::of_bytes(&toolkit_package::canonical_json(&json!(package)).unwrap());
+        let page = RegistryPageWithPackages {
+            listings: vec![],
+            packages: vec![package.clone()],
+            next_after: None,
+        };
+        let view = window
+            .record(first, reply(Ok(page), 8, 7).unwrap())
+            .unwrap();
+        assert_eq!(
+            view,
+            json!({
+                "listings":[], "packages":[package], "package_ids":[id], "registry_remaining":7
+            })
+        );
+        // A receipt alone cannot add a selection to the host's registry.
+        assert!(
+            window
+                .package_registry()
+                .unwrap()
+                .packages()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(window.started, Some(first));
+        window.started = Some(first - WINDOW);
+        assert!(window.package_registry().is_err());
+        assert!(window.started.is_none());
     }
 
     #[test]
@@ -659,7 +713,7 @@ mod tests {
         let view = reply(Ok(page), 8, 7).unwrap();
         assert_eq!(view.result, json!({"listings":[], "next_after":next}));
         assert_eq!(
-            window.record(first, view),
+            window.record(first, view).unwrap(),
             json!({"listings":[], "next_after":next, "registry_remaining":7})
         );
 
@@ -667,7 +721,9 @@ mod tests {
         window.registry.finish();
         let failure = reply(Err("transport"), 1, 0).unwrap();
         assert_eq!(
-            window.record(first + Duration::from_secs(60), failure),
+            window
+                .record(first + Duration::from_secs(60), failure)
+                .unwrap(),
             json!({"registry_failed":true, "registry_remaining":0})
         );
         assert_eq!(window.remaining(), 0);

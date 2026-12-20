@@ -161,10 +161,16 @@ pub(crate) struct Question {
 
 enum Source<'a> {
     Startup(&'a Review),
-    Live {
-        inventory: Option<&'a PublicInventory>,
-        inspection: Option<&'a PublicInspection>,
-    },
+    Live(LiveSource<'a>),
+}
+
+// A live question borrows exactly one kind of evidence from the host.
+// A registry record identifies software, never an approval to install it.
+pub(crate) enum LiveSource<'a> {
+    Keywords,
+    Inventory(&'a PublicInventory),
+    Inspection(&'a PublicInspection),
+    Packages(&'a Registry),
 }
 
 impl Review {
@@ -183,7 +189,7 @@ fn package_id(record: &Value) -> Result<ContentDigest> {
 
 // A browser can choose from previous pages but cannot supply any listing
 // contents or override a publisher, version, release URL or digest.
-pub(super) fn identify_packages(mut result: Value) -> Result<Value> {
+pub(crate) fn identify_packages(mut result: Value) -> Result<Value> {
     if let Some(rows) = result["packages"].as_array() {
         let ids = rows.iter().map(package_id).collect::<Result<Vec<_>>>()?;
         result["package_ids"] = json!(ids);
@@ -199,14 +205,18 @@ fn selected_packages(
         return Err("Choose between one and sixteen package listings.".into());
     }
     let mut records = BTreeMap::new();
-    for row in known {
+    for row in &known {
         records.insert(package_id(&json!(row))?.to_string(), row);
     }
     ids.iter()
         .map(|id| {
             records
                 .remove(id.as_str())
-                .ok_or_else(|| "Choose distinct packages listed during this review.".into())
+                .filter(|row| !row.conflicts_with(&known))
+                .cloned()
+                .ok_or_else(|| {
+                    "Choose distinct registry packages with consistent archive digests.".into()
+                })
         })
         .collect()
 }
@@ -233,7 +243,7 @@ impl Question {
         Self::new(team, config, model, need, Task::InstalledDraft(draft))
     }
 
-    pub(super) fn packages(
+    pub(crate) fn packages(
         team: &PortableTeam,
         config: &Config,
         model: String,
@@ -337,20 +347,10 @@ impl Question {
         config: &Config,
         review_id: Uuid,
         confirm: String,
-        inventory: Option<&PublicInventory>,
-        inspection: Option<&PublicInspection>,
+        source: LiveSource<'_>,
     ) -> Result<Value> {
-        self.execute(
-            team,
-            config,
-            review_id,
-            confirm,
-            Source::Live {
-                inventory,
-                inspection,
-            },
-        )
-        .await
+        self.execute(team, config, review_id, confirm, Source::Live(source))
+            .await
     }
 
     async fn execute(
@@ -399,9 +399,13 @@ impl Question {
                         Ok(json!({"public_arguments":value}))
                     })
             }
-            (Task::Packages { packages }, Source::Startup(review)) => {
-                let retained = review.registry.packages()?;
-                if packages.iter().any(|row| !retained.contains(row)) {
+            (Task::Packages { packages }, Source::Startup(Review { registry, .. }))
+            | (Task::Packages { packages }, Source::Live(LiveSource::Packages(registry))) => {
+                let retained = registry.packages()?;
+                if packages
+                    .iter()
+                    .any(|row| !retained.contains(row) || row.conflicts_with(&retained))
+                {
                     return Err(
                         "The directory results changed. Review the public question again.".into(),
                     );
@@ -428,7 +432,7 @@ impl Question {
                 Task::Public {
                     mode: mode @ Mode::Keywords,
                 },
-                _,
+                Source::Startup(_) | Source::Live(LiveSource::Keywords),
             )
             | (
                 Task::Public {
@@ -444,7 +448,8 @@ impl Question {
             (Task::Select { url, operations }, source) => {
                 let inventory = match source {
                     Source::Startup(review) => review.inventory.as_ref(),
-                    Source::Live { inventory, .. } => inventory,
+                    Source::Live(LiveSource::Inventory(inventory)) => Some(inventory),
+                    Source::Live(_) => None,
                 }
                 .filter(|i| i.endpoint() == url && i.operations() == operations)
                 .ok_or("The listing changed. Review the public question again.")?;
@@ -465,7 +470,8 @@ impl Question {
                     Source::Startup(review) => {
                         review.inspected.get(&(url.clone(), operation.clone()))
                     }
-                    Source::Live { inspection, .. } => inspection,
+                    Source::Live(LiveSource::Inspection(inspection)) => Some(inspection),
+                    Source::Live(_) => None,
                 }
                 .filter(|i| {
                     i.endpoint() == url
@@ -477,7 +483,7 @@ impl Question {
                     .await
                     .map(|args| json!({"public_arguments":args}))
             }
-            (_, Source::Live { .. }) => {
+            (_, Source::Live(_)) => {
                 return Err("This Finder question is unavailable on a running colony.".into());
             }
         };
@@ -514,6 +520,14 @@ mod tests {
             archive_sha256: ContentDigest::of_bytes(b"changed"),
             ..first.clone()
         };
+        let first_id = package_id(&json!(first))?;
+        // A different page can contradict the digest even when the operator
+        // sends just one ID. Finder must not choose between those records.
+        assert!(selected_packages(vec![first.clone(), changed.clone()], &[first_id]).is_err());
+        let changed = PackageListing {
+            archive_url: "https://example.org/weather-v2.mcpb".into(),
+            ..changed
+        };
         let known = vec![first.clone(), changed.clone()];
         let page = identify_packages(json!({"listings":[], "packages": known}))?;
         let ids: Vec<ContentDigest> = serde_json::from_value(page["package_ids"].clone())?;
@@ -527,6 +541,52 @@ mod tests {
         assert!(selected_packages(vec![first], &ids).is_err());
         assert!(selected_packages(known.clone(), &[ids[0].clone(), ids[0].clone()]).is_err());
         assert!(selected_packages(known, &[]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_packages_require_the_reviewed_registry_even_after_confirmation() -> Result<()> {
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let config = Config::default();
+        let registry = Registry::default();
+        let row = PackageListing {
+            name: "org.example/weather".into(),
+            version: "1".into(),
+            archive_url: "https://example.org/weather.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"first"),
+        };
+        let id = package_id(&json!(row))?;
+        assert!(
+            Question::packages(
+                &team,
+                &config,
+                MODEL.into(),
+                "Weather".into(),
+                &registry,
+                &[id]
+            )
+            .is_err()
+        );
+        // The selected records were available at preview, but the window
+        // supplied at confirmation no longer contains this release.
+        let task = Task::Packages {
+            packages: vec![row.clone()],
+        };
+        assert!(task.search() == Search::Off);
+        let question = Question::new(&team, &config, MODEL.into(), "Weather".into(), task)?;
+        assert_eq!(json!(question)["packages"], json!([row]));
+        let review_id = question.id();
+        let error = question
+            .query_live(
+                &team,
+                &config,
+                review_id,
+                "find".into(),
+                LiveSource::Packages(&registry),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("directory results changed"));
         Ok(())
     }
 
@@ -575,7 +635,7 @@ mod tests {
             (rerouted, &config, rerouted_id, "find"),
         ] {
             let error = question
-                .query_live(&team, host, review_id, confirm.into(), None, None)
+                .query_live(&team, host, review_id, confirm.into(), LiveSource::Keywords)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -587,7 +647,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_questions_exclude_discovery_and_packages() -> Result<()> {
+    async fn keyword_questions_exclude_discovery_and_packages() -> Result<()> {
         let team = PortableTeam::parse("launch-brief", TEAM)?;
         let config = Config::default();
         for task in [
@@ -607,7 +667,7 @@ mod tests {
             let question = Question::new(&team, &config, MODEL.into(), "Transit".into(), task)?;
             let id = question.review_id;
             let error = question
-                .query_live(&team, &config, id, "find".into(), None, None)
+                .query_live(&team, &config, id, "find".into(), LiveSource::Keywords)
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -809,7 +869,7 @@ mod tests {
             let question = Question::new(&team, &config, MODEL.into(), "Transit".into(), task)?;
             let id = question.review_id;
             let error = question
-                .query_live(&team, &config, id, "find".into(), None, None)
+                .query_live(&team, &config, id, "find".into(), LiveSource::Keywords)
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("changed"));

@@ -25,6 +25,10 @@ on:
         description: Connect after startup and pay for three extra Finder requests for keywords, operation and arguments
         type: boolean
         default: false
+      running_slack_setup:
+        description: Add an example Slack registration to a running 0.9.30 colony and restart without signing in
+        type: boolean
+        default: false
       approve_live:
         description: Pay for GPT-6.1 Sol calls and grant a ten-minute Microsoft Learn read on the disposable runner
         type: boolean
@@ -104,7 +108,8 @@ jobs:
       - name: Exercise the installed candidate with real Guide, Connect, Core and Console
         timeout-minutes: 32
         env:
-          COLONY_RUNNING_ADDITION: ${{ (inputs.running_addition || inputs.running_finder) && '1' || '0' }}
+          COLONY_RUNNING_ADDITION: ${{ (inputs.running_addition || inputs.running_finder || inputs.running_slack_setup) && '1' || '0' }}
+          COLONY_RUNNING_SLACK_SETUP: ${{ inputs.running_slack_setup && '1' || '0' }}
           COLONY_RUNNING_FINDER: ${{ inputs.running_finder && '1' || '0' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |

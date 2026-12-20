@@ -1358,6 +1358,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setError("The workflow changed. Check the current recipients before starting a new run.");
       }
       if (!registryCount(next.registry_remaining)) setKept(new Map());
+      else if (next.live_account_reads === true && next.live_slack_available !== true) {
+        // Another window may have filled the only slot since this selection.
+        setKept(current => new Map([...current].filter(([, { item }]) => !item.endpoint || !slackAddress(item.endpoint))));
+      }
       setControls(next);
     } catch (failure) {
       if (finding) {

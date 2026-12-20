@@ -142,7 +142,10 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   // A host without live account setup may offer Slack after a stop.
   // An occupied Slack slot stays occupied across restarts.
   const allowSlack = liveSlack || (canStop && !signIn);
-  const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
+  const { keyword = "", fromFinder, next, emptyPage } = registry;
+  // A controls refresh can change availability while a page is open.
+  const eligible = item => !item.endpoint || !slackAddress(item.endpoint) || (allowSlack && item.endpoint === slackEndpoint);
+  const listings = running ? registry.listings?.filter(eligible) : registry.listings;
   const [searchNumber, setSearchNumber] = useState(0);
   const finder = packageSearch && packageFinderAvailable(packageSearch.services);
   const exhausted = remaining === 0;
@@ -168,8 +171,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       // Both kinds share one running request and its continuation. Stopped
       // setup searches within the source type the operator already chose.
       const results = running ? [
-        ...(packagesOnly ? [] : result.listings.filter(item =>
-          !slackAddress(item.endpoint) || (allowSlack && item.endpoint === slackEndpoint))),
+        ...(packagesOnly ? [] : result.listings.filter(eligible)),
         ...(publicOnly ? [] : result.packages ?? []),
       ]
         : packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;

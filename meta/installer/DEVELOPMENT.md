@@ -224,7 +224,9 @@ model calls incur charges. The check follows the admitted run through
 completion, reads both outputs and verifies that the calendar is empty.
 
 The paid browser rehearsal in `tests/colony_macos_live.cjs` accepts
-`COLONY_RUNNING_SLACK_SETUP=1` on a build with live account setup. After
+`COLONY_RUNNING_SLACK_SETUP=1` with `COLONY_RUNNING_ADDITION=1` on a
+build with live account setup and restart support for new reads. Selecting
+`running_slack_setup` in the Live macOS colony workflow enables both. After
 the scheduled workflow, it uses a member’s result to add a new read,
 checks the Slack registration review, then restarts and confirms that
 the new read still requires protected setup. It uses example IDs in a

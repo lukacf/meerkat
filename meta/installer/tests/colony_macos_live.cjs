@@ -601,7 +601,7 @@ async function exercise(browser, binary, root) {
 
 async function main() {
   const [flag, binary] = process.argv.slice(2);
-  check(!runningFinder || runningAddition);
+  check(!(runningFinder || slackSetup) || runningAddition);
   check(process.argv.length === 4 && flag === '--paid' && (config ? isAbsolute(config) : key?.trim()) && isAbsolute(binary));
   process.umask(0o077);
   const { chromium } = createRequire(resolve(__dirname, '../../console/package.json'))('playwright');

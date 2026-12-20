@@ -4700,3 +4700,32 @@ for (const canStop of [false, true]) test(`a reserved Slack slot hides the short
   assert.ok(!ui.button("Keep for setup") && !ui.button(directSlack));
   assert.ok(ui.document.querySelector(accountSetup + ' option[value="slack"]').disabled);
 });
+
+for (const kept of [false, true]) test(`refresh drops a Slack result after another operator uses the slot (kept ${kept})`, async t => {
+  let available = true;
+  const ui = await mount(t, command => command.action === "controls"
+    ? { ...accountSnapshot, registry_remaining: 7, live_slack_available: available }
+    : { registry_remaining: 7, listings: [slackListing] }, false, () => assert.fail());
+  await ui.edit(".colony-running-registry input", "slack");
+  await ui.click("Search public registry for “slack”");
+  assert.ok(ui.button("Keep for setup"));
+  if (kept) await ui.click("Keep for setup");
+  available = false;
+  await ui.click("Refresh");
+  assert.ok(!ui.button("Keep for setup") && !ui.button("Remove address"));
+  assert.ok(!ui.text().includes("mcp.slack.com"));
+  assert.ok(ui.document.querySelector(accountSetup + ' option[value="slack"]').disabled);
+});
+
+test("losing the Slack slot preserves a different service chosen for setup", async t => {
+  let available = true;
+  const ui = await mount(t, command => command.action === "controls"
+    ? { ...accountSnapshot, registry_remaining: 7, live_slack_available: available }
+    : { registry_remaining: 7, listings: [runningLead] }, false, () => assert.fail());
+  await ui.edit(".colony-running-registry input", "maps");
+  await ui.click("Search public registry for “maps”");
+  await ui.click("Keep for setup");
+  available = false;
+  await ui.click("Refresh");
+  assert.ok(ui.button("Remove address") && ui.text().includes(runningLead.endpoint));
+});

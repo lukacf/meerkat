@@ -136,7 +136,7 @@ fn only_real_retirement_can_release_a_replacement() {
         assert!(owner.apply(I::Published).is_err());
         assert_eq!(
             step(&mut owner, I::PriorStillOwned),
-            [E::Failed, E::Discard]
+            [E::Failed, E::Discard { replacement: true }]
         );
         assert!(owner.apply(I::PriorReleased).is_err());
         assert_eq!(step(&mut owner, I::DiscardSettled), [E::Stopped, E::Reject]);
@@ -157,7 +157,7 @@ fn a_ready_line_cannot_be_reused_after_an_unconfirmed_stop() {
     step(&mut owner, I::Ready);
     assert_eq!(
         step(&mut owner, I::AttemptStillOwned),
-        [E::Failed, E::Discard]
+        [E::Failed, E::Discard { replacement: false }]
     );
     assert!(owner.apply(I::Waited).is_err());
     assert!(owner.apply(I::Prior { present: false }).is_err());

@@ -47,6 +47,8 @@ machine! {
             Prior { present: bool },
             PriorReleased,
             PriorStillOwned,
+            // The start no longer holds the candidate. A failed termination
+            // transfers custody to retained cleanup until a confirmed reap.
             DiscardSettled,
             Published,
         }
@@ -65,7 +67,7 @@ machine! {
             Wait,
             CheckPrior,
             EndPrior,
-            Discard,
+            Discard { replacement: bool },
             Publish,
             Accept,
             Reject,
@@ -199,7 +201,7 @@ machine! {
             guard { self.start_phase == Phase::StoppingAttempt }
             to Discarding
             emit Failed
-            emit Discard
+            emit Discard { replacement: false }
         }
         // The failed start has already returned its physical obligation
         // to retained cleanup. Do not retry beside an unconfirmed child.
@@ -245,7 +247,7 @@ machine! {
             update {}
             to Discarding
             emit Failed
-            emit Discard
+            emit Discard { replacement: true }
         }
         transition CandidateReturned {
             on input DiscardSettled

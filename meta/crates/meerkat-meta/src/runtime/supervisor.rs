@@ -424,8 +424,8 @@ impl ModuleSlots<'_> {
                         }
                     }
                 }
-                Effect::Discard => {
-                    evidence.discard(self.retained)?;
+                Effect::Discard { replacement } => {
+                    evidence.discard(self.retained, replacement)?;
                     Input::DiscardSettled
                 }
                 Effect::Publish => {
@@ -493,6 +493,7 @@ impl Evidence {
     fn discard(
         &mut self,
         cleanup: &mut module_process::RetainedModuleCleanup,
+        replacement: bool,
     ) -> Result<(), RuntimeBoundaryError> {
         let candidate = self.candidate.take().ok_or_else(protocol_error)?;
         if let Some(mut child) = candidate.child
@@ -504,9 +505,12 @@ impl Evidence {
             else {
                 return Err(protocol_error());
             };
-            detail.push_str(&format!(
-                "; failed to terminate candidate after aborted installation: {error}"
-            ));
+            let target = if replacement {
+                "replacement child after aborted respawn"
+            } else {
+                "candidate after aborted installation"
+            };
+            detail.push_str(&format!("; failed to terminate {target}: {error}"));
         }
         Ok(())
     }

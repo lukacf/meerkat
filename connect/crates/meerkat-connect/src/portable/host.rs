@@ -538,6 +538,13 @@ impl PortableTeam {
                     let (_, instructions) = members
                         .get_mut(route.member.as_str())
                         .ok_or(HostError::UnresolvedGate)?;
+                    #[cfg(feature = "colony-host")]
+                    if route.admission == HttpAdmission::OperatorGrant
+                        && route.read.identity().server_url()
+                            == crate::provisioning::slack::ENDPOINT
+                    {
+                        instructions.push(super::http::SLACK_GUIDANCE.to_owned());
+                    }
                     instructions.push(format!(
                         "For {} on {} for {}, when its tool is available, use exactly these public arguments {}.",
                         request.access.operation, request.access.resource, request.purpose,

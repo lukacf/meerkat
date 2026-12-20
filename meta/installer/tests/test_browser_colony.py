@@ -892,15 +892,17 @@ async def test_revise_build_relays_only_a_selection_and_feedback_for_separate_ho
     assert api.store.get(api.state["id"]) == api.state
 
 
-async def test_input_check_relays_only_the_reviewed_selection(api):
+@pytest.mark.parametrize("operation", ["verify_inputs", "slack_history"])
+async def test_account_review_relays_only_the_reviewed_selection(api, operation):
     host = await _deploy(api)
     api.client.control.reset_mock()
-    command = {"action": "review", "operation": "verify_inputs", "identity": "editor:main", "tool": "calendar"}
-    for field in ("server", "url", "account", "public_arguments", "grant_window", "can_verify_inputs"):
+    command = {"action": "review", "operation": operation, "identity": "editor:main", "tool": "calendar"}
+    for field in ("server", "url", "account", "public_arguments", "grant_window", "can_verify_inputs",
+                  "channel_id", "message_ts", "cursor", "can_read_slack_history"):
         response = await api.post("control", instance=host["instance"], command={**command, field: "override"})
         assert response.status_code == 422
     api.client.control.assert_not_called()
-    offer = {"review_id": str(uuid4()), "details": {"operation": "verify_inputs"}}
+    offer = {"review_id": str(uuid4()), "details": {"operation": operation}}
     api.client.control.side_effect = [host, offer]
     response = await api.post("control", instance=host["instance"], command=command)
     assert response.json() == offer

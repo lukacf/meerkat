@@ -341,7 +341,7 @@ export function SlackRegistration({ account, slack, children }) {
 }
 
 function SlackScope() {
-  return <p>Slack sign-in requests <code>channels:history</code>. This read returns one page of recent
+  return <p>Slack sign-in requests <code>channels:history</code>. Each member read requests one page of recent
     messages from one public channel. It may omit older messages and thread replies.</p>;
 }
 
@@ -455,6 +455,8 @@ function SlackRead({ draft, change, optional, scope, live }) {
     <h4>Public channel history</h4>
     <p><code>{slackEndpoint}</code> · <code>{slackOperation}</code></p>
     <SlackScope />
+    {(optional || live) && <p>For Excel, a signed-in account and an active member grant may also offer
+      a separate, one-time host review of channel history and threads under Service access.</p>}
     <p>Members and models can see the channel ID and message limit.
       {" "}{live ? "Sign in and grant access separately." : optional ? "Sign in and grant access separately after deployment." : "Sign in separately after approval."}</p>
     <Field label="Public Slack channel ID" value={draft.channel} placeholder="C123"

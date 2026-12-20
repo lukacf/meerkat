@@ -227,6 +227,32 @@ Each cell can hold up to 4,096 UTF-16 code units. If the result is too large,
 copy the original or ask for a smaller report. This workbook preserves
 the member's output, which can omit messages or contain mistakes.
 
+#### Read Slack history and threads for Excel
+
+Use **Slack channel history** for an **optional** read of one public
+channel. Sign in and separately grant the member access. Each member
+call still requests just one page. For older messages and thread replies,
+you can approve a fresh read by the host.
+
+1. Under **Service access**, choose **Review Slack history** when offered.
+   If the member requests that configured read, the same button appears
+   under its suggestion in **View results**.
+2. Check the member, active grant, channel ID and page size. Choose
+   **Read history and threads** to contact Slack. The host follows pages
+   and checks thread replies for that channel. The collection is limited
+   to 100 requests, 1,000 messages and 512 KiB.
+3. Check **Original messages**, then **Review number table**. Forge uses the
+   message timestamp as the ID and calculates the numbers in your browser.
+   Check the number rules below before choosing **Download Excel workbook**.
+   **Close Slack history** discards the preview.
+
+Only the browser receives this collection from the host. It may differ
+from a previous run. Deleted or inaccessible messages may be missing.
+If the host cannot verify coverage, access changes or Slack returns an
+unsupported page, Forge reports the incomplete read and offers no workbook.
+The Excel limits above also apply to the expanded rows. The read never
+renews access, starts a workflow or publishes a file.
+
 #### Check numbers against messages
 
 For one row per number, ask a reader to copy each message once with its
@@ -364,9 +390,11 @@ ID is the `T…` part of the browser address. Forge reads the link locally.
 It cannot verify channel visibility or grant access.
 
 In your Slack profile, choose **More → Copy member ID**. Enter the ID
-(`U456` or `W456`) and a message limit from 1 to 100. Each read requests
+(`U456` or `W456`) and a message limit from 1 to 100. Each member read requests
 one page and can miss older messages or thread replies. The member and
-its model can see the channel ID and returned messages.
+its model can see the channel ID and returned messages. For a separate
+[history and thread review for Excel](#read-slack-history-and-threads-for-excel),
+choose an optional read.
 
 If the colony is running, follow [Add a service with sign-in](#add-a-service-with-sign-in).
 The host uses a protected window for the secret.

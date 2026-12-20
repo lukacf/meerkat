@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import os
 from pathlib import Path
+import platform
 import plistlib
 import subprocess
 import sys
@@ -56,18 +57,28 @@ def prepare(folder):
     raise RuntimeError("The HTML viewer did not receive the test document")
 
 
-def launch(folder, entry):
+def launch(folder, entry, *, manual=False):
     # Run the installed Python entry point in the same isolated mode as
     # meta-forge. Authenticate files before importing anything from the bundle.
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         sys.exit("Expected isolated Python")
     bundle = entry.parent
-    if bundle.parent != folder.parent / "unpacked" or entry.name != "meta-forge":
+    if manual:
+        # An interactive trial uses a separately authenticated candidate.
+        # Never import an arbitrary launch.py from a locally selected folder.
+        trusted = Path(__file__).resolve().parents[1] / "installer/release/colony/launch.py"
+        if entry.name != "meta-forge" or (bundle / "launch.py").read_bytes() != trusted.read_bytes():
+            sys.exit("Expected the matching companion download")
+    elif bundle.parent != folder.parent / "unpacked" or entry.name != "meta-forge":
         sys.exit("Expected the runner's verified download")
-    spec = importlib.util.spec_from_file_location("colony_entry", bundle / "launch.py")
+    spec = importlib.util.spec_from_file_location("colony_entry", trusted if manual else bundle / "launch.py")
     package = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(package)
     package.verify_bundle(bundle)
+    if manual:
+        package.__file__ = str(bundle / "launch.py")
+        prepare(folder)
+        (folder / "ready").touch(mode=0o600)
     sys.path.extend([str(bundle), str(bundle / "python")])
     from launchkit import colony_browser_session as session
 
@@ -85,7 +96,16 @@ def launch(folder, entry):
     package.main()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1:2] == ["manual-slack"]:
+    root = Path.home().resolve()
+    if (sys.platform != "darwin" or platform.machine() != "arm64" or os.environ.get("CI")
+            or root.parent != Path("/tmp").resolve() or not root.name.startswith("forge-slack-")
+            or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
+            or sys.argv[3:6] != ["serve", "--colony", "--port"] or len(sys.argv) != 9
+            or sys.argv[7:] != ["--home", str(root / "forge")]):
+        sys.exit("Use the interactive Slack qualification harness on a local Apple silicon desktop")
+    launch(root / "colony-opener", Path(sys.argv[2]).resolve(strict=True), manual=True)
+elif __name__ == "__main__":
     if not (sys.platform == "darwin" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "lukacf/meerkat"):
         sys.exit("Only run on an ephemeral macOS Actions runner")

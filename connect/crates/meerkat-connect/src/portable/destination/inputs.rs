@@ -14,6 +14,12 @@ pub(super) fn matches_operation(
     operation: &str,
     args: &PublicReadArguments,
 ) -> bool {
+    matches_arguments(tools, operation, &serde_json::json!(args))
+}
+
+/// Validate a host-generated call (including opaque pagination selectors)
+/// against a single, bounded listing. This does not authorize a call.
+pub fn matches_arguments(tools: &[Arc<ToolDef>], operation: &str, args: &Value) -> bool {
     let mut matches = tools.iter().filter(|tool| tool.name.as_str() == operation);
     let Some(tool) = matches.next() else {
         return false;
@@ -25,8 +31,7 @@ pub(super) fn matches_operation(
     let mut remaining = 8192;
     serde_json::to_vec(schema).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
         && bounded_schema(schema, schema, SchemaPart::Rule, 0, &mut remaining)
-        && jsonschema::validator_for(schema)
-            .is_ok_and(|validator| validator.is_valid(&serde_json::json!(args)))
+        && jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(args))
 }
 
 #[derive(Clone, Copy)]

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedInstallation, checkedPackageSelection, checkedPublicReads, checkedReview,
+import { accessOperations, canReadSlackHistory, checkedBuildReview, checkedControls, checkedInstallation, checkedPackageSelection, checkedPublicReads, checkedReview, checkedSlackHistory,
   checkedRevisionReview, checkedRunResults, checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity,
   validProposedRead } from "./colony-reviews.mjs";
 
@@ -4774,6 +4774,143 @@ test("the reader's coverage statement remains mandatory for multiline number tab
   const { button, text } = await reviewExtract(t, JSON.stringify({ messages: fullMessages, gaps: ["older history"] }));
   assert.match(text(), /reader reported gaps/);
   assert.ok(!button("Review number table"));
+});
+
+const slackRow = { ...signedIn, origin: "https://mcp.slack.com", slack_prompt: true, can_reload_slack: true,
+  can_read_slack_history: true, active: [grant], public_arguments: { channel_id: "C789", limit: 20 } };
+const historySelection = { action: "review", operation: "slack_history", ...accessRequest };
+const historyScope = { ...slackRow.public_arguments, max_requests: 100, max_messages: 1000, max_bytes: 524288,
+  operations: ["slack_read_channel", "slack_read_thread"] };
+const historyOffer = { review_id: "history-review", summary: "Read channel and threads once.",
+  details: { deployment: "digest", operation: "slack_history", read: slackRow, history: historyScope } };
+const parentMessage = { id: "1800011111.000001", text: "No sales" };
+const replyMessage = { id: "1800011111.000002", text: "=Sale -3\nNext +2", thread_ts: parentMessage.id };
+const approvedHistory = { review_id: historyOffer.review_id, ...accessRequest, channel_id: "C789", complete: true,
+  reason: "exhausted", requests: 2, messages: [parentMessage, replyMessage] };
+
+test("Slack history needs a unique registered read and exact approval, including its active grant and bounds", () => {
+  const check = (reads, details = {}, command = historySelection) => checkedReview(
+    { ...historyOffer, details: { ...historyOffer.details, ...details } }, command, { ...runs, reads });
+  assert.ok(canReadSlackHistory(slackRow) && check([slackRow]));
+  assert.throws(() => check([slackRow, slackRow]));
+  assert.throws(() => check([slackRow], {}, { ...historySelection, channel_id: "C999" }));
+  for (const change of [{ can_read_slack_history: undefined }, { can_read_slack_history: "true" },
+    { account_phase: "reauth_required" }, { can_reload_slack: false }, { origin: "https://example.org" },
+    { gated: false }, { complete: false }, { active: [] }, { active: [grant, secondGrant] },
+    { public_arguments: { channel_id: "C789", limit: 101 } }, { public_arguments: { channel_id: "G789", limit: 1 } }]) {
+    const row = { ...slackRow, ...change };
+    assert.ok(!canReadSlackHistory(row));
+    assert.throws(() => check([row], { read: row }));
+  }
+  for (const change of [{ active: [secondGrant] }, { tool: "other" }, { identity: "other:main" }, { prompt_url: "other" }])
+    assert.throws(() => check([slackRow], { read: { ...slackRow, ...change } }));
+  for (const change of [{ channel_id: "C999" }, { limit: 10 }, { max_requests: 101 }, { max_messages: 500 },
+    { max_bytes: 1048576 }, { operations: ["slack_read_channel"] }, { thread_ts: parentMessage.id }])
+    assert.throws(() => check([slackRow], { history: { ...historyScope, ...change } }));
+});
+
+test("only the approved Slack receipt with complete chronological records can reach the table", () => {
+  const check = change => checkedSlackHistory({ slack_history: { ...approvedHistory, ...change } }, historyOffer);
+  assert.deepEqual(check({}), approvedHistory);
+  for (const change of [{ review_id: "previous" }, { channel_id: "C999" }, { tool: "other" }, { identity: "other:main" },
+    { complete: false }, { reason: "request_limit" }, { requests: 0 }, { requests: 1 }, { requests: 101 }, { requests: 1.5 },
+    { unexpected: true }, { messages: [replyMessage] }, { messages: [parentMessage, parentMessage] },
+    { messages: [replyMessage, parentMessage] }, { messages: [{ id: 1, text: "7" }] },
+    { messages: [{ ...parentMessage, extra: true }] }, { messages: [{ ...parentMessage, text: "界".repeat(180000) }] },
+    { messages: [parentMessage, replyMessage, { ...replyMessage, id: "1800011111.000003", thread_ts: replyMessage.id }] }])
+    assert.equal(check(change), null);
+  assert.ok(check({ complete: false, messages: [], reason: "coverage_gap" }).problem);
+});
+
+test("an eligible Slack source keeps separate account checks, revocation and rebuild available", () => {
+  const snapshot = checkedControls({ ...runs, reads: [slackRow] });
+  for (const operation of ["account", "verify_inputs", "login", "logout", "reload_slack", "revoke", "respawn"]) {
+    assert.ok(accessOperations(slackRow).includes(operation));
+    const row = { ...slackRow };
+    if (operation === "revoke" || operation === "respawn") {
+      for (const key of ["can_read_slack_history", "can_verify_inputs", "can_reload_slack", "account_phase", "slack_prompt"])
+        delete row[key];
+    }
+    const extra = operation === "revoke" ? { grant_id: grant.grant_id } : {};
+    const command = { ...historySelection, operation, ...extra };
+    const details = { deployment: "digest", operation, read: row, ...extra };
+    assert.ok(checkedReview({ ...review, details }, command, snapshot));
+  }
+});
+
+test("a Slack history confirmation is single-use and its messages cannot follow a change of deployment", async t => {
+  let finish;
+  const { calls, click, render, button, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, reads: [slackRow] };
+    if (command.action === "review") return historyOffer;
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await click("Review Slack history");
+  const confirm = button("Read history and threads");
+  await act(async () => { confirm.click(); confirm.click(); });
+  assert.equal(calls.filter(command => command.action === "confirm").length, 1);
+  await render("another");
+  await act(async () => finish({ slack_history: approvedHistory }));
+  assert.ok(!button("Review number table") && !text().includes(replyMessage.id));
+});
+
+test("a configured member request leads to an independent, confirmed Slack history workbook without model input", async t => {
+  const { click, button, calls, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, reads: [slackRow] };
+    if (command.action === "run_results") return withAccess(accessRequest, { text: "Claimed amount 999" });
+    if (command.action === "review") return historyOffer;
+    return { slack_history: approvedHistory };
+  });
+  await click("View results");
+  assert.ok(document.querySelector('[aria-label="Suggested service access"]').contains(button("Review Slack history")));
+  await click("Review Slack history");
+  assert.deepEqual(calls.at(-1), historySelection);
+  assert.match(text(), /C789.*slack_read_channel.*slack_read_thread.*100 requests.*1000 messages.*512 KiB.*No model/s);
+  assert.ok(!button("Download Excel workbook"));
+  await click("Read history and threads");
+  const panel = document.querySelector('[aria-label="Slack history for Excel"]');
+  assert.deepEqual(JSON.parse(panel.querySelector("pre").textContent), approvedHistory.messages);
+  assert.ok(!panel.querySelector("textarea") && !button("Download Excel workbook"));
+  await click("Review number table");
+  assert.deepEqual([...panel.querySelectorAll("td")].map(td => td.textContent),
+    [replyMessage.id, replyMessage.text, "-3", replyMessage.id, replyMessage.text, "2"]);
+  let url;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () { url = this.href; };
+  await click("Download Excel workbook");
+  const bytes = new TextDecoder().decode(await (await fetch(url)).arrayBuffer());
+  assert.ok(bytes.includes(replyMessage.text) && bytes.includes("<v>2</v>") && !bytes.includes("<f>") && !bytes.includes("Claimed amount"));
+  assert.deepEqual(calls.map(command => command.action), ["controls", "run_results", "review", "confirm"]);
+  assert.deepEqual(calls.at(-1), { action: "confirm", review_id: historyOffer.review_id });
+  await click("Close Slack history");
+  assert.ok(!text().includes(replyMessage.id) && button("Review Slack history"));
+});
+
+test("cancel, gaps, bad source data and a lost decision never export partial or stale Slack history", async t => {
+  let response;
+  const { click, button, text, calls } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, reads: [slackRow] };
+    if (command.action === "review") return historyOffer;
+    if (command.action === "cancel") return { message: "Cancelled" };
+    if (!response) throw new Error("unverified Slack details");
+    return { slack_history: { ...approvedHistory, ...response } };
+  });
+  await click("Review Slack history");
+  await click("Cancel");
+  assert.ok(!calls.some(command => command.action === "confirm"));
+  for (const [change, problem] of [
+    [{ complete: false, messages: [], reason: "message_limit" }, /Incomplete Slack history.*message limit/],
+    [{ messages: [{ ...parentMessage, text: "1e3" }] }, /unsupported number notation/],
+    [{ messages: [parentMessage] }, /No numbers/],
+    [{ channel_id: "C999" }, /could not be verified/], [null, /could not be verified/],
+  ]) {
+    response = change;
+    await click("Review Slack history");
+    await click("Read history and threads");
+    assert.match(text(), problem);
+    assert.doesNotMatch(text(), /unverified Slack details|C999/);
+    assert.ok(!button("Review number table") && !button("Download Excel workbook") && !button("Read history and threads"));
+    await click("Refresh");
+  }
 });
 
 test("Excel holds the writer download when a message extract ends before its coverage statement", async t => {

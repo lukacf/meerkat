@@ -15,6 +15,8 @@ mod public;
 mod slack;
 pub use catalog::{StartupCatalog, StartupMatch};
 #[cfg(feature = "colony-host")]
+pub use inputs::matches_arguments;
+#[cfg(feature = "colony-host")]
 pub use installed::{InstalledRead, InstalledReadSource};
 use public::PublicRead;
 #[cfg(feature = "colony-host")]

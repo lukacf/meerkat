@@ -14,6 +14,9 @@ use meerkat_mcp::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg(feature = "colony-host")]
+pub(super) const SLACK_GUIDANCE: &str = "A Slack channel tool reads only one page. For full visible history including replies or an Excel export, explain why and end your reply with the exact review line for this read, even if already granted. Only the operator can approve that separate collection. Never claim the page is complete.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HttpAdmission {
     Startup,
@@ -141,6 +144,12 @@ fn install_live(
             public_arguments: binding.read.public_arguments().clone(),
         };
         build.mcp_servers.push(binding.read.server().clone());
+        if binding.read.identity().server_url() == crate::provisioning::slack::ENDPOINT {
+            build
+                .additional_instructions
+                .get_or_insert_default()
+                .push(SLACK_GUIDANCE.to_owned());
+        }
         build.additional_instructions.get_or_insert_default().push(format!(
             "Optional read {} on {} for {}. When {} is available, use exactly these public arguments {}. If you need this unavailable read, ask the operator with the review line\n{}",
             row.operation, row.resource, row.purpose, row.name,

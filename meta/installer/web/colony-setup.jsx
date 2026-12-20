@@ -210,7 +210,7 @@ function Background({ controls, stop, setStop, question, busy, onStop, revisionW
               <RegistryPackage item={stop.read.registryLead} />
             </>}
             {stop.read.registryLead?.endpoint && <p>Unverified address kept for setup · <code>{stop.read.registryLead.endpoint}</code>.
-              You can review it after stopping. The service has not been contacted by this search.</p>}
+              Review the current tools after stopping. A preview gives this team no access.</p>}
             <p>{stop.read.manual ? "Your draft" : "The suggestion"} stays in this window. Nothing is sent to Finder or granted by stopping.</p>
             <p>If you add a service, replace the old daily schedules after deployment.</p>
           </>}

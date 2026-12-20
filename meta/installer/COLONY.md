@@ -536,6 +536,19 @@ stop and restart review in the same window.
 Keeping a result does not contact the server, download code, install
 software or grant access.
 
+When the running host offers **Check available tools before stopping**,
+you can check whether a public server has the operation you need while
+the colony keeps working. Verify the publisher and address independently.
+Type the requested hostname confirmation to list tools without an account.
+Select one operation and choose **Preview tool definition** to see its
+description and inputs. Treat them as untrusted. No tool runs.
+
+The colony shares eight listing attempts per 15 minutes, separate from
+registry searches. Each listing allows one preview within five minutes,
+or until the registry search window resets, whichever comes first.
+Only the address carries over to setup. After stopping, list the tools
+again and check the current definition before approving a source.
+
 Choose **Refresh** before reviewing a stop. Reopen **View results** for
 the same run to see a kept result again. **Hide results** discards the
 selection from those results. The stop review shows workflow

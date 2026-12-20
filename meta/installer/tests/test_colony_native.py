@@ -1,7 +1,10 @@
 """Set MEERKAT_TEST_COLONY_HOST to the absolute path of a built meerkat-colony.
 
 Exercise the native planner, detached host, Meta runtime and Core calendar.
-The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
+The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_PREVIEW=1 opts
+into a running registry lookup and a public Microsoft Learn tool listing.
+It sends no model request and calls no listed tool.
+MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
 MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks three JSON handoffs for
 a configured read awaiting a grant, a skipped source and a new read.
@@ -77,7 +80,8 @@ async def _running(client, digest, exited):
 
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
 async def test_review_deploy_reattach_and_stop_native_colony(tmp_path):
-    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True)
+    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None, extend=True,
+                    preview=os.environ.get("MEERKAT_TEST_COLONY_LIVE_PREVIEW") == "1")
 
 
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
@@ -1139,7 +1143,34 @@ async def _extend_stopped(client, team, plan, original, remember_child, schedule
     await stop(instance, exited)
 
 
-async def _exercise(home, binary, config, *, extend=False):
+async def _preview_running(client, digest, instance, before):
+    async def request(action, **fields):
+        return await client.control(digest, {"action": action, **fields}, instance)
+
+    url = "https://learn.microsoft.com/api/mcp"
+    operation = "microsoft_docs_search"
+    confirm = "inspect learn.microsoft.com"
+    assert before["preview_public"] is True and before["registry_remaining"] == 8
+    assert "error" in await request("discover", url=url, confirm=confirm)
+    page = await request("registry", keyword="microsoft-learn", confirm="search")
+    assert any(row["name"] == "com.microsoft/microsoft-learn-mcp" and row["endpoint"] == url
+               for row in page["listings"])
+    assert "error" in await request("discover", url=url, confirm="inspect microsoft.com")
+    listing = await request("discover", url=url, confirm=confirm)
+    assert listing["url"] == url and operation in listing["operations"]
+    assert "error" in await request("inspect", url=url, operation=operation, inventory_id=str(uuid4()))
+    details = await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
+    assert details["url"] == url and details["operation"] == operation
+    assert details["definition_sha256"] == "3a459423980a2de9e2ab05f526450ac53d56a3516cc0747f37f4bc9a16af325a"
+    assert "query" in details["input_schema"]["properties"]
+    assert "error" in await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
+    after = await request("controls")
+    assert after["registry_remaining"] == 7
+    for key in ("reads", "public_read_tools", "workflows", "runs", "schedules", "workflow_activity"):
+        assert after[key] == before[key]
+
+
+async def _exercise(home, binary, config, *, extend=False, preview=False):
     assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
     client = ColonyClient(home, binary, config, colony_env=env)
@@ -1213,6 +1244,8 @@ async def _exercise(home, binary, config, *, extend=False):
         instance = running["instance"]
         await _expect_rejection(reopened.control(team.digest, {"action": "stop"}, str(uuid4())))
         controls = await reopened.control(team.digest, {"action": "controls"}, instance)
+        if preview:
+            await _preview_running(reopened, team.digest, instance, controls)
         # Local excerpts have no public service receipt. A member selection
         # cannot turn a transcript into a general history endpoint.
         assert controls["public_read_tools"] == []

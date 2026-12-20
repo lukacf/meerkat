@@ -3219,3 +3219,119 @@ test("running registry handles a failed request and malformed reply without send
   assert.equal(document.querySelector(".colony-running-registry input").value, "");
   assert.deepEqual(calls.map(row => row.action), ["controls", "registry", "registry", "controls"]);
 });
+async function keepForPreview(t, respond, supported = true, lead = runningLead) {
+  const selections = [];
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [missing], registry_remaining: 8,
+      ...(supported && { preview_public: supported }) };
+    if (command.action === "run_results") return withHint(hint);
+    if (command.action === "registry") return { registry_remaining: 7, listings: [lead] };
+    return respond(command);
+  }, false, scope => selections.push(scope));
+  await ui.click("View results");
+  await ui.edit('[aria-label="Suggested service read"] .colony-running-registry input', "maps");
+  await ui.click("Search public registry for “maps”");
+  await ui.click("Keep for setup");
+  return { ...ui, selections };
+}
+
+const preview = '[aria-label="Preview public tools"]';
+const listMaps = "List tools at maps.example.com";
+const previewCommand = { action: "discover", url: runningLead.endpoint, confirm: "inspect maps.example.com" };
+const mapListing = { inventory_id: "f2fe0895-f6c6-4600-bfe0-b1bd133943f8", url: runningLead.endpoint, operations: ["maps.lookup", "maps.routes"] };
+const mapDetails = { url: runningLead.endpoint, operation: "maps.lookup", description: "Official <i>maps</i>",
+  definition_sha256: "a".repeat(64), input_schema: { type: "object", properties: { query: { type: "string" } } } };
+
+test("preview a kept public service while running and carry only the address through the stop review", async t => {
+  const { click, edit, button, document, text, calls, selections } = await keepForPreview(t, command =>
+    command.action === "discover" ? mapListing : mapDetails);
+  assert.ok(button(listMaps).disabled);
+  await edit(preview + " input", "inspect another.example.com");
+  assert.ok(button(listMaps).disabled);
+  assert.equal(calls.length, 3);
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.ok(button(listMaps).disabled);
+  assert.ok(button("Preview tool definition").disabled);
+  await edit(preview + " select", mapDetails.operation);
+  await click("Preview tool definition");
+  assert.ok(text().includes(mapDetails.description) && text().includes(mapDetails.definition_sha256));
+  assert.equal(document.querySelector(preview + " i") === null, true);
+  assert.equal(button("Preview tool definition") === undefined, true);
+  assert.ok(button("Hide results") && !selections.length);
+  assert.deepEqual(calls.slice(3), [previewCommand, { action: "inspect", url: runningLead.endpoint, operation: "maps.lookup", inventory_id: mapListing.inventory_id }]);
+  await click("Review stop for suggested read");
+  assert.deepEqual(selections, [{ ...hint, registryLead: runningLead }]);
+  await click("Remove address");
+  assert.ok(!text().includes(mapDetails.description) && !button(listMaps));
+});
+
+test("a preview needs the running host's explicit capability", async t => {
+  const { button, calls } = await keepForPreview(t, () => assert.fail(), "true");
+  assert.ok(!button(listMaps) && button("Remove address"));
+  assert.equal(calls.length, 3);
+});
+
+test("stale, failed or unrelated previews cannot replace a kept address or leak a response", async t => {
+  const replies = [
+    { ...mapListing, url: "https://elsewhere.example.com" },
+    { ...mapListing, inventory_id: undefined },
+    { ...mapListing, inventory_id: "stale" },
+    { ...mapListing, operations: ["maps.lookup", "maps.lookup"] },
+    { ...mapListing, operations: ["<script>"] },
+    mapListing, { ...mapDetails, operation: "maps.routes" },
+    mapListing, { ...mapDetails, definition_sha256: "unknown" },
+    mapListing, new Error("private host failure"),
+  ];
+  const { click, edit, text, button, document } = await keepForPreview(t, () => {
+    const result = replies.shift();
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  while (replies.length) {
+    await edit(preview + " input", previewCommand.confirm);
+    await click(listMaps);
+    if (document.querySelector(preview + " select")) {
+      await edit(preview + " select", mapDetails.operation);
+      await click("Preview tool definition");
+    }
+    assert.ok(text().includes("Could not verify the public preview"));
+    assert.ok(!text().includes("private host failure") && !text().includes(mapDetails.description));
+    assert.ok(button(listMaps).disabled && button("Remove address") && button("Hide results"));
+  }
+});
+
+test("running Slack leads point to account setup instead of offering a public preview", async t => {
+  const lead = { name: "com.slack/slack", version: "1.0", endpoint: "https://mcp.slack.com/mcp" };
+  const { text, button, calls } = await keepForPreview(t, () => assert.fail(), true, lead);
+  assert.ok(text().includes("Slack channel history") && !button("List tools at mcp.slack.com"));
+  assert.equal(calls.length, 3);
+});
+
+test("a public contact limit explains why searching again cannot help", async t => {
+  const { edit, click, text } = await keepForPreview(t, () => ({
+    error: "This colony has reached its limit of 8 public service contacts in 15 minutes.",
+  }));
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.match(text(), /Wait up to 15 minutes/);
+});
+
+test("listing for another read retires the previous operation selector on the same server", async t => {
+  let counter = 0;
+  const { edit, click, document } = await keepForPreview(t, () => ({
+    ...mapListing, inventory_id: mapListing.inventory_id.slice(0, -1) + (++counter),
+  }));
+  const upstream = '[aria-label="Suggested service read"] ' + preview;
+  await edit(upstream + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.ok(document.querySelector(upstream + " select"));
+  const local = '[aria-label="Optional reads awaiting setup"] ';
+  await edit(local + ".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  await edit(local + preview + " input", previewCommand.confirm);
+  await act(async () => [...document.querySelectorAll(local + "button")].find(b => b.textContent === listMaps).click());
+  assert.ok(document.querySelector(local + preview + " select"));
+  assert.equal(document.querySelector(upstream + " select") === null, true);
+});

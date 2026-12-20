@@ -541,6 +541,9 @@ async def test_live_read_relays_only_a_bound_request_for_host_review(api, action
     for extra in ({"grant": True}, {"grant_window": "1h"}, {"tool": "other"}, {"identity": "other:main"},
                   {"public_arguments": {}}, {"review_id": str(uuid4())}, {"confirm": "apply"}):
         assert (await control({**command, **extra})).status_code == 422
+    if action == "add_installed_read":
+        search = {"parameter": "query", "phrases": ["C++ guide"]}
+        assert (await control({**command, "public_search": search})).status_code == 422
     api.client.control.assert_not_called()
 
     for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
@@ -556,6 +559,82 @@ async def test_live_read_relays_only_a_bound_request_for_host_review(api, action
         assert api.client.control.await_count == 2
         api.client.control.assert_awaited_with(api.selection["sha256"], request, instance)
         api.client.control.reset_mock()
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_live_public_search_relays_only_exact_choices_for_host_review(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    search = {"parameter": "query", "phrases": ["Rust 1.91", "C++ guide", "azure_linux-v2"]}
+    command = {"action": "add_public_read", "member": "editor:main", "read_operation": "docs.read",
+               "resource": "docs", "purpose": "check-release", "inventory_id": str(uuid4()),
+               "url": "https://docs.example/mcp", "operation": "lookup", "definition_sha256": "ab" * 32,
+               "arguments_json": '{ "locale": "en-US" }', "result_kib": "16", "public_search": search}
+    api.client.control.reset_mock()
+
+    async def control(**changes):
+        return await api.post("control", instance=instance, command={**command, **changes})
+
+    for invalid in (None, "registry suggestion", [], {}, {"parameter": "query"}, {"phrases": ["guide"]},
+                    {**search, "grant": True}):
+        assert (await control(public_search=invalid)).status_code == 422
+    for parameter in (False, "", "1query", "a" * 65, "bad name", "locale"):
+        assert (await control(public_search={**search, "parameter": parameter})).status_code == 422
+    for phrases in ("guide", [], [False], [[]], ["x", "x"], list("123456789"), [""], ["x" * 121],
+                    [" a"], ["a "], ["a  b"], ["a\nb"], ["a -b"], ["a/b"], ["é"]):
+        assert (await control(public_search={**search, "phrases": phrases})).status_code == 422
+    body = json.dumps({**api.selection, "action": "control", "instance": instance, "command": command})
+    duplicate = body.replace('"parameter":', '"parameter":"other","parameter":')
+    response = await api.http.post(api.state["id"], content=duplicate, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    fixed = {f"arg{i}": i for i in range(15)}
+    assert (await control(arguments_json=json.dumps({**fixed, "other": 1}))).status_code == 422
+    assert (await control(confirm="apply")).status_code == 422
+    api.client.control.assert_not_called()
+
+    api.client.control.return_value = {**host, "instance": str(uuid4())}
+    assert (await control()).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    limit = {"parameter": "q" * 64, "phrases": ["x" * 120, *list("1234567")]}
+    for changes in ({}, {"arguments_json": json.dumps(fixed), "public_search": limit}):
+        request = {**command, **changes}
+        offer = {"review_id": str(uuid4()), "details": {"public_search": request["public_search"]}}
+        api.client.control.side_effect = [host, offer]
+        assert (await control(**changes)).json() == offer
+        api.client.control.assert_awaited_with(api.selection["sha256"], request, instance)
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_retire_live_read_relays_only_a_selection_for_a_fresh_running_host_review(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "retire_live_read", "identity": "editor:main", "tool": "live_minutes"}
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in command:
+        assert (await control({k: v for k, v in command.items() if k != field})).status_code == 422
+        for invalid in (True, "", " "):
+            assert (await control({**command, field: invalid})).status_code == 422
+    for extra in ({"grant_id": str(uuid4())}, {"review_id": str(uuid4())}, {"confirm": "apply"},
+                  {"can_retire": True}, {"source": {}}, {"row_sha256": "0" * 64}, {"replacement": "other"}):
+        assert (await control({**command, **extra})).status_code == 422
+    api.client.control.assert_not_called()
+
+    api.client.control.return_value = {**host, "instance": str(uuid4())}
+    assert (await control(command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    api.client.control.reset_mock()
+    offer = {"review_id": str(uuid4()), "details": {"operation": command["action"]}}
+    api.client.control.side_effect = [host, offer]
+    assert (await control(command)).json() == offer
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
     api.plan.setup.assert_not_called()
     assert api.store.get(api.state["id"]) == api.state
 

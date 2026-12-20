@@ -54,6 +54,10 @@ pub(super) enum Request {
     },
     AddPublicRead(Box<live::Addition>),
     AddInstalledRead(Box<packages::Addition>),
+    RetireLiveRead {
+        identity: String,
+        tool: String,
+    },
     CheckInstallation {
         identity: String,
         tool: String,
@@ -207,6 +211,7 @@ struct Plan<'a> {
 enum Effect<'a> {
     AddPublicRead(Value),
     AddInstalledRead(Value),
+    RetireLiveRead(Value),
     Grant(&'a Read, GrantWindow),
     Revoke(&'a Read, ToolGrantId),
     Respawn(&'a Read, String),
@@ -253,6 +258,7 @@ impl Commands {
             controls["preview_public"] = json!(true);
             if review.live_reads.is_some() {
                 controls["live_public_reads"] = json!(true);
+                controls["live_public_search"] = json!(true);
                 if packages::available(review) {
                     controls["live_installed_reads"] = json!(true);
                 }
@@ -387,7 +393,9 @@ impl Commands {
                 host.check()?;
                 if matches!(
                     effect,
-                    Effect::AddPublicRead(_) | Effect::AddInstalledRead(_)
+                    Effect::AddPublicRead(_)
+                        | Effect::AddInstalledRead(_)
+                        | Effect::RetireLiveRead(_)
                 ) {
                     self.packages.clear();
                     self.registry.clear_live();
@@ -398,7 +406,9 @@ impl Commands {
             request => {
                 if matches!(
                     request,
-                    Request::AddPublicRead(_) | Request::AddInstalledRead(_)
+                    Request::AddPublicRead(_)
+                        | Request::AddInstalledRead(_)
+                        | Request::RetireLiveRead { .. }
                 ) && self.registry(host.review).is_none()
                 {
                     return Err(STALE);
@@ -482,6 +492,9 @@ fn read_view(review: &Review, row: &Read, list: &Value, accounts: Option<&Accoun
     let mut view = operator::report(row);
     view["tool"] = json!(row.name);
     view["server"] = json!(row.mcp_server);
+    if review.allow_public && review.live_rows.contains_key(row.name.as_str()) {
+        view["can_retire"] = json!(true);
+    }
     if let (Some(accounts), Some(server)) = (accounts, row.mcp_server.as_ref())
         && let Ok(origin) = accounts.origin(server)
     {
@@ -646,6 +659,11 @@ impl<'a> Host<'a> {
     fn check(&self) -> Result<()> {
         if !self.runtime.speaks_for_composition()
             || !self.inputs.files_unchanged()
+            || self
+                .review
+                .live_reads
+                .as_ref()
+                .is_some_and(|live| live.revision() != self.review.live_revision)
             || !self
                 .review
                 .flows
@@ -760,6 +778,9 @@ impl<'a> Host<'a> {
         let mut plan = match request {
             Request::AddInstalledRead(add) => Box::pin(add.review(self, packages)).await?,
             Request::AddPublicRead(add) => Box::pin(add.review(self, registry)).await?,
+            Request::RetireLiveRead { identity, tool } => {
+                Box::pin(live::retirement(self, identity, tool)).await?
+            }
             Request::Review(access) => {
                 let row = selection(self.review, &access.identity, &access.tool)?;
                 self.access(row, &access.operation).await?
@@ -940,6 +961,11 @@ impl<'a> Host<'a> {
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
                 Box::pin(live.commit(row)).await.map_err(|_| "The live addition could not be confirmed. Refresh the colony before retrying.")?;
                 return Ok("Read added to the running colony. Review access separately before the member can use it.".into());
+            }
+            Effect::RetireLiveRead(row) => {
+                let live = self.review.live_reads.as_ref().ok_or(STALE)?;
+                Box::pin(live.retire(row)).await.map_err(|_| "The retirement could not be confirmed. Refresh the colony before retrying.")?;
+                "Read retired from the running colony. Existing schedules continue."
             }
             Effect::Grant(row, window) => {
                 let result = self

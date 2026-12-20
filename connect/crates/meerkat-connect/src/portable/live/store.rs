@@ -1,9 +1,10 @@
-//! One ordered set of live read bindings per destination generation. The
+//! One ordered log of live read changes per destination generation. The
 //! host owns the generation claim and validates sources. These records
 //! select bindings only. They cannot issue, renew or revoke Core grants.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use toolkit_store::{
     AdmissionOutcome, AdmissionRequest, RecordData, SqliteStore, StoreError, StoreKey,
     StoredRecord, ToolkitStore, Transition,
@@ -25,58 +26,115 @@ fn key(generation: Uuid) -> StoreKey {
     }
 }
 
-fn encode(generation: Uuid, rows: &[Value]) -> Result<RecordData> {
-    if generation.is_nil() || rows.is_empty() {
-        return Err(INVALID.into());
+// A retirement identifies the exact immutable add, including the source.
+// Never write a new binding over an old one, even if all grants have ended.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Event {
+    Add(Value),
+    Retire { tool: String, digest: String },
+}
+
+impl Event {
+    pub(super) fn retirement(row: &Value) -> Result<Self> {
+        Ok(Self::Retire {
+            tool: row["tool"].as_str().ok_or(INVALID)?.to_owned(),
+            digest: RecordData {
+                schema: "portable-team-live-read".into(),
+                version: 1,
+                body: row.clone(),
+            }
+            .digest()?,
+        })
     }
+}
+
+fn validate(events: &[Event]) -> Result<()> {
     let mut scopes = BTreeSet::new();
     let mut tools = BTreeSet::new();
-    let mut digests = BTreeSet::new();
-    for row in rows {
-        let field = |name: &str| {
-            row[name]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or(INVALID)
-        };
-        let scope = (field("member")?, field("operation")?, field("resource")?);
-        field("purpose")?;
-        if row.as_object().is_none_or(|obj| obj.len() != 6)
-            || !row["source"].is_object()
-            || !scopes.insert(scope)
-            || !tools.insert(field("tool")?)
-        {
-            return Err(INVALID.into());
-        }
-        // Use the store's canonical JSON digest regardless of map order.
-        let data = RecordData {
-            schema: "portable-team-live-read".into(),
-            version: 1,
-            body: row.clone(),
-        };
-        if !digests.insert(data.digest()?) {
-            return Err(INVALID.into());
+    let mut active = BTreeMap::new();
+    for event in events {
+        match event {
+            Event::Add(row) => {
+                let field = |name: &str| {
+                    row[name]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or(INVALID)
+                };
+                let scope = (field("member")?, field("operation")?, field("resource")?);
+                field("purpose")?;
+                let tool = field("tool")?;
+                if row.as_object().is_none_or(|obj| obj.len() != 6)
+                    || !row["source"].is_object()
+                    || !scopes.insert(scope)
+                    || !tools.insert(tool)
+                {
+                    return Err(INVALID.into());
+                }
+                active.insert(tool, (scope, row));
+            }
+            Event::Retire { tool, .. } => {
+                let (scope, row) = active.remove(tool.as_str()).ok_or(INVALID)?;
+                if event != &Event::retirement(row)? {
+                    return Err(INVALID.into());
+                }
+                scopes.remove(&scope);
+            }
         }
     }
-    // One append per store revision. The record checksum covers the
-    // ordered bindings and the generation, including the entire source.
+    Ok(())
+}
+
+fn encode(generation: Uuid, events: &[Event], version: u32) -> Result<RecordData> {
+    if generation.is_nil() || events.is_empty() {
+        return Err(INVALID.into());
+    }
+    validate(events)?;
+    let revision = events.len();
+    let body = match version {
+        // Preserve the exact original envelope for validation. Upgrade it
+        // only on an explicit change, under the original revision and digest.
+        1 => {
+            let rows = events
+                .iter()
+                .map(|event| match event {
+                    Event::Add(row) => Ok(row),
+                    Event::Retire { .. } => Err(INVALID),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            json!({"generation":generation,"revision":revision,"rows":rows})
+        }
+        2 => json!({"generation":generation,"revision":revision,"events":events}),
+        _ => return Err(INVALID.into()),
+    };
     Ok(RecordData {
         schema: SCHEMA.into(),
-        version: 1,
-        body: json!({"generation":generation,"revision":rows.len(),"rows":rows}),
+        version,
+        body,
     })
 }
 
-fn decode(generation: Uuid, record: &StoredRecord) -> Result<&[Value]> {
-    let rows = record.data.body["rows"].as_array().ok_or(INVALID)?;
+fn decode(generation: Uuid, record: &StoredRecord) -> Result<Vec<Event>> {
+    let events = match record.data.version {
+        1 => record.data.body["rows"]
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .cloned()
+            .map(Event::Add)
+            .collect::<Vec<_>>(),
+        2 => serde_json::from_value(record.data.body["events"].clone()).map_err(|_| INVALID)?,
+        _ => return Err(INVALID.into()),
+    };
     if record.key != key(generation)
-        || record.revision != rows.len() as u64
+        || record.revision != events.len() as u64
         || record.data.digest()? != record.content_digest
-        || record.data != encode(generation, rows)?
+        || record.data != encode(generation, &events, record.data.version)?
     {
         return Err(INVALID.into());
     }
-    Ok(rows)
+    Ok(events)
 }
 
 async fn current(store: &SqliteStore, generation: Uuid) -> Result<Option<StoredRecord>> {
@@ -87,9 +145,9 @@ async fn current(store: &SqliteStore, generation: Uuid) -> Result<Option<StoredR
     Ok(store.get(&key(generation)).await?)
 }
 
-pub(super) async fn load(store: &SqliteStore, generation: Uuid) -> Result<Vec<Value>> {
+pub(super) async fn load(store: &SqliteStore, generation: Uuid) -> Result<Vec<Event>> {
     match current(store, generation).await? {
-        Some(record) => Ok(decode(generation, &record)?.to_vec()),
+        Some(record) => decode(generation, &record),
         None => Ok(Vec::new()),
     }
 }
@@ -106,20 +164,19 @@ fn write_error(error: StoreError) -> &'static str {
 pub(super) async fn append(
     store: &SqliteStore,
     generation: Uuid,
-    previous: &[Value],
-    row: Value,
+    previous: &[Event],
+    event: Event,
 ) -> Result<()> {
     let prior = current(store, generation).await?;
-    let existing = match &prior {
+    let mut events = match &prior {
         Some(record) => decode(generation, record)?,
-        None => &[],
+        None => Vec::new(),
     };
-    if existing != previous {
+    if events != previous {
         return Err(CONFLICT.into());
     }
-    let mut rows = existing.to_vec();
-    rows.push(row);
-    let data = encode(generation, &rows)?;
+    events.push(event);
+    let data = encode(generation, &events, 2)?;
     data.validate()?;
     let key = key(generation);
     let written = if let Some(record) = prior {
@@ -151,7 +208,7 @@ pub(super) async fn append(
             AdmissionOutcome::Existing(_) => return Err(CONFLICT.into()),
         }
     };
-    if decode(generation, &written).ok() != Some(rows.as_slice()) {
+    if decode(generation, &written).ok() != Some(events) {
         return Err(UNKNOWN.into());
     }
     Ok(())
@@ -161,11 +218,18 @@ pub(super) async fn append(
 mod tests {
     use super::*;
 
-    fn binding(resource: &str, tool: &str) -> Value {
-        json!({
+    fn binding(resource: &str, tool: &str) -> Event {
+        Event::Add(json!({
             "member":"editor", "operation":"report.read", "resource":resource,
             "purpose":"daily", "tool":tool, "source":{"excerpt":resource}
-        })
+        }))
+    }
+
+    fn fields(event: &mut Event) -> &mut Value {
+        let Event::Add(row) = event else {
+            panic!("expected an add")
+        };
+        row
     }
 
     #[tokio::test]
@@ -184,7 +248,7 @@ mod tests {
         store.release_custody().await?;
         let reopened = SqliteStore::open_existing(&path)?;
         let rows = load(&reopened, generation).await?;
-        assert_eq!(rows, [first, second]);
+        assert!(rows == [first, second]);
         let other = Uuid::new_v4();
         assert!(load(&reopened, other).await?.is_empty());
         let third = binding("month", "read_three");
@@ -197,7 +261,7 @@ mod tests {
             },
             {
                 let mut changed = rows.clone();
-                changed[0]["source"]["excerpt"] = json!("edited");
+                fields(&mut changed[0])["source"]["excerpt"] = json!("edited");
                 changed
             },
         ] {
@@ -207,7 +271,7 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(load(&reopened, generation).await?, rows);
+        assert!(load(&reopened, generation).await? == rows);
         Ok(())
     }
 
@@ -220,18 +284,72 @@ mod tests {
         append(&store, generation, &[], first.clone()).await?;
         let prior = load(&store, generation).await?;
         let mut changed = binding("today", "read_two");
-        changed["purpose"] = json!("other");
-        changed["source"] = json!({"excerpt":"replacement"});
+        fields(&mut changed)["purpose"] = json!("other");
+        fields(&mut changed)["source"] = json!({"excerpt":"replacement"});
         let mut reused = binding("week", "read_one");
-        reused["member"] = json!("reviewer");
+        fields(&mut reused)["member"] = json!("reviewer");
         let mut extra = binding("week", "read_two");
-        extra["unknown"] = json!(true);
+        fields(&mut extra)["unknown"] = json!(true);
         let mut malformed = binding("week", "read_two");
-        malformed["source"] = json!("wrong type");
+        fields(&mut malformed)["source"] = json!("wrong type");
         for invalid in [first, changed, reused, extra, malformed] {
             assert!(append(&store, generation, &prior, invalid).await.is_err());
         }
-        assert_eq!(load(&store, generation).await?, prior);
+        assert!(load(&store, generation).await? == prior);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retire_exact_legacy_add_once_and_never_reuse_its_name() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let mut original = binding("today", "read_one");
+        let row = fields(&mut original).clone();
+        let key = key(generation);
+        store
+            .admit(AdmissionRequest {
+                admission_key: key.id.clone(),
+                key: key.clone(),
+                data: RecordData {
+                    schema: SCHEMA.into(),
+                    version: 1,
+                    body: json!({"generation":generation,"revision":1,"rows":[row]}),
+                },
+                events: vec![],
+                effects: vec![],
+            })
+            .await?;
+        let first = load(&store, generation).await?;
+        assert!(first == [original.clone()]);
+        assert_eq!(store.get(&key).await?.ok_or(INVALID)?.data.version, 1);
+
+        let mut changed = row.clone();
+        changed["source"]["excerpt"] = json!("not the approved call");
+        let wrong = Event::retirement(&changed)?;
+        assert!(append(&store, generation, &first, wrong).await.is_err());
+        let retire = Event::retirement(&row)?;
+        append(&store, generation, &first, retire.clone()).await?;
+        let retired = load(&store, generation).await?;
+        let record = store.get(&key).await?.ok_or(INVALID)?;
+        assert_eq!(record.data.version, 2);
+        assert_eq!(record.revision, 2);
+        assert!(retired == [original.clone(), retire.clone()]);
+        let mut tampered = record.clone();
+        tampered.data.body["events"][0]["add"]["source"]["excerpt"] = json!("changed");
+        tampered.content_digest = tampered.data.digest()?;
+        assert!(decode(generation, &tampered).is_err());
+        for invalid in [retire, original, binding("other", "read_one")] {
+            assert!(append(&store, generation, &retired, invalid).await.is_err());
+        }
+        let fresh = binding("today", "read_two");
+        assert!(
+            append(&store, generation, &first, fresh.clone())
+                .await
+                .is_err()
+        );
+        append(&store, generation, &retired, fresh).await?;
+        assert_eq!(load(&store, generation).await?.len(), 3);
         Ok(())
     }
 
@@ -253,7 +371,7 @@ mod tests {
             );
             assert_ne!(first.is_ok(), second.is_ok());
             prior.push(if first.is_ok() { a } else { b });
-            assert_eq!(load(&right, generation).await?, prior);
+            assert!(load(&right, generation).await? == prior);
         }
         Ok(())
     }
@@ -267,7 +385,7 @@ mod tests {
         append(&store, generation, &[], first.clone()).await?;
         let record = store.get(&key(generation)).await?.ok_or(INVALID)?;
         let mut altered = record.clone();
-        altered.data.body["rows"][0]["source"] = json!({"excerpt":"changed"});
+        altered.data.body["events"][0]["add"]["source"] = json!({"excerpt":"changed"});
         assert!(decode(generation, &altered).is_err());
         let mut unexpected = record.clone();
         unexpected.data.body["unknown"] = json!(false);

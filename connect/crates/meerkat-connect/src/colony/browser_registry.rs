@@ -3,7 +3,7 @@
 use super::{ContentDigest, Id, http};
 use meerkat_connect::fixed_http_read::PublicReadArguments;
 use meerkat_connect::provisioning::{
-    http::{PublicInspection, PublicInventory, PublicResultLimit},
+    http::{PublicInspection, PublicInventory, PublicResultLimit, PublicSearch},
     lead::citation,
     research::registry::{Listing, Registry, RegistryPageWithPackages, registry_after},
 };
@@ -166,6 +166,19 @@ impl<T> Preview<T> {
 
 const MISSING_INSPECTION: &str = "Inspect this exact public read again before reviewing access.";
 
+// Omission retains the fixed read. Explicit null is never a search approval.
+pub(super) fn selected_search<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<PublicSearch>, D::Error> {
+    PublicSearch::deserialize(input).map(Some)
+}
+
+pub(super) struct LiveInputs<'a> {
+    pub(super) arguments_json: &'a str,
+    pub(super) result_kib: &'a str,
+    pub(super) public_search: Option<&'a PublicSearch>,
+}
+
 fn live_inputs(
     arguments_json: &str,
     result_kib: &str,
@@ -298,8 +311,7 @@ impl Window {
         url: &str,
         operation: &Id,
         definition_sha256: &str,
-        arguments_json: &str,
-        result_kib: &str,
+        inputs: LiveInputs<'_>,
     ) -> Result<Value> {
         self.refresh(Instant::now());
         let preview = self.inspected.as_ref().ok_or(MISSING_INSPECTION)?;
@@ -312,17 +324,26 @@ impl Window {
             return Err(MISSING_INSPECTION);
         }
         listed(&self.registry.listings()?, inspection.endpoint())?;
-        let (arguments, limit) = live_inputs(arguments_json, result_kib)?;
+        let (arguments, limit) = live_inputs(inputs.arguments_json, inputs.result_kib)?;
         inspection
-            .check_arguments(&arguments)
-            .map_err(|_| "The fixed arguments do not match the inspected input schema.")?;
-        Ok(json!({
+            .check_search(&arguments, inputs.public_search)
+            .map_err(|_| match inputs.public_search {
+                Some(_) => {
+                    "Each approved phrase must fit the inspected schema with the fixed arguments."
+                }
+                None => "The fixed arguments do not match the inspected input schema.",
+            })?;
+        let mut source = json!({
             "url": inspection.endpoint(),
             "raw_operation": selected,
             "public_arguments": arguments,
             "public_definition_sha256": inspection.definition_digest(),
             "public_result_kib": limit,
-        }))
+        });
+        if let Some(search) = inputs.public_search {
+            source["public_search"] = json!(search);
+        }
+        Ok(source)
     }
 
     pub(super) fn clear_live(&mut self) {
@@ -436,10 +457,18 @@ mod tests {
         let mut window = Window::default();
         let operation = Id::new("read").unwrap();
         let digest = ContentDigest::of_bytes(b"definition");
-        assert_eq!(
-            window.validate_live(Uuid::new_v4(), URL, &operation, digest.as_str(), "{}", "16"),
-            Err(MISSING_INSPECTION)
-        );
+        let search = serde_json::from_value(json!({"parameter":"q","phrases":["Guide"]})).unwrap();
+        for public_search in [None, Some(&search)] {
+            let inputs = LiveInputs {
+                arguments_json: "{}",
+                result_kib: "16",
+                public_search,
+            };
+            assert_eq!(
+                window.validate_live(Uuid::new_v4(), URL, &operation, digest.as_str(), inputs),
+                Err(MISSING_INSPECTION)
+            );
+        }
         window.clear_live();
         assert!(window.contacts.is_empty());
         assert_eq!(window.remaining(), 8);

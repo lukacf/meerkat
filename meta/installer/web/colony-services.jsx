@@ -75,7 +75,7 @@ export function ReadOnlyCheck({ resource, confirmed, change }) {
   </label></p>;
 }
 
-function PublicSearch({ search, change, full }) {
+export function PublicSearch({ search, change, full }) {
   if (full) return <p>Remove a fixed argument to make room for public search phrases.</p>;
   if (!search) return <Action onClick={() => change({ parameter: "", phrases: [""] })}>
     Add public search phrases

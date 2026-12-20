@@ -399,8 +399,8 @@ impl<'a> LocalDeployment<'a> {
         self
     }
 
-    /// Require the append-only inventory seen at review, including zero
-    /// for an empty or fixed inventory. Check under the generation claim
+    /// Require the event revision seen at review. Zero means no live
+    /// changes have ever been made. Check under the generation claim
     /// before opening persistent accounts or committing a declaration.
     #[cfg(feature = "colony-host")]
     pub fn expect_live_revision(mut self, revision: usize) -> Self {
@@ -662,7 +662,10 @@ impl<'a> LocalDeployment<'a> {
         };
         #[cfg(feature = "colony-host")]
         if let Some(expected) = self.expected_live_revision
-            && expected != live_reads.as_ref().map_or(0, |live| live.rows().len())
+            && expected
+                != live_reads
+                    .as_ref()
+                    .map_or(0, super::live::LiveReads::revision)
         {
             return Err(SelectionError::Conflict.into());
         }
@@ -985,7 +988,58 @@ mod tests {
         assert_eq!(resumed.live_reads.unwrap().rows(), vec![row.clone()]);
         drop(resumed.prepared);
         let reopened = Box::pin(deployment(false)?.prepare(root, Start::Open, no_http)).await?;
-        assert_eq!(reopened.live_reads.unwrap().rows(), vec![row]);
+        let live = reopened.live_reads.unwrap();
+        assert_eq!(live.rows(), vec![row.clone()]);
+        live.retire(row).await?;
+        drop(live);
+        drop(reopened.prepared);
+
+        // An empty inventory after retirement is a different review from
+        // the original empty inventory. Only a new stopped-file decision
+        // may configure this scope under a different name.
+        let after = Box::pin(review()).await?.unwrap();
+        assert_eq!(after.epoch, before.epoch);
+        assert_eq!(after.live_revision, 2);
+        let append = || Start::Append {
+            epoch: after.epoch,
+            expected: Some(&selected),
+        };
+        for stale in [0, before.live_revision] {
+            assert!(
+                Box::pin(deployment(true)?.expect_live_revision(stale).prepare(
+                    root,
+                    append(),
+                    no_http
+                ))
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(Box::pin(review()).await?, Some(after));
+        let configured = Box::pin(
+            deployment(true)?
+                .expect_live_revision(after.live_revision)
+                .prepare(root, append(), no_http),
+        )
+        .await?;
+        assert!(configured.update.is_some());
+        assert_eq!(configured.selection, selected);
+        assert_eq!(
+            configured.prepared.optional_reads[0].name.as_str(),
+            "launch_decision"
+        );
+        let live = configured.live_reads.unwrap();
+        assert!(live.rows().is_empty());
+        assert_eq!(live.revision(), 2);
+        assert!(
+            live.next_tool(
+                "researcher:main",
+                "documents.read",
+                "project-documents",
+                "decision-context"
+            )
+            .is_err()
+        );
         Ok(())
     }
 

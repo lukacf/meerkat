@@ -163,7 +163,7 @@ pub(super) enum Binding {
         #[serde(default)]
         public_result_kib: PublicResultLimit,
         public_arguments: PublicReadArguments,
-        #[serde(default, deserialize_with = "selected_search")]
+        #[serde(default, deserialize_with = "browser_registry::selected_search")]
         public_search: Option<PublicSearch>,
         confirm: String,
     },
@@ -189,13 +189,6 @@ pub(super) enum Binding {
         public_arguments: PublicReadArguments,
         confirm: String,
     },
-}
-
-// Omission retains the fixed read. Explicit null is never a search approval.
-fn selected_search<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> std::result::Result<Option<PublicSearch>, D::Error> {
-    PublicSearch::deserialize(input).map(Some)
 }
 
 struct Proposal {
@@ -528,7 +521,7 @@ impl Review {
             .map_or(0, |a| a.revision.live_revision)
     }
 
-    // A live addition advances neither the selection nor the file pins.
+    // Live additions and retirements change neither the selection nor the file pins.
     // Reject a stale planner here and keep the reviewed revision for a
     // second check under the launch or declaration's own generation claim.
     pub(super) async fn checked_live_revision(

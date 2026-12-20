@@ -259,12 +259,12 @@ impl super::LocalDeployment<'_> {
         let (_mode, retry_last) =
             self.committed_mode(snapshot.definition(), &team, &current, preview)?;
         #[cfg(feature = "colony-host")]
-        let live_reads = match _mode {
-            ReadMode::Fixed => Vec::new(),
-            ReadMode::Live => self
-                .open_live(&store, expected.generation, &team)
-                .await?
-                .rows(),
+        let (live_revision, live_reads) = match _mode {
+            ReadMode::Fixed => (0, Vec::new()),
+            ReadMode::Live => {
+                let live = self.open_live(&store, expected.generation, &team).await?;
+                (live.revision(), live.rows())
+            }
         };
         if selector.current().await?.as_ref() != Some(expected) {
             return Err(CONFLICT.into());
@@ -273,9 +273,8 @@ impl super::LocalDeployment<'_> {
             revision: AdditionReview {
                 epoch: NonZeroU64::new(snapshot.epoch()).ok_or(CONFLICT)?,
                 retry_last,
-                // The append-only live store verifies one row per revision.
                 #[cfg(feature = "colony-host")]
-                live_revision: live_reads.len(),
+                live_revision,
             },
             #[cfg(feature = "colony-host")]
             live_reads,

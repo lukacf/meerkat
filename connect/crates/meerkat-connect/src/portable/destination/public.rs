@@ -11,7 +11,7 @@ use std::{num::NonZeroU64, sync::Arc};
 
 #[cfg(feature = "colony-host")]
 impl Route {
-    /// The stored source can only pin one fixed, account-free public call.
+    /// Pin one account-free operation with fixed arguments and optional phrases.
     /// Its server name comes from the tool slot assigned by the host.
     pub(super) fn live_public(row: &Value) -> Result<Self, DestinationError> {
         use super::{LiveRow, Object};
@@ -25,10 +25,19 @@ impl Route {
             public_arguments: PublicReadArguments,
             public_definition_sha256: ContentDigest,
             public_result_kib: PublicResultLimit,
+            #[serde(default, deserialize_with = "super::present")]
+            public_search: Option<PublicSearch>,
         }
 
         let binding = LiveRow::<Source>::parse(row)?;
         let Object(source) = binding.source;
+        if source
+            .public_search
+            .as_ref()
+            .is_some_and(|search| !search.fits(&source.public_arguments))
+        {
+            return Err(DestinationError::Document);
+        }
         Ok(Self {
             member: binding.member,
             operation: binding.operation,
@@ -41,7 +50,7 @@ impl Route {
             public_arguments: source.public_arguments,
             public_definition_sha256: Some(source.public_definition_sha256),
             public_result_kib: Some(source.public_result_kib),
-            public_search: None,
+            public_search: source.public_search,
             account: None,
             hosted: None,
             slack: None,

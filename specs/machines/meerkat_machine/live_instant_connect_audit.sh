@@ -49,7 +49,7 @@ tlc_run_capped live_instant_connect_audit safety "$work/log" \
   }
 grep -F 'Model checking completed. No error has been found.' "$work/log"
 grep -E 'states generated|depth of the complete state graph' "$work/log"
-for goal in active_hook_first active_claim_first active_automatic active_empty seed_pending disabled verified mismatch rejected dropped expired dropped_claim expired_claim; do
+for goal in active_hook_first active_claim_first active_automatic active_empty seed_pending disabled verified mismatch replay_lost rejected dropped expired dropped_claim expired_claim; do
   if ! grep -Fq "slot |-> \\\"$goal\\\"" "$work/reachable.dot"; then
     echo "Unreached Instant Connect witness $goal" >&2
     exit 1
@@ -89,6 +89,8 @@ PY
     fi
     echo "Detected $name with $property"
   }
+  mutate early_connect AuditModeSeparation 'model_step_count = 8 /\ ticket'\'' = [ticket EXCEPT !.automaticApplied' \
+    'model_step_count >= 3 /\ ticket'\'' = [ticket EXCEPT !.automaticApplied'
   mutate downgrade AuditModeSeparation 'auditMode = "signed" /\ locator = ""' 'auditMode = "signed"'
   mutate early_history AuditModeSeparation 'THEN Some(AuditNeutral) ELSE None' \
     'THEN Some([AuditNeutral EXCEPT !.input = <<"history">>]) ELSE None'

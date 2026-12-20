@@ -124114,7 +124114,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c64e99107a34".trim() : "";
+  const named = true ? "b17a0ebf25c0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {
@@ -126178,6 +126178,8 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     attempt.readiness = readiness;
     let sessionHint;
     if (prepared && "started" in prepared) {
+      await connecting(attempt, applyAutomaticAnswer(attempt, prepared));
+      assertOwns(attempt);
       sessionHint = await connecting(attempt, prepared.started);
       assertOwns(attempt);
     }
@@ -126393,7 +126395,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         identity: attempt.target.identity,
         request_id: attempt.requestId
       }, VOICE_CONNECT_TIMEOUT_MS);
-      const applying = prepared && ("applied" in prepared ? prepared.applied : applyAutomaticAnswer(attempt, prepared));
+      const applying = prepared && "applied" in prepared && prepared.applied;
       const raw = await connecting(attempt, applying ? Promise.all([opening, applying]).then(([raw2]) => raw2) : opening);
       assertOwns(attempt);
       attempt.active = await activatePending(attempt, parseConsolePending(raw), prepared);

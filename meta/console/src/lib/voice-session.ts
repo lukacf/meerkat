@@ -1655,6 +1655,11 @@ export function createVoiceSession(
     attempt.readiness = readiness;
     let sessionHint: string | undefined;
     if (prepared && "started" in prepared) {
+      // The provider replays startup for only a short interval. Finish
+      // admission and playback registration before starting that clock so
+      // a slow background-agent open cannot consume the verification window.
+      await connecting(attempt, applyAutomaticAnswer(attempt, prepared));
+      assertOwns(attempt);
       sessionHint = await connecting(attempt, prepared.started);
       assertOwns(attempt);
     }
@@ -1910,9 +1915,8 @@ export function createVoiceSession(
       const opening = env.rpc("meta/console/voice/open", {
         identity: attempt.target.identity, request_id: attempt.requestId,
       }, VOICE_CONNECT_TIMEOUT_MS);
-      // Remote application can overlap open, but claiming the offer and
-      // acknowledging its answer require both to have succeeded.
-      const applying = prepared && ("applied" in prepared ? prepared.applied : applyAutomaticAnswer(attempt, prepared));
+      // Only webhook startup waits for a server command after connecting.
+      const applying = prepared && "applied" in prepared && prepared.applied;
       const raw = await connecting(attempt, applying
         ? Promise.all([opening, applying]).then(([raw]) => raw)
         : opening);
@@ -2047,7 +2051,7 @@ export function createVoiceSession(
         void media.catch(() => {});
         // Signed startup applies the answer during permission and readiness.
         // Automatic startup arms the event observer now and applies the
-        // answer after attaching a silent microphone in parallel with open.
+        // answer after admission, with a silent microphone attached.
         const ticket = instant.take(attempt.target.identity);
         if (ticket) {
           const started = preparePeer(attempt, ticket);

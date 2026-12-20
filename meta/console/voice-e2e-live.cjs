@@ -872,7 +872,7 @@ function buildGateway() {
 }
 
 // The Instant Connect acceptance shares the loopback authentication, binary
-// preflight and teardown, but needs just one agent and no shell or peer tools.
+// preflight and teardown, but needs just one agent with no shell or wired peers.
 async function launchAutomaticGateway(binary, apiKey, directory, env, sessionInstructions) {
   return launchGateway(binary, apiKey, null, directory, {
     automatic: { env, sessionInstructions }, rustLog: "off",
@@ -904,11 +904,10 @@ external_addressable = true
 runtime_mode = "autonomous_host"
 peer_description = "Original background agent for the voice acceptance conversation."
 [profiles.primary.tools]
-${automatic ? `comms = false
-shell = false
+comms = true
+${automatic ? `shell = false
 [wiring]
-role_wiring = []` : `comms = true
-[profiles.keeper]
+role_wiring = []` : `[profiles.keeper]
 model = "gpt-5.5"
 external_addressable = true
 runtime_mode = "autonomous_host"

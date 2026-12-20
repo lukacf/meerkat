@@ -8,7 +8,7 @@
 \* and references are assumed unique. A conflicting key, second webhook
 \* and callback for a different ticket are checked in every state.
 \* In automatic mode the browser's session.started supplies a locator
-\* after Start. Only the provider sideband attests to the original session.
+\* after playback registration. Only the provider sideband attests to the original session.
 \* Its immutable startup record is modeled as a typed observation. Signature
 \* and transport validation themselves are outside this audit.
 \* All runtime mutations below use generated actions, including rejection
@@ -63,12 +63,12 @@ AuditInit ==
                  claims |-> 0, order |-> "", provider |-> "", locator |-> "",
                  settings |-> None, observed |-> None, admitted |-> FALSE,
                  receipt |-> FALSE, privateSent |-> FALSE, starts |-> 0,
-                 closeSent |-> FALSE, ready |-> FALSE]
+                 closeSent |-> FALSE, ready |-> FALSE, automaticApplied |-> FALSE]
 
 AuditClaim(t, key, locator) ==
     IF t.slot = "prepared" /\ key = AuditKey
        /\ ((auditMode = "signed" /\ locator = "")
-           \/ (auditMode = "automatic" /\ locator \in AuditLocators))
+           \/ (auditMode = "automatic" /\ t.automaticApplied /\ locator \in AuditLocators))
     THEN [t EXCEPT !.slot = IF t.provider = "" /\ locator = "" THEN "claimed" ELSE "handed_off",
                    !.claims = @ + 1, !.locator = locator]
     ELSE t
@@ -89,6 +89,11 @@ AuditTransport ==
           /\ ticket' = [ticket EXCEPT !.slot = "prepared",
                !.settings = IF auditMode = "automatic" THEN Some(AuditNeutral) ELSE None]
        \/ ticket' = AuditReceive(ticket, AuditHook)
+       \* Applying the answer starts a short provider replay window. The
+       \* automatic peer waits until the playback owner is ready, even
+       \* if admission takes longer than the entire window.
+       \/ auditMode = "automatic" /\ ticket.slot = "prepared" /\ ~ticket.automaticApplied
+          /\ model_step_count = 8 /\ ticket' = [ticket EXCEPT !.automaticApplied = TRUE]
        \/ model_step_count = 8
           /\ \E locator \in AuditLocators \cup {""} : ticket' = AuditClaim(ticket, AuditKey, locator)
        \/ ticket.slot = "claimed" /\ ticket.provider # ""
@@ -135,17 +140,18 @@ AuditAdmission ==
 AuditVerify ==
     /\ auditMode = "automatic" /\ ticket.slot = "admitted"
     /\ UNCHANGED vars
-    /\ \E frame \in AuditObservations :
-        LET matches ==
-            /\ frame.via = "sideband" /\ frame.event = "session.started"
-            /\ ~frame.expired
-            /\ frame.voice = AuditNeutral.voice /\ frame.client = AuditNeutral.client
-            /\ frame.delegation = AuditNeutral.delegation /\ frame.input = <<>>
-            /\ frame.marker = AuditNeutral.marker
-            /\ frame.id = ticket.locator
-            /\ frame.model = AuditNeutral.model
-        IN ticket' = [ticket EXCEPT !.observed = Some(frame),
-                      !.slot = IF matches THEN "verified" ELSE "mismatch"]
+    /\ \/ ticket' = [ticket EXCEPT !.slot = "replay_lost"]
+       \/ \E frame \in AuditObservations :
+            LET matches ==
+                /\ frame.via = "sideband" /\ frame.event = "session.started"
+                /\ ~frame.expired
+                /\ frame.voice = AuditNeutral.voice /\ frame.client = AuditNeutral.client
+                /\ frame.delegation = AuditNeutral.delegation /\ frame.input = <<>>
+                /\ frame.marker = AuditNeutral.marker
+                /\ frame.id = ticket.locator
+                /\ frame.model = AuditNeutral.model
+            IN ticket' = [ticket EXCEPT !.observed = Some(frame),
+                          !.slot = IF matches THEN "verified" ELSE "mismatch"]
 
 \* The host's answer-delivery receipt gates all private seeding. A signed
 \* pending connection gets one start and must observe session.started.
@@ -202,6 +208,12 @@ AuditExactHandoff ==
         /\ IF auditMode = "signed" THEN ticket.provider = "first" ELSE ticket.locator \in AuditLocators
 
 AuditModeSeparation ==
+    /\ ticket.automaticApplied =>
+        /\ auditMode = "automatic"
+        /\ AuditChannel \in DOMAIN live_playback_owner_by_channel
+    /\ ticket.slot = "replay_lost" =>
+        /\ ticket.admitted /\ ticket.automaticApplied /\ ticket.observed = None
+        /\ ~ticket.receipt /\ ~ticket.privateSent /\ ~ticket.ready /\ ~ticket.closeSent
     /\ auditMode = "disabled" => ticket.slot = "disabled" /\ model_step_count <= 3
     /\ auditMode # "automatic" =>
         /\ ticket.settings = None /\ ticket.locator = "" /\ ticket.observed = None
@@ -212,7 +224,7 @@ AuditModeSeparation ==
         /\ ticket.provider = "" /\ ticket.order = "" /\ ticket.starts = 0
         /\ AuditReceive(ticket, AuditHook) = ticket
         /\ AuditClaim(ticket, AuditKey, "") = ticket
-        /\ ticket.locator # "" => ticket.claims = 1 /\ model_step_count >= 8
+        /\ ticket.locator # "" => ticket.automaticApplied /\ ticket.claims = 1 /\ model_step_count >= 8
 
 AuditRelease ==
     /\ ticket.starts \in 0..1
@@ -248,7 +260,7 @@ AuditActivationRequiresAdmission ==
 
 AuditSpent ==
     [][ticket.slot \in {"dropped", "dropped_claim", "expired", "expired_claim",
-                       "mismatch", "rejected", "disabled"} => ticket' = ticket]_ticket
+                       "mismatch", "replay_lost", "rejected", "disabled"} => ticket' = ticket]_ticket
 
 AuditNoReclaim ==
     [][ticket.claims = 1 => ticket'.claims = 1 /\ ticket'.slot # "prepared"]_ticket

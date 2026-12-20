@@ -3478,6 +3478,7 @@ test("automatic Instant Connect sends only silence until activation and forwards
     assert.equal(peer.applied.length, 0);
     const apply = peer.setRemoteDescription.bind(peer);
     peer.setRemoteDescription = answer => {
+      assert.equal(h.calls.at(-1)?.method, "meta/live/playback_owner/register");
       assert.equal(peer.tracks.length, 1);
       assert.equal(peer.tracks[0].enabled, false);
       const applied = apply(answer);
@@ -3486,10 +3487,12 @@ test("automatic Instant Connect sends only silence until activation and forwards
     };
     const opening = h.controller.start(target);
     await flush();
-    assert.deepEqual(peer.applied, [ticket.answer_sdp]);
     assert.equal(h.calls.at(-1)?.method, "meta/console/voice/open");
+    await h.clock.advance(4500);
+    assert.deepEqual(peer.applied, []);
     opened.resolve({ ...pending(), webrtc_camera: true });
     await flush();
+    assert.deepEqual(peer.applied, [ticket.answer_sdp]);
     if (!early) {
       peer.channel.emit({ type: "session.created", session: startEvent.session });
       peer.channel.onmessage?.({ data: JSON.stringify(startEvent), isTrusted: false });

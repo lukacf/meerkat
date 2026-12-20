@@ -40,7 +40,7 @@ function emit(step, metrics = {}) {
 }
 
 const READ = "Please read aloud the four digits you see in the video.";
-const REPEAT = "I stopped the video. Please say the words, marble and lighthouse.";
+const REPEAT = "Please repeat exactly the words marble and lighthouse.";
 function childEnv(names) {
   return Object.fromEntries(
     names.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]),
@@ -171,7 +171,8 @@ function installVideo() {
     const result = {
       audioSent: 0,
       audioReceived: 0,
-      energy: 0,
+      bytesReceived: 0,
+      bytesSent: 0,
       frames: 0,
       videoBytes: 0,
       h264: false,
@@ -184,10 +185,13 @@ function installVideo() {
         result.videoBytes += r.bytesSent ?? 0;
         if (r.framesEncoded > 0) result.h264 = stats.get(r.codecId)?.mimeType?.toLowerCase() === "video/h264";
       }
-      if (r.type === "outbound-rtp" && r.kind === "audio") result.audioSent += r.packetsSent ?? 0;
+      if (r.type === "outbound-rtp" && r.kind === "audio") {
+        result.audioSent += r.packetsSent ?? 0;
+        result.bytesSent += r.bytesSent ?? 0;
+      }
       if (r.type === "inbound-rtp" && r.kind === "audio") {
         result.audioReceived += r.packetsReceived ?? 0;
-        result.energy += r.totalAudioEnergy ?? 0;
+        result.bytesReceived += r.bytesReceived ?? 0;
       }
     }
     const live = (kind) =>
@@ -212,6 +216,9 @@ function installVideo() {
     const digits = output
       .replace(/\b(?:zero|one|two|three|four|five|six|seven|eight|nine)\b/g, (w) => String(words.indexOf(w)))
       .replace(/\D/g, "");
+    // Chromium can report zero totalAudioEnergy while Web Audio decodes
+    // audible speech. Measure samples on this peer's actual remote track
+    // during the answer and verify traffic separately on both RTP legs.
     const samples = state.samples.filter((s) => s.peer === mark.peer && s.at >= mark.at);
     const first = outgoing.at(0)?.at ?? Infinity,
       last = outgoing.at(-1)?.at ?? Infinity;
@@ -243,7 +250,7 @@ function auditChannel(s = window.voiceAcceptance) {
   const server = Array.isArray(selected)
     ? selected.map((v) => (typeof v === "string" ? v : (v?.type ?? v?.event_type)))
     : [];
-  const marker = /^Connection reference [0-9a-f]{64}\. Do not read the reference aloud\.$/;
+  const marker = /^Wait for the user to speak\. Keep this connection reference private\. [0-9a-f]{64}$/;
   const privateSetting = (item) => {
     if (!item || typeof item !== "object") return false;
     return Object.entries(item).some(([key, value]) => {
@@ -339,16 +346,18 @@ function observe(page) {
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const stats = (page) => page.evaluate(() => window.voiceAcceptance.stats());
 
-async function question(page, encoded) {
+async function question(page, encoded, expected) {
   const before = await stats(page);
   const mark = await speakEncoded(page, [encoded]);
   await sleep(Math.ceil(mark.scheduledDurationMs));
   await page.waitForFunction(
-    (mark) => {
+    ({ mark, expected }) => {
+      // An initial acknowledgment can precede the actual answer. Keep
+      // listening to this one turn without prompting the model again.
       const state = window.voiceAcceptance.turn(mark);
-      return state.failed || (state.outputSpeech && state.settled);
+      return state.failed || (state.outputSpeech && state[expected] && state.settled);
     },
-    mark,
+    { mark, expected },
     { timeout: 25000 },
   );
   const signal = await page.evaluate((mark) => window.voiceAcceptance.turn(mark), mark);
@@ -362,7 +371,8 @@ async function question(page, encoded) {
   check(!signal.failed && signal.inputSpeech && signal.outputSpeech && signal.settled, "transcribed both directions");
   check(signal.micSamples >= 4 && signal.speakerSamples >= 4 && signal.unmuted, "audible PCM in both directions");
   check(
-    after.energy > before.energy && after.audioReceived > before.audioReceived && after.audioSent > before.audioSent,
+    after.bytesReceived > before.bytesReceived && after.bytesSent > before.bytesSent &&
+      after.audioReceived > before.audioReceived && after.audioSent > before.audioSent,
     "bidirectional audio RTP",
   );
   return { signal, after };
@@ -544,7 +554,7 @@ async function verifyMedia(page, rpc, prompts) {
     "camera sending H.264 with live audio",
   );
   phase = "digits";
-  const first = await question(page, prompts.read);
+  const first = await question(page, prompts.read, "readDigits");
 
   phase = "stop-camera";
   await button(page, "Stop sharing camera").click();
@@ -554,7 +564,7 @@ async function verifyMedia(page, rpc, prompts) {
   emit("camera-stopped", { frames: stopped.frames });
   check(!stopped.cameraLive && stopped.micLive, "camera released without ending audio");
   phase = "audio-after-video";
-  const second = await question(page, prompts.repeat);
+  const second = await question(page, prompts.repeat, "repeatedPhrase");
   check(
     second.after.frames === stopped.frames && !second.after.cameraLive && second.after.micLive,
     "zero new video after Stop",
@@ -680,7 +690,7 @@ function selfTest() {
   const start = {
     type: "session.started",
     session: {
-      instructions: "Connection reference " + "a".repeat(64) + ". Do not read the reference aloud.",
+      instructions: "Wait for the user to speak. Keep this connection reference private. " + "a".repeat(64),
       client: {
         data_channel: {
           allowed_client_events: [],

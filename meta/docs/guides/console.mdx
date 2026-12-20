@@ -1923,8 +1923,8 @@ microphone, camera and screen stay off. Preparation sends no private
 instructions or conversation history and starts no call.
 
 Click the waveform button to start. In automatic mode, the browser attaches
-a muted microphone track and applies the prepared answer while the gateway
-opens the call. The gateway checks the provider's own session record before
+a muted microphone track and applies the prepared answer after the gateway
+opens the call and registers playback. The gateway checks the provider's own session record before
 sending private context over its server connection. The browser can receive
 the startup event and live transcript updates. It cannot send provider
 commands. The microphone stays muted until the gateway activates the call
@@ -1933,6 +1933,10 @@ and the media connection is ready.
 If no preparation is ready or it has expired, you can start voice normally.
 If verification fails after startup begins, Console ends that attempt.
 Click again to start a new call.
+
+The [Console acceptance test](https://github.com/lukacf/meerkat/blob/main/meta/console/voice-instant-console-live.md)
+checks automatic startup with a local gateway and synthetic microphone and
+camera input. Its paid mode makes a real GPT Live call.
 
 **Keep an existing signed webhook.** Boolean `true` still selects
 [server startup with a signed transport event](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#start-an-instant-connect-session-from-your-server).

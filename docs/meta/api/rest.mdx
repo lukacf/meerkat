@@ -4,7 +4,7 @@ description: "HTTP endpoints for console access, experience metadata, module ins
 icon: "globe"
 ---
 
-*Mirrored from Meerkat Meta main at [072fc6b9e998](https://github.com/lukacf/meerkat/commit/072fc6b9e99899c79d2125b8f4c363b01d5a53cf) on 2026-12-19; Meta version 0.9.28 at that commit.*
+*Mirrored from Meerkat Meta main at [6f16c68bf4dc](https://github.com/lukacf/meerkat/commit/6f16c68bf4dc47d4621d3ef8a25bc32ec5c41597) on 2026-12-20; Meta version 0.9.29 at that commit.*
 
 Meta serves a REST API over HTTP using Axum. The API provides console access, runtime inspection, timeline replay, JSON-RPC ingress, legacy console send compatibility, multipart upload/send, and blob retrieval.
 
@@ -645,6 +645,31 @@ console's fetch timeout, should stay above 45 seconds.
 ### `POST /console/rpc`
 
 JSON-RPC 2.0 endpoint for console and runtime operations.
+
+For [Console voice](/meta/guides/console#start-voice-faster-with-instant-connect),
+`meta/console/voice/prepare` accepts `identity` and `offer_sdp` for the
+launch mob. It requires an authenticated caller with `agent.view` and
+`agent.send` on a writable, authoritative gateway. The response contains
+`preparation_id`, `answer_sdp` and `expires_at` (Unix seconds). Automatic
+mode also returns `startup: "automatic"`. Keep the answer in memory on
+the peer that created the offer until the user starts the call.
+
+When claiming that preparation, add `preparation_id` to the ordinary
+`live/webrtc/answer` request with the original offer and channel receipts.
+In automatic mode only, include `prepared_session_id` from the browser's
+`session.started` event. The gateway verifies the provider session
+independently. Both methods return `Cache-Control: private, no-store`.
+
+### `POST /console/voice/transport-connected`
+
+Only hosts configured with `"instant_connect": true` accept this provider
+callback. Automatic and disabled hosts return **404**. Forward the original
+body and webhook headers to the process that prepared the connection.
+The gateway verifies the webhook signature with
+`MEERKAT_LIVE_WEBHOOK_SECRET`. A Console bearer token cannot authorize a
+callback. A bad signature returns **401** and malformed signed event data
+returns **400**. A **204** response acknowledges delivery, including a
+duplicate or unrelated event. It grants no media access.
 
 ### `POST /console/rpc/multipart`
 

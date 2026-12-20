@@ -11,6 +11,8 @@ use crate::compact::SessionCompactionCadence;
 use crate::error::AgentError;
 use crate::event::AgentEvent;
 use crate::lifecycle::RunId;
+#[cfg(target_arch = "wasm32")]
+use crate::tokio;
 use crate::turn_execution_authority::TurnExecutionEffect;
 use tokio::sync::mpsc;
 

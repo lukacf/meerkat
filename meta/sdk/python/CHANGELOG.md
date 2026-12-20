@@ -4,6 +4,38 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.29
+
+### Added
+
+- Set `webrtc_camera=True` on `builder.console_voice(config, ...)` or
+  `builder.openai_live(config, ...)` to select GPT Live 1.2 for WebRTC.
+  Voice defaults to 1.1. Console asks the caller to choose a camera or
+  screen. An application with its own peer controls capture and consent.
+  See the [headless video example](examples/headless_video/README.md).
+- On `console_voice`, set `instant_connect="automatic"` to prepare
+  transport without a webhook. `True` selects signed webhook startup.
+  The independent `external_live_session_instructions` option lets a
+  trusted application use Console's registration with its own guidance.
+  Live handles can identify the previous owner in `superseded`.
+- On standalone `openai_live`, choose
+  `playback_policy="provider_managed_unmeasured"` for a speaker without
+  exact playback receipts. The default remains `caller_confirmed_snapshots`.
+
+### Breaking
+
+- In `AgentMemoryRecordUsage`, `injected_count`, `explicit_recall_count`
+  and `judged_useful_count` can be `None`. Check `usage.status` for
+  `"unreadable"` or `"unmeasured"` before doing arithmetic. Zero remains
+  a measured value. `turn_injections` remains available independently.
+
+### Fixed
+
+- When the gateway manages schedules, retries of an archive, unarchive
+  or removal report the latest applicable attempt in `schedules`.
+  Compare `operation_id`, `state` and `spec_digest` across attempts.
+  A removal count covers only that pass.
+
 ## 0.9.28
 
 ### Added

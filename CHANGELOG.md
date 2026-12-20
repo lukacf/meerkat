@@ -35,12 +35,74 @@ them.
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-20
+
 ### Breaking
 
 - Rust embedders constructing `meerkat_core::model_profile::capabilities::ModelCapabilities`
   must supply the new `google_backend_scope` field. Set it to `None` to keep
   the previous route policy. A Gemini row can restrict its catalog facts to
   specific backends with `Some(&[GoogleBackendKind::GoogleGenAi])`, for example.
+- **Rust storage maintenance.** In `meerkat_store::migrate`, handle
+  `StoreError` before acting on a directory scan. `list_realm_dirs` now
+  returns `Result<Vec<RealmDirEntry>, StoreError>`,
+  `enumerate_realm_sqlite_files` returns `Result<Vec<PathBuf>, StoreError>`,
+  and both `enumerate_maintenance_artifacts` and
+  `enumerate_maintenance_artifacts_filtered` return
+  `Result<Vec<PruneArtifact>, StoreError>`. Propagate failures with `?`.
+  For diagnostics, `enumerate_realm_sqlite_inventory` still returns
+  `RealmSqliteInventory`. Inspect `errors` and `symlinks` or call
+  `require_complete()` before using its file list.
+- **Rust turn drivers.** In `meerkat_core`, update matches on
+  `TurnExecutionInput` for `ObserveBoundaryCancellation { run_id }` and
+  `PlanBoundaryCompletion { run_id }`. Replace the unit variant
+  `TurnExecutionEffect::CheckCompaction` with
+  `TurnExecutionEffect::CheckCompaction { run_id }`. Handle
+  `BoundaryCompletionPlanned { run_id, run_hooks }` and
+  `ExtractionEntered { run_id }`. Run completion hooks only when requested.
+  The final boundary transition still determines how the run ends.
+- **Generated Rust machine types.** Update exhaustive matches in
+  `meerkat_machine_schema::catalog::dsl::meerkat_machine`,
+  `meerkat_runtime::meerkat_machine::dsl` and the
+  `meerkat_machine_kernels::generated` modules `meerkat` and
+  `meerkat_typed` (with `typed-records`).
+  - `MeerkatMachineInput`, `MeerkatMachineInputVariant`, `Input` and
+    `InputKind` add `ObserveBoundaryCancellation` and `PlanBoundaryCompletion`.
+    Each input carries a `run_id`.
+  - `MeerkatMachineEffect`, `MeerkatMachineEffectVariant`, `Effect` and
+    `EffectKind` drop `CheckCompaction` and add
+    `TurnBoundaryCompletionPlanned` and `TurnExtractionEntered`.
+    Replace `effects::CheckCompaction` with `effects::TurnCheckCompaction`.
+    The latter and `MeerkatMachineEffect::TurnCheckCompaction` now require
+    `run_id: RunId`.
+  - Removing `CheckCompaction` shifts the implicit discriminants of
+    `MeerkatMachineEffect::*`, `MeerkatMachineEffectVariant::*`, `Effect::*`
+    and `EffectKind::*` from `RecordTerminalOutcome` through
+    `LiveHeldProviderTurnAbandoned` down by one (72–280 become 71–279).
+    The corresponding `PartialOrd` positions in
+    `MeerkatMachineEffectVariant` also shift by one. Match by name and
+    rebuild numeric lookup tables.
+  - `TransitionId` adds `ObserveBoundaryCancellation`,
+    `ObserveBoundaryCancellationInertInitializing`,
+    `ObserveBoundaryCancellationInertIdle`,
+    `ObserveBoundaryCancellationInertAttached`,
+    `ObserveBoundaryCancellationInertRetired`,
+    `ObserveBoundaryCancellationInertStopped`,
+    `ObserveBoundaryCancellationInertDestroyed`, `PlanBoundaryCompletion`
+    and `EnterExtractionCancelled`.
+- **Behaviour-only change for custom schedule stores.** Implement
+  `ScheduleStore::next_action_time_utc` using one observation of the clock,
+  next occurrence and refill deadline. `ScheduleStore::list_occurrences`
+  must apply `OccurrenceFilter::matches`, order by `OccurrencePageKey::of`
+  and then apply the limit. A zero limit means an empty page. The service
+  now rejects invalid pages.
+- **Behaviour-only change for provider adapters.** Give every tool call
+  in a response a distinct, nonblank ID. Each argument refusal must name
+  one call in the batch and may appear only once for that call. A malformed
+  batch fails before any tool runs, including when resuming staged calls.
+  OpenAI-compatible Chat Completions streams must use a single choice,
+  identify parallel fragments by index and supply a finish reason for
+  pending tool calls. For plain text, a finish reason or `[DONE]` suffices.
 
 ### Added
 
@@ -54,6 +116,55 @@ them.
 - The native Gemini API supports explicit selection of `gemini-helium`.
   Use `reasoning_effort` to choose from `minimal`, `low`, `medium`, `high`
   and `xhigh`. The Gemini default remains `gemini-4-neon`.
+- **Instant Connect** lets a Rust host prepare a GPT Live WebRTC connection
+  before the call. Automatic startup needs no webhook. The host checks the
+  provider's startup event on the sideband. Server-controlled startup uses
+  a signed webhook. Both paths keep private instructions and chat history
+  out of preparation.
+- Rust hosts can use `ScheduleService::selected_by_target` to change a
+  schedule only while its target and labels still match the selection.
+  Use `as_observed` when the entire row must match. The returned
+  `SelectedSchedule` can update and resume the schedule in one write.
+- In Forge, design a team with the Guide, review the proposal and deploy
+  it from the browser. Open the running team in Meta Console. Run a
+  workflow once or review its schedule, inspect earlier runs and verify
+  the sources behind a workbook export.
+- Connect can help a running team find a missing service or local package.
+  Inspect the proposed operation and its inputs before granting access.
+  A recommendation leaves the decision with the operator.
+- Embedded Connect hosts can opt into registry recommendations and
+  receive the session, run and tool call behind each suggestion. Review
+  fresh access requests for attached servers after an earlier grant expires.
+- If you review several tools before resuming a Connect task, the next
+  continuation identifies all newly available tools. Each operation still
+  needs its own permissions.
+
+### Fixed
+
+- Anthropic and Gemini replay the original tool argument objects. If a
+  stored value cannot be represented as a JSON object, replay reports
+  an invalid request instead of silently substituting empty arguments.
+- A delayed cancellation for an earlier run can no longer interrupt its
+  successor. The runtime checks compaction once against the measured
+  request and rebuilds that request if compaction changes its contents.
+- A late session builder or cleanup callback cannot take over a newer
+  attempt to restore the same actor. Recovery checks the original claim
+  before attaching an executor or releasing its resources.
+- Scheduled work stays visible when a refill becomes a pending occurrence.
+  Memory and SQLite stores now use the same wake rules for due work and
+  expired leases. Paging by due time preserves distinct occurrences across
+  schedule revisions.
+- Storage maintenance checks realm manifests before archiving or pruning,
+  even when different realm IDs share a directory spelling. Incomplete
+  scans report the affected paths. Correct the storage fault and repeat the
+  dry run before applying changes.
+- Reopening GPT Live now marks earlier chat messages as history, including
+  completed requests preserved word for word. This helps prevent a second
+  spoken answer while the caller is still silent.
+- WorkGraph uses the recorded lifecycle to decide whether an item has
+  ended. If a claim scan cannot classify a relevant item, it reports the
+  missing evidence. A worker can no longer resume on the assumption that
+  such a scan found no open claims.
 
 ## [0.9.28] - 2026-12-19
 
@@ -64230,7 +64341,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.28...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.29...HEAD
+[0.9.29]: https://github.com/lukacf/meerkat/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/lukacf/meerkat/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/lukacf/meerkat/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26

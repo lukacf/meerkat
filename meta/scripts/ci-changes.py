@@ -245,7 +245,7 @@ FEATURE_PATHS = {
 # crates/ file a console, flow editor or SDK test reads, runs the same lanes.
 LANE_INPUTS = (
     # The bundles the backends embed and the browser lanes serve.
-    ("crates/meerkat-meta/console-dist/", {"console"}),
+    ("crates/meerkat-meta/console-dist/", {"console", "voice"}),
     ("crates/meerkat-meta/flow-editor-dist/", {"flow_editor"}),
     # The console backends, and the HTTP console and aggregator they serve.
     ("crates/meerkat-meta/examples/", {"console"}),
@@ -280,7 +280,7 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
     # Data the inputs above or feature-gated code embed or load, and the
     # fixtures the console's voice session tests and the Python SDK tests read.
-    ("crates/meerkat-meta/assets/release-targets.json", {"console"}),
+    ("crates/meerkat-meta/assets/release-targets.json", {"console", "voice"}),
     ("crates/meerkat-meta/src/adaptive_layer_decision.schema.json", {"flow_editor"}),
     ("crates/meerkat-meta/tests/fixtures/console_voice_v1.json", {"console"}),
     # The member reference cases the console core package's test parses
@@ -294,7 +294,7 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/console_aggregator/types.rs", {"console"}),
     ("crates/meerkat-meta/src/console_audit.rs", {"console"}),
     ("crates/meerkat-meta/tests/fixtures/application_tool_policies_init_params.json", {"python"}),
-    ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python"}),
+    ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python", "voice"}),
     # The member release contract: the gateway rows and both SDK suites
     # assert its request and answer shapes (the TypeScript suite runs on
     # every pull request).

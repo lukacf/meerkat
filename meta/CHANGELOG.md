@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-20
+
 ### Added
 
 - Set `console_voice.webrtc_camera` to `true` on the gateway to select
@@ -16,12 +18,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `rpc_gateway`. Hosts that supply their own WebRTC peer can select 1.2
   with `runtime_options.openai_live.webrtc_camera` instead. The host
   retains control of the source and its permissions.
+- In an active Console voice call, choose **Camera** or **Screen** and
+  grant browser access to share one source at a time. Screen sharing
+  excludes system audio. Muting the microphone leaves video on. Choose
+  **Stop** to end sharing and keep talking. A replacement call needs
+  fresh consent.
+- **Instant Connect** can prepare a short-lived WebRTC connection for the
+  focused chat before you start a call. Preparation sends transport details
+  to OpenAI without opening devices, sending chat history or starting a
+  conversation. It is off by default and independent of video. Set `instant_connect`
+  to `"automatic"` for outbound-only startup. See the
+  [Console setup guide](docs/guides/console.mdx) for this mode and the
+  separate signed webhook option.
+- Applications can share Console's Live registration through
+  `runtime_options.console_voice.external_live.session_instructions` in
+  `rpc_gateway`. Provide separate trusted instructions for the application.
+  A standalone `openai_live` host with continuous audio can select
+  `playback_policy: "provider_managed_unmeasured"` when it cannot confirm
+  how much the listener heard.
+- Open a team in Meta Console after deploying it from Forge. Use Forge
+  to review the deployment, check workflow results and resume a stopped
+  team from its reviewed configuration.
+- Ask the Guide to interview you before proposing a team. Review a
+  privately saved result and send feedback to its original workflow
+  for a revision. You choose whether to save the new result.
 
 ### Breaking
 
-- Rust hosts constructing `meerkat_meta::public_live_config::PublicLiveRegistration`
-  directly must add `webrtc_camera: false` to keep their current behavior.
-  Existing JSON configurations can omit this field.
+- **Rust Live hosts.** Add both `webrtc_camera: false` and
+  `instant_connect: InstantConnectMode::Disabled` to `meerkat_meta::public_live_config::PublicLiveRegistration`
+  literals to keep existing behavior. Import `InstantConnectMode` from
+  the same module. JSON can omit both. Use
+  `PublicLiveRegistration::parse_console` for Console options. Standalone
+  `openai_live` rejects `instant_connect`.
+- **Rust memory providers.** Pass the realm that served the read to
+  `AgentMemoryProvider::mark_usage` before the revision IDs and event.
+  Update overrides to accept `realm: &str` after `&self`. Some marks
+  can succeed even if the batch returns an error. Replaying the whole
+  batch can double-count them.
+- **Memory readers.** `MemoryRecord.usage` now holds `RecordUsage`.
+  Convert measured `UsageStats` with `.into()` and read them with
+  `record.usage.counts()`. When lifetime counts are unavailable, the
+  gateway returns only `turn_injections` and a status of `unmeasured`
+  or `unreadable`. Upgrade clients that expect numeric lifetime counts.
+  Python reports missing counts as `None` and TypeScript as `null`.
+- **Announcement delivery in Rust.** Implementations of
+  `NativeDelivery::input` now return `Result<Option<InputReading>, NativeUnavailable>`.
+  Construct the reading with `InputReading::from_runtime` for a Core
+  receipt observation or `InputReading::from_peer` for a peer frame.
+- **Custom announcement stores in Rust.** Stores with role children
+  must implement `AnnouncementStore::role_child_registrations`. The
+  default returns an error if children exist without a matching read.
+  Stores that support reusing IDs after pruning need the declaration
+  read, put and cancel methods described in the upgrade guide.
+- **Held startup in Rust.** Exhaustive matches must handle
+  `HeldBootstrapRefusal::HostInterrupted` and
+  `HeldCompletionOutcome::Interrupted` when a host callback unwinds.
+- **Rust module hosts.** Handle `RuntimeMutationError::Stopped` in
+  exhaustive matches. A runtime that has shut down refuses both
+  module starts and changes to discovery.
+
+### Fixed
+
+- Retrying an archive, unarchive or removal reports the current schedule
+  attempt while the identity change still applies. A removal counts only
+  schedules ended on that pass. Console keeps **Try again** available
+  when work remains. An older request cannot change a schedule that now
+  targets someone else.
+- Checking a turn ticket or waiting for its result no longer displaces
+  another live ticket. A settled ticket expires after ten minutes even
+  on an idle gateway. An `unknown` result means the gateway has no current
+  record for this identity. Check the original work before resubmitting.
+- Memory usage updates stay in the realm that served the read. Concurrent
+  updates preserve counts, and delayed updates keep the later timestamp.
+  Console excludes unmeasured records from usefulness rankings.
+- The live and offline views of orders between teams now agree about
+  which handoffs still need attention. If an unsent offer expires during
+  the receiving team's lookup, the sender sees `declined` with reason `offer_expired` and the
+  recipient gets no new order.
+- Announcement results now use the recorded turn outcome. If a peer
+  reports a malformed outcome, the result stays unknown. A phase alone
+  can no longer establish whether a turn ended without a receipt.
+- An announcement template can change only the subscriptions it installed.
+  An independent subscription keeps its settings even if it occupies a
+  proposed child ID. Pruning a cancelled registration no longer causes
+  an unchanged declaration to recreate it.
+- When an operator resumes a child and later pauses it, resuming the
+  template leaves the operator's pause in place, even after a restart.
+  Dropping or changing a declaration leaves a new runtime subscription
+  that reused the old ID alone.
+- Held startup keeps the original reason for an abort. A later timeout
+  cannot obscure a host refusal. An interrupted callback releases its
+  place so another attempt can start after cleanup.
+- A ready module can replace its predecessor only after the previous
+  process has stopped. If cleanup is pending, retrying the start in the
+  gateway checks that module's process again before launching it.
 
 ## [0.9.28] - 2026-12-19
 

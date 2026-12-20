@@ -61,6 +61,10 @@ SDK_STRING_ALLOWLIST: dict[str, str] = {
         "registered callback tool (crates/meerkat-rpc/src/callback_dispatcher.rs); "
         "never a client-callable catalog method"
     ),
+    "video/h264": (
+        "WebRTC codec MIME type compared with RTCRtpCodec.mimeType in "
+        "sdks/typescript/src/live_webrtc.ts when selecting H.264"
+    ),
     "lukacf/meerkat": (
         "GitHub repository slug used by the TypeScript client's release "
         "metadata lookup (sdks/typescript/src/client.ts MEERKAT_REPO); "

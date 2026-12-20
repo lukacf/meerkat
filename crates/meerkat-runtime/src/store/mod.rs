@@ -6973,6 +6973,13 @@ pub trait RuntimeStoreWriteFence: Send + Sync {
     }
 }
 
+/// One subject cut under the backend's actual tool-grant writer fence.
+/// The store carries only opaque grant bytes, as in `list_tool_grants`.
+pub struct FencedToolGrants {
+    pub rows: std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>>,
+    pub guard: Box<dyn Send>,
+}
+
 /// Which entry of a [`RuntimeStoreWriteFence`] a fenced write goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FenceEntry {
@@ -11780,6 +11787,17 @@ pub trait RuntimeStore: Send + Sync {
     async fn load_tool_grant(&self, grant_id: &str) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         let _ = grant_id;
         Err(RuntimeStoreError::Unsupported("load_tool_grant".into()))
+    }
+
+    /// Read every supplied subject together while excluding grant writers.
+    /// The guard must cover new rows as well as changes through other store
+    /// handles until dropped. Backends unable to prove this refuse.
+    async fn fence_tool_grants(
+        &self,
+        subjects: &[String],
+    ) -> Result<FencedToolGrants, RuntimeStoreError> {
+        let _ = subjects;
+        Err(RuntimeStoreError::Unsupported("fence_tool_grants".into()))
     }
 
     /// Every grant row filed under `subject_key`, as `(grant_id, row)` in

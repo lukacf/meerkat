@@ -890,18 +890,62 @@ impl McpRouterAdapter {
         let router = router
             .as_mut()
             .ok_or_else(|| "MCP router has been shut down".to_string())?;
-        let state = router
-            .stage_add_governed_attempt(config, authority)
+        let attempt = router
+            .stage_add_governed_attempt(config, authority, |state| {
+                Some(meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
+                    server.clone(),
+                    Arc::new(crate::attempt::RouterAttemptObserver::new(
+                        Arc::downgrade(self),
+                        server,
+                        state,
+                    )),
+                ))
+            })
             .map_err(|error| error.to_string())?;
         self.sync_router_projection(router);
-        Ok(meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
-            server.clone(),
-            Arc::new(crate::attempt::RouterAttemptObserver::new(
-                Arc::downgrade(self),
-                server,
-                state,
-            )),
-        ))
+        attempt.ok_or_else(|| "the attachment attempt has no observer".to_owned())
+    }
+
+    /// Retire this exact installed attempt through the ordinary generated
+    /// removal boundary. The actor supplies its own grant gate. Keep the
+    /// router write lock through comparison, staging and application, and
+    /// the backend writer fence through the accepted remove intent. Process
+    /// close and drain may complete later.
+    pub async fn retire_gated_attempt(
+        &self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        gate: &meerkat_core::tool_grant::ToolGrantGate,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        let stale = || LiveMcpAttachError::Refused(McpAttachmentRefusal::NotCurrent);
+        let server = attempt.server();
+        if !gate.install().gates_server(server) {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        let mut router = self.router.write().await;
+        let router = router.as_mut().ok_or_else(stale)?;
+        if !router.installed_attempt_is_current(attempt) {
+            return Err(stale());
+        }
+        let names = router.retirement_tool_names(server);
+        let fence = gate
+            .grants()
+            .hold_ungranted_mcp_server(server, &names)
+            .await
+            .map_err(LiveMcpAttachError::Refused)?;
+        self.refuse_if_closing().map_err(|_| stale())?;
+        if !router.installed_attempt_is_current(attempt) {
+            return Err(stale());
+        }
+        let committed = router.commit_installed_removal(server);
+        drop(fence);
+        let result = match committed {
+            Ok(transition) => router.finish_installed_removal(transition).await,
+            Err(error) => Err(error),
+        };
+        self.execution_binding_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sync_router_projection(router);
+        result.map_err(|error| LiveMcpAttachError::Stage(error.to_string()))
     }
 
     /// Process arrived connection results as lifecycle polling does, leaving
@@ -4686,7 +4730,9 @@ mod tests {
         #[tokio::test]
         async fn a_current_same_name_connection_does_not_satisfy_a_newer_attempt() {
             let adapter = Arc::new(McpRouterAdapter::new(generated_surface_router()));
-            let first = stage(&adapter, &listing_server("same", &["echo"])).await;
+            let mut mapped = listing_server("same", &["echo"]);
+            mapped.tool_names.insert("echo".into(), "lookup".into());
+            let first = stage(&adapter, &mapped).await;
             adapter.apply_staged().await.expect("apply first");
             let McpAttachmentReadiness::Usable {
                 connection_generation,
@@ -4694,9 +4740,35 @@ mod tests {
             else {
                 panic!("the first attempt installs");
             };
-            // Never answers the handshake: stays connecting.
+            let eligible = async |attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt| {
+                adapter
+                    .router
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("live router")
+                    .installed_attempt_is_current(attempt)
+            };
+            assert!(eligible(&first).await);
+            assert_eq!(
+                adapter
+                    .router
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("live router")
+                    .retirement_tool_names("same"),
+                std::collections::BTreeSet::from([meerkat_core::types::ToolName::from("lookup")])
+            );
+            // Never answers the handshake: stays connecting. A withdrawal
+            // cannot overtake either a staged or a connecting replacement,
+            // even though the first attempt still serves its operation.
             let second = stage(&adapter, &shell_server("same", "sleep 60")).await;
+            assert!(!eligible(&first).await);
+            assert!(!eligible(&second).await);
             adapter.apply_staged().await.expect("apply second");
+            assert!(!eligible(&first).await);
+            assert!(!eligible(&second).await);
             assert!(matches!(
                 adapter.observe_operation("same", "echo").await,
                 meerkat_core::McpOperationObservation::Callable { .. }

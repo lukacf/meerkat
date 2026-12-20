@@ -2660,6 +2660,7 @@ async fn stage_mcp_live_attachment(
 pub(crate) struct AdapterLiveMcpAttachment {
     adapter: std::sync::Arc<meerkat_mcp::McpRouterAdapter>,
     governed_runtime: bool,
+    session_grants: Option<std::sync::Arc<dyn meerkat_core::tool_grant::SessionToolGrants>>,
 }
 
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -2667,10 +2668,12 @@ impl AdapterLiveMcpAttachment {
     pub(crate) fn new(
         adapter: std::sync::Arc<meerkat_mcp::McpRouterAdapter>,
         governed_runtime: bool,
+        session_grants: Option<std::sync::Arc<dyn meerkat_core::tool_grant::SessionToolGrants>>,
     ) -> Self {
         Self {
             adapter,
             governed_runtime,
+            session_grants,
         }
     }
 }
@@ -2718,6 +2721,27 @@ impl meerkat_core::mcp_attachment::LiveMcpAttachmentSurface for AdapterLiveMcpAt
             .await
             .map_err(LiveMcpAttachError::Stage)?;
         Ok(meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt { outcome, attempt })
+    }
+
+    async fn retire(
+        &self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        gate: &meerkat_core::tool_grant::ToolGrantGate,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        if !self.governed_runtime {
+            return Err(LiveMcpAttachError::Refused(
+                McpAttachmentRefusal::Unavailable,
+            ));
+        }
+        if !self
+            .session_grants
+            .as_ref()
+            .is_some_and(|grants| std::sync::Arc::ptr_eq(grants, gate.grants()))
+        {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        self.adapter.retire_gated_attempt(attempt, gate).await
     }
 }
 

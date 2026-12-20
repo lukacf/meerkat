@@ -2360,6 +2360,13 @@ enum SessionCommand {
             >,
         >,
     },
+    /// Remove only the installed connection of this exact live add.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    RetireMcpServer {
+        expected_actor: LiveSessionActorWitness,
+        attempt: meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        reply_tx: oneshot::Sender<Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError>>,
+    },
     /// Setup-only query against the exact actor already owning the client.
     PinControllerClient {
         expected_actor: LiveSessionActorWitness,
@@ -4630,6 +4637,16 @@ pub trait SessionAgent: Send {
         meerkat_core::mcp_attachment::LiveMcpAttachError,
     > {
         let _ = attachment;
+        Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Unsupported)
+    }
+
+    /// Withdraw an installed reviewed MCP add through this actor's own
+    /// grant service. A custom builder must opt in.
+    async fn retire_mcp_server(
+        &mut self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        let _ = attempt;
         Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Unsupported)
     }
 
@@ -9494,6 +9511,35 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
         meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
         meerkat_core::mcp_attachment::LiveMcpAttachError,
     > {
+        self.send_mcp_command(expected_actor, |reply_tx| SessionCommand::AttachMcpServer {
+            expected_actor: expected_actor.clone(),
+            attachment: Box::new(attachment),
+            reply_tx,
+        })
+        .await
+    }
+
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn retire_live_mcp_server_for_actor(
+        &self,
+        expected_actor: &LiveSessionActorWitness,
+        attempt: meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        self.send_mcp_command(expected_actor, |reply_tx| SessionCommand::RetireMcpServer {
+            expected_actor: expected_actor.clone(),
+            attempt,
+            reply_tx,
+        })
+        .await
+    }
+
+    async fn send_mcp_command<T>(
+        &self,
+        expected_actor: &LiveSessionActorWitness,
+        command: impl FnOnce(
+            oneshot::Sender<Result<T, meerkat_core::mcp_attachment::LiveMcpAttachError>>,
+        ) -> SessionCommand,
+    ) -> Result<T, meerkat_core::mcp_attachment::LiveMcpAttachError> {
         use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
         let not_current = || LiveMcpAttachError::Refused(McpAttachmentRefusal::NotCurrent);
         let id = expected_actor.session_id();
@@ -9509,11 +9555,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .ok_or_else(not_current)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         command_tx
-            .send(SessionCommand::AttachMcpServer {
-                expected_actor: expected_actor.clone(),
-                attachment: Box::new(attachment),
-                reply_tx,
-            })
+            .send(command(reply_tx))
             .await
             .map_err(|_| not_current())?;
         reply_rx.await.map_err(|_| not_current())?
@@ -12058,6 +12100,14 @@ async fn drain_session_task_commands<A: SessionAgent>(
             *transcript_authority_generation = (*transcript_authority_generation).saturating_add(1);
         }
         match cmd {
+            #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+            SessionCommand::RetireMcpServer { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(
+                    meerkat_core::mcp_attachment::LiveMcpAttachError::Refused(
+                        meerkat_core::mcp_attachment::McpAttachmentRefusal::NotCurrent,
+                    ),
+                ));
+            }
             SessionCommand::AttachMcpServer { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(
                     meerkat_core::mcp_attachment::LiveMcpAttachError::Refused(
@@ -13587,6 +13637,23 @@ async fn session_task_command_unboxed<A: SessionAgent>(
         transcript_authority_generation,
     } = scope;
     match cmd {
+        #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+        SessionCommand::RetireMcpServer {
+            expected_actor,
+            attempt,
+            reply_tx,
+        } => {
+            let result = if expected_actor.is_live()
+                && expected_actor.same_incarnation(&control.actor_witness)
+            {
+                agent.retire_mcp_server(&attempt).await
+            } else {
+                Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Refused(
+                    meerkat_core::mcp_attachment::McpAttachmentRefusal::NotCurrent,
+                ))
+            };
+            let _ = reply_tx.send(result);
+        }
         SessionCommand::AttachMcpServer {
             expected_actor,
             attachment,

@@ -5641,6 +5641,29 @@ CREATE TABLE runtime_tool_grant_audit (
         }))
     }
 
+    fn read_tool_grants_for_subject(
+        conn: &Connection,
+        subject_key: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, RuntimeStoreError> {
+        let read_failed = |error: rusqlite::Error| RuntimeStoreError::ReadFailed(error.to_string());
+        let mut statement = conn
+            .prepare(
+                r"
+                        SELECT grant_id, record_json
+                          FROM runtime_tool_grants
+                         WHERE subject_key = ?1
+                         ORDER BY grant_id
+                        ",
+            )
+            .map_err(read_failed)?;
+        let rows = statement
+            .query_map(params![subject_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(read_failed)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)
+    }
+
     /// Scoped tool grant write connection: provisions the grant domain on
     /// first use. This is the ONLY place the `runtime-tool-grants` ledger
     /// row is stamped: writing a grant marks the file, opening a realm or
@@ -16886,24 +16909,42 @@ ORDER BY runtime_id";
                 let Some(conn) = open_runtime_tool_grants_read_connection(&path)? else {
                     return Ok(Vec::new());
                 };
-                let read_failed =
-                    |error: rusqlite::Error| RuntimeStoreError::ReadFailed(error.to_string());
-                let mut statement = conn
-                    .prepare(
-                        r"
-                        SELECT grant_id, record_json
-                          FROM runtime_tool_grants
-                         WHERE subject_key = ?1
-                         ORDER BY grant_id
-                        ",
+                read_tool_grants_for_subject(&conn, &subject_key)
+            })
+            .await
+            .map_err(|error| RuntimeStoreError::Internal(format!("Task join failed: {error}")))?
+        }
+
+        async fn fence_tool_grants(
+            &self,
+            subjects: &[String],
+        ) -> Result<crate::store::FencedToolGrants, RuntimeStoreError> {
+            let path = self.path.clone();
+            let subjects = subjects.to_vec();
+            spawn_blocking_holding_claim(move || {
+                let conn = open_runtime_tool_grants_read_connection(&path)?.ok_or_else(|| {
+                    RuntimeStoreError::ReadFailed("no scoped grant domain to fence".into())
+                })?;
+                // Like controller custody, hold the actual database writer
+                // across the synchronous effect. Closing rolls back the
+                // read-only transaction before releasing maintenance custody.
+                conn.execute_batch("BEGIN IMMEDIATE").map_err(|error| {
+                    map_runtime_connection_error(
+                        &path,
+                        "tool grant fence BEGIN IMMEDIATE",
+                        std::panic::Location::caller(),
+                        error.into(),
                     )
-                    .map_err(read_failed)?;
-                let rows = statement
-                    .query_map(params![subject_key], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                    })
-                    .map_err(read_failed)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)
+                })?;
+                let mut rows = std::collections::BTreeMap::new();
+                for subject in subjects {
+                    let grants = read_tool_grants_for_subject(&conn, &subject)?;
+                    rows.insert(subject, grants);
+                }
+                Ok(crate::store::FencedToolGrants {
+                    rows,
+                    guard: Box::new(conn),
+                })
             })
             .await
             .map_err(|error| RuntimeStoreError::Internal(format!("Task join failed: {error}")))?

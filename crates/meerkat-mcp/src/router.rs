@@ -32,7 +32,9 @@ use meerkat_core::handles::{
     ExternalToolSurfaceTransition as CoreSurfaceTransition, McpServerLifecycleHandle,
     SurfaceDiagnosticSnapshot, SurfaceSnapshot,
 };
-use meerkat_core::mcp_attachment::{McpAttachmentAuthority, McpAttachmentRefusal};
+use meerkat_core::mcp_attachment::{
+    McpAttachmentAttempt, McpAttachmentAuthority, McpAttachmentRefusal,
+};
 use meerkat_core::mcp_config::McpTransportConfig;
 use meerkat_core::types::ToolDef;
 use meerkat_core::types::{ContentBlock, ToolCallView, ToolResult};
@@ -167,12 +169,17 @@ struct RetainedStdioFailure {
     claimed: std::sync::atomic::AtomicBool,
 }
 
-pub(crate) type AttemptSender = tokio::sync::watch::Sender<AttemptState>;
+struct AttemptSender {
+    sender: tokio::sync::watch::Sender<AttemptState>,
+    // A weak observer of this router. Keep its original identity with the
+    // connection the surface actually accepts, never just the server name.
+    observed: Option<McpAttachmentAttempt>,
+}
 pub(crate) type AttemptReceiver = tokio::sync::watch::Receiver<AttemptState>;
 
 fn resolve_attempt(attempt: Option<&AttemptSender>, state: AttemptState) {
     if let Some(attempt) = attempt {
-        let _ = attempt.send(state);
+        let _ = attempt.sender.send(state);
     }
 }
 
@@ -715,6 +722,28 @@ impl SurfaceOwner {
                     .map_err(|error| runtime_surface_error("StageGatedAdd", error))
             }
         }
+    }
+
+    fn retire_installed(
+        &self,
+        server: &str,
+        lineage: u64,
+    ) -> Result<ExternalToolSurfaceTransition, ExternalToolSurfaceError> {
+        let Self::Runtime {
+            handle_slot, held, ..
+        } = self;
+        let handle = handle_slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (turn, transition) = handle
+            .retire_installed_surface(server.to_owned(), lineage, McpRouter::now_ms())
+            .map_err(|error| runtime_surface_error("ApplyBoundary", error))?;
+        record_stage_lineages(held, &transition);
+        Ok(runtime_transition_from_core(
+            "ApplyBoundary",
+            transition,
+            Some(TurnNumber(turn)),
+        ))
     }
 
     fn apply_runtime(
@@ -1430,6 +1459,7 @@ impl Default for RouterProjectionSnapshot {
 /// Shell-level server entry. Holds connection, config, and tools.
 /// Lifecycle state is owned by the surface owner, not by this struct.
 struct ServerEntry {
+    installed_attempt: Option<(McpAttachmentAttempt, u64)>,
     config: McpServerConfig,
     connection: Option<McpConnection>,
     tools: Vec<Arc<ToolDef>>,
@@ -2501,7 +2531,8 @@ impl McpRouter {
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
     ) -> Result<(), McpError> {
-        self.stage_add_governed_attempt(config, control).map(|_| ())
+        self.stage_add_governed_attempt(config, control, |_| None)
+            .map(|_| ())
     }
 
     /// [`Self::stage_add_governed`], returning this add's own attempt.
@@ -2509,7 +2540,8 @@ impl McpRouter {
         &mut self,
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
-    ) -> Result<AttemptReceiver, McpError> {
+        observe: impl FnOnce(AttemptReceiver) -> Option<McpAttachmentAttempt>,
+    ) -> Result<Option<McpAttachmentAttempt>, McpError> {
         if control.server() != &config {
             return Err(McpError::AttachmentRefused(McpAttachmentRefusal::Mismatch));
         }
@@ -2518,7 +2550,12 @@ impl McpRouter {
         self.staged_controls.insert(name.clone(), control);
         // This add's own attempt; one it replaces before the boundary is
         // superseded.
-        let (attempt, observed) = tokio::sync::watch::channel(AttemptState::Pending);
+        let (sender, state) = tokio::sync::watch::channel(AttemptState::Pending);
+        let observed = observe(state);
+        let attempt = AttemptSender {
+            sender,
+            observed: observed.clone(),
+        };
         resolve_attempt(
             self.staged_attempts.insert(name, attempt).as_ref(),
             AttemptState::Superseded,
@@ -2612,6 +2649,85 @@ impl McpRouter {
         }
     }
 
+    /// The names this installed server can expose, including names that
+    /// collide today. A collision can clear at the next boundary. Use the
+    /// same raw-to-exposed mapping as the route projection.
+    pub(crate) fn retirement_tool_names(
+        &self,
+        server: &str,
+    ) -> BTreeSet<meerkat_core::types::ToolName> {
+        let Some(entry) = self.servers.get(server) else {
+            return BTreeSet::new();
+        };
+        entry
+            .tools
+            .iter()
+            .filter(|tool| entry.config.permits_operation(tool.name.as_str()))
+            .map(|tool| {
+                entry
+                    .config
+                    .tool_names
+                    .get(tool.name.as_str())
+                    .map_or_else(|| tool.name.clone(), |alias| alias.as_str().into())
+            })
+            .collect()
+    }
+
+    /// The actor may withdraw only its own installed add. No name lookup,
+    /// reported generation or observer result substitutes for the receipt.
+    /// A newer intent wins even while the older connection still serves.
+    pub(crate) fn installed_attempt_is_current(&self, attempt: &McpAttachmentAttempt) -> bool {
+        let server = attempt.server();
+        self.servers.get(server).is_some_and(|entry| {
+            entry.connection.is_some()
+                && entry
+                    .installed_attempt
+                    .as_ref()
+                    .is_some_and(|(installed, _)| installed.same_attempt(attempt))
+        }) && self.governed_servers.contains(server)
+            && !self.has_staged_intent(server)
+            && !self.pending_obligations.contains_key(server)
+            && self.surface_owner.surface_base(&SurfaceId::from(server)) == SurfaceBaseState::Active
+    }
+
+    /// While grant writers are excluded, submit only this server's remove
+    /// and its exact boundary. No other intent, connection or cleanup is
+    /// driven inside the writer fence.
+    pub(crate) fn commit_installed_removal(
+        &mut self,
+        server: &str,
+    ) -> Result<ExternalToolSurfaceTransition, McpError> {
+        let (_, lineage) = self
+            .servers
+            .get(server)
+            .and_then(|entry| entry.installed_attempt.as_ref())
+            .ok_or(McpError::AttachmentRefused(
+                McpAttachmentRefusal::NotCurrent,
+            ))?;
+        let transition = self.surface_owner.retire_installed(server, *lineage)?;
+        self.record_removal_stage(server.to_owned());
+        Ok(transition)
+    }
+
+    /// Drive the accepted removal through the same effects, drain and
+    /// projection as the ordinary boundary, after releasing grant writers.
+    pub(crate) async fn finish_installed_removal(
+        &mut self,
+        transition: ExternalToolSurfaceTransition,
+    ) -> Result<(), McpError> {
+        let mut delta = McpApplyDelta::default();
+        let mut alignment = None;
+        self.execute_effects(
+            &transition.effects,
+            &mut delta,
+            None,
+            None,
+            None,
+            &mut alignment,
+        );
+        self.finish_boundary(&mut delta, alignment).await
+    }
+
     /// Stage a server remove intent for the next boundary apply.
     ///
     /// This only records intent. Removal lifecycle starts on `apply_staged`.
@@ -2629,6 +2745,11 @@ impl McpRouter {
             );
             return Err(error.into());
         }
+        self.record_removal_stage(server_name);
+        Ok(())
+    }
+
+    fn record_removal_stage(&mut self, server_name: String) {
         self.staged_payloads.remove(&server_name);
         self.refused_payloads.remove(&server_name);
         // A removal withdraws a staged governed add with its control. The
@@ -2645,7 +2766,6 @@ impl McpRouter {
         self.awaiting_authorization.remove(&server_name);
         // And releases the server's retained setup failure and stderr tail.
         self.failed_stdio_attempts.remove(&server_name);
-        Ok(())
     }
 
     /// Stage a server reload by server name (reuse existing config) or full config.
@@ -2819,20 +2939,27 @@ impl McpRouter {
             }
         }
 
-        self.process_removals(&mut delta, &mut snapshot_alignment)
-            .await?;
-        self.record_snapshot_alignment(snapshot_alignment);
-        let published = self.publish_projection_snapshot();
-        if published {
-            let obligation = self.pending_snapshot_alignment.take();
-            self.align_snapshot_if_requested(obligation);
-        }
-
+        self.finish_boundary(&mut delta, snapshot_alignment).await?;
         let pending_count = self.surface_owner.pending_count();
         Ok(McpApplyResult {
             delta,
             pending_count,
         })
+    }
+
+    async fn finish_boundary(
+        &mut self,
+        delta: &mut McpApplyDelta,
+        mut snapshot_alignment: Option<SurfaceSnapshotAlignmentObligation>,
+    ) -> Result<(), McpError> {
+        self.process_removals(delta, &mut snapshot_alignment)
+            .await?;
+        self.record_snapshot_alignment(snapshot_alignment);
+        if self.publish_projection_snapshot() {
+            let obligation = self.pending_snapshot_alignment.take();
+            self.align_snapshot_if_requested(obligation);
+        }
+        Ok(())
     }
 
     /// Execute effects returned by the surface owner.
@@ -3263,6 +3390,10 @@ impl McpRouter {
                         });
                         let config = conn.config().clone();
                         let new_entry = ServerEntry {
+                            installed_attempt: attempt
+                                .as_ref()
+                                .and_then(|a| a.observed.clone())
+                                .map(|receipt| (receipt, obligation.staged_intent_sequence)),
                             config,
                             connection: Some(conn),
                             tools,
@@ -6826,6 +6957,7 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                installed_attempt: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),
@@ -6843,6 +6975,7 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                installed_attempt: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),

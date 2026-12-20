@@ -4131,3 +4131,185 @@ async fn the_server_predicate_answers_what_the_machine_admits() {
         "the machine gates some servers and not others: {gated_count} of {checked}"
     );
 }
+
+/// A second runtime over the same store cannot insert either subject's
+/// grant between the retirement decision and the removal intent. Exercise
+/// the real backend writer with an independent handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_excludes_new_server_grants_on_both_subjects() {
+    use meerkat_core::mcp_attachment::McpAttachmentRefusal;
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let clock = FakeClock::at(T0);
+        let machine = durable.machine(&clock);
+        let writer = durable.machine(&clock);
+        let session = SessionId::new();
+        let member = member_subject();
+        let grants = RuntimeSessionToolGrants::for_member_subject(
+            machine.tool_grant_service(),
+            machine.tool_grant_deadlines().clone(),
+            session.clone(),
+            &member,
+        );
+        let exposed = BTreeSet::from([ToolName::from("lookup")]);
+        // Provision SQLite's grant domain with an unrelated grant.
+        writer
+            .grant_tool(shell_grant(&session, Duration::from_mins(5)), None)
+            .await
+            .unwrap();
+        for subject in [member, ToolGrantSubject::session(session.clone())] {
+            let guard = grants
+                .hold_ungranted_mcp_server("search", &exposed)
+                .await
+                .unwrap();
+            let request = ToolGrantRequest {
+                subject,
+                target: ToolGrantTarget::McpServer {
+                    server: "search".into(),
+                    tools: Some(BTreeSet::from([ToolName::from("lookup")])),
+                },
+                issuer: ToolGrantIssuer::operator(),
+                reason: None,
+                window: ToolGrantWindow::For(Duration::from_mins(5)),
+                run_scope: Some(RunId::new()),
+            };
+            let mut issue = std::pin::pin!(writer.grant_tool(request, None));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut issue)
+                    .await
+                    .is_err(),
+                "a writer crossed the {backend:?} retirement fence"
+            );
+            drop(guard);
+            let grant = issue.await.unwrap();
+            assert!(
+                matches!(
+                    grants.hold_ungranted_mcp_server("search", &exposed).await,
+                    Err(McpAttachmentRefusal::Denied)
+                ),
+                "a run-scoped grant still owns the route"
+            );
+            writer
+                .revoke_tool_grant(&grant.record.grant_id, ToolGrantRevocation::default())
+                .await
+                .unwrap();
+        }
+        drop(
+            grants
+                .hold_ungranted_mcp_server("search", &exposed)
+                .await
+                .unwrap(),
+        );
+        // An undecodable grant may name this server. No absence claim.
+        durable
+            .open()
+            .put_tool_grant_if_absent(
+                "bad",
+                ToolGrantSubject::session(session).key().as_str(),
+                b"bad",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            grants.hold_ungranted_mcp_server("search", &exposed).await,
+            Err(McpAttachmentRefusal::Unavailable)
+        ));
+    }
+}
+
+/// A name or family grant follows an exposed name even across MCP servers.
+/// Neither a raw operation rename nor a new server key retires such a grant.
+#[tokio::test]
+async fn retirement_respects_the_same_name_grants_as_projection_and_dispatch() {
+    use meerkat_core::mcp_attachment::McpAttachmentRefusal;
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let machine = durable.machine(&FakeClock::at(T0));
+        let session = SessionId::new();
+        let member = member_subject();
+        let grants = RuntimeSessionToolGrants::for_member_subject(
+            machine.tool_grant_service(),
+            machine.tool_grant_deadlines().clone(),
+            session.clone(),
+            &member,
+        );
+        let exposed = BTreeSet::from([ToolName::from("lookup")]);
+        let targets = [
+            (
+                member,
+                ToolGrantTarget::Tool {
+                    name: "lookup".into(),
+                },
+            ),
+            (
+                ToolGrantSubject::session(session.clone()),
+                ToolGrantTarget::Family {
+                    family: "directory".into(),
+                    names: exposed.clone(),
+                },
+            ),
+        ];
+        for (subject, target) in targets {
+            let issued = machine
+                .grant_tool(
+                    ToolGrantRequest {
+                        subject,
+                        target,
+                        issuer: ToolGrantIssuer::operator(),
+                        reason: None,
+                        window: ToolGrantWindow::For(Duration::from_mins(5)),
+                        run_scope: None,
+                    },
+                    Some(&session),
+                )
+                .await
+                .unwrap();
+            for server in ["search", "replacement"] {
+                let view = GatedToolView::new(
+                    exposed.clone(),
+                    BTreeMap::from([(server.to_owned(), exposed.clone())]),
+                );
+                assert!(
+                    grants
+                        .open_names(&view, None)
+                        .await
+                        .unwrap()
+                        .contains("lookup")
+                );
+                grants
+                    .admit_call(ToolGrantCall {
+                        name: "lookup",
+                        server: Some(server),
+                        call_id: server,
+                        run_id: None,
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    grants.hold_ungranted_mcp_server(server, &exposed).await,
+                    Err(McpAttachmentRefusal::Denied)
+                ));
+                drop(
+                    grants
+                        .hold_ungranted_mcp_server(
+                            server,
+                            &BTreeSet::from([ToolName::from("unrelated")]),
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+            machine
+                .revoke_tool_grant(&issued.record.grant_id, ToolGrantRevocation::default())
+                .await
+                .unwrap();
+        }
+        drop(
+            grants
+                .hold_ungranted_mcp_server("search", &exposed)
+                .await
+                .unwrap(),
+        );
+    }
+}

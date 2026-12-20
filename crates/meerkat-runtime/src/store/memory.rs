@@ -831,6 +831,9 @@ pub struct InMemoryRuntimeStore {
     service_call_audit_faults: Arc<StdMutex<ServiceCallAuditFaults>>,
     /// The scoped tool grant rows and their audit logs.
     tool_grants: Arc<StdMutex<ToolGrantTables>>,
+    // Ordinary writers share this lock. A retirement holds it exclusively
+    // through the read and staging, across clones of the same memory store.
+    tool_grant_writers: Arc<tokio::sync::RwLock<()>>,
     /// Test support: while set, every scoped tool grant method fails with
     /// this cause and writes nothing.
     #[cfg(any(test, feature = "test-support"))]
@@ -1306,6 +1309,7 @@ impl InMemoryRuntimeStore {
             #[cfg(any(test, feature = "test-support"))]
             service_call_audit_faults: Arc::new(StdMutex::new(ServiceCallAuditFaults::default())),
             tool_grants: Arc::new(StdMutex::new(ToolGrantTables::default())),
+            tool_grant_writers: Arc::new(tokio::sync::RwLock::new(())),
             #[cfg(any(test, feature = "test-support"))]
             tool_grant_failure: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
@@ -3542,6 +3546,21 @@ impl RuntimeStore for InMemoryRuntimeStore {
             .collect())
     }
 
+    async fn fence_tool_grants(
+        &self,
+        subjects: &[String],
+    ) -> Result<super::FencedToolGrants, RuntimeStoreError> {
+        let guard = self.tool_grant_writers.clone().write_owned().await;
+        let mut rows = std::collections::BTreeMap::new();
+        for subject in subjects {
+            rows.insert(subject.clone(), self.list_tool_grants(subject).await?);
+        }
+        Ok(super::FencedToolGrants {
+            rows,
+            guard: Box::new(guard),
+        })
+    }
+
     async fn put_tool_grant_if_absent(
         &self,
         grant_id: &str,
@@ -3550,6 +3569,7 @@ impl RuntimeStore for InMemoryRuntimeStore {
         audit_rows: &[Vec<u8>],
     ) -> Result<bool, RuntimeStoreError> {
         self.tool_grant_subject_failure(subject_key, true)?;
+        let _writer = self.tool_grant_writers.read().await;
         let mut tables = self.lock_tool_grants(true)?;
         if tables.grants.contains_key(grant_id) {
             return Ok(false);
@@ -3571,6 +3591,7 @@ impl RuntimeStore for InMemoryRuntimeStore {
         audit_rows: &[Vec<u8>],
     ) -> Result<bool, RuntimeStoreError> {
         self.tool_grant_subject_failure(subject_key, true)?;
+        let _writer = self.tool_grant_writers.read().await;
         let mut tables = self.lock_tool_grants(true)?;
         if self.take_tool_grant_conflict()? {
             return Ok(false);

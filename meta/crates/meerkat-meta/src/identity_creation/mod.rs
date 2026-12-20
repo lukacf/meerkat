@@ -173,13 +173,13 @@ pub use gate::{
     PeerVisibility,
 };
 pub use model_choice::{
-    AgentModelChoice, AgentModelSelection, AgentWithModel, CreateWithModels, DirectoryWithModels,
-    ProfileModelChoices, ProfileWithModels,
+    AgentModelChange, AgentModelChoice, AgentModelSelection, AgentWithModel, CreateWithModels,
+    DirectoryWithModels, ProfileModelChoices, ProfileWithModels,
 };
 pub use operation::{OperationId, REQUEST_ID_MAX_BYTES, ToolCallOrigin};
 pub use outcome::{
-    AgentChangeState, AgentOutcome, AgentSeat, IdentityOutcome, InstructionNextSessionReason,
-    InstructionOutcome, InstructionsChanged,
+    AgentChangeState, AgentOutcome, AgentSeat, BuildRelease, IdentityOutcome,
+    InstructionNextSessionReason, InstructionOutcome, InstructionsChanged,
 };
 pub use parts::{CanonicalPart, canonical_parts, part_ranges, shows_every_part};
 pub use policy::{

@@ -40,6 +40,7 @@ test("shipping runners discover every registered scenario and shard default acce
   const api = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, "api-e2e.cjs"), "--list"], { encoding: "utf8" }));
   const browserModules = [
     require("./scenarios/real-conversation.cjs").scenarios,
+    require("./scenarios/real-identity-changes.cjs").scenarios,
     require("./scenarios/real-recovery-scope.cjs").scenarios,
     require("./scenarios/real-markdown-url-policy.cjs").scenarios,
     require("./scenarios/real-reasoning.cjs").scenarios,

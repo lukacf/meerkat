@@ -290,6 +290,7 @@ describe("agent tools: the typed page", () => {
     assert.equal(page.profile, "worker");
     assert.equal(page.specDigest, DIGEST);
     assert.equal(page.specRevision, 2);
+    assert.equal(page.sessionId, null);
     assert.equal(page.canChange, true);
     assert.equal(page.changeRefusal, null);
     assert.equal(page.accessConfigured, true);
@@ -338,6 +339,8 @@ describe("agent tools: the typed page", () => {
         description: null,
         profile: "off",
         stored: held ? "add" : null,
+        active: null,
+        usable: null,
         add: held ? { allowed: false, reason: null } : allowed,
         handBack: allowed,
       });
@@ -428,12 +431,30 @@ describe("agent tools: the typed page", () => {
       page.units.map((unit) => unit.id),
       ["builtins"],
     );
+    assert.equal(page.sessionId, "01994f2d-a78f-77ab-b7fa-92f32fc2a485");
     assert.deepEqual(page.units[0], {
       ...neverBuilt,
+      entries: neverBuilt.entries.map((entry) => ({
+        ...entry,
+        active: { state: entry.name === "datetime" ? "on" : "off", source: "live", asOfMs: null },
+        usable: { state: entry.name === "datetime" ? "yes" : "no", reason: null },
+      })),
       active: { state: "on", source: "live", asOfMs: null },
       usable: { state: "yes", reason: null },
       tools: ["datetime"],
     });
+  });
+
+  it("a saved tool can be unavailable on the live session", () => {
+    const page = parseAgentToolsPage(pageWith({
+      stored: "add",
+      active: { state: "off", source: "live" },
+      usable: { state: "no", reason: "temporarily_unavailable" },
+    }, { session_id: "01994f2d-a78f-77ab-b7fa-92f32fc2a485" }));
+    const entry = page.units[0].entries[0];
+    assert.equal(entry.stored, "add");
+    assert.deepEqual(entry.active, { state: "off", source: "live", asOfMs: null });
+    assert.deepEqual(entry.usable, { state: "no", reason: "temporarily_unavailable" });
   });
 
   it("a recorded build is read with its time", () => {

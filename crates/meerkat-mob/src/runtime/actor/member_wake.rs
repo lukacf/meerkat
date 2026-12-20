@@ -542,6 +542,13 @@ pub(in crate::runtime) struct MemberWakes {
     /// agent lane: the preparer is the host's callback, and a read handle
     /// issues no actor command.
     pub(in crate::runtime) host_read_handle: crate::runtime::MobReadHandle,
+    /// Coalesce edit waiters for an exact registration. The identity row
+    /// owns the debt and only the runtime's quiescent close can release it.
+    #[cfg(feature = "runtime-adapter")]
+    build_releases: BTreeMap<
+        AgentIdentity,
+        std::sync::Weak<meerkat_runtime::RuntimeSessionRegistrationWitness>,
+    >,
     /// Owed-boot retry state per member: the backoff step, and whether its
     /// one retry timer is armed.
     owed_retries: BTreeMap<AgentIdentity, OwedMemberWakeRetry>,
@@ -607,6 +614,8 @@ impl MemberWakes {
             provisioner,
             continuity: MemberContinuityIndex::seeded(replayed, mob_id),
             host_read_handle,
+            #[cfg(feature = "runtime-adapter")]
+            build_releases: BTreeMap::new(),
             owed_retries: BTreeMap::new(),
             edge_repairs: BTreeMap::new(),
             build_preparation_retries: BTreeMap::new(),
@@ -1541,6 +1550,84 @@ impl MobActor {
         MemberWakeFailure::Refused(crate::MemberWakeRefusal::LifecycleOriginFenced)
     }
 
+    /// A fresh delivery may encounter a live member whose edited build
+    /// has yet to drain. Observe the current registration and the sealed
+    /// row in the actor's admission step. Only MobMachine decides whether
+    /// that registration can accept the delivery. A later build can own
+    /// the same session, generation and fence.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) async fn check_member_build_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(), MemberWakeFailure> {
+        use crate::MemberWakeRefusal;
+        use crate::runtime::identity_change::{StoreOwnedSeatRow, store_owned_seat_row};
+
+        let Some(store) = self.store_owned_row_store(identity, false) else {
+            return Ok(());
+        };
+        let Some(adapter) = self.runtime_adapter.as_ref() else {
+            return Ok(());
+        };
+        let unavailable = || MemberWakeFailure::Refused(MemberWakeRefusal::MobUnavailable);
+        let Some(session) = self
+            .machine_bridge_session_id_for_identity(identity)
+            .map_err(|_| unavailable())?
+        else {
+            return Ok(());
+        };
+        let Some(registration) = adapter.current_session_registration_witness(&session).await
+        else {
+            // No live build. The ordinary wake reads the row for its build.
+            return Ok(());
+        };
+        let (build_release_owed, registered) =
+            match store_owned_seat_row(store.as_ref(), &self.definition.id, identity).await {
+                Ok(StoreOwnedSeatRow::Row {
+                    build_release_owed,
+                    build_release_registration,
+                    ..
+                }) => (
+                    build_release_owed,
+                    build_release_registration == Some(registration.incarnation_id()),
+                ),
+                Ok(StoreOwnedSeatRow::Absent) => (false, false),
+                Ok(StoreOwnedSeatRow::Unreadable) | Err(_) => {
+                    return Err(MemberWakeFailure::Refused(
+                        MemberWakeRefusal::ResumeGateUnavailable,
+                    ));
+                }
+            };
+        let member = mob_dsl::AgentIdentity::from_domain(identity);
+        let classified = self
+            .prepare_dsl_input_transition(
+                mob_dsl::MobMachineInput::ClassifyMemberBuildDelivery {
+                    agent_identity: member.clone(),
+                    build_release_owed,
+                    registered,
+                },
+                "member_build_delivery",
+            )
+            .map_err(|_| unavailable())?;
+        match classified.transition.effects() {
+            [
+                mob_dsl::MobMachineEffect::MemberBuildDeliveryClassified {
+                    agent_identity,
+                    release_pending,
+                },
+            ] if agent_identity == &member => {
+                if *release_pending {
+                    Err(MemberWakeFailure::Refused(
+                        MemberWakeRefusal::BuildReleasePending,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(unavailable()),
+        }
+    }
+
     /// The `WakeMember` command: a peer send's wake route, or any caller that
     /// is not on the actor. The reply waits off the actor.
     pub(in crate::runtime) async fn handle_wake_member_command(
@@ -1563,6 +1650,14 @@ impl MobActor {
             .await
         {
             MemberWakeAdmission::Ready => {
+                // Wake refusals (including operation-owner holds) stand.
+                // A SubmitWork already admitted in this actor calls
+                // apply_member_wake directly and needs no second verdict.
+                #[cfg(feature = "runtime-adapter")]
+                if let Err(failure) = self.check_member_build_delivery(&identity).await {
+                    let _ = reply_tx.send(Err(failure));
+                    return;
+                }
                 let _ = reply_tx.send(Ok(MemberWakeOutcome::Ready));
             }
             MemberWakeAdmission::LifecycleNoticeConsumed => {
@@ -2564,8 +2659,24 @@ impl MobActor {
         // one MobMachine holds at this step, where the release is admitted.
         // What the member reports to is read here too, before anything is
         // closed.
+        let build_update = match &kind {
+            MemberReleaseKind::BuildUpdate(registration) => Some(registration),
+            _ => None,
+        };
+        let has_dependents_for_edit = match build_update {
+            Some(registration) => {
+                match self.build_has_dependents(registration.session_id()).await {
+                    Ok(held) => held,
+                    Err(error) => {
+                        let _ = reply_tx.send(Err(error));
+                        return;
+                    }
+                }
+            }
+            None => false,
+        };
         let owner_release = match kind {
-            MemberReleaseKind::Resting => None,
+            MemberReleaseKind::Resting | MemberReleaseKind::BuildUpdate(_) => None,
             MemberReleaseKind::FromOperationOwner => Some(OwnerRelease {
                 conditioned: scope.is_some(),
                 pin: scope
@@ -2576,7 +2687,7 @@ impl MobActor {
             }),
         };
         match self
-            .prepare_member_release(&identity, scope.as_deref())
+            .prepare_member_release(&identity, scope.as_deref(), has_dependents_for_edit)
             .await
         {
             Err(error) => {
@@ -2649,6 +2760,25 @@ impl MobActor {
                     let _ = reply_tx.send(answer);
                     return;
                 };
+                // A later wake may replace a registration on the same
+                // generation and session. Never close its successor.
+                if let Some(expected) = build_update
+                    && **expected != registration
+                {
+                    let _ = reply_tx.send(Ok(MemberReleaseDetail::Stale));
+                    return;
+                }
+                let build_guard = if build_update.is_some() {
+                    let Some(guard) = adapter.try_hold_build_update(&registration).await else {
+                        let _ = reply_tx.send(Err(MobError::LifecycleOperationPending {
+                            intent: format!("a live attachment or registration change prevents release of '{identity}'"),
+                        }));
+                        return;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
                 // The registry of the registration this release closes, taken
                 // before the close. Its own admission, asked once the close
                 // has ended, says whether the close ended the operation
@@ -2669,6 +2799,7 @@ impl MobActor {
                     adapter,
                     registration,
                     MemberReleaseSettle {
+                        _build_guard: build_guard,
                         owner_release,
                         closing: closing_registration,
                     },
@@ -2676,6 +2807,131 @@ impl MobActor {
                 );
             }
         }
+    }
+
+    /// The edit's release belongs to the mob from the declaration commit.
+    /// Return the first answer to the caller, leaving a busy registration
+    /// with one actor-owned waiter. A second edit of that registration
+    /// needs the same release. The next build always reads the latest row.
+    #[cfg(feature = "runtime-adapter")]
+    pub(in crate::runtime) async fn start_build_release(
+        &mut self,
+        identity: &AgentIdentity,
+        release_authority: &CommandAuthority,
+        expected: uuid::Uuid,
+    ) -> Option<oneshot::Receiver<Result<(), MobError>>> {
+        let adapter = self.runtime_adapter.clone()?;
+        // Every deferred release re-enters the Retire gate with the
+        // original caller's authority, including its execution fence.
+        let handle = self
+            .mob_handle_for_tools()
+            .with_command_authority(release_authority.clone());
+        let scope = handle.capture_member_delivery_scope(identity).await.ok()?;
+        let registration = Arc::new(
+            adapter
+                .current_session_registration_witness(scope.session_id())
+                .await?,
+        );
+        if registration.incarnation_id() != expected {
+            return None;
+        }
+        let (answer, first) = oneshot::channel();
+        let waits = &mut self.member_wakes.build_releases;
+        waits.retain(|_, owner| owner.strong_count() > 0);
+        if waits
+            .get(identity)
+            .and_then(std::sync::Weak::upgrade)
+            .as_ref()
+            == Some(&registration)
+        {
+            let _ = answer.send(Err(MobError::LifecycleOperationPending {
+                intent: format!("a build edit already awaits release of '{identity}'"),
+            }));
+            return Some(first);
+        }
+        waits.insert(identity.clone(), Arc::downgrade(&registration));
+        let identity = identity.clone();
+        self.spawn_work("store_owned_build_release", async move {
+            let mut first = Some(answer);
+            use crate::runtime::MemberReleaseDetail;
+            use crate::runtime::state::MemberReleaseKind;
+            // Subscribe before attempting the close. A run, reporter or
+            // attachment may end while its refusal travels back to us.
+            let mut settlements = adapter.subscribe_run_settlements();
+            let mut members = handle.machine_state_changes();
+            let Some(mut attachments) = adapter.subscribe_live_attachment_releases(&registration).await else {
+                return;
+            };
+            let Some(registry) = adapter.ops_lifecycle_registry_if_current_registration(&registration).await else {
+                return;
+            };
+            let mut ends = match registry.subscribe_operation_ends() {
+                Ok(ends) => ends,
+                Err(error) => {
+                    if let Some(answer) = first.take() {
+                        let _ = answer.send(Err(MobError::Internal(error.to_string())));
+                    }
+                    return;
+                }
+            };
+            loop {
+                ends.borrow_and_update();
+                settlements.borrow_and_update();
+                attachments.borrow_and_update();
+                let result = handle
+                    .send_member_release_at_scope(
+                        &scope,
+                        MemberReleaseKind::BuildUpdate(Arc::clone(&registration)),
+                    )
+                    .await;
+                // For this command only the generated OperationOwnerInUse
+                // verdict refuses an edit. After commit a reporter that
+                // joined late leaves the release pending until it retires.
+                let reporter = matches!(result, Err(MobError::IdentityChangeRefused { .. }));
+                let deferred = reporter || matches!(result, Err(MobError::LifecycleOperationPending { .. }));
+                let result = match result {
+                    Err(MobError::IdentityChangeRefused { .. }) => Err(MobError::LifecycleOperationPending {
+                        intent: format!("operations are still held by '{identity}'"),
+                    }),
+                    Ok(MemberReleaseDetail::Stale) => Err(MobError::LifecycleOperationPending {
+                        intent: format!("registration of '{identity}' changed before release"),
+                    }),
+                    Ok(MemberReleaseDetail::Released) if handle.member_unmaterialized(&identity) => {
+                        handle.settle_store_owned_restamps(&identity, true).await
+                    }
+                    other => other.map(|_| ()),
+                };
+                if let Some(answer) = first.take() {
+                    let _ = answer.send(result);
+                } else if let Err(error) = result && !deferred {
+                    tracing::warn!(agent_identity = %identity, %error, "a build edit still awaits release");
+                }
+                if !deferred {
+                    return;
+                }
+                // A close changes machine state itself. Listen to roster
+                // changes only after the reporter verdict, which never
+                // starts a close. A signal is a hint. Check work again.
+                loop {
+                    let changed = tokio::select! {
+                        v = settlements.changed() => v,
+                        v = attachments.changed() => v,
+                        v = ends.changed() => v,
+                        v = members.changed(), if reporter => v,
+                    };
+                    if changed.is_err() || registration.has_ended() {
+                        return;
+                    }
+                    if matches!(registry.holds_member_operations(scope.session_id()), Ok(false))
+                        && !adapter.session_has_active_inputs(scope.session_id()).await
+                        && adapter.current_run(scope.session_id()).await.is_none()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        Some(first)
     }
 
     /// Hand the close of `entry`'s registration to the member effect lane,
@@ -2694,6 +2950,7 @@ impl MobActor {
         reply_tx: oneshot::Sender<Result<crate::runtime::MemberReleaseDetail, MobError>>,
     ) {
         let closing = MemberReleaseClosing {
+            build_update: settle._build_guard.is_some(),
             identity: entry.agent_identity.clone(),
             runtime_id: mob_dsl::AgentRuntimeId::from_domain(&entry.agent_runtime_id),
             fence_token: mob_dsl::FenceToken::from_domain(entry.fence_token),
@@ -2958,6 +3215,7 @@ impl MobActor {
             Some(pin.agent_runtime_id),
             Some(pin.fence_token),
             Some(session_id),
+            false,
         )?;
         if verdict == mob_dsl::MemberReleaseVerdict::Stale {
             return Ok(MemberReleaseDetail::Stale);
@@ -2976,8 +3234,9 @@ impl MobActor {
         &mut self,
         identity: &AgentIdentity,
         scope: Option<&crate::runtime::MemberDeliveryScope>,
+        has_dependents_for_edit: bool,
     ) -> Result<MemberReleasePreparation, MobError> {
-        let verdict = self.classify_member_release(identity, scope)?;
+        let verdict = self.classify_member_release(identity, scope, has_dependents_for_edit)?;
         match verdict {
             mob_dsl::MemberReleaseVerdict::Release | mob_dsl::MemberReleaseVerdict::HostOwned => {}
             // The scope is not the current incarnation on its session:
@@ -2999,6 +3258,15 @@ impl MobActor {
                 return Err(MobError::LifecycleOperationPending {
                     intent: format!("runtime binding of member '{identity}'"),
                 });
+            }
+            mob_dsl::MemberReleaseVerdict::OperationOwnerInUse => {
+                return Err(crate::runtime::identity_change::refused(
+                    crate::runtime::identity_change::IdentityChangeRefusal::Unsupported {
+                        feature:
+                            "a build edit cannot release an operation owner with dependent work"
+                                .into(),
+                    },
+                ));
             }
             // Wired to a placed member, which reaches it only while it is
             // live: it stays live, closing nothing, and a retry answers the
@@ -3149,16 +3417,18 @@ impl MobActor {
     /// MobMachine's release verdict for `identity` (`ClassifyMemberRelease`,
     /// a pure verdict legal in every phase the actor serves), for the
     /// incarnation `scope` names when it names one.
-    fn classify_member_release(
+    pub(super) fn classify_member_release(
         &mut self,
         identity: &AgentIdentity,
         scope: Option<&crate::runtime::MemberDeliveryScope>,
+        has_dependents_for_edit: bool,
     ) -> Result<mob_dsl::MemberReleaseVerdict, MobError> {
         self.classify_member_release_for(
             identity,
             scope.map(|scope| mob_dsl::AgentRuntimeId::from_domain(scope.runtime_id())),
             scope.map(|scope| mob_dsl::FenceToken::from_domain(scope.fence_token())),
             scope.map(|scope| mob_dsl::SessionId::from_domain(scope.session_id())),
+            has_dependents_for_edit,
         )
     }
 
@@ -3170,6 +3440,7 @@ impl MobActor {
         scope_agent_runtime_id: Option<mob_dsl::AgentRuntimeId>,
         scope_fence_token: Option<mob_dsl::FenceToken>,
         scope_session_id: Option<mob_dsl::SessionId>,
+        has_dependents_for_edit: bool,
     ) -> Result<mob_dsl::MemberReleaseVerdict, MobError> {
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
         let transition = self.apply_dsl_input_collect_transition(
@@ -3178,6 +3449,7 @@ impl MobActor {
                 scope_agent_runtime_id,
                 scope_fence_token,
                 scope_session_id,
+                has_dependents_for_edit,
             },
             "classify_member_release",
         )?;
@@ -3374,6 +3646,7 @@ async fn keep_member_materialized(
 #[cfg(feature = "runtime-adapter")]
 #[derive(Clone)]
 struct MemberReleaseClosing {
+    build_update: bool,
     identity: AgentIdentity,
     runtime_id: mob_dsl::AgentRuntimeId,
     fence_token: mob_dsl::FenceToken,
@@ -3387,6 +3660,9 @@ struct MemberReleaseClosing {
 /// owner.
 #[cfg(feature = "runtime-adapter")]
 struct MemberReleaseSettle {
+    /// A live MCP attachment cannot enter between the check and the end
+    /// of the quiescent close.
+    _build_guard: Option<Arc<meerkat_runtime::BuildUpdateGuard>>,
     /// `Some` for a release from an operation owner.
     owner_release: Option<OwnerRelease>,
     /// The registration the release set out to close, when its registry
@@ -3536,11 +3812,18 @@ async fn close_member_registration(closing: &MemberReleaseClosing) -> MemberRele
     // Set at the first answer that another call is closing the registration.
     let mut ask_until: Option<tokio::time::Instant> = None;
     loop {
-        match closing
-            .adapter
-            .unregister_session_registration_until_terminal_if_quiescent(&closing.registration)
-            .await
-        {
+        let result = if closing.build_update {
+            closing
+                .adapter
+                .unregister_session_registration_for_build_update(&closing.registration)
+                .await
+        } else {
+            closing
+                .adapter
+                .unregister_session_registration_until_terminal_if_quiescent(&closing.registration)
+                .await
+        };
+        match result {
             // The teardown ran to its end in this call.
             Ok(
                 meerkat_runtime::RuntimeSessionQuiescentClose::Closed

@@ -8,6 +8,9 @@ type OpsLifecyclePersistenceReceiver = crate::tokio::sync::mpsc::UnboundedReceiv
 #[derive(Clone, Copy)]
 enum UnregisterTeardownCaller<'a> {
     Explicit,
+    /// A build edit finishing an orphaned drain on the exact registration.
+    /// Pass its operation fence to the worker even if the caller leaves.
+    BuildEdit(&'a RuntimeSessionRegistrationWitness, &'a Arc<()>),
     /// The caller must drop its registration or mutation lock to join
     /// teardown. A reload in that window can keep the durable epoch.
     ObservedRegistration(&'a RuntimeSessionRegistrationWitness),
@@ -19,7 +22,9 @@ impl UnregisterTeardownCaller<'_> {
     fn still_current(self, entry: &RuntimeSessionEntry) -> bool {
         match self {
             Self::Explicit => true,
-            Self::ObservedRegistration(registration) => registration.matches_entry(entry),
+            Self::ObservedRegistration(registration) | Self::BuildEdit(registration, _) => {
+                registration.matches_entry(entry)
+            }
             Self::RuntimeLoopWatcher(slot) => entry
                 .runtime_loop_teardown
                 .as_ref()
@@ -548,6 +553,7 @@ enum BeginUnregisterYield {
 /// What a quiescent close hands its owned unregister worker: the mutation
 /// gate it checked quiescence under, still held, and the exact driver.
 struct QuiescentClosePrefix {
+    operations: Option<Arc<()>>,
     mutation_guard: crate::tokio::sync::OwnedMutexGuard<()>,
     driver: SharedDriver,
 }
@@ -556,7 +562,7 @@ struct QuiescentClosePrefix {
 enum OwnedUnregisterStart {
     /// An ordinary admission: the registration transaction it installed the
     /// coordinator under, handed to the saga.
-    Admitted(crate::tokio::sync::OwnedMutexGuard<()>),
+    Admitted(crate::tokio::sync::OwnedMutexGuard<()>, Option<Arc<()>>),
     /// A quiescent close: its admission already released the registration
     /// transaction. The worker commits the close's `BeginUnregisterSession`
     /// prefix under the still-held mutation gate, releases that gate, and
@@ -6660,7 +6666,7 @@ impl MeerkatMachine {
     /// not sufficient: callers receive a witness only after the surface has
     /// committed the exact attachment transaction.
     pub async fn current_executor_attachment_witness(
-        self: &Arc<Self>,
+        &self,
         session_id: &SessionId,
     ) -> Option<RuntimeExecutorAttachmentWitness> {
         let sessions = self.sessions.read().await;
@@ -9066,6 +9072,23 @@ impl MeerkatMachine {
         &self,
         registration: &RuntimeSessionRegistrationWitness,
     ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
+        self.close_quiescent_registration(registration, false).await
+    }
+
+    /// An edit must preserve work even after the run that started it.
+    /// Bind the operation fence to this exact registration's close.
+    pub async fn unregister_session_registration_for_build_update(
+        &self,
+        registration: &RuntimeSessionRegistrationWitness,
+    ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
+        self.close_quiescent_registration(registration, true).await
+    }
+
+    async fn close_quiescent_registration(
+        &self,
+        registration: &RuntimeSessionRegistrationWitness,
+        build_update: bool,
+    ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
         if !registration.belongs_to(self) {
             return Ok(RuntimeSessionQuiescentClose::NotCurrent);
         }
@@ -9129,9 +9152,9 @@ impl MeerkatMachine {
                 "generated registration state unavailable for quiescent close of session {session_id}: {error}"
             ))
         })?;
-        if finalization_pending
-            || state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
-        {
+        let draining = finalization_pending
+            || state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining;
+        if draining {
             // A drain window or finalization that lost its owner, for
             // example a prefix whose persistence failed. Ingress is already
             // closed, so the canonical teardown admits nothing new; it still
@@ -9141,13 +9164,41 @@ impl MeerkatMachine {
             {
                 return Ok(RuntimeSessionQuiescentClose::Busy);
             }
+        } else if self
+            .registration_holds_active_work(session_id, &driver)
+            .await?
+        {
+            return Ok(RuntimeSessionQuiescentClose::Busy);
+        }
+        let operations = if build_update {
+            let Some(registry) = self
+                .ops_lifecycle_registry_if_current_registration(registration)
+                .await
+            else {
+                return Ok(RuntimeSessionQuiescentClose::NotCurrent);
+            };
+            let Some(fence) = registry
+                .fence_member_operations(session_id)
+                .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?
+            else {
+                return Ok(RuntimeSessionQuiescentClose::Busy);
+            };
+            Some(fence)
+        } else {
+            None
+        };
+        if draining {
+            let caller = match &operations {
+                Some(fence) => UnregisterTeardownCaller::BuildEdit(registration, fence),
+                None => UnregisterTeardownCaller::Explicit,
+            };
             drop(mutation_guard);
             drop(registration_transaction_guard);
             let closed = self
                 .join_or_start_unregister_teardown_with_admission(
                     session_id,
                     Some(registration.epoch_id()),
-                    UnregisterTeardownCaller::Explicit,
+                    caller,
                     UnregisterTeardownAdmission::AnyCurrentRegistration,
                     Some(registration),
                     UnregisterTeardownWait::UntilTerminal,
@@ -9159,12 +9210,6 @@ impl MeerkatMachine {
             } else {
                 RuntimeSessionQuiescentClose::NotCurrent
             });
-        }
-        if self
-            .registration_holds_active_work(session_id, &driver)
-            .await?
-        {
-            return Ok(RuntimeSessionQuiescentClose::Busy);
         }
         // Quiescent under T and M. Install the canonical coordinator and hand
         // it M in one synchronous step: the owned worker, not this caller,
@@ -9235,6 +9280,7 @@ impl MeerkatMachine {
             result_tx,
             teardown_slot,
             OwnedUnregisterStart::QuiescentPrefix(QuiescentClosePrefix {
+                operations,
                 mutation_guard,
                 driver,
             }),
@@ -11008,7 +11054,15 @@ impl MeerkatMachine {
                     coordinator_id,
                     result_tx,
                     teardown_slot,
-                    OwnedUnregisterStart::Admitted(registration_transaction_guard),
+                    OwnedUnregisterStart::Admitted(
+                        registration_transaction_guard,
+                        match caller {
+                            UnregisterTeardownCaller::BuildEdit(_, fence) => {
+                                Some(Arc::clone(fence))
+                            }
+                            _ => None,
+                        },
+                    ),
                 );
                 (result_rx, coordinator_id, recorded)
             }
@@ -11080,8 +11134,14 @@ impl MeerkatMachine {
         let worker = crate::tokio::spawn(unregister_coordinator_poll_scope(
             coordinator_id,
             async move {
+                // Cancellation of the original caller cannot reopen a
+                // registration while this worker still owns its close.
+                let _operations = match &start {
+                    OwnedUnregisterStart::QuiescentPrefix(prefix) => prefix.operations.clone(),
+                    OwnedUnregisterStart::Admitted(_, operations) => operations.clone(),
+                };
                 let registration_transaction_guard = match start {
-                    OwnedUnregisterStart::Admitted(registration_transaction_guard) => {
+                    OwnedUnregisterStart::Admitted(registration_transaction_guard, _) => {
                         registration_transaction_guard
                     }
                     OwnedUnregisterStart::QuiescentPrefix(prefix) => {
@@ -11154,6 +11214,7 @@ impl MeerkatMachine {
         let QuiescentClosePrefix {
             mutation_guard,
             driver,
+            ..
         } = prefix;
         self.begin_unregister_under_mutation_gate(
             &mutation_guard,

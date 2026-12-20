@@ -446,8 +446,8 @@ AuditNotice(id) ==
 \* The unscoped release verdict for one member in the Running and Stopped
 \* phases.
 AuditReleaseVerdict(id) ==
-    \/ ClassifyMemberReleaseRunning(id, None, None, None)
-    \/ ClassifyMemberReleaseStopped(id, None, None, None)
+    \/ ClassifyMemberReleaseRunning(id, None, None, None, FALSE)
+    \/ ClassifyMemberReleaseStopped(id, None, None, None, FALSE)
 
 AuditClassify(id) ==
     \E obs \in {"DurableSnapshotPresent", "DurableSnapshotMissing"} :
@@ -762,10 +762,10 @@ TReleaseScopes ==
     {<<None, None, None>>, <<Some(Rid1), Some(1), Some(Sess1)>>, <<Some(Rid2), Some(2), Some(Sess1)>>}
 TReleaseVerdict ==
     \E s \in TReleaseScopes :
-        \/ ClassifyMemberReleaseCompleted(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseDestroyed(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseStaleCompleted(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseStaleDestroyed(Id1, s[1], s[2], s[3])
+        \/ ClassifyMemberReleaseCompleted(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseDestroyed(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseStaleCompleted(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseStaleDestroyed(Id1, s[1], s[2], s[3], FALSE)
 
 TRecoverArms == WRecover \/ WBind \/ WEndpoint \/ WRecoverRetired
 
@@ -1104,10 +1104,10 @@ AuditReleaseScopes ==
 \* The release verdict for every scope, in Running and Stopped.
 QReleaseVerdict ==
     \E s \in AuditReleaseScopes :
-        \/ ClassifyMemberReleaseRunning(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseStopped(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseStaleRunning(Id1, s[1], s[2], s[3])
-        \/ ClassifyMemberReleaseStaleStopped(Id1, s[1], s[2], s[3])
+        \/ ClassifyMemberReleaseRunning(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseStopped(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseStaleRunning(Id1, s[1], s[2], s[3], FALSE)
+        \/ ClassifyMemberReleaseStaleStopped(Id1, s[1], s[2], s[3], FALSE)
 
 \* Member 1 made an identity entry by the replay of its row (the run never
 \* seals, so the replay applies throughout): a respawn of an entry's member
@@ -1531,7 +1531,7 @@ AuditReleaseVerdictMatchesArm ==
                         Id1 \in DOMAIN member_peer_endpoints,
                         Id1 \in DOMAIN member_materialization_epoch,
                         Pinned1),
-                    Pinned1)
+                    Pinned1, FALSE)
             released ==
                 /\ Id1 \in DOMAIN member_materialization_epoch
                 /\ ENABLED ReleaseMemberMaterializationReleasedRunning(
@@ -1749,11 +1749,11 @@ ScopeCurrent(s) ==
 \* session), so a release scoped to a retired incarnation releases nothing.
 AuditScopedReleaseFenced ==
     phase \in {"Running", "Stopped"} =>
-        \A s \in AuditReleaseScopes :
-            /\ (ENABLED ClassifyMemberReleaseRunning(Id1, s[1], s[2], s[3])
-                \/ ENABLED ClassifyMemberReleaseStopped(Id1, s[1], s[2], s[3])) = ScopeCurrent(s)
-            /\ (ENABLED ClassifyMemberReleaseStaleRunning(Id1, s[1], s[2], s[3])
-                \/ ENABLED ClassifyMemberReleaseStaleStopped(Id1, s[1], s[2], s[3])) = ~ScopeCurrent(s)
+        \A s \in AuditReleaseScopes, dependents \in BOOLEAN :
+            /\ (ENABLED ClassifyMemberReleaseRunning(Id1, s[1], s[2], s[3], dependents)
+                \/ ENABLED ClassifyMemberReleaseStopped(Id1, s[1], s[2], s[3], dependents)) = ScopeCurrent(s)
+            /\ (ENABLED ClassifyMemberReleaseStaleRunning(Id1, s[1], s[2], s[3], dependents)
+                \/ ENABLED ClassifyMemberReleaseStaleStopped(Id1, s[1], s[2], s[3], dependents)) = ~ScopeCurrent(s)
 
 \* ENABLED form: a rotation whose intent the replay recorded is finished by
 \* its own terminal with no host record. Once its grant is recorded and its
@@ -1788,12 +1788,18 @@ ASSUME \A present, bound, placed, broken, retiring, admitting, authoritative, or
 \* for a seated, local, Waking one.
 ASSUME \A seated, placed, releasable, pinned \in BOOLEAN,
           residency \in {None, Some("Dormant"), Some("Waking"), Some("Live")} :
-    /\ (member_release_verdict(seated, placed, residency, releasable, pinned)
+    \* Editing cannot end a live operation owner. For a member whose
+    \* registration cannot be closed here, preserve the ordinary verdict.
+    /\ member_release_verdict(seated, placed, residency, releasable, pinned, TRUE)
+        = IF seated /\ ~placed /\ residency = Some("Live")
+          THEN "OperationOwnerInUse"
+          ELSE member_release_verdict(seated, placed, residency, releasable, pinned, FALSE)
+    /\ (member_release_verdict(seated, placed, residency, releasable, pinned, FALSE)
             \in {"Release", "PinnedByPlacedPeer", "NotYetReleasable"})
            <=> (seated /\ ~placed /\ residency = Some("Live"))
-    /\ (member_release_verdict(seated, placed, residency, releasable, pinned) = "PinnedByPlacedPeer")
+    /\ (member_release_verdict(seated, placed, residency, releasable, pinned, FALSE) = "PinnedByPlacedPeer")
            <=> (seated /\ ~placed /\ residency = Some("Live") /\ pinned /\ ~releasable)
-    /\ (member_release_verdict(seated, placed, residency, releasable, pinned) = "WakeInFlight")
+    /\ (member_release_verdict(seated, placed, residency, releasable, pinned, FALSE) = "WakeInFlight")
            <=> (seated /\ ~placed /\ residency = Some("Waking"))
 
 \* A member wired to a placed member is never releasable: its placed peer,
@@ -2063,7 +2069,7 @@ AuditWitnessDestroyEndsSameSessionStep ==
 AuditWitnessStaleScopeAfterRotation ==
     /\ Id1 \in DOMAIN identity_to_runtime
     /\ identity_to_runtime[Id1] = Rid3
-    /\ ENABLED ClassifyMemberReleaseStaleRunning(Id1, Some(Rid1), Some(1), Some(Sess1))
+    /\ ENABLED ClassifyMemberReleaseStaleRunning(Id1, Some(Rid1), Some(1), Some(Sess1), FALSE)
 \* Rotate-same run: an identity entry's member is rotated onto its own
 \* session, and the identity stays an entry.
 AuditWitnessEntryRotatedSameSessionStep ==

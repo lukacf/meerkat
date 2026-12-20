@@ -111,7 +111,8 @@ fn result_schema(method: &str) -> Value {
         "meta/identity/warm" | "meta/identity/resolved_tools" => {
             json!({"identity":string(),"session_id":string(),"tools":strings()})
         }
-        "meta/identity/routing_status" => json!({"identity":string(),"session_id":string()}),
+        "meta/identity/routing_status" => json!({"identity":string(),"session_id":string(),
+            "baseline_model":string(),"effective_model":string()}),
         "meta/identity/create"
         | "meta/identity/adopt"
         | "meta/identity/update"
@@ -131,7 +132,9 @@ fn result_schema(method: &str) -> Value {
         "meta/identity/directory" => json!({"profiles":list(),"peers":list(),"next":cursor()}),
         "meta/identity/list" => json!({"agents":list(),"next":cursor()}),
         "meta/identity/get" => {
-            json!({"name":string(),"display_name":cursor(),"spec_digest":string(),"profile":string()})
+            json!({"name":string(),"display_name":cursor(),"spec_digest":string(),"profile":string(),
+                "model":string(),"model_override":string(),"profile_model":string(),"model_choices":strings(),
+                "build_release_owed":boolean()})
         }
         "meta/access/get" => json!({"config":object(),"revision":number()}),
         "meta/access/status" => json!({"available":boolean(),"enabled":boolean(),

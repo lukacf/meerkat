@@ -221,6 +221,7 @@ async def test_the_tools_of_an_agent_are_read_typed():
     assert page.profile == "worker"
     assert page.spec_digest == DIGEST
     assert page.spec_revision == 2
+    assert page.session_id is None
     assert page.can_change is True
     assert page.change_refusal is None
     assert page.access_configured is True
@@ -340,13 +341,38 @@ async def test_a_built_member_says_what_it_has_mounted():
     assert builtins.active == AgentToolActive(state="on", source="live")
     assert builtins.usable == AgentToolUsable(state="yes")
     assert builtins.tools == ("datetime",)
-    assert builtins.entries == never_built.entries
+    assert page.session_id == "01994f2d-a78f-77ab-b7fa-92f32fc2a485"
+    for before, entry in zip(never_built.entries, builtins.entries, strict=True):
+        reached = entry.name == "datetime"
+        assert before.active is None and before.usable is None
+        assert entry == dataclasses.replace(
+            before,
+            active=AgentToolActive(state="on" if reached else "off", source="live"),
+            usable=AgentToolUsable(state="yes" if reached else "no"),
+        )
     assert (builtins.preset, builtins.override, builtins.resolved, builtins.switchable) == (
         never_built.preset,
         never_built.override,
         never_built.resolved,
         never_built.switchable,
     )
+
+
+def test_a_saved_tool_can_be_unavailable_on_the_live_session():
+    from meerkat_meta import AgentToolActive, AgentToolsPage, AgentToolUsable
+
+    raw = page_with(
+        entry={
+            "stored": "add",
+            "active": {"state": "off", "source": "live"},
+            "usable": {"state": "no", "reason": "temporarily_unavailable"},
+        },
+        session_id="01994f2d-a78f-77ab-b7fa-92f32fc2a485",
+    )
+    entry = AgentToolsPage.from_dict(raw).units[0].entries[0]
+    assert entry.stored == "add"
+    assert entry.active == AgentToolActive(state="off", source="live")
+    assert entry.usable == AgentToolUsable(state="no", reason="temporarily_unavailable")
 
 
 def test_a_recorded_build_is_read_with_its_time():

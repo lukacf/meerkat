@@ -686,6 +686,7 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         identity,
         expected_spec_digest: _,
         profile,
+        model,
         addressability,
         runtime_mode_override,
         display_name: _,
@@ -710,6 +711,15 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
             ),
         ),
         None => text.field(labels::PROFILE, labels::UNCHANGED),
+    }
+    if let Some(change) = model {
+        let choice = match change {
+            super::AgentModelChange::Select { model } => quoted(model.as_str()),
+            super::AgentModelChange::ProfileDefault => {
+                "profile default (remove override)".to_owned()
+            }
+        };
+        text.field(labels::MODEL, &choice);
     }
     text.field(
         labels::ADDRESSABILITY,
@@ -766,6 +776,7 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         identity,
         expected_spec_digest: _,
         profile: _,
+        model: _,
         addressability: _,
         runtime_mode_override: _,
         display_name,

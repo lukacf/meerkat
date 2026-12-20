@@ -881,8 +881,11 @@ pub(super) enum ScopeAdmissionSubject {
 }
 
 /// Which release of a member a [`MobCommand::ReleaseMember`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) enum MemberReleaseKind {
+    /// A committed store-owned edit may release only the registration it
+    /// observed. A wake can replace that registration on the same scope.
+    BuildUpdate(Arc<meerkat_runtime::RuntimeSessionRegistrationWitness>),
     /// The member is put to rest: its live materialization is released and
     /// nothing is recorded about the owner its dispatched work reports to.
     Resting,

@@ -115,6 +115,7 @@ fn last_bound_sessions(mob_id: &MobId, events: &[MobEvent]) -> BTreeMap<AgentIde
 #[derive(Debug, Default)]
 pub(super) struct RecoveredCreatedRows {
     pub(super) specs: BTreeMap<AgentIdentity, crate::identity::CreatedIdentitySpec>,
+    pub(super) build_releases: BTreeMap<AgentIdentity, uuid::Uuid>,
     pub(super) role_migrations_owed: std::collections::BTreeSet<AgentIdentity>,
     pub(super) label_restamps_owed: std::collections::BTreeSet<AgentIdentity>,
     /// The present identities whose row an adoption from a roster spec
@@ -166,6 +167,13 @@ pub(super) async fn recover_created_identity_entries(
                 && let Some(spec) = &record.spec
             {
                 recovered.specs.insert(identity.clone(), spec.clone());
+                if record.build_release_owed
+                    && let Some(registration) = record.build_release_registration
+                {
+                    recovered
+                        .build_releases
+                        .insert(identity.clone(), registration);
+                }
                 if record.pending_role_migration.is_some() {
                     recovered.role_migrations_owed.insert(identity.clone());
                 }
@@ -390,6 +398,37 @@ fn owed_created_seats(state: &mob_dsl::MobMachineState) -> Vec<(AgentIdentity, O
         owed.push((AgentIdentity::from(identity.0.as_str()), archived));
     }
     owed
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl super::actor::MobActor {
+    /// Resume the mob's obligation if its session service kept the old
+    /// executor. A replacement executor already took the committed row,
+    /// even when its session, generation and runtime epoch were retained.
+    pub(super) async fn recover_build_releases(
+        &mut self,
+        handle: &super::MobHandle,
+        releases: BTreeMap<AgentIdentity, uuid::Uuid>,
+    ) {
+        if !handle.composition_is_authoritative() || self.dsl_authority.state().destroy_admitted {
+            return;
+        }
+        let owner = crate::control_policy::CommandAuthority::principal(
+            crate::control_policy::MobControlPrincipal::Owner,
+        );
+        for (identity, expected) in releases {
+            // The actor has not entered its loop. Never await a release
+            // reply here. The actor owns the waiter even without a caller.
+            if self
+                .start_build_release(&identity, &owner, expected)
+                .await
+                .is_none()
+                && let Err(error) = handle.settle_store_owned_restamps(&identity, false).await
+            {
+                tracing::warn!(agent_identity = %identity, %error, "could not settle a recovered build edit");
+            }
+        }
+    }
 }
 
 impl super::MobHandle {

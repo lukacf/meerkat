@@ -8047,6 +8047,7 @@ impl SessionBackend {
                         // The native owner's admission verdict on this input
                         // stays typed.
                         error @ (meerkat_runtime::RuntimeDriverError::InputRefused { .. }
+                        | meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }
                         | meerkat_runtime::RuntimeDriverError::ControllerReadinessUnavailable {
                             ..
                         }

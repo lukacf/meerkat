@@ -33,6 +33,20 @@ pub(super) enum ChangeAdmission {
 }
 
 impl MobActor {
+    /// Check before committing a change. The release itself must take the
+    /// guard again and retain it until the exact registration closes.
+    pub(super) async fn build_held_by_live_mcp(&self, session: &SessionId) -> bool {
+        #[cfg(feature = "runtime-adapter")]
+        if let Some(adapter) = self.runtime_adapter.as_ref()
+            && let Some(registration) = adapter.current_session_registration_witness(session).await
+        {
+            return adapter.try_hold_build_update(&registration).await.is_none();
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        let _ = session;
+        false
+    }
+
     /// Serve one step of a store-owned identity change.
     pub(super) async fn handle_identity_change_command(&mut self, command: IdentityChangeCommand) {
         match command {

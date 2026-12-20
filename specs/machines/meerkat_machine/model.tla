@@ -12097,6 +12097,13 @@ AuthorizeStoredInputStateSeedIdle(input_id, arg_phase, terminal_kind, superseded
     /\ UnchangedFrame_5953de68413097cb
 
 
+ClassifyBuildReleaseIngressIdle(input_kind, input_origin, has_correlation, continuation_kind) ==
+    /\ phase = "Idle"
+    /\ phase' = "Idle"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5953de68413097cb
+
+
 ClassifyRuntimeLifecycleInitializingIdle(state) ==
     /\ phase = "Idle"
     /\ (state = "Initializing")
@@ -45983,6 +45990,7 @@ Next ==
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E abandon_reason \in OptionInputAbandonReasonValues : ClassifyInputTerminalityCoalescedIdle(input_id, arg_phase, terminal_kind, abandon_reason)
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E abandon_reason \in OptionInputAbandonReasonValues : ClassifyInputTerminalityAbandonedIdle(input_id, arg_phase, terminal_kind, abandon_reason)
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E superseded_by \in OptionStringValues : \E aggregate_id \in OptionStringValues : \E abandon_reason \in OptionInputAbandonReasonValues : \E abandon_attempt_count \in 0..2 : \E attempt_count \in 0..2 : \E run_id \in OptionRunIdValues : \E boundary_sequence \in OptionU64Values : \E admission_sequence \in OptionU64Values : \E recovery_lane \in OptionInputLaneValues : AuthorizeStoredInputStateSeedIdle(input_id, arg_phase, terminal_kind, superseded_by, aggregate_id, abandon_reason, abandon_attempt_count, attempt_count, run_id, boundary_sequence, admission_sequence, recovery_lane)
+    \/ (phase = "Idle") /\ \E input_kind \in AdmissionInputKindValues : \E input_origin \in AdmissionInputOriginKindValues : \E has_correlation \in BOOLEAN : \E continuation_kind \in AdmissionContinuationKindValues : ClassifyBuildReleaseIngressIdle(input_kind, input_origin, has_correlation, continuation_kind)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : ClassifyRuntimeLifecycleInitializingIdle(state)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : ClassifyRuntimeLifecycleIdleIdle(state)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : ClassifyRuntimeLifecycleAttachedIdle(state)

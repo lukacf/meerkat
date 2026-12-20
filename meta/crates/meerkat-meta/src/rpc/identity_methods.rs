@@ -1136,6 +1136,15 @@ async fn get(
         .family
         .get_with_model(surface.mob, &surface.requester, params)
         .await?;
+    if let Some(view) = surface.access
+        && !view.allows_agent(
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            &agent.record.agent.name,
+        )
+        && let Some(selection) = &mut agent.selection
+    {
+        selection.model_choices = None;
+    }
     surface.shown_operations(&mut agent.record.agent);
     serialized(&agent)
 }

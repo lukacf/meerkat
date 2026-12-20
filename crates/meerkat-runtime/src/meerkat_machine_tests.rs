@@ -19035,6 +19035,205 @@ async fn persistent_without_blobs_keeps_persistent_driver() {
     );
 }
 
+/// The declaration's commit and direct admissions share M. Failed edits
+/// unblock callers unchanged. A committed edit permits an old delivery to
+/// recover its admission, never a fresh write under the same registration.
+#[tokio::test]
+async fn build_release_admits_only_replays_and_owed_inputs() {
+    use crate::meerkat_machine::PeerIngressAcceptFinalization;
+    use meerkat_core::interaction::{
+        InteractionId, PeerIngressClaimCommitFacts, PeerIngressClaimId, PeerInputClass,
+    };
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = MeerkatMachine::persistent_without_blobs(store).expect("persistent runtime");
+    let session = SessionId::new();
+    // Control-plane Ingest requires the active runtime and fence
+    // binding. A local registration alone refuses every Ingest.
+    let _bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let hold = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    assert!(
+        machine
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .is_none()
+    );
+    drop(hold);
+    let keyed = |key: &str| {
+        let mut input = make_prompt("operator");
+        input.header_mut().idempotency_key = Some(IdempotencyKey::new(key));
+        input
+    };
+    let original = keyed("original");
+    let id = original.id().clone();
+    let (outcome, completion) = machine
+        .accept_input_with_completion(&session, original)
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted() && completion.is_some());
+    // Admission can answer before its boundary task releases M. Join that
+    // handoff before the owner makes its nonblocking reservation.
+    drop(
+        machine
+            .lock_current_durability_ready_session_mutation_gate(&session)
+            .await
+            .unwrap(),
+    );
+
+    let hold = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    let mut waiting = Box::pin(machine.accept_input_with_completion(&session, keyed("fresh")));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    hold.commit();
+    assert!(matches!(
+        waiting.await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+    assert!(
+        machine
+            .durable_input_state_by_idempotency_key(&session, "fresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        machine
+            .accept_existing_input_with_completion(&session, keyed("fresh"))
+            .await,
+        Err(RuntimeDriverError::NoExistingAdmission { .. })
+    ));
+    let (outcome, second) = machine
+        .accept_input_with_completion(&session, keyed("original"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AcceptOutcome::Deduplicated { existing_id, .. } if existing_id == id)
+    );
+    assert!(second.is_some());
+    let mut wake = keyed("wake");
+    wake.header_mut().source = crate::input::InputOrigin::System;
+    wake.header_mut().correlation_id = Some(crate::CorrelationId::new());
+    for input in [
+        wake,
+        make_prompt("fresh unkeyed"),
+        make_queued_external_event("fresh external"),
+        an_attention_continuation("fresh attention", "binding"),
+        a_peer_message_that_waits("fresh peer"),
+    ] {
+        let id = input.id().clone();
+        assert!(matches!(
+            machine.accept_input_without_wake(&session, input).await,
+            Err(RuntimeDriverError::BuildReleasePending { .. })
+        ));
+        assert!(machine.input_state(&session, &id).await.unwrap().is_none());
+    }
+    let runtime_id = runtime_id_for_session(&session);
+    let refused =
+        crate::traits::RuntimeControlPlane::ingest(&machine, &runtime_id, keyed("direct")).await;
+    assert!(
+        matches!(refused, Err(RuntimeControlPlaneError::InvalidState { .. })),
+        "fresh bound ingest must be refused: {refused:?}"
+    );
+    let replay =
+        crate::traits::RuntimeControlPlane::ingest(&machine, &runtime_id, keyed("original"))
+            .await
+            .expect("a bound runtime accepts the replay");
+    assert!(matches!(replay, AcceptOutcome::Deduplicated { existing_id, .. } if existing_id == id));
+    let peer = a_peer_message_that_waits("claimed");
+    let facts = PeerIngressClaimCommitFacts {
+        claim_id: PeerIngressClaimId(uuid::Uuid::new_v4()),
+        raw_item_id: InteractionId(peer.id().0),
+        class: PeerInputClass::ActionableMessage,
+    };
+    assert!(
+        matches!(
+            machine
+                .accept_peer_ingress_with_completion(facts, &session, peer, Default::default())
+                .await,
+            PeerIngressAcceptFinalization::MechanismError(
+                RuntimeDriverError::BuildReleasePending { .. }
+            )
+        ),
+        "the claim remains eligible to retry on the successor"
+    );
+    let snapshot = machine
+        .meerkat_machine_spine_snapshot(&session)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.inputs.queue, vec![id]);
+    assert_eq!(snapshot.completion_waiters.waiter_count, 2);
+    for input in [
+        Input::Continuation(crate::input::ContinuationInput::detached_background_op_completed()),
+        Input::Prompt(crate::input::PromptInput::detached_job_completed(
+            "job-end",
+            meerkat_core::types::SystemNoticeMessage::new(
+                meerkat_core::types::SystemNoticeKind::Generic,
+                "done",
+            ),
+        )),
+        make_progress_input("still waiting"),
+    ] {
+        let (outcome, _) = machine
+            .accept_input_with_completion(&session, input)
+            .await
+            .unwrap();
+        assert!(outcome.is_accepted());
+    }
+}
+
+#[tokio::test]
+async fn build_release_expires_with_the_exact_registration() {
+    let machine = MeerkatMachine::ephemeral();
+    let session = SessionId::new();
+    machine.register_session(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap()
+        .commit();
+    let mut request = a_peer_message_that_waits("peer request");
+    if let Input::Peer(peer) = &mut request {
+        peer.convention = Some(crate::input::PeerConvention::Request {
+            request_id: "peer-request".into(),
+            intent: "work".into(),
+        });
+    }
+    assert!(matches!(
+        machine
+            .accept_input_with_completion(&session, request.clone())
+            .await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+    unregister_until_terminal(&machine, &session).await.unwrap();
+    machine.register_session(session.clone()).await.unwrap();
+    assert!(
+        machine
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .is_none()
+    );
+    assert!(
+        machine
+            .accept_input_with_completion(&session, request)
+            .await
+            .unwrap()
+            .0
+            .is_accepted()
+    );
+}
+
 /// The deduplicate-only admission through the runtime's public method, on
 /// a persistent runtime. With no input admitted earlier under the key it
 /// refuses NoExistingAdmission and the durable index holds nothing under
@@ -60591,6 +60790,12 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
         RuntimeDriverError::ControllerInUse => "controller_in_use".into(),
         RuntimeDriverError::NotReady { state } => {
             format!("not_ready:{}", runtime_parity_state_label(*state))
+        }
+        RuntimeDriverError::BuildReleasePending { state } => {
+            format!(
+                "build_release_pending:{}",
+                runtime_parity_state_label(*state)
+            )
         }
         RuntimeDriverError::ValidationFailed { reason } => {
             format!("validation_failed:{reason}")

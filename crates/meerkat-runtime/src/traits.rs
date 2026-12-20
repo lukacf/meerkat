@@ -36,6 +36,11 @@ pub enum RuntimeDriverError {
     #[error("Runtime not ready: {state}")]
     NotReady { state: RuntimeState },
 
+    /// The owner committed an edit to this session's build. The input was
+    /// not admitted. Retry on the successor registration.
+    #[error("session build update pending: the current registration must finish first")]
+    BuildReleasePending { state: RuntimeState },
+
     /// The runtime was never registered / does not exist.
     ///
     /// Distinct from [`RuntimeDriverError::Destroyed`] and

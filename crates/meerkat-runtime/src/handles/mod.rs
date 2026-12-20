@@ -115,17 +115,25 @@ pub struct HandleDslAuthority {
 /// instead of applying through a stale `Arc<HandleDslAuthority>`.
 pub(crate) struct HandleTeardownGate {
     closed: AtomicBool,
+    // A live attachment is actor-local. Keep a build edit from closing
+    // its registration while the router owns that attempt. Explicit
+    // shutdown and retirement still run their normal teardown.
+    pub(crate) live_attachments: Arc<crate::tokio::sync::RwLock<()>>,
+    pub(crate) attachment_releases: crate::tokio::sync::watch::Sender<()>,
 }
 
 impl HandleTeardownGate {
     pub(crate) fn open() -> Arc<Self> {
         Arc::new(Self {
             closed: AtomicBool::new(false),
+            live_attachments: Arc::default(),
+            attachment_releases: crate::tokio::sync::watch::channel(()).0,
         })
     }
 
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.attachment_releases.send_replace(());
     }
 
     pub(crate) fn is_closed(&self) -> bool {

@@ -24842,6 +24842,34 @@ impl MobHandle {
         .await
     }
 
+    /// Retry the outstanding release of an edit through the same
+    /// registration and operation-owner gates as the original attempt.
+    pub(super) async fn release_member_for_build_update(
+        &self,
+        identity: &AgentIdentity,
+        expected: uuid::Uuid,
+    ) -> Result<(), MobError> {
+        #[cfg(feature = "runtime-adapter")]
+        if let Some(adapter) = self.runtime_adapter.as_ref() {
+            let scope = self.capture_member_delivery_scope(identity).await?;
+            if let Some(registration) = adapter
+                .current_session_registration_witness(scope.session_id())
+                .await
+                && registration.incarnation_id() == expected
+            {
+                self.send_member_release_at_scope(
+                    &scope,
+                    super::state::MemberReleaseKind::BuildUpdate(Arc::new(registration)),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        Err(MobError::LifecycleOperationPending {
+            intent: format!("release of member '{identity}' needs a runtime adapter"),
+        })
+    }
+
     async fn send_member_release(
         &self,
         identity: &AgentIdentity,
@@ -24910,7 +24938,7 @@ impl MobHandle {
         .await
     }
 
-    async fn send_member_release_at_scope(
+    pub(super) async fn send_member_release_at_scope(
         &self,
         scope: &super::MemberDeliveryScope,
         kind: super::state::MemberReleaseKind,

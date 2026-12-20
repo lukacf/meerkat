@@ -1991,6 +1991,30 @@ async fn a_release_from_an_operation_owner_that_fails_after_it_retired_the_regis
     .await;
 }
 
+/// Even when a member has no outstanding turn, the operation registry
+/// used by a reporter survives a late release for a build edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_build_edits_cannot_release_an_operations_owner() {
+    let pair = ReportingPair::new("refused-build-release").await;
+    let owner = AgentIdentity::from(OWNER);
+    let registration = pair
+        .adapter
+        .current_session_registration_witness(&pair.owner_session)
+        .await
+        .unwrap();
+    let result = pair
+        .handle
+        .release_member_for_build_update(&owner, registration.incarnation_id())
+        .await;
+    assert!(
+        matches!(result, Err(MobError::IdentityChangeRefused { .. })),
+        "{result:?}"
+    );
+    assert_eq!(pair.admission(), "Ok(Open)");
+    assert_eq!(pair.facts(), (false, false));
+    assert_eq!(pair.dispatch("work after the refused edit").await, "done");
+}
+
 /// A release of the owner that is refused (the owner's session holds work
 /// in flight) closes nothing: the registry stays open and nobody is marked,
 /// for either release.

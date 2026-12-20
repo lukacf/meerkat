@@ -52,12 +52,11 @@ use chrono::Utc;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
-    ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
-    schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    accept_scheduled_runtime_input, recover_mob_member_identity_from_session_target,
+    schedule_host_supported, schedule_runtime_correlation_id,
+    schedule_runtime_delivery_idempotency_key, spawn_schedule_host,
 };
 use meerkat::{
     AgentFactory, EphemeralSessionService, FactoryAgentBuilder, PersistenceBundle,
@@ -20299,7 +20298,7 @@ fn cli_scheduled_session_build(
 #[async_trait::async_trait]
 impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -20505,13 +20504,14 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         ));
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             Input::Prompt(prompt_input),
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| runtime_adapter.accept_input_with_completion(session_id, input),
         )
         .await
@@ -20563,13 +20563,14 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         });
         // The wake's typed facts, as a scheduled prompt's turn gets them.
         let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             input,
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| {
                 runtime_adapter.accept_queued_external_event_with_turn_context(
                     session_id,

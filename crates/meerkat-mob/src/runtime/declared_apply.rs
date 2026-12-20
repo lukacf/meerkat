@@ -960,6 +960,10 @@ pub(in crate::runtime) struct DeclarationStep {
 /// verdict MobMachine's candidate refusal reports an authoritative
 /// composition would give ([`DeclaredEntryRefusal::NonAuthoritative`]).
 pub(in crate::runtime) struct DecidedDeclaration {
+    /// A committed build edit hands its release to the actor before the
+    /// caller can disappear. This receiver conveys its first result only.
+    pub(in crate::runtime) build_release:
+        Option<crate::tokio::sync::oneshot::Receiver<Result<(), MobError>>>,
     pub(in crate::runtime) verdict: mob_dsl::IdentityEntryVerdict,
     pub(in crate::runtime) runtime_mode: crate::MobRuntimeMode,
     pub(in crate::runtime) archived_session: Option<SessionId>,
@@ -1971,6 +1975,7 @@ impl super::MobHandle {
             };
             let request = first_boot_requests.get(&agent_identity);
             let DecidedDeclaration {
+                build_release,
                 verdict,
                 runtime_mode,
                 archived_session,
@@ -1984,6 +1989,17 @@ impl super::MobHandle {
                     continue;
                 }
             };
+            if let Some(release) = build_release {
+                let answer = match release.await {
+                    Ok(Ok(())) => DeclaredEntryOutcome::Kept,
+                    Ok(Err(error)) => failure_outcome(error),
+                    Err(_) => failure_outcome(MobError::LifecycleOperationPending {
+                        intent: format!("release of member '{agent_identity}' after a build edit"),
+                    }),
+                };
+                outcome.entries.insert(agent_identity, answer);
+                continue;
+            }
             match (verdict, request) {
                 // A store-owned update of an archived or pending identity:
                 // its row is the whole change, and no member is acted on.
@@ -2646,9 +2662,9 @@ impl super::MobHandle {
     }
 
     /// Release the idle member of a kept store-owned identity whose row
-    /// records an owed label restamp
-    /// (`CreatedIdentityRecord::label_restamp_owed`), so that its next build
-    /// takes the row's labels. No successor is seated for a label: the
+    /// records an owed label restamp or a build release. The next delivery
+    /// builds from the latest row, including its model and tools.
+    /// No successor is seated for a label or a build change: the
     /// member keeps its session, generation and fence, and with them
     /// whatever is bound to its generation, and no seat row is written.
     /// `None` (the identity is kept as it is) when the declaration is not a
@@ -2694,7 +2710,7 @@ impl super::MobHandle {
     /// Broken member whose row records the owed restamp, whatever broke it
     /// and whichever field the declaration moved: its labels were updated
     /// since its last seat, and its next declaration seats it again.
-    async fn release_for_owed_store_owned_labels(
+    async fn release_for_store_owned_build(
         &self,
         entry: &DeclaredEntry,
     ) -> Option<DeclaredEntryOutcome> {
@@ -2703,21 +2719,26 @@ impl super::MobHandle {
         }
         let identity = &entry.spec.identity;
         let store = self.identity_member.as_ref()?;
-        let labels = match super::identity_change::store_owned_seat_row(
-            store.as_ref(),
-            self.mob_id(),
-            identity,
-        )
-        .await
-        {
-            Ok(super::identity_change::StoreOwnedSeatRow::Row {
-                labels,
-                label_restamp_owed: true,
-                ..
-            }) => labels,
-            Ok(_) => return None,
-            Err(error) => return Some(failure_outcome(error)),
-        };
+        let (labels, build_release_owed, expected) =
+            match super::identity_change::store_owned_seat_row(
+                store.as_ref(),
+                self.mob_id(),
+                identity,
+            )
+            .await
+            {
+                Ok(super::identity_change::StoreOwnedSeatRow::Row {
+                    labels,
+                    label_restamp_owed,
+                    build_release_owed,
+                    build_release_registration,
+                    ..
+                }) if label_restamp_owed || build_release_owed => {
+                    (labels, build_release_owed, build_release_registration)
+                }
+                Ok(_) => return None,
+                Err(error) => return Some(failure_outcome(error)),
+            };
         // MobMachine's fact, read before the release: a Broken member
         // serves nothing, and only its next incarnation is built again.
         // Between the read and the respawn only a host's own respawn of
@@ -2732,8 +2753,16 @@ impl super::MobHandle {
         // member holds work): a label change never interrupts a turn. It
         // keeps the member's session, generation and fence, and no
         // successor follows it for a member that serves.
-        let answered = match self.release_member(identity).await {
-            Ok(()) if broken => self
+        // An edit replay also uses the gated release. Never apply a
+        // resting release to a build edit whose release is still owed.
+        let release = if build_release_owed {
+            self.release_member_for_build_update(identity, expected?)
+                .await
+        } else {
+            self.release_member(identity).await
+        };
+        let answered = match release {
+            Ok(()) if broken && !build_release_owed => self
                 .respawn_member(
                     identity.clone(),
                     super::MemberRespawn::new().with_labels(labels),
@@ -2749,7 +2778,7 @@ impl super::MobHandle {
         };
         match answered {
             Ok(answer) => answer,
-            Err(MobError::UnsupportedForMode { .. }) => None,
+            Err(MobError::UnsupportedForMode { .. }) if !build_release_owed => None,
             Err(error) => Some(failure_outcome(error)),
         }
     }
@@ -2792,7 +2821,7 @@ impl super::MobHandle {
             // the row's labels. No successor is seated for a label (a
             // Broken member alone is seated again).
             mob_dsl::IdentityEntryVerdict::Kept => self
-                .release_for_owed_store_owned_labels(entry)
+                .release_for_store_owned_build(entry)
                 .await
                 .unwrap_or(DeclaredEntryOutcome::Kept),
             mob_dsl::IdentityEntryVerdict::HostedOnFirstUse => {

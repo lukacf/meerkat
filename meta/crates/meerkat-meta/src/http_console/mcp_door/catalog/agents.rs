@@ -20,6 +20,10 @@ fn spec(edit: bool) -> Value {
     if edit {
         fields["labels_remove"] = strings();
         fields["clear_presentation_group"] = boolean();
+        fields["model"] = text(
+            "An ID from this agent's model_choices in meta_get_agent. Omit profile and clear_model.",
+        );
+        fields["clear_model"] = json!({"type":"boolean", "description":"Set true to follow the profile model again. Omit profile and model."});
         object(fields, &[])
     } else {
         fields["name"] = text("Unique durable name in this team.");

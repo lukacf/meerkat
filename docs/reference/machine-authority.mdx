@@ -646,7 +646,17 @@ registers it). The invariants `same_session_rotation_keeps_its_binding` and
 `rotation_started_role_is_a_same_session_rotations` hold the started role
 exactly while a same-session rotation is pending. The
 release verdict (`ClassifyMemberRelease`) takes the incarnation a scoped
-release names and answers `Stale` for any other. The hand-written
+release names and answers `Stale` for any other. A live edit supplies
+`has_dependents_for_edit` when the session owns unfinished operations or
+other members still report to it. For a local, live member,
+`OperationOwnerInUse` keeps that registration open. Ordinary releases
+retain their existing operation-owner protocol.
+
+Before new work reaches a member, `ClassifyMemberBuildDelivery` checks
+whether its live registration is the one a committed build edit still
+needs to release. Existing work can finish. A replacement registration
+can accept new work even if the row still records the old release.
+The hand-written
 `specs/machines/mob_machine/member_residency_audit.sh` drives these arms in
 its `rotate-same` and `recover-rotation` runs, and replays a committed
 same-session terminal's rows, its kept edges among them, in its

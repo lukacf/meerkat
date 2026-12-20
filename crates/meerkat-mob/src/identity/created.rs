@@ -1015,7 +1015,7 @@ impl CreatedIdentitySpec {
     }
 
     /// Select a model for this identity alone. The host authorizes the
-    /// choice before submitting the create, as it does the profile.
+    /// choice before submitting a create or update, as it does the profile.
     #[must_use]
     pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
@@ -1546,7 +1546,9 @@ impl IdentityRemovalRecord {
 /// unreadable to a release that does not know the member, for its identity
 /// alone, until the overrides are reset). The same rule applies to the
 /// optional `model_override` of a local spec: earlier readers refuse that
-/// identity alone rather than build it with a different model. Any other
+/// identity alone rather than build it with a different model. From 0.9.30
+/// the same rule covers a same-role model update and an outstanding build
+/// release. Unchanged rows keep their exact previous seal. Any other
 /// change of its shape takes a new schema version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1579,6 +1581,20 @@ pub struct CreatedIdentityRecord {
     /// owes none carries no such key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub label_restamp_owed: bool,
+    /// A same-role edit put the spec in charge of the model on resume.
+    /// This includes a return to the profile default. The spec supplies
+    /// the model, never a previous build or the session it left behind.
+    /// A profile move takes over under its own migration contract.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_updated: bool,
+    /// A build may predate a committed change to this member's model or
+    /// tools. Cleared on observing release, never on accepting the edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build_release_owed: bool,
+    /// Only the registration observed when the edit committed can predate
+    /// it. A same-session successor must never inherit its release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_release_registration: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owned_edges: Vec<OwnedIdentityEdge>,
     /// The removal that tombstoned the identity, once one did.
@@ -1613,6 +1629,9 @@ impl CreatedIdentityRecord {
             provenance,
             pending_role_migration: None,
             label_restamp_owed: false,
+            model_updated: false,
+            build_release_owed: false,
+            build_release_registration: None,
             owned_edges: Vec::new(),
             removal: None,
             held_creation: false,
@@ -1640,6 +1659,9 @@ impl CreatedIdentityRecord {
             provenance,
             pending_role_migration: None,
             label_restamp_owed: false,
+            model_updated: false,
+            build_release_owed: false,
+            build_release_registration: None,
             owned_edges: Vec::new(),
             removal: None,
             held_creation: false,
@@ -1728,6 +1750,14 @@ impl CreatedIdentityRecord {
                 .ok_or(IdentityIntentError::CounterExhausted {
                     counter: "created identity revision",
                 })?;
+        if let Some(before) = self.spec.as_ref() {
+            let same_role = before.profile == spec.profile;
+            let changed = before.model_override() != spec.model_override();
+            self.model_updated = same_role && (self.model_updated || changed);
+            if same_role && self.presence == CreatedIdentityPresence::Present {
+                self.build_release_owed |= changed || before.tool_overrides != spec.tool_overrides;
+            }
+        }
         self.pending_role_migration = pending_role_migration;
         self.spec = Some(spec);
         self.label_restamp_owed = label_restamp_owed;
@@ -1739,6 +1769,10 @@ impl CreatedIdentityRecord {
         mut self,
         presence: CreatedIdentityPresence,
     ) -> Result<Self, IdentityIntentError> {
+        if presence != CreatedIdentityPresence::Present {
+            self.build_release_owed = false;
+            self.build_release_registration = None;
+        }
         self.presence = presence;
         self.resealed()
     }
@@ -1853,6 +1887,12 @@ impl CreatedIdentityRecord {
             pending_role_migration: Option<&'a PendingRoleMigration>,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             label_restamp_owed: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            model_updated: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            build_release_owed: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            build_release_registration: Option<uuid::Uuid>,
             #[serde(skip_serializing_if = "<[OwnedIdentityEdge]>::is_empty")]
             owned_edges: &'a [OwnedIdentityEdge],
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1871,6 +1911,9 @@ impl CreatedIdentityRecord {
             provenance: &self.provenance,
             pending_role_migration: self.pending_role_migration.as_ref(),
             label_restamp_owed: self.label_restamp_owed,
+            model_updated: self.model_updated,
+            build_release_owed: self.build_release_owed,
+            build_release_registration: self.build_release_registration,
             owned_edges: &self.owned_edges,
             removal: self.removal.as_ref(),
             held_creation: self.held_creation,
@@ -2780,6 +2823,49 @@ mod tests {
         placement: Option<meerkat_contracts::WireHostRef>,
         #[serde(default)]
         tool_overrides: IdentityToolOverrides,
+    }
+
+    #[test]
+    fn selected_model_edit_seals_the_release_and_resume_rule_even_after_a_reset() {
+        let spec = CreatedIdentitySpec::new("alpha", "worker");
+        let initial = CreatedIdentityRecord::with_spec(
+            MobId::from("mob"),
+            spec.clone(),
+            1,
+            CreatedIdentityPresence::Present,
+            alpha_row().provenance,
+        )
+        .unwrap();
+        let plain = serde_json::to_value(&initial).unwrap();
+        for field in ["model_updated", "build_release_owed"] {
+            assert!(plain.get(field).is_none());
+        }
+        let edited = initial
+            .updated(spec.clone().with_model_override("gpt-5.5"), None, false)
+            .unwrap();
+        let reset = edited.updated(spec, None, false).unwrap();
+        let stored = serde_json::to_value(&reset).unwrap();
+        for field in ["model_updated", "build_release_owed"] {
+            assert_eq!(stored[field], true);
+            let mut damaged = stored.clone();
+            damaged.as_object_mut().unwrap().remove(field);
+            let row: CreatedIdentityRecord = serde_json::from_value(damaged).unwrap();
+            assert!(matches!(
+                row.validate(),
+                Err(IdentityIntentError::DigestMismatch)
+            ));
+        }
+        let restored: CreatedIdentityRecord = serde_json::from_value(stored).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, reset);
+        let moved = restored
+            .updated(
+                CreatedIdentitySpec::new("alpha", "lead"),
+                Some(PendingRoleMigration::new("worker")),
+                false,
+            )
+            .unwrap();
+        assert!(!moved.model_updated);
     }
 
     #[test]

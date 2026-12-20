@@ -3474,6 +3474,7 @@ fn release_verdict(authority: &mut MobMachineAuthority, name: &str) -> MemberRel
             scope_agent_runtime_id: None,
             scope_fence_token: None,
             scope_session_id: None,
+            has_dependents_for_edit: false,
         },
     )
     .expect("the release verdict answers in every phase")

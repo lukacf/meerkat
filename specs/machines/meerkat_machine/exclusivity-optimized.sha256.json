@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "b7515336fc79b372f5d5217b04cb6cf6a18761a57585df154075f124d749a214",
+    "model_sha256": "2908bee478ab87c7c43d893f9f873727299dee7e718b28ee7d927902e7380892",
     "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "1c3bdfd1334ce2e3280a428b2b91e6f48e3d87c97345040a1aca6dd1461bf8a0",
-    "output_companion_sha256": "9a3165b835f01c254488c99de035108c6b71589f838fc49c69bef84712967877",
+    "incoming_companion_sha256": "22b5d588892fac97c1bcf1f3715619138d3885ed0939f2f3896f25815b03f80d",
+    "output_companion_sha256": "5a8c6373f13b95feaf0c3ac046683410b14ab342bcf69fc23de8a8f1fec092e6",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -34,6 +34,12 @@
       ],
       "BoundaryAppliedPublish": [
         "0..2"
+      ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "AdmissionInputKindValues",
+        "AdmissionInputOriginKindValues",
+        "BOOLEAN",
+        "AdmissionContinuationKindValues"
       ],
       "ClassifyCallTimeoutRetryableAttached": [
         "CallTimeoutSourceValues",
@@ -1475,6 +1481,9 @@
       ]
     },
     "domain_recipes": {
+      "cfg:AdmissionContinuationKindValues": "{\"Ordinary\", \"WorkgraphAttention\"}",
+      "cfg:AdmissionInputKindValues": "{\"Prompt\", \"PeerMessage\", \"PeerRequest\", \"PeerResponseProgress\", \"PeerResponseTerminal\", \"FlowStep\", \"ExternalEvent\", \"Continuation\", \"Operation\"}",
+      "cfg:AdmissionInputOriginKindValues": "{\"Operator\", \"Peer\", \"Flow\", \"System\", \"External\"}",
       "cfg:AgentRuntimeIdValues": "{}",
       "cfg:CallTimeoutSourceValues": "{\"CallBudget\", \"TurnBudget\"}",
       "cfg:CommsRuntimeIdValues": "{}",
@@ -1545,6 +1554,12 @@
       ],
       "BoundaryAppliedPublish": [
         "revision"
+      ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "input_kind",
+        "input_origin",
+        "has_correlation",
+        "continuation_kind"
       ],
       "ClassifyCallTimeoutRetryableAttached": [
         "source",
@@ -2747,6 +2762,12 @@
       "BoundaryAppliedPublish": [
         "revision"
       ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "continuation_kind",
+        "has_correlation",
+        "input_kind",
+        "input_origin"
+      ],
       "ClassifyCallTimeoutRetryableAttached": [
         "timeout_ms"
       ],
@@ -2890,10 +2911,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "b7515336fc79b372f5d5217b04cb6cf6a18761a57585df154075f124d749a214",
+    "model_sha256": "2908bee478ab87c7c43d893f9f873727299dee7e718b28ee7d927902e7380892",
     "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "1c3bdfd1334ce2e3280a428b2b91e6f48e3d87c97345040a1aca6dd1461bf8a0",
-    "output_companion_sha256": "d146abdd8c4ed1ad53a014cb98fae8813e1ea95718e746e30c9f0c22ee5b96b7",
+    "incoming_companion_sha256": "22b5d588892fac97c1bcf1f3715619138d3885ed0939f2f3896f25815b03f80d",
+    "output_companion_sha256": "a8d3ac16476b0f0a4e32011073ee700b1f2f8813bd05cc8ce593e8cd573775e9",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -5605,6 +5626,12 @@
         "OperationIdValues",
         "StringValues",
         "StringValues"
+      ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "AdmissionInputKindValues",
+        "AdmissionInputOriginKindValues",
+        "BOOLEAN",
+        "AdmissionContinuationKindValues"
       ],
       "ClassifyCallTimeoutRetryableAttached": [
         "CallTimeoutSourceValues",
@@ -20134,6 +20161,12 @@
         "provider_call_ref",
         "output_digest"
       ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "input_kind",
+        "input_origin",
+        "has_correlation",
+        "continuation_kind"
+      ],
       "ClassifyCallTimeoutRetryableAttached": [
         "source",
         "timeout_ms"
@@ -31766,6 +31799,12 @@
       ],
       "CancelAfterBoundaryAttachedAlreadyPending": [
         "reason"
+      ],
+      "ClassifyBuildReleaseIngressIdle": [
+        "continuation_kind",
+        "has_correlation",
+        "input_kind",
+        "input_origin"
       ],
       "ClassifyCallTimeoutRetryableAttached": [
         "timeout_ms"

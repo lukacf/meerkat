@@ -1843,10 +1843,9 @@ fn a_lift_of_the_hold_cannot_be_built_without_the_incarnation_it_is_aimed_at() {
     );
 }
 
-/// The release verdict (`ClassifyMemberRelease`) is as it was released: the
-/// lifts of the hold add their own reading of the incarnation and leave
-/// the verdict alone. Its input names the member and three optional scope
-/// facts; every arm that takes it is a pure verdict (no update, the one
+/// A live edit's observation of reporters affects only the current
+/// incarnation's release verdict. The three optional scope facts and
+/// their guards are unchanged. Every arm is a pure verdict (no update, the one
 /// effect `MemberReleaseClassified`) under one guard, `scope_current` or
 /// `scope_stale`, that reads the member's runtime id, fence token and
 /// session binding; the two guards are taken in the same phases, each of
@@ -1856,7 +1855,7 @@ fn a_lift_of_the_hold_cannot_be_built_without_the_incarnation_it_is_aimed_at() {
 /// `scope_stale` is a scoped release with any of the three unequal, so a
 /// comparison turned around or a fact dropped from either is seen.
 #[test]
-fn the_release_verdict_is_as_it_was_released() {
+fn the_release_verdict_keeps_its_scope_guards_for_live_edits() {
     let machine = mob_machine();
     let fields: Vec<(String, bool)> = machine
         .inputs
@@ -1929,8 +1928,9 @@ fn the_release_verdict_is_as_it_was_released() {
             field("scope_agent_runtime_id", true),
             field("scope_fence_token", true),
             field("scope_session_id", true),
+            field("has_dependents_for_edit", false),
         ],
-        "the verdict's input holds its released fields"
+        "the edit observation is explicit and the scope stays optional"
     );
     let arm = |from: &str, guard: &str| {
         (

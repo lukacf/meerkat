@@ -782,6 +782,11 @@ struct ShellState {
     /// the shell admission door so detached callbacks that retained an Arc to
     /// the registry cannot create or mutate operations after unregister.
     owner_retired: bool,
+    /// An exact, idle member registration is being closed for a build
+    /// edit. The unregister worker owns the strong reference. Dropping
+    /// an uncommitted close reopens holder admission without an await.
+    build_close: std::sync::Weak<()>,
+    operation_ends: crate::tokio::sync::watch::Sender<()>,
     /// Quiescence counter of the session entry that owns this registry (a
     /// private one until [`RuntimeOpsLifecycleRegistry::bind_session_quiescence_counter`]
     /// hands the entry's over, and for a registry no session owns).
@@ -869,6 +874,8 @@ impl ShellState {
             persist_epoch_id: None,
             persist_cursor_state: None,
             owner_retired: false,
+            build_close: std::sync::Weak::new(),
+            operation_ends: crate::tokio::sync::watch::channel(()).0,
             quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
         }
     }
@@ -897,6 +904,11 @@ impl ShellState {
     /// of ended operations, the completion cursors and the starter-job
     /// facts, none of which a sealed registry stores.
     fn admit_change(&self, by: ChangeBy) -> Result<(), OpsLifecycleError> {
+        if by == ChangeBy::Holder && self.build_close.strong_count() > 0 {
+            return Err(OpsLifecycleError::Unsupported(
+                "this registration is closing for a member build update".to_owned(),
+            ));
+        }
         let closed = match by {
             ChangeBy::Holder => self.owner_retired || self.persistence_sealed,
             ChangeBy::OwnerTeardown => self.owner_retired,
@@ -1394,6 +1406,8 @@ impl ShellState {
         })?;
         let kind = self.require_kind(id)?;
 
+        // The end is durable. The watch only prompts another gated check.
+        self.operation_ends.send_replace(());
         // Notify watchers and mark completion timestamp.
         if let Some(shell) = self.records.get_mut(id) {
             shell.notify_watchers(&outcome);
@@ -1892,6 +1906,21 @@ impl ShellState {
             return Ok(WaitAllAuthorityPlan::AlreadySatisfied(satisfied));
         }
         Ok(WaitAllAuthorityPlan::ActivateBarrier)
+    }
+
+    /// Exactly what owner teardown could terminalize, except the running
+    /// member's own seat. A provisioning or retiring seat is still work.
+    fn holds_member_operations(&self, session: &SessionId) -> Result<bool, OpsLifecycleError> {
+        let own = OperationSource::session_child(session.clone());
+        for (id, status) in self.owner_termination_targets()? {
+            if status != OperationStatus::Running
+                || self.require_kind(&id)? != OperationKind::MobMemberChild
+                || self.operation_source(&id)?.as_ref() != Some(&own)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn owner_termination_targets(
@@ -3005,6 +3034,8 @@ impl RuntimeOpsLifecycleRegistry {
                 persist_epoch_id: None,
                 persist_cursor_state: None,
                 owner_retired: false,
+                build_close: std::sync::Weak::new(),
+                operation_ends: crate::tokio::sync::watch::channel(()).0,
                 quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
             writer_turn: std::sync::Mutex::new(()),
@@ -3092,6 +3123,41 @@ impl RuntimeOpsLifecycleRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.quiescence = counter;
+    }
+
+    /// Read the generated operation authorities without changing this
+    /// registration. The actual close repeats the check under the fence.
+    pub fn holds_member_operations(&self, session: &SessionId) -> Result<bool, OpsLifecycleError> {
+        self.read_state()?.holds_member_operations(session)
+    }
+
+    /// A durable end, including that of a detached wait, can unblock an
+    /// edit after the last run has already settled.
+    pub fn subscribe_operation_ends(
+        &self,
+    ) -> Result<crate::tokio::sync::watch::Receiver<()>, OpsLifecycleError> {
+        Ok(self.read_state()?.operation_ends.subscribe())
+    }
+
+    /// Called under the registration and session mutation gates, after the
+    /// last run and every admitted input have settled. Hold the same lock
+    /// that admits RegisterOp. Only the mechanical admission fence changes,
+    /// so this never waits for a writer's store acknowledgement. An end
+    /// pending persistence is still visible as open until its commit.
+    pub(crate) fn fence_member_operations(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<Arc<()>>, OpsLifecycleError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))?;
+        if state.build_close.strong_count() > 0 || state.holds_member_operations(session)? {
+            return Ok(None);
+        }
+        let fence = Arc::new(());
+        state.build_close = Arc::downgrade(&fence);
+        Ok(Some(fence))
     }
 
     /// The open operations and the standing member operations of this
@@ -10283,6 +10349,49 @@ mod tests {
             ),
             other => panic!("poisoned registry must surface typed Internal fault, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn member_build_close_protects_late_operations_and_waits_except_the_running_own_seat() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let session = SessionId::new();
+        let mut seat = member_spec("owner").0;
+        seat.operation_source = Some(OperationSource::session_child(session.clone()));
+        seat.child_session_id = Some(session.clone());
+        let seat_id = seat.id.clone();
+        registry.register_operation(seat).unwrap();
+        assert!(registry.holds_member_operations(&session).unwrap());
+        registry.provisioning_succeeded(&seat_id).unwrap();
+        assert!(!registry.holds_member_operations(&session).unwrap());
+        assert!(registry.holds_member_operations(&SessionId::new()).unwrap());
+        let mut ends = registry.subscribe_operation_ends().unwrap();
+        let operation = running(&registry, "late background tool");
+        let wait = waiting_on_a_job(&registry, "late job");
+        for id in [operation, wait] {
+            assert!(registry.holds_member_operations(&session).unwrap());
+            assert!(
+                registry
+                    .fence_member_operations(&session)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                registry.snapshot(&id).unwrap().unwrap().status,
+                OperationStatus::Running
+            );
+            registry.complete_operation(&id, done(&id)).unwrap();
+            assert!(ends.has_changed().unwrap());
+            ends.borrow_and_update();
+        }
+        let guard = registry.fence_member_operations(&session).unwrap().unwrap();
+        assert!(matches!(
+            registry.register_operation(background_spec("racing")),
+            Err(OpsLifecycleError::Unsupported(_))
+        ));
+        drop(guard);
+        registry
+            .register_operation(background_spec("after cancelled close"))
+            .unwrap();
     }
 
     #[test]

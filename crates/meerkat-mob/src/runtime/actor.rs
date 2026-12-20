@@ -8500,6 +8500,7 @@ struct DeferredResumeProvision {
     system_prompt_override: Option<super::handle::SpawnSystemPromptOverride>,
     resume_from_role: Option<ProfileName>,
     model_reset: Option<Box<crate::identity::SelectedModelReset>>,
+    model_updated: bool,
     resume_id: SessionId,
     prompt: ContentInput,
     budget_limits: Option<meerkat_core::BudgetLimits>,
@@ -8624,6 +8625,7 @@ impl DeferredResumeProvision {
             system_prompt_override,
             resume_from_role,
             model_reset,
+            model_updated,
             resume_id,
             prompt,
             budget_limits,
@@ -8678,6 +8680,7 @@ impl DeferredResumeProvision {
             Some(&tool_discovery),
             build::ResumeSeat {
                 model_reset: model_reset.as_deref(),
+                model_updated,
                 auth_binding: auth_binding.as_ref(),
             },
         )
@@ -35174,7 +35177,7 @@ impl MobActor {
                     reply_tx,
                 } => {
                     let result =
-                        Box::pin(self.declare_and_follow_identity_entries(declarations, change)).await;
+                        Box::pin(self.declare_and_follow_identity_entries(declarations, change, authority)).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::SealDeclaredRoster {
@@ -40766,6 +40769,7 @@ impl MobActor {
                             system_prompt_override: system_prompt_override.clone(),
                             resume_from_role: resume_from_role.clone(),
                             model_reset: None,
+                            model_updated: false,
                             resume_id,
                             prompt: prompt.clone(),
                             budget_limits: budget_limits.clone(),
@@ -50657,6 +50661,11 @@ impl MobActor {
                     let _ = reply_tx.send(Err(Self::local_live_transport_unavailable()));
                     return;
                 };
+                #[cfg(feature = "runtime-adapter")]
+                if let Err(failure) = self.check_member_build_delivery(&agent_identity).await {
+                    let _ = reply_tx.send(Err(failure.into_mob_error(&agent_identity)));
+                    return;
+                }
                 let completion_identity = agent_identity.clone();
                 let target = MemberLiveMutationTarget::Local {
                     session_id: session_id.clone(),
@@ -53827,6 +53836,11 @@ impl MobActor {
                     "peer message requires sender comms runtime for '{from}'"
                 ))
             })?;
+        // A live recipient has an inbox and can bypass the peer wake.
+        #[cfg(feature = "runtime-adapter")]
+        self.check_member_build_delivery(&to)
+            .await
+            .map_err(|failure| failure.into_mob_error(&to))?;
         let recipient_endpoint = self
             .resolve_wiring_endpoint(&recipient_entry, "peer_message")
             .await?;
@@ -67863,6 +67877,17 @@ impl MobActor {
                 &agent_identity,
                 current_state,
             ));
+        }
+
+        // The exact target, scope and origin were admitted above. Check
+        // the edit before reserving a completion or emitting ingress, so
+        // a refusal consumes neither work nor its idempotency key.
+        #[cfg(feature = "runtime-adapter")]
+        if let Err(failure) = self.check_member_build_delivery(&domain_identity).await {
+            super::state::AttentionContinuationDelivery::reject_before_ingress(
+                attention_continuation,
+            );
+            return Err(failure.into_mob_error(&domain_identity));
         }
 
         let mut effective_interaction_id = interaction_id;

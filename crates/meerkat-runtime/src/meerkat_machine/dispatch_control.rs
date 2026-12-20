@@ -929,6 +929,29 @@ impl MeerkatMachine {
                                 .map_err(Self::control_plane_error_from_driver_error)?
                         };
 
+                        // Direct Ingest holds the registration gate across
+                        // preview and commit. Keep the driver's proven
+                        // duplicates, refuse fresh work before staging any
+                        // acceptance, and require the proof again at write.
+                        let resolved = if mutation_gate
+                            .build_release_requires_replay(&input)
+                            .map_err(Self::control_plane_error_from_driver_error)?
+                        {
+                            if matches!(preview_result, AcceptOutcome::Accepted { .. }) {
+                                let state = driver.lock().await.runtime_state();
+                                crate::hook_observation::dispatch_runtime_input_error(
+                                    &post_commit_hooks,
+                                    &hook_input,
+                                    &RuntimeDriverError::BuildReleasePending { state },
+                                );
+                                return Err(RuntimeControlPlaneError::InvalidState { state });
+                            }
+                            resolved.with_admission_requirement(
+                                crate::accept::AdmissionRequirement::ExistingOnly,
+                            )
+                        } else {
+                            resolved
+                        };
                         let (signal, cancel_plan, accepted_effects, fallback_wake) =
                             match &preview_result {
                                 AcceptOutcome::Accepted { input_id, .. } => {

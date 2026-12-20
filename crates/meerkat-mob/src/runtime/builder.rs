@@ -11385,6 +11385,7 @@ impl MobBuilder {
                     &mut per_spawn_external_tools_seed,
                     resume_restore_concurrency,
                     &wiring.member_residency,
+                    &recovered_created_rows.build_releases,
                     wiring.incarnation,
                     &wiring.member_status_view_reads,
                 ))
@@ -11638,6 +11639,7 @@ impl MobBuilder {
                 None,
                 start_destroy_admission,
                 Some(boot_replay),
+                std::mem::take(&mut recovered_created_rows.build_releases),
             )
             .await
         }
@@ -12262,6 +12264,7 @@ impl MobBuilder {
         per_spawn_external_tools_seed: &mut super::fork_build::RetainedOverlays,
         restore_concurrency: usize,
         member_residency: &super::boot_plan::MemberResidencyConfig,
+        build_releases: &BTreeMap<AgentIdentity, uuid::Uuid>,
         incarnation: meerkat_core::service::MobIncarnationId,
         refusal_marks: &super::actor::member_status_lane::MemberStatusViewReads,
     ) -> Result<
@@ -12374,13 +12377,39 @@ impl MobBuilder {
         // and one store-wide runtime obligation scan, which seated members
         // are materialized now (the boot set). Every other member stays
         // Dormant: no session read, no provision, no registration.
-        let obligations = super::boot_plan::scan_boot_obligations(
+        let mut obligations = super::boot_plan::scan_boot_obligations(
             runtime_adapter.as_ref(),
             dsl_authority.state(),
             &definition.id,
             incarnation,
         )
         .await?;
+        let mut retained_for_release = BTreeSet::new();
+        // The runtime store cannot see an edit committed to the identity
+        // store. A surviving executor still owes its release even when it
+        // has no queued work. Keep that exact executor in the boot set so
+        // the actor can release it. A cold seat stays on demand.
+        if dsl_authority.state().composition_authority
+            == mob_dsl::CompositionAuthorityKind::Authoritative
+            && let Some(adapter) = runtime_adapter
+        {
+            for (identity, expected) in build_releases {
+                if let Some(session) =
+                    super::identity_change::retained_model_session(dsl_authority.state(), identity)?
+                    && active_ids.contains(&session)
+                    && adapter
+                        .current_session_registration_witness(&session)
+                        .await
+                        .is_some_and(|registration| registration.incarnation_id() == *expected)
+                {
+                    retained_for_release.insert(identity.clone());
+                    obligations
+                        .by_member
+                        .entry(mob_dsl::AgentIdentity::from_domain(identity))
+                        .or_insert(mob_dsl::MemberRecoveryObligationKind::RuntimeWork);
+                }
+            }
+        }
         let notified_orchestrators = super::boot_plan::notified_orchestrators(
             definition,
             notify_orchestrator_on_resume,
@@ -12405,6 +12434,7 @@ impl MobBuilder {
             dsl_authority.state(),
             &definition.id,
             &boot_plan.materialize,
+            &retained_for_release,
         );
         let (restore_set, unborn_seats) =
             unborn_seats_after_born_members(restore_set, dsl_authority.state());
@@ -13088,6 +13118,7 @@ impl MobBuilder {
                 None,
                 // A create has no earlier read of its log to hand on.
                 None,
+                BTreeMap::new(),
             )
             .await
         })
@@ -13148,6 +13179,7 @@ impl MobBuilder {
         // (a resume: its first read's decode and the events appended
         // since); `None` reads it here.
         boot_replay: Option<Vec<crate::event::MobEvent>>,
+        build_releases: BTreeMap<crate::ids::AgentIdentity, uuid::Uuid>,
     ) -> RuntimeStartFuture {
         Box::pin(async move {
             // The member wake path runs the cold restore recipe, which needs
@@ -13839,6 +13871,7 @@ impl MobBuilder {
             // Cold-recovery convergence workers are owned by this actor instance.
             // Register them before moving the actor into its run loop so every
             // terminal path can abort and join them before command-channel closure.
+            Box::pin(actor.recover_build_releases(&handle, build_releases)).await;
             if !recovered_obligations.is_empty() {
                 let pump_handle = handle.non_owning();
                 actor.spawn_work("recovered_remote_turn_obligation_pumps", async move {
@@ -14093,6 +14126,9 @@ const DEFAULT_RESUME_RESTORE_CONCURRENCY: usize = 16;
 /// state binds it to.
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct ResumeRestoreCandidate {
+    /// A surviving registration owed a guarded close by the recovered
+    /// identity row. A normal takeover would stop its queued inputs.
+    pub(super) retained_for_release: bool,
     pub(super) entry: RosterEntry,
     pub(super) machine_session_id: crate::machines::mob_machine::SessionId,
     /// The member is restored entirely in its own turn, after every member
@@ -14135,6 +14171,7 @@ fn resume_restore_set(
     machine_state: &crate::machines::mob_machine::MobMachineState,
     mob_id: &MobId,
     boot_set: &BTreeSet<AgentIdentity>,
+    retained_for_release: &BTreeSet<AgentIdentity>,
 ) -> Vec<ResumeRestoreCandidate> {
     let mut bound_sessions = BTreeSet::new();
     entries
@@ -14158,6 +14195,7 @@ fn resume_restore_set(
             let machine_session_id = machine_state.member_session_bindings.get(&dsl_identity)?;
             let shares_session = !bound_sessions.insert(machine_session_id.0.clone());
             Some(ResumeRestoreCandidate {
+                retained_for_release: retained_for_release.contains(&entry.agent_identity),
                 entry: entry.clone(),
                 machine_session_id: machine_session_id.clone(),
                 in_turn: shares_session || member_restore_follows_in_mob_source(entry, mob_id),
@@ -14497,6 +14535,7 @@ pub(super) struct SeatedMemberRestore {
     pub(super) restore_resume_from_role: Option<ProfileName>,
     /// A migration off the explicit choice of this session's previous role.
     model_reset: Option<Box<crate::identity::SelectedModelReset>>,
+    model_updated: bool,
     /// The per-spawn overlay the member is restored with.
     pub(super) restore_overlay: Option<Arc<dyn AgentToolDispatcher>>,
     /// The host's refusal to compose the seat of a store-owned identity's
@@ -15799,7 +15838,23 @@ async fn restore_resumed_member_body(
             machine_session_id.0, entry.agent_identity
         ))
     })?;
-    // Every durable local session crosses the explicit replacement seam,
+    // The old registration must drain its admitted work before its
+    // guarded release. A normal attachment takeover would stop queued
+    // inputs. If it changed in the meantime, keep the successor too:
+    // recover_build_releases fences the close to the recorded registration.
+    if candidate.retained_for_release
+        && let Some(adapter) = &ctx.tool_handle.runtime_adapter
+        && adapter
+            .current_session_registration_witness(&bridge_session_id)
+            .await
+            .is_some()
+        && session_service
+            .live_session_actor_registered(&bridge_session_id)
+            .await?
+    {
+        return Ok(MemberRestorePlan::Kept);
+    }
+    // Every other durable local session crosses the explicit replacement seam,
     // even when the service actor is already absent: the machine can still
     // retain the old exact attachment and a fresh provisioner must never
     // adopt it. The roster may already carry a BackendPeer endpoint
@@ -15908,6 +15963,8 @@ async fn restore_resumed_member_body(
     // row does not name follows the profile at the next build.
     let mut row_tool_overrides = None;
     let mut selected_model = None;
+    let mut model_updated = false;
+    let mut reset_to_profile = false;
     if store_owned_seat && let Some(store) = ctx.tool_handle.identity_member.as_ref() {
         use super::identity_change::StoreOwnedSeatRow;
         match super::identity_change::store_owned_seat_row(
@@ -15922,10 +15979,35 @@ async fn restore_resumed_member_body(
                 label_restamp_owed,
                 adopted_from_roster,
                 model_override,
+                model_updated: updated,
+                profile,
                 tool_overrides,
                 ..
             }) => {
-                selected_model = model_override;
+                model_updated = updated;
+                if updated {
+                    // Discard the previous seat's model before asking the
+                    // host. A reset follows today's profile, even if that
+                    // seat was created with a different explicit choice.
+                    let Some((_, _, model)) = super::identity_change::model_update_route(
+                        definition,
+                        &profile,
+                        model_override.as_deref(),
+                    )
+                    .filter(|_| profile == entry.role) else {
+                        return Ok(MemberRestorePlan::Unseated(member_restore_failure(
+                            &bridge_session_id,
+                            "the updated model no longer resolves on the member's profile".into(),
+                        )));
+                    };
+                    reset_to_profile = model_override.is_none();
+                    selected_model = Some(model.to_owned());
+                    if let Some(overlay) = &mut restore_request.override_profile {
+                        model.clone_into(&mut overlay.model);
+                    }
+                } else {
+                    selected_model = model_override;
+                }
                 if selected_model.is_some() {
                     restore_request.model_override.clone_from(&selected_model);
                 }
@@ -16046,6 +16128,11 @@ async fn restore_resumed_member_body(
             &bridge_session_id,
             refusal.reason().to_owned(),
         )));
+    }
+    if reset_to_profile {
+        // Validation used the resolved default, but the roster records
+        // inheritance so that it cannot become a new explicit selection.
+        restore_spec.model_override = None;
     }
     if restore_spec.role_name != entry.role {
         return Err(MobError::Internal(format!(
@@ -16227,6 +16314,7 @@ async fn restore_resumed_member_body(
         restore_spec,
         restore_resume_from_role,
         model_reset,
+        model_updated,
         restore_overlay,
         seat_refusal,
         row_unavailable,
@@ -16704,6 +16792,7 @@ async fn provision_durable_member_restore_body(
         Some(&tool_discovery),
         build::ResumeSeat {
             model_reset: seated.model_reset.as_deref(),
+            model_updated: seated.model_updated,
             auth_binding: restore_spec.auth_binding.as_ref(),
         },
     )

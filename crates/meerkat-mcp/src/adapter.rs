@@ -891,16 +891,20 @@ impl McpRouterAdapter {
             .as_mut()
             .ok_or_else(|| "MCP router has been shut down".to_string())?;
         let attempt = router
-            .stage_add_governed_attempt(config, authority, |state| {
-                Some(meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
-                    server.clone(),
-                    Arc::new(crate::attempt::RouterAttemptObserver::new(
-                        Arc::downgrade(self),
-                        server,
-                        state,
-                    )),
-                ))
-            })
+            .stage_add_governed_attempt(
+                config,
+                authority,
+                crate::router::GovernedAdd::Live(Box::new(|state| {
+                    meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
+                        server.clone(),
+                        Arc::new(crate::attempt::RouterAttemptObserver::new(
+                            Arc::downgrade(self),
+                            server,
+                            state,
+                        )),
+                    )
+                })),
+            )
             .map_err(|error| error.to_string())?;
         self.sync_router_projection(router);
         attempt.ok_or_else(|| "the attachment attempt has no observer".to_owned())

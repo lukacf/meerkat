@@ -711,6 +711,7 @@ impl MobActor {
             host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: self.member_wakes.host_read_handle.clone(),
             candidate: ResumeRestoreCandidate {
+                retained_for_release: false,
                 entry: entry.clone(),
                 machine_session_id,
                 in_turn: false,

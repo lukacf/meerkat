@@ -778,12 +778,11 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
     /// Whether this host decides a redelivery's existing-only admission
     /// ([`ExistingDelivery`]): its [`Self::deliver_prompt`] and
     /// [`Self::deliver_event`] admit through
-    /// [`accept_schedule_runtime_input_with_reconciliation`] (or, when their
-    /// admission is fenced,
-    /// [`accept_fenced_schedule_runtime_input_with_reconciliation`] under
-    /// that fence), on the task that calls them, with the runtime they admit
-    /// through. The adapter then
-    /// runs a redelivery inside a redelivery scope that helper reads, so the
+    /// [`accept_scheduled_runtime_input`] on the calling task with the same
+    /// runtime and admission fence. Hosts that wrap the runtime's errors
+    /// can also use [`accept_schedule_runtime_input_with_reconciliation`] or
+    /// [`accept_fenced_schedule_runtime_input_with_reconciliation`].
+    /// The adapter runs a redelivery inside a scope that helper reads, so the
     /// runtime only finds the earlier admission and never admits the
     /// delivery fresh; a host that declares this and admits any other way is
     /// reported as an incident.
@@ -802,8 +801,8 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
     /// An exact replay must return the original admission result without a
     /// second input. Ordinary errors certify that admission did not occur;
     /// an unknown post-admission outcome uses `DeliveryRepairDeferred`. A
-    /// host that declares [`Self::decides_existing_admission`] admits through
-    /// [`accept_schedule_runtime_input_with_reconciliation`] on this task.
+    /// host that declares [`Self::decides_existing_admission`] uses one of
+    /// its admission helpers on this task.
     async fn deliver_prompt(
         &self,
         session_id: &SessionId,
@@ -3181,9 +3180,8 @@ fn existing_delivery_unknown(
 
 /// A redelivery in progress whose runtime admission may only deduplicate
 /// against the earlier input ([`ExistingDelivery`]). The adapter sets it
-/// around the session host's delivery, and
-/// [`accept_schedule_runtime_input_with_reconciliation`], which every
-/// runtime-backed host's delivery reaches, admits through the runtime's
+/// around the session host's delivery. Each admission helper reads the
+/// scope in `reconcile_fenced_schedule_input` and uses the runtime's
 /// deduplicate-only admission while it is set. `not_admitted` records that
 /// an unproven late redelivery found no earlier admission; `consumed` that
 /// the helper read the scope, the witness that the host admitted through it.
@@ -4979,7 +4977,9 @@ pub async fn runtime_delivery_dispatch_from_admission(
 /// unavailable reconciliation read remains reclaimable as
 /// `DeliveryRepairDeferred`.
 ///
-/// `accept` must admit without an attachment or member-residency fence; a
+/// When the host receives [`meerkat_runtime::RuntimeDriverError`] directly,
+/// use [`accept_scheduled_runtime_input`] to preserve retryable build handoffs.
+/// This helper accepts displayable errors from an unfenced admission. A
 /// host whose admission is fenced uses
 /// [`accept_fenced_schedule_runtime_input_with_reconciliation`], so that a
 /// redelivery's existing-only admission keeps the same fence.
@@ -5039,12 +5039,36 @@ pub enum ScheduleAdmissionFence<'a> {
     },
 }
 
+impl ScheduleAdmissionFence<'_> {
+    /// The failed attempt's attachment or placement was replaced. A retry
+    /// will resolve the target again, including whether its owner still
+    /// exists. Never use this read to authorize an input.
+    async fn changed(self, runtime: &MeerkatMachine, session_id: &SessionId) -> bool {
+        let Self::AttachmentAndMemberResidency {
+            attachment,
+            expected_member,
+        } = self
+        else {
+            return false;
+        };
+        attachment.session_id() == session_id
+            && (runtime
+                .current_executor_attachment_witness(session_id)
+                .await
+                .as_ref()
+                != Some(attachment)
+                || runtime.member_incarnation(session_id).as_ref() != expected_member)
+    }
+}
+
 /// [`accept_schedule_runtime_input_with_reconciliation`] for a host whose
 /// `accept` admits under `fence`. A redelivery's existing-only admission
 /// runs under the same fence, so it never answers from an attachment or a
 /// member incarnation the host's ordinary admission would refuse; a fence
 /// refusal there says nothing about the earlier admission and leaves the
 /// occurrence reclaimable, as any other runtime error does.
+/// For a runtime's typed errors, [`accept_scheduled_runtime_input`] also
+/// keeps a pending build's fresh occurrence eligible for retry.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_fenced_schedule_runtime_input_with_reconciliation<F, Fut, E>(
@@ -5055,7 +5079,93 @@ pub async fn accept_fenced_schedule_runtime_input_with_reconciliation<F, Fut, E>
     input: meerkat_runtime::Input,
     materialized_session_id: Option<SessionId>,
     fence: ScheduleAdmissionFence<'_>,
+    accept: F,
+) -> Result<DeliveryDispatch, ScheduleDomainError>
+where
+    F: FnMut(meerkat_runtime::Input) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                (
+                    meerkat_runtime::AcceptOutcome,
+                    Option<meerkat_runtime::CompletionHandle>,
+                ),
+                E,
+            >,
+        >,
+    E: std::fmt::Display,
+{
+    reconcile_fenced_schedule_input(
+        runtime_adapter,
+        session_id,
+        occurrence,
+        identity,
+        input,
+        materialized_session_id,
+        fence,
+        accept,
+        |_| false,
+    )
+    .await
+}
+
+/// Admit a scheduled occurrence using the runtime's typed answer. Keep a
+/// pending build's occurrence reclaimable under its original identity when
+/// both attempts fail and the runtime confirms it has no admission yet.
+/// A previous admission still takes precedence, including on redelivery
+/// under an attachment and member residency fence.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_scheduled_runtime_input<F, Fut>(
+    runtime_adapter: &MeerkatMachine,
+    session_id: &SessionId,
+    occurrence: &Occurrence,
+    identity: &ScheduleDeliveryIdentity,
+    input: meerkat_runtime::Input,
+    materialized_session_id: Option<SessionId>,
+    fence: ScheduleAdmissionFence<'_>,
+    accept: F,
+) -> Result<DeliveryDispatch, ScheduleDomainError>
+where
+    F: FnMut(meerkat_runtime::Input) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                (
+                    meerkat_runtime::AcceptOutcome,
+                    Option<meerkat_runtime::CompletionHandle>,
+                ),
+                meerkat_runtime::RuntimeDriverError,
+            >,
+        >,
+{
+    reconcile_fenced_schedule_input(
+        runtime_adapter,
+        session_id,
+        occurrence,
+        identity,
+        input,
+        materialized_session_id,
+        fence,
+        accept,
+        |error| {
+            matches!(
+                error,
+                meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }
+            )
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_fenced_schedule_input<F, Fut, E>(
+    runtime_adapter: &MeerkatMachine,
+    session_id: &SessionId,
+    occurrence: &Occurrence,
+    identity: &ScheduleDeliveryIdentity,
+    input: meerkat_runtime::Input,
+    materialized_session_id: Option<SessionId>,
+    fence: ScheduleAdmissionFence<'_>,
     mut accept: F,
+    release_pending: fn(&E) -> bool,
 ) -> Result<DeliveryDispatch, ScheduleDomainError>
 where
     F: FnMut(meerkat_runtime::Input) -> Fut,
@@ -5148,11 +5258,22 @@ where
                     materialized_session_id,
                     first_error.to_string(),
                     redrive_detail,
-                    Some(outcome),
+                    Ok(outcome),
                 )
                 .await
             }
             Err(redrive_error) => {
+                let detail = format!(
+                    "runtime admission failed before any durable binding for stable key {idempotency_key} ({first_error}; redrive: {redrive_error})"
+                );
+                let missing = if release_pending(&first_error)
+                    || release_pending(&redrive_error)
+                    || fence.changed(runtime_adapter, session_id).await
+                {
+                    ScheduleDomainError::DeliveryRepairDeferred { detail }
+                } else {
+                    ScheduleDomainError::Internal(detail)
+                };
                 reconcile_schedule_runtime_admission_binding(
                     runtime_adapter,
                     session_id,
@@ -5163,7 +5284,7 @@ where
                     materialized_session_id,
                     first_error.to_string(),
                     redrive_error.to_string(),
-                    None,
+                    Err(missing),
                 )
                 .await
             }
@@ -5288,7 +5409,7 @@ async fn reconcile_schedule_runtime_admission_binding(
     materialized_session_id: Option<SessionId>,
     first_error: String,
     redrive_detail: String,
-    no_binding_outcome: Option<meerkat_runtime::AcceptOutcome>,
+    no_binding_outcome: Result<meerkat_runtime::AcceptOutcome, ScheduleDomainError>,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
     match runtime_adapter
         .input_state_by_idempotency_key(session_id, idempotency_key)
@@ -5318,23 +5439,18 @@ async fn reconcile_schedule_runtime_admission_binding(
             )
             .await
         }
-        Ok(None) => match no_binding_outcome {
-            Some(outcome) => {
-                runtime_delivery_dispatch_from_admission(
-                    runtime_adapter,
-                    session_id,
-                    occurrence,
-                    identity,
-                    outcome,
-                    None,
-                    materialized_session_id,
-                )
-                .await
-            }
-            None => Err(ScheduleDomainError::Internal(format!(
-                "runtime admission failed before any durable binding for stable key {idempotency_key} ({first_error}; redrive: {redrive_detail})"
-            ))),
-        },
+        Ok(None) => {
+            runtime_delivery_dispatch_from_admission(
+                runtime_adapter,
+                session_id,
+                occurrence,
+                identity,
+                no_binding_outcome?,
+                None,
+                materialized_session_id,
+            )
+            .await
+        }
         Err(reconciliation_error) => Err(ScheduleDomainError::DeliveryRepairDeferred {
             detail: format!(
                 "runtime admission outcome for stable key {idempotency_key} is unknown after errors ({first_error}; redrive: {redrive_detail}); durable reconciliation failed: {reconciliation_error}"
@@ -7570,7 +7686,7 @@ mod tests {
     /// A session host whose sessions are the runtime's: it holds exactly the
     /// session `present` (every other exact session probes missing), decides
     /// a redelivery's existing-only admission, admits through
-    /// [`accept_schedule_runtime_input_with_reconciliation`], and never
+    /// [`accept_scheduled_runtime_input`], and never
     /// materializes.
     struct OwnSessionHost {
         runtime: Arc<MeerkatMachine>,
@@ -7623,14 +7739,16 @@ mod tests {
             prompt.header.idempotency_key = Some(meerkat_runtime::IdempotencyKey::new(
                 identity.idempotency_key.clone(),
             ));
+            prompt.header.source = meerkat_runtime::InputOrigin::System;
             prompt.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
-            accept_schedule_runtime_input_with_reconciliation(
+            accept_scheduled_runtime_input(
                 &self.runtime,
                 session_id,
                 occurrence,
                 identity,
                 meerkat_runtime::Input::Prompt(prompt),
                 dispatch.materialized_session_id,
+                ScheduleAdmissionFence::Unfenced,
                 |input| self.runtime.accept_input_with_completion(session_id, input),
             )
             .await
@@ -7698,6 +7816,56 @@ mod tests {
             additional_instructions: Vec::new(),
             materialized_session_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn build_release_defers_a_new_occurrence_but_recovers_an_admitted_one() {
+        let service = ScheduleService::new(
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>
+        );
+        let occurrences = unbound_on_demand_occurrences(&service, "pending-build", 2).await;
+        let session = occurrences[0].materialized_session_id();
+        let runtime = Arc::new(MeerkatMachine::ephemeral());
+        runtime.register_session(session.clone()).await.unwrap();
+        let host = OwnSessionHost {
+            runtime: Arc::clone(&runtime),
+            present: Some(session.clone()),
+            probes: Arc::new(AtomicUsize::new(0)),
+            materialize_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let first = ScheduleDeliveryIdentity::for_occurrence(&occurrences[0]);
+        let next = ScheduleDeliveryIdentity::for_occurrence(&occurrences[1]);
+        let deliver =
+            || host.deliver_prompt(&session, &occurrences[0], &first, unbound_prompt_dispatch());
+        assert_eq!(
+            deliver().await.unwrap().receipt.runtime_outcome,
+            Some(meerkat_schedule::RuntimeDeliveryOutcome::AdmissionAccepted)
+        );
+        let registration = runtime
+            .current_session_registration_witness(&session)
+            .await
+            .unwrap();
+        runtime
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .unwrap()
+            .commit();
+        assert!(matches!(
+            host.deliver_prompt(&session, &occurrences[1], &next, unbound_prompt_dispatch())
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert!(
+            runtime
+                .input_state_by_idempotency_key(&session, &next.idempotency_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            deliver().await.unwrap().receipt.runtime_outcome,
+            Some(meerkat_schedule::RuntimeDeliveryOutcome::AdmissionDeduplicated)
+        );
     }
 
     /// Constructed state. No sequence at this base leaves an occurrence that

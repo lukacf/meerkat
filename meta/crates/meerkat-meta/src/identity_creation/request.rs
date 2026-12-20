@@ -422,6 +422,9 @@ pub struct UpdateSetSpec {
     /// The profile: a role migration from the identity's current one.
     #[serde(default)]
     pub profile: Option<ProfileName>,
+    /// Select or clear a per-agent model without changing profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<super::AgentModelChange>,
     /// Whether the identity accepts sends, or only dispatches.
     #[serde(default)]
     pub addressability: Option<AgentAddressability>,
@@ -792,6 +795,9 @@ pub struct UpdatedSpec {
     pub expected_spec_digest: Sha256Digest,
     /// The profile change: a role migration.
     pub profile: Option<ProfileChange>,
+    /// The per-agent choice, bound into both the request and the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<super::AgentModelChange>,
     /// The new addressability.
     pub addressability: Option<AgentAddressability>,
     /// The new runtime mode.
@@ -904,6 +910,7 @@ impl UpdatedSpec {
             identity: _,
             expected_spec_digest: _,
             profile,
+            model,
             addressability,
             runtime_mode_override,
             display_name,
@@ -927,7 +934,7 @@ impl UpdatedSpec {
         {
             classes.insert(ChangeClass::Descriptive);
         }
-        if addressability.is_some() || runtime_mode_override.is_some() {
+        if model.is_some() || addressability.is_some() || runtime_mode_override.is_some() {
             classes.insert(ChangeClass::Capability);
         }
         if !peers_add.is_empty() || !peers_remove.is_empty() {
@@ -1823,8 +1830,41 @@ pub fn normalize_any_update(
         &spec.identity,
         &spec.expected_spec_digest,
     )?;
+    let normalized = update_body(policy, context, envelope, entry, spec)?;
+    if let Some(change) = &spec.set.model {
+        change.check_offer(policy, &requester.requester, &entry.profile)?;
+    }
+    Ok(normalized)
+}
+
+/// A committed request's original digest is normally stale by the time its
+/// caller retries it. Compare the requested selection with the receipt using
+/// the submitted digest, never by relabelling the current row as the old one.
+/// This path returns no plan or request that could be used for a write.
+pub(super) fn replay_update_digest(
+    policy: &IdentityCreationPolicy,
+    context: &RequestContext<'_>,
+    envelope: RequestEnvelope,
+    entry: &IdentityEntryFacts,
+    spec: &UpdateIdentitySpec,
+) -> Option<Sha256Digest> {
+    let change: NormalizedChange = update_body(policy, context, envelope, entry, spec)
+        .ok()?
+        .into();
+    change.request().request_digest().ok()
+}
+
+fn update_body(
+    policy: &IdentityCreationPolicy,
+    context: &RequestContext<'_>,
+    envelope: RequestEnvelope,
+    entry: &IdentityEntryFacts,
+    spec: &UpdateIdentitySpec,
+) -> Result<NormalizedUpdate, IdentityRefusal> {
+    let requester = context.requester;
     let UpdateSetSpec {
         profile,
+        model,
         addressability,
         runtime_mode_override,
         display_name,
@@ -1839,6 +1879,15 @@ pub fn normalize_any_update(
         clear_presentation_group,
         labels_removed_only,
     } = &spec.set;
+    if model.is_some() && profile.is_some() {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Conflicting,
+            },
+            "set.profile",
+        )
+        .with_detail("Change the profile and the model in separate requests."));
+    }
     if *clear_presentation_group && presentation_group.is_some() {
         return Err(refused(
             IdentityRefusalKind::InvalidRequest {
@@ -1953,6 +2002,7 @@ pub fn normalize_any_update(
         identity: entry.identity.clone(),
         expected_spec_digest: spec.expected_spec_digest.clone(),
         profile,
+        model: model.clone(),
         addressability: *addressability,
         runtime_mode_override: *runtime_mode_override,
         display_name: display_name.clone(),

@@ -916,6 +916,7 @@ pub(crate) async fn build_resumed_agent_config_reading(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResumeSeat<'a> {
     pub(crate) model_reset: Option<&'a crate::identity::SelectedModelReset>,
+    pub(crate) model_updated: bool,
     pub(crate) auth_binding: Option<&'a meerkat_core::AuthBindingRef>,
 }
 
@@ -1072,6 +1073,27 @@ fn apply_resumed_session_metadata_for_seat(
     // Compose it here, not as a second assignment after the route check.
     if let Some(binding) = seat.auth_binding {
         config.auth_binding = Some(binding.clone());
+    }
+    // Composition can have changed since admission. Only the model may
+    // differ, and the final binding must still prove this exact member.
+    if seat.model_updated {
+        if role_migrated
+            || metadata.mob_member_binding.is_none()
+            || !selected_model_route_matches(
+                metadata,
+                &config.model,
+                config.provider,
+                config.self_hosted_server_id.as_deref(),
+                config.auth_binding.as_ref(),
+            )
+        {
+            return Err(MobError::IdentityChangeRefused {
+                refusal: crate::runtime::IdentityChangeRefusal::Unsupported {
+                    feature: "a model edit cannot change the member's route".into(),
+                },
+            });
+        }
+        config.resume_override_mask.model = true;
     }
     if role_migrated {
         // An admitted migration of a *different* persisted session is still

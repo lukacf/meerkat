@@ -15,6 +15,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
 - `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
+- `meerkat_build_release_ingress` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs` — SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.
 - `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
@@ -2633,6 +2634,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `AuthorizeStoredInputStateSeedIdle`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyBuildReleaseIngressIdle`
+  - anchors: `meerkat_build_release_ingress`
   - scenarios: (unclaimed)
 - `ClassifyRuntimeLifecycleInitializingIdle`
   - anchors: (unclaimed)
@@ -10744,6 +10748,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `TurnExtractionEntered`
   - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `BuildReleaseIngressClassified`
+  - anchors: `meerkat_build_release_ingress`
   - scenarios: (unclaimed)
 
 ### Invariants

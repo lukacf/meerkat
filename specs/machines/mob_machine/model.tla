@@ -268,7 +268,7 @@ mob_machine_host_binding_generation_tombstone(arg_host_id, arg_binding_generatio
     [host_id |-> arg_host_id, binding_generation |-> arg_binding_generation]
 operator_instruction_write_well_formed(revision, digest, kind, profile, member) == ((revision >= 1) /\ (digest # "") /\ (IF ((kind = "Mob") /\ (profile = "") /\ (member = None)) THEN TRUE ELSE (IF ((kind = "Profile") /\ (profile # "") /\ (member = None)) THEN TRUE ELSE ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (profile = "") /\ (member # None)))))
 operator_instruction_target_applies(kind, profile, member, member_profile, agent_identity, lineage_root) == (IF (kind = "Mob") THEN TRUE ELSE (IF ((kind = "Profile") /\ (member_profile = Some(profile))) THEN TRUE ELSE (IF ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (member = Some(agent_identity))) THEN TRUE ELSE ((kind = "MemberAndForks") /\ (lineage_root # None) /\ (lineage_root = member)))))
-member_release_verdict(seated, placed, residency, releasable, wired_to_placed) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized"))))))
+member_release_verdict(seated, placed, residency, releasable, wired_to_placed, has_dependents_for_edit) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (has_dependents_for_edit = TRUE)) THEN "OperationOwnerInUse" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized")))))))
 member_registration_releasable(residency, placed, sealed, has_endpoint, epoch_recorded, wired_to_placed) == ((residency = Some("Live")) /\ (placed = FALSE) /\ (IF (sealed = FALSE) THEN TRUE ELSE (has_endpoint = TRUE)) /\ (epoch_recorded = TRUE) /\ (wired_to_placed = FALSE))
 peer_notice_disposition(recipient_phase, sender_phase, notice_class) == (IF (notice_class = "Lifecycle") THEN (IF (recipient_phase = Some("Dormant")) THEN "Suppressed" ELSE (IF (recipient_phase = Some("Waking")) THEN "Suppressed" ELSE (IF (sender_phase = Some("Dormant")) THEN "Suppressed" ELSE (IF (sender_phase = Some("Waking")) THEN "Suppressed" ELSE "Deliver")))) ELSE "Deliver")
 member_boot_materialization(policy, composition_authoritative, host_pending, origin_open, obligation, kickoff_pending, network_transport, orchestrator_notified, has_durable_endpoint, host_required, session_unborn, owner_ended) == (IF (composition_authoritative = FALSE) THEN "StayDormant" ELSE (IF (host_pending = TRUE) THEN "StayDormant" ELSE (IF (owner_ended = TRUE) THEN "StayDormant" ELSE (IF (origin_open = FALSE) THEN "StayDormant" ELSE (IF (policy = "Eager") THEN "Wake" ELSE (IF (obligation # "None") THEN "Wake" ELSE (IF (kickoff_pending = TRUE) THEN "Wake" ELSE (IF (network_transport = TRUE) THEN "Wake" ELSE (IF (orchestrator_notified = TRUE) THEN "Wake" ELSE (IF (has_durable_endpoint = FALSE) THEN "Wake" ELSE (IF (host_required = TRUE) THEN "Wake" ELSE (IF ((policy = "OnDemandVerified") /\ (session_unborn = FALSE)) THEN "VerifyThenDormant" ELSE "StayDormant"))))))))))))
@@ -22971,7 +22971,44 @@ AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity, binding) ==
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Running"
+    /\ ((build_release_owed = TRUE) /\ (registered = TRUE) /\ ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) = Some("Live")))
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_786413f01faa7a14
+
+
+ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Running"
+    /\ (IF (build_release_owed = FALSE) THEN TRUE ELSE (IF (registered = FALSE) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) # Some("Live"))))
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_786413f01faa7a14
+
+
+ClassifyMemberBuildDeliveryInactiveStopped(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Stopped"
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_786413f01faa7a14
+
+
+ClassifyMemberBuildDeliveryInactiveCompleted(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Completed"
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_786413f01faa7a14
+
+
+ClassifyMemberBuildDeliveryInactiveDestroyed(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Destroyed"
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_786413f01faa7a14
+
+
+ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Running"
     /\ (IF (scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = scope_agent_runtime_id) /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = scope_fence_token) /\ ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) = scope_session_id)))
     /\ phase' = "Running"
@@ -22979,7 +23016,7 @@ ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Stopped"
     /\ (IF (scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = scope_agent_runtime_id) /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = scope_fence_token) /\ ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) = scope_session_id)))
     /\ phase' = "Stopped"
@@ -22987,7 +23024,7 @@ ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Completed"
     /\ (IF (scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = scope_agent_runtime_id) /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = scope_fence_token) /\ ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) = scope_session_id)))
     /\ phase' = "Completed"
@@ -22995,7 +23032,7 @@ ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fen
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Destroyed"
     /\ (IF (scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = scope_agent_runtime_id) /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = scope_fence_token) /\ ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) = scope_session_id)))
     /\ phase' = "Destroyed"
@@ -23003,7 +23040,7 @@ ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fen
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Running"
     /\ ((scope_agent_runtime_id # None) /\ (IF ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) # scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) # scope_fence_token) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # scope_session_id))))
     /\ phase' = "Running"
@@ -23011,7 +23048,7 @@ ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Stopped"
     /\ ((scope_agent_runtime_id # None) /\ (IF ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) # scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) # scope_fence_token) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # scope_session_id))))
     /\ phase' = "Stopped"
@@ -23019,7 +23056,7 @@ ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Completed"
     /\ ((scope_agent_runtime_id # None) /\ (IF ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) # scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) # scope_fence_token) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # scope_session_id))))
     /\ phase' = "Completed"
@@ -23027,7 +23064,7 @@ ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scop
     /\ UnchangedFrame_786413f01faa7a14
 
 
-ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ phase = "Destroyed"
     /\ ((scope_agent_runtime_id # None) /\ (IF ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) # scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) # scope_fence_token) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_session_bindings) THEN Some((IF agent_identity \in DOMAIN member_session_bindings THEN member_session_bindings[agent_identity] ELSE "None")) ELSE None) # scope_session_id))))
     /\ phase' = "Destroyed"
@@ -30985,14 +31022,19 @@ Next ==
     \/ (phase = "Running") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : AuthorizeExplicitResumeMemberJoinRunning(attempt, agent_identity, binding)
     \/ (phase = "Running") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : AuthorizeExplicitResumeMemberHeldRunning(attempt, agent_identity, binding)
     \/ (phase = "Stopped") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity, binding)
-    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : ClassifyMemberBuildDeliveryPending(agent_identity, TRUE, TRUE)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : ClassifyMemberBuildDeliveryInactiveStopped(agent_identity, build_release_owed, registered)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : ClassifyMemberBuildDeliveryInactiveCompleted(agent_identity, build_release_owed, registered)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : ClassifyMemberBuildDeliveryInactiveDestroyed(agent_identity, build_release_owed, registered)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
     \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : CommitMemberRotationLiveKickoffRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)
     \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : CommitMemberRotationLiveKickoffStopped(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)
     \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : CommitMemberRotationRetiredKickoffRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)

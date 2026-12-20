@@ -495,6 +495,10 @@ pub enum MemberWakeRefusal {
     /// refusal) it is `host_preparation_pending`, as before.
     #[serde(rename = "host_preparation_pending", skip_deserializing)]
     BuildPreparationRetry,
+    /// A model or tool edit has committed. The old registration is still
+    /// draining work it accepted before the edit. This delivery entered
+    /// no queue and may be retried under the same delivery identity.
+    BuildReleasePending,
 }
 
 impl MemberWakeRefusal {
@@ -505,6 +509,7 @@ impl MemberWakeRefusal {
             Self::MobNotRunning
             | Self::HostPreparationPending
             | Self::BuildPreparationRetry
+            | Self::BuildReleasePending
             | Self::ResumeGateUnavailable
             | Self::WakeTimedOut
             | Self::AdmissionClosed
@@ -527,6 +532,7 @@ impl MemberWakeRefusal {
             Self::HostPreparationPending | Self::BuildPreparationRetry => {
                 "host_preparation_pending"
             }
+            Self::BuildReleasePending => "build_release_pending",
             Self::ResumeGateUnavailable => "resume_gate_unavailable",
             Self::WakeTimedOut => "wake_timed_out",
             Self::AdmissionClosed => "admission_closed",
@@ -543,9 +549,9 @@ impl MemberWakeRefusal {
             Self::MobNotRunning => PeerWakeRefusal::MobNotRunning,
             Self::LifecycleOriginFenced => PeerWakeRefusal::LifecycleOriginFenced,
             Self::NonAuthoritativeComposition => PeerWakeRefusal::NonAuthoritativeComposition,
-            Self::HostPreparationPending | Self::BuildPreparationRetry => {
-                PeerWakeRefusal::HostPreparationPending
-            }
+            Self::HostPreparationPending
+            | Self::BuildPreparationRetry
+            | Self::BuildReleasePending => PeerWakeRefusal::HostPreparationPending,
             Self::ResumeGateUnavailable => PeerWakeRefusal::ResumeGateUnavailable,
             Self::WakeTimedOut => PeerWakeRefusal::WakeTimedOut,
             Self::AdmissionClosed => PeerWakeRefusal::AdmissionClosed,
@@ -3867,6 +3873,7 @@ impl MobError {
                     }
                     MemberWakeRefusal::HostPreparationPending
                     | MemberWakeRefusal::BuildPreparationRetry
+                    | MemberWakeRefusal::BuildReleasePending
                     | MemberWakeRefusal::ResumeGateUnavailable
                     | MemberWakeRefusal::WakeTimedOut
                     | MemberWakeRefusal::AdmissionClosed

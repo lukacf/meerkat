@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "27f66cb5b4369df4a8e51f8d4936aab08b3a83b36727113fec7777a4c28610ef",
-    "config_sha256": "9d6622f896e919e76a890be447d587aecf3b11c76b1adba59f35076306a60d5c",
-    "incoming_companion_sha256": "7601d10ffa6b31ddc4da21e54b21d272f40ab23dcdf1d334333a2918790b34e6",
-    "output_companion_sha256": "0c7ca859dfacbbbca0a20b1cf999d9fe0316c0c775abcea2b960d44701c105c3",
+    "model_sha256": "de74c749f21cd817e4245ed79f605a061a894ce1a8de56267f12a536c0885d9f",
+    "config_sha256": "ab82e27daea5c7bc7ddd1c9a0c2525f49f746870339b8fad3571a12b50dc7819",
+    "incoming_companion_sha256": "337bbee3e8b0994cad1f460c0524bcb5b895dc5b5a5dcbedbbc0852fb60db576",
+    "output_companion_sha256": "12218f60194d4e1ef5e5725e09c637ac9a3d7f779b176b6af164afcc19879bc7",
     "admitted_transitions": {
       "AbortSpawnExecDestroyed": [
         "AgentIdentityValues"
@@ -252,6 +252,77 @@
       ],
       "CancelPendingSpawnPresentStopped": [
         "AgentIdentityValues"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
       ],
       "ClassifyPeerNoticeCompleted": [
         "AgentIdentityValues",
@@ -2275,6 +2346,77 @@
       "CancelPendingSpawnPresentStopped": [
         "agent_identity"
       ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
       "ClassifyPeerNoticeCompleted": [
         "recipient",
         "sender",
@@ -4062,6 +4204,45 @@
       "CancelPendingSpawnDestroyed": [
         "agent_identity"
       ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "has_dependents_for_edit"
+      ],
       "ClassifyPeerNoticeCompleted": [
         "notice_class",
         "recipient",
@@ -4399,10 +4580,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "27f66cb5b4369df4a8e51f8d4936aab08b3a83b36727113fec7777a4c28610ef",
-    "config_sha256": "29c1fadd66fe9d61f76de697306c312921a07d5a2a88e7565b4eec010f2d2969",
-    "incoming_companion_sha256": "7601d10ffa6b31ddc4da21e54b21d272f40ab23dcdf1d334333a2918790b34e6",
-    "output_companion_sha256": "f97221b1e771c690324c3907cc5def262049de69e11e5cdb8197734499ab5490",
+    "model_sha256": "de74c749f21cd817e4245ed79f605a061a894ce1a8de56267f12a536c0885d9f",
+    "config_sha256": "048979d5d6dd90acd03c62a72ee32aa601e0841e365b6f3db6c039101fa88695",
+    "incoming_companion_sha256": "337bbee3e8b0994cad1f460c0524bcb5b895dc5b5a5dcbedbbc0852fb60db576",
+    "output_companion_sha256": "edce684f521d92f7793bb42a5d36abe19f09beb28f7ed05f0b40052279dc6569",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",
@@ -7042,6 +7223,21 @@
         "StepIdValues",
         "StepRunStatusValues"
       ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
       "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning": [
         "AgentIdentityValues",
         "MemberLiveMaterializationObservationKindValues",
@@ -7061,6 +7257,62 @@
         "AgentIdentityValues",
         "MemberLiveMaterializationObservationKindValues",
         "StringValues"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "AgentIdentityValues",
+        "OptionAgentRuntimeIdValues",
+        "OptionFenceTokenValues",
+        "OptionSessionIdValues",
+        "BOOLEAN"
       ],
       "ClassifyPeerNoticeCompleted": [
         "AgentIdentityValues",
@@ -14169,6 +14421,21 @@
         "run_id",
         "step_id"
       ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
       "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning": [
         "agent_identity",
         "observation",
@@ -14188,6 +14455,62 @@
         "agent_identity",
         "observation",
         "reason"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "agent_identity",
+        "scope_agent_runtime_id",
+        "scope_fence_token",
+        "scope_session_id",
+        "has_dependents_for_edit"
       ],
       "ClassifyPeerNoticeCompleted": [
         "recipient",
@@ -18848,11 +19171,50 @@
         "run_id",
         "step_id"
       ],
+      "ClassifyMemberBuildDeliveryInactiveCompleted": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveDestroyed": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
+      "ClassifyMemberBuildDeliveryInactiveStopped": [
+        "agent_identity",
+        "build_release_owed",
+        "registered"
+      ],
       "ClassifyMemberLiveMaterializationOperationOwnerEndedRunning": [
         "reason"
       ],
       "ClassifyMemberLiveMaterializationRevivable": [
         "reason"
+      ],
+      "ClassifyMemberReleaseCompleted": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseDestroyed": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseRunning": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleCompleted": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleDestroyed": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleRunning": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStaleStopped": [
+        "has_dependents_for_edit"
+      ],
+      "ClassifyMemberReleaseStopped": [
+        "has_dependents_for_edit"
       ],
       "ClassifyPeerNoticeCompleted": [
         "notice_class",

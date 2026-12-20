@@ -872,6 +872,23 @@ AuditAdmitExactlyOne ==
         \A r \in Receipts, c \in ConsentKinds, pb \in BOOLEAN, pa \in BOOLEAN, ho \in BOOLEAN,
            gc \in BOOLEAN, sc \in BOOLEAN :
             Cardinality({i \in 1..12 : AdmitVerdicts(r, c, pb, pa, ho, gc, sc)[i]}) = 1
+
+\* Totality alone would accept swapping a refusal for an admission.
+\* A review can still bind the proposed edit after the row or the
+\* requester's grant changed. An existing receipt can answer a retry
+\* but never admit it anew.
+AuditReviewedEditCurrent ==
+    /\ \A r \in Receipts, binds \in BOOLEAN, valid \in BOOLEAN, grant \in BOOLEAN, current \in BOOLEAN :
+        (ENABLED AdmitIdentityChangeAdmitted(r, "Decided", binds, valid, FALSE, grant, current))
+          = (phase = "Running" /\ composition_authority = "Authoritative"
+             /\ ~identity_changes_held /\ ~identity_rows_purged /\ r = "Absent"
+             /\ binds /\ valid /\ grant /\ current)
+    /\ (phase = "Running" /\ composition_authority = "Authoritative"
+        /\ ~identity_changes_held /\ ~identity_rows_purged) =>
+       /\ ENABLED AdmitIdentityChangeStaleSpec("Absent", "Decided", TRUE, TRUE, FALSE, TRUE, FALSE)
+       /\ ENABLED AdmitIdentityChangeGrantRevoked("Absent", "Decided", TRUE, TRUE, FALSE, FALSE, TRUE)
+       /\ ENABLED AdmitIdentityChangeReplayed("Same", "Decided", TRUE, TRUE, FALSE, FALSE, FALSE)
+
 AuditRecordExactlyOne ==
     phase \in {"Running", "Stopped"} =>
         \A id \in CreatedIds, f \in Facts :
@@ -957,6 +974,16 @@ UpdateShapes ==
      <<AuditProfile2, AuditMode, "Local", FALSE, Some(AuditProfile), FALSE, FALSE, None, "None">>,
      <<AuditProfile2, AuditMode, "Local", FALSE, None, FALSE, FALSE, None, "None">>}
 
+\* ApplyShape is the declaration the store makes for a change of model,
+\* tools or instructions alone. Payload and digest resolution belong to
+\* the store and build contracts. Exercise the seated profile check with
+\* a different model and tool digest, without a rotation or a new seat.
+\* The runtime reports a release only after it has closed the registration.
+\* No release is forced here. It may be absent while the member has work.
+UpdatedProfileCheck ==
+    AuthorizeSpawnProfileSeatedRunning(Id2, AuditProfile, "model_2", "digest_2",
+                                       "tools_2", AuditDigest, None, None, FALSE, None)
+
 UpdateNext ==
     \/ DeclareCustodyArm(Id1, ApplyShape, FALSE, FALSE)
     \/ AAuthorize
@@ -967,6 +994,20 @@ UpdateNext ==
     \/ COpenAt(<<Rid2, 2, 0>>, FALSE, TRUE)
     \/ CSeatAt(<<Rid2, 2, 0>>, FALSE)
     \/ \E s \in UpdateShapes : DeclareCustodyArm(Id1, s, FALSE, FALSE) \/ DeclareCustodyArm(Id2, s, TRUE, FALSE)
+    \/ WakeMemberAuthorizedRunning(Id2, "HostDelivery", FALSE, "Content", FALSE)
+    \/ UpdatedProfileCheck
+    \/ \E owed, registered \in BOOLEAN :
+         \/ ClassifyMemberBuildDeliveryPending(Id2, owed, registered)
+         \/ ClassifyMemberBuildDeliveryClear(Id2, owed, registered)
+    \/ \E dependents \in BOOLEAN :
+         \/ ClassifyMemberReleaseRunning(Id2, Some(Rid2), Some(2), Some(Sess3), dependents)
+         \/ ClassifyMemberReleaseStaleRunning(Id2, Some(Rid2), Some(2), Some(Sess2), dependents)
+    \/ RegisterMemberPeerRunning(Id2, Rid2, 0, 2, E2Inproc)
+    \/ \E a \in AuditAttempts :
+         \/ ResolveMemberRevivalBoundRunning(Id2, a)
+         \/ ResolveMemberRevivalSucceededRunningLocal(Id2, a)
+    \/ ObserveRuntimeReady(Rid2, 2, Epoch1)
+    \/ ReleaseMemberMaterializationReleasedRunning(Some(Rid2), Some(2), Epoch1, "RegistrationReleased")
 
 UpdateSpec == Init /\ [][UpdateNext]_vars
 
@@ -987,10 +1028,64 @@ UpdateSameFacts ==
     /\ (IF Id1 \in DOMAIN member_runtime_modes THEN Some(member_runtime_modes[Id1]) ELSE None)
          = (IF Id2 \in DOMAIN member_runtime_modes THEN Some(member_runtime_modes[Id2]) ELSE None)
     /\ Cause(Id1) = Cause(Id2)
+    /\ (Id1 \in DOMAIN member_wake_attempts) = (Id2 \in DOMAIN member_wake_attempts)
     /\ (Id1 \in DOMAIN spawn_exec_phase) = (Id2 \in DOMAIN spawn_exec_phase)
 AuditUpdateParity ==
     UpdateSameFacts =>
         \A s \in UpdateShapes : DeclareAnswers(Id1, s, FALSE, FALSE) = DeclareAnswers(Id2, s, TRUE, FALSE)
+
+\* The registered fact means the registration named by the row is
+\* still present. A successor on the same session has a different id.
+AuditBuildDeliveryCurrent ==
+    \A owed, registered \in BOOLEAN :
+        LET pending == Phase2 = Some("Live") /\ owed /\ registered IN
+        /\ (ENABLED ClassifyMemberBuildDeliveryPending(Id2, owed, registered)) = pending
+        /\ (ENABLED ClassifyMemberBuildDeliveryClear(Id2, owed, registered)) = ~pending
+
+\* The declaration must leave a seated member in place even when live.
+\* During a wake its build is already in flight and the update must wait.
+\* Check the delivery with the original work address throughout. A
+\* release changes registration, never the address of the work. The
+\* WorkGraph ledger itself lives outside MobMachine.
+UpdateKept ==
+    DeclareIdentityEntryKept(Id2, AuditProfile, AuditMode, "Local", FALSE, None, FALSE, FALSE, None, "None", TRUE, FALSE, FALSE, FALSE, 0)
+AuditEditKeepsMember ==
+    Seated(Id2) =>
+        /\ Created(Id2)
+        /\ member_profile_names[Id2] = AuditProfile
+        /\ member_runtime_modes[Id2] = AuditMode
+        /\ identity_to_runtime[Id2] = Rid2
+        /\ identity_runtime_generations[Id2] = 0
+        /\ identity_runtime_fence_tokens[Id2] = 2
+        /\ member_session_bindings[Id2] = Sess3
+        /\ Id2 \notin DOMAIN member_rotation_session_ids
+        /\ member_operation_owner_ended = {}
+        /\ member_released_from_owner = {}
+        /\ \A dependents \in BOOLEAN :
+            /\ ENABLED ClassifyMemberReleaseRunning(Id2, Some(Rid2), Some(2), Some(Sess3), dependents)
+            /\ ~ENABLED ClassifyMemberReleaseRunning(Id2, Some(Rid2), Some(2), Some(Sess2), dependents)
+        /\ ENABLED SubmitWorkRunningInternal(Id2, Rid2, 2, Some(Sess3), "workid_1", "Internal", "Conversational")
+        /\ ~ENABLED SubmitWorkRunningInternal(Id2, Rid2, 2, Some(Sess2), "workid_1", "Internal", "Conversational")
+        /\ IF Phase2 = Some("Waking")
+           THEN ENABLED DeclareIdentityEntryLifecycleInFlight(Id2, AuditProfile, AuditMode, "Local", FALSE, None, FALSE, FALSE, None, "None", TRUE, FALSE, FALSE, FALSE, 0)
+           ELSE ENABLED UpdateKept
+
+\* Committing the desired row or checking a rebuild is distinct from
+\* releasing the old registration and receiving successful wake feedback.
+AuditEditLeavesResidency ==
+    [][ (Seated(Id2) /\ (DeclareCustodyArm(Id2, ApplyShape, TRUE, FALSE) \/ UpdatedProfileCheck))
+        => UNCHANGED <<member_materialization, member_materialization_epoch,
+                        member_wake_attempts, member_wake_bound, member_wake_attempt_sequence>> ]_vars
+
+AuditWitnessUpdateLive ==
+    /\ Phase2 = Some("Live")
+    /\ UpdateKept
+AuditWitnessUpdateRebuild ==
+    /\ Phase2 = Some("Waking")
+    /\ member_wake_attempt_sequence = 2
+    /\ UpdatedProfileCheck
+NotAuditWitnessUpdateLive == [][~AuditWitnessUpdateLive]_vars
+NotAuditWitnessUpdateRebuild == [][~AuditWitnessUpdateRebuild]_vars
 
 \* Witnesses of the update run: the store-owned update's migration and
 \* restamp verdicts, and its verdict for an identity owed its seat.

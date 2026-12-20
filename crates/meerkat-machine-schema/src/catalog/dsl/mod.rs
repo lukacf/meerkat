@@ -4056,6 +4056,7 @@ runtime_internal_inputs!(
         // The turn driver delivers commands and receives the hook plan.
         ObserveBoundaryCancellation,
         PlanBoundaryCompletion,
+        ClassifyBuildReleaseIngress,
     ]
 );
 
@@ -4870,6 +4871,7 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
                     "NotYetReleasable",
                     "PinnedByPlacedPeer",
                     "Stale",
+                    "OperationOwnerInUse",
                 ],
             ),
             // Identity entries (0.9.9).
@@ -6012,6 +6014,7 @@ runtime_internal_inputs!(
         // session, marked as one whose operation owner ended: sent by the
         // actor during an explicit resume. Not a surface command of its own.
         RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        ClassifyMemberBuildDelivery,
     ]
 );
 

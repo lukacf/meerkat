@@ -1330,9 +1330,8 @@ class AgentToolChoice:
     record holds nothing for, and the reasons a tool is not added
     (``tool_given_by_profile``, ``tool_family_has_no_table``,
     ``tool_grant_required``, ``tool_not_offered_by_host``) never sit on it.
-    An entry is no promise that the host offers its tool: whether an agent
-    has a tool is said by the entry's ``profile`` and ``stored`` and by its
-    unit's states.
+    For current availability, check the entry's ``active`` and ``usable``
+    on a page that names a live session.
 
     Where the caller may not change the agent's tools at all, both choices
     of every entry read that one reason, in place of any other.
@@ -1381,7 +1380,7 @@ class AgentToolEntry:
 
     ``name`` is the tool's name, what a stored choice names. ``title`` is
     what to show for it (today the tool's name) and ``description`` says
-    what it does where the gateway gives one (today it gives none).
+    what it does where the gateway gives one.
     ``profile`` says whether the agent's profile gives the tool (``on``,
     ``off``, ``not_known``). ``stored`` is ``add`` where the agent's record
     adds the tool beyond its profile and ``None`` where it stores nothing
@@ -1389,7 +1388,9 @@ class AgentToolEntry:
     stored: an addition that only restates the profile is left out of the
     record, and the tool reads ``tool_given_by_profile``. ``add`` and
     ``hand_back`` say whether the caller may add the tool to the agent and
-    hand it back (:class:`AgentToolChoice`).
+    hand it back (:class:`AgentToolChoice`). On a live read, ``active``
+    reports whether the model can reach this tool and ``usable`` reports
+    callability. Both are ``None`` without a live observation.
     """
 
     name: str
@@ -1399,11 +1400,15 @@ class AgentToolEntry:
     hand_back: AgentToolChoice
     description: str | None = None
     stored: str | None = None
+    active: AgentToolActive | None = None
+    usable: AgentToolUsable | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentToolEntry:
         what = "a tool entry"
         data = _object(raw, what)
+        active = data.get("active")
+        usable = data.get("usable")
         return cls(
             name=_required(data, "name", str, what),
             title=_required(data, "title", str, what),
@@ -1414,6 +1419,8 @@ class AgentToolEntry:
             ),
             description=_optional(data, "description", str),
             stored=_optional(data, "stored", str),
+            active=AgentToolActive.from_dict(active) if active is not None else None,
+            usable=AgentToolUsable.from_dict(usable) if usable is not None else None,
         )
 
 
@@ -1438,10 +1445,12 @@ class AgentToolResolved:
 
 @dataclass(frozen=True)
 class AgentToolActive:
-    """What the agent's member has mounted of one family now: ``state``
-    (``on``, ``off``, ``not_known``), read from ``source`` (``live``, its
-    session; ``recorded``, its last recorded build, published at
-    ``as_of_ms``; ``none``)."""
+    """Whether the member has a tool or family mounted.
+
+    The ``state`` is ``on``, ``off`` or ``not_known``. A live observation
+    names ``live`` as its source. A family can also report ``recorded``
+    with the last build time in ``as_of_ms``, or ``none``.
+    """
 
     state: str
     source: str
@@ -1460,8 +1469,11 @@ class AgentToolActive:
 
 @dataclass(frozen=True)
 class AgentToolUsable:
-    """Whether one family can be called now: ``state`` (``yes``, ``no``,
-    ``not_known``), and why not where a ``reason`` is known."""
+    """Whether a tool or family can be called now.
+
+    The ``state`` is ``yes``, ``no`` or ``not_known``. The optional
+    ``reason`` explains a restriction when known.
+    """
 
     state: str
     reason: str | None = None
@@ -1616,7 +1628,9 @@ class AgentToolsPage:
     ``profile`` is the profile the units were read on. ``spec_digest`` and
     ``spec_revision`` are the agent's record's, the ones ``get`` answers and
     an update names as ``expected_spec_digest``; ``None`` on a read of a
-    profile alone. ``can_change`` says whether a change of the agent's tools
+    profile alone. ``session_id`` identifies the session that answered a
+    live read. Its tools may differ from the saved revision.
+    ``can_change`` says whether a change of the agent's tools
     by the caller would be judged on its content; where it is ``False``,
     ``change_refusal`` says how such a change would be refused.
     ``access_configured`` is ``False`` where nobody can add a tool until the
@@ -1637,6 +1651,7 @@ class AgentToolsPage:
     spec_digest: str | None = None
     spec_revision: int | None = None
     change_refusal: AgentToolsChangeRefusal | None = None
+    session_id: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentToolsPage:
@@ -1652,6 +1667,7 @@ class AgentToolsPage:
             access_configured=_required(data, "access_configured", bool, what),
             removal=_required(data, "removal", str, what),
             units=tuple(AgentToolUnit.from_dict(unit) for unit in units),
+            session_id=_optional(data, "session_id", str),
             spec_digest=_optional(data, "spec_digest", str),
             spec_revision=_optional(data, "spec_revision", int),
             change_refusal=(

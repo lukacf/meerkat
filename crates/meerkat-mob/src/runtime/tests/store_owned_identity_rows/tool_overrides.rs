@@ -1165,9 +1165,9 @@ async fn a_missing_live_wake_builds_the_rows_overrides() {
 /// Row: an explicit resume of a stopped mob is a build too, and takes the
 /// row's overrides as they are at that build. A member whose row switches
 /// the shell family on is rebuilt with it. Its row is then changed, while
-/// the member is live, to switch the memory family on instead: the next
-/// explicit resume rebuilds it with the memory family and without the
-/// shell family.
+/// the member is live, to switch the memory family on instead. The next
+/// wake and the explicit resume after that both use the memory family
+/// without the shell family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_explicit_resume_builds_the_rows_overrides() {
     let mob = shell_offering_mob("tools-explicit-resume").await;
@@ -1200,6 +1200,16 @@ async fn an_explicit_resume_builds_the_rows_overrides() {
         Some(serde_json::json!({"memory": "enable"})),
     )
     .await;
+    // The edit released the first build. An explicit mob resume only
+    // rebuilds materialized members, so give this session a normal wake
+    // before the second stop.
+    assert!(mob.handle.member_unmaterialized(&id("alpha")));
+    woken(&mob, "alpha").await;
+    assert_eq!(mob.session("alpha").await, session);
+    assert_eq!(
+        last_build(&builds, "alpha").on,
+        family_set(&["memory", "mob"])
+    );
     let before = build_count(&builds, "alpha");
     mob.handle.stop().await.expect("stop the mob");
     MobSessionService::discard_live_session(mob.service.as_ref(), &session)
@@ -1788,6 +1798,74 @@ pub(super) async fn persistent_store_owned_mob(
         },
         adapter,
     )
+}
+
+/// An attachment present at admission refuses the edit. If it instead wins
+/// *after* a busy edit commits, its retirement can come after the final run
+/// settlement. The release then needs no further run, save or explicit retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_a_late_live_attachment_unblocks_a_busy_tool_edit() {
+    let (mob, adapter) = persistent_store_owned_mob(
+        shell_offering_definition("tools-after-live-attachment"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let (before, session) = working_desk(&mob).await;
+    let desk = id("desk");
+    let bindings = adapter
+        .prepare_bindings(session.clone())
+        .await
+        .expect("current bindings");
+    let surface = bindings.external_tool_surface();
+    let installed = surface.try_hold_live_attachment().unwrap();
+    let next = overriding(before.clone(), serde_json::json!({"shell": "enable"}));
+    let digest = spec_digest(&before);
+    let refused = mob
+        .update_under(opened(), "held", next.clone(), &digest)
+        .await;
+    assert!(matches!(
+        refusal(refused),
+        IdentityChangeRefusal::Unsupported { .. }
+    ));
+    assert_eq!(row_spec(&mob, "desk").await, before);
+    drop(installed);
+
+    let changed = mob
+        .update_under(opened(), "edit", next, &digest)
+        .await
+        .unwrap();
+    assert!(matches!(
+        changed.applied,
+        Some(crate::runtime::DeclaredEntryOutcome::Deferred { .. })
+    ));
+    // The same hold a reviewed live MCP attempt takes on this registration.
+    let late = surface.try_hold_live_attachment().unwrap();
+    let mut settlements = adapter.subscribe_run_settlements();
+    work_ended(&mob, &session).await;
+    tokio::time::timeout(STEP, settlements.changed())
+        .await
+        .expect("the last run settles")
+        .expect("runtime still live");
+    assert!(!mob.handle.member_unmaterialized(&desk));
+    assert!(mob.row("desk").await.build_release_owed);
+    let mut changes = mob.handle.machine_state_changes();
+    drop(late);
+    tokio::time::timeout(STEP, async {
+        while !mob.handle.member_unmaterialized(&desk) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("retirement releases the old build");
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
+    woken(&mob, "desk").await;
+    assert_eq!(mob.session("desk").await, session);
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[1].override_shell, ToolCategoryOverride::Enable);
+    assert_eq!(builds[1].resume_session_id.as_ref(), Some(&session));
+    assert_eq!(turns_with_prompt(&mob, &session, "Keep working.").await, 1);
 }
 
 /// Observe the build requested by a registration reload, not a missing-live wake.
@@ -3532,7 +3610,7 @@ async fn check_tool_row_instruction_rebuild() {
     assert_eq!(prior.body(), Some(OLD));
     assert_eq!(prior.run_id(), Some(&first_run));
 
-    // Only the tool choice changes. A successful write is not a live catalog change.
+    // Only the tool choice changes. The save releases the idle build.
     let active_tools = mob.tools(NAME).await;
     assert!(!active_tools.contains("datetime"));
     let expected = spec_digest(&plain);
@@ -3564,29 +3642,14 @@ async fn check_tool_row_instruction_rebuild() {
             .as_ref(),
         Some(&session)
     );
-    assert_eq!(
+    assert!(mob.handle.member_unmaterialized(&id(NAME)));
+    assert!(
         mob.service
             .live_session_actor_witness(&session)
             .await
-            .as_ref(),
-        Some(&actor)
+            .is_none()
     );
-    assert_eq!(mob.tools(NAME).await, active_tools);
-
-    // Release the original actor. The rebuild must use the saved tool choice
-    // without a model request or consuming the pending instruction revision.
-    tokio::time::timeout(STEP, async {
-        loop {
-            match mob.handle.release_member(&id(NAME)).await {
-                Ok(()) if mob.handle.member_unmaterialized(&id(NAME)) => break,
-                Ok(()) | Err(MobError::LifecycleOperationPending { .. }) => {}
-                Err(error) => panic!("release the idle member: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the member is dormant");
+    assert_eq!(client.requests().len(), 1, "the edit did not start a turn");
     let dormant = mob
         .service
         .read_session_instructions(&session)
@@ -3698,6 +3761,114 @@ fn mounts_shell(tools: &BTreeSet<String>) -> bool {
 /// Whether `tools` holds the built-in tools.
 fn mounts_builtins(tools: &BTreeSet<String>) -> bool {
     tools.contains("datetime")
+}
+
+/// A whole-family addition, its replacement with a single tool, and a
+/// return to the profile all take effect on the existing durable session.
+/// Starting from a factory with both switches on also catches stale
+/// construction hints bringing a removed family back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_members_next_build_replaces_the_previous_tool_choices() {
+    use crate::identity::IdentityToolOverrides;
+    use meerkat_core::tool_grant::{ToolGrantIssuer, ToolGrantSubject, ToolGrantTarget};
+    use meerkat_runtime::tool_grant::ToolGrantWindow;
+
+    let mob = FactoryMob::new("tools-replace-live", true).await;
+    let plain = spec("alpha", "worker");
+    mob.create(vec![plain.clone(), spec("beta", "worker")])
+        .await;
+    let session = mob.woken("alpha").await;
+    let runtime = mob.handle.runtime_adapter.as_ref().expect("runtime");
+    // A grant for a name does not mount the family. Handing back a
+    // build choice neither revokes that grant nor issues a session grant.
+    let granted = mob
+        .handle
+        .grant_member_tool(
+            &plain.identity,
+            crate::runtime::MemberToolGrant {
+                target: ToolGrantTarget::Tool {
+                    name: "shell".into(),
+                },
+                issuer: ToolGrantIssuer::operator(),
+                reason: None,
+                window: ToolGrantWindow::For(Duration::from_mins(10)),
+                run_scope: None,
+            },
+            Some(&session),
+        )
+        .await
+        .expect("identity grant");
+    let baseline = mob.tools("alpha").await;
+    assert!(!mounts_shell(&baseline) && !mounts_builtins(&baseline));
+    let peer = mob.woken("beta").await;
+    let sibling = mob
+        .service
+        .live_session_actor_witness(&peer)
+        .await
+        .expect("live sibling");
+    let families = overriding(
+        plain.clone(),
+        serde_json::json!({"shell": "enable", "builtins": "enable"}),
+    );
+    let single = plain
+        .clone()
+        .with_tool_overrides(IdentityToolOverrides::default().with_tools(["datetime"]));
+    for (key, previous, next) in [
+        ("add-families", &plain, &families),
+        ("narrow", &families, &single),
+        ("return", &single, &plain),
+    ] {
+        let update = crate::runtime::StoreOwnedIdentityUpdate::new(
+            operation(key),
+            IdentityChangeRequesterInput::host("console"),
+            next.clone(),
+            spec_digest(previous),
+        )
+        .with_tool_choice_gate(opened());
+        let updated = mob
+            .handle
+            .update_store_owned_identity(update, ALLOW)
+            .await
+            .expect("update");
+        committed(Ok(updated.change));
+        assert!(mob.handle.member_unmaterialized(&id("alpha")), "{key}");
+        assert_eq!(mob.woken("alpha").await, session);
+        let mounted = mob.tools("alpha").await;
+        if next == &families {
+            assert!(
+                mounts_shell(&mounted) && mounts_builtins(&mounted),
+                "{mounted:?}"
+            );
+        } else if next == &single {
+            let mut expected = baseline.clone();
+            expected.insert("datetime".into());
+            assert_eq!(mounted, expected);
+        } else {
+            assert_eq!(mounted, baseline);
+        }
+        assert_eq!(
+            mob.service.live_session_actor_witness(&peer).await.as_ref(),
+            Some(&sibling)
+        );
+        assert_eq!(mob.tools("beta").await, baseline);
+        assert_eq!(
+            runtime
+                .list_tool_grants(&granted.record.subject, Some(&session))
+                .await
+                .unwrap()
+                .grants,
+            std::slice::from_ref(&granted)
+        );
+        assert!(
+            runtime
+                .list_tool_grants(&ToolGrantSubject::session(session.clone()), None)
+                .await
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+    }
+    mob.handle.shutdown().await.expect("shut down");
 }
 
 /// Row: what a row switches is what the factory mounts, whatever the

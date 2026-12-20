@@ -218,7 +218,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CommitDormantSeat " \o IF ((Agen
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveMemberHostPreparation " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginMemberRotation " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (BOOLEAN) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (OptionMemberPeerEndpointValues) # {} /\ (RotationTargetValues) # {} /\ (SessionIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CommitMemberRotation " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (BOOLEAN) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MemberSessionDisposalValues) # {} /\ (OptionSessionIdValues) # {} /\ (SpawnPolicyRuntimeModeValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyMemberRelease " \o IF ((AgentIdentityValues) # {} /\ (OptionAgentRuntimeIdValues) # {} /\ (OptionFenceTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyMemberRelease " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {} /\ (OptionAgentRuntimeIdValues) # {} /\ (OptionFenceTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AdoptLegacyIdentityEntry " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {} /\ (GenerationValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveAgentLaneMemberAdmission " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:DeclareIdentityEntry " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {} /\ (EntryPlacementKindValues) # {} /\ (FirstBootRequestKindValues) # {} /\ (GenerationValues) # {} /\ (OptionStringValues) # {} /\ (SpawnPolicyRuntimeModeValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
@@ -262,6 +262,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseMemberOperationOwner " \o
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExplicitResumeMemberOperationOwnerEndedDormant " \o IF ((AgentIdentityValues) # {} /\ (ResumeAttemptIdValues) # {} /\ (ResumeMemberBindingValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginPlacedMemberRetirementQuiesce " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolvePlacedMemberRetirementQuiesce " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (PlacedRetirementQuiesceValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyMemberBuildDelivery " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:ObserveRuntimeReady " \o IF ((AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionRuntimeEpochIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RetireMember " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AdmitDestroyMemberRetire " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -10546,6 +10547,23 @@ GuardEnabled_AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity) =
     /\ (explicit_resume_cancel_requested = FALSE)
     /\ ((agent_identity \in DOMAIN explicit_resume_member_work) = FALSE)
     /\ ((agent_identity \in DOMAIN member_host_preparation_causes) = TRUE)
+
+GuardEnabled_ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Running"
+    /\ ((build_release_owed = TRUE) /\ (registered = TRUE) /\ ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) = Some("Live")))
+
+GuardEnabled_ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered) ==
+    /\ phase = "Running"
+    /\ (IF (build_release_owed = FALSE) THEN TRUE ELSE (IF (registered = FALSE) THEN TRUE ELSE ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) # Some("Live"))))
+
+GuardEnabled_ClassifyMemberBuildDeliveryInactiveStopped ==
+    /\ phase = "Stopped"
+
+GuardEnabled_ClassifyMemberBuildDeliveryInactiveCompleted ==
+    /\ phase = "Completed"
+
+GuardEnabled_ClassifyMemberBuildDeliveryInactiveDestroyed ==
+    /\ phase = "Destroyed"
 
 GuardEnabled_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
     /\ phase = "Running"
@@ -24473,68 +24491,96 @@ Checked_AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity, bindin
        ELSE /\ AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity, binding)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered) ==
+    /\ GuardEnabled_ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered)
+    /\ IF ((GuardEnabled_ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered) ==
+    /\ GuardEnabled_ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered)
+    /\ IF ((GuardEnabled_ClassifyMemberBuildDeliveryPending(agent_identity, build_release_owed, registered)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyMemberBuildDeliveryInactiveStopped(agent_identity, build_release_owed, registered) ==
+    /\ ClassifyMemberBuildDeliveryInactiveStopped(agent_identity, build_release_owed, registered)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyMemberBuildDeliveryInactiveCompleted(agent_identity, build_release_owed, registered) ==
+    /\ ClassifyMemberBuildDeliveryInactiveCompleted(agent_identity, build_release_owed, registered)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyMemberBuildDeliveryInactiveDestroyed(agent_identity, build_release_owed, registered) ==
+    /\ ClassifyMemberBuildDeliveryInactiveDestroyed(agent_identity, build_release_owed, registered)
+    /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id) ==
+Checked_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit) ==
     /\ GuardEnabled_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
     /\ IF ((GuardEnabled_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+       ELSE /\ ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
             /\ ambiguous_transition' = FALSE
 
 Checked_CommitMemberRotationLiveKickoffRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, kickoff_owed, kickoff_objective_id, definition_wiring_exempt) ==
@@ -29937,14 +29983,19 @@ ExclusivityNext ==
     \/ (phase = "Running") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : Checked_AuthorizeExplicitResumeMemberJoinRunning(attempt, agent_identity, binding)
     \/ (phase = "Running") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : Checked_AuthorizeExplicitResumeMemberHeldRunning(attempt, agent_identity, binding)
     \/ (phase = "Stopped") /\ \E attempt \in ResumeAttemptIdValues : \E agent_identity \in AgentIdentityValues : \E binding \in ResumeMemberBindingValues : Checked_AuthorizeExplicitResumeMemberHeldStopped(attempt, agent_identity, binding)
-    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
-    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : Checked_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : Checked_ClassifyMemberBuildDeliveryPending(agent_identity, TRUE, TRUE)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : Checked_ClassifyMemberBuildDeliveryClear(agent_identity, build_release_owed, registered)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : Checked_ClassifyMemberBuildDeliveryInactiveStopped(agent_identity, build_release_owed, registered)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : Checked_ClassifyMemberBuildDeliveryInactiveCompleted(agent_identity, build_release_owed, registered)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E build_release_owed \in BOOLEAN : \E registered \in BOOLEAN : Checked_ClassifyMemberBuildDeliveryInactiveDestroyed(agent_identity, build_release_owed, registered)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseStaleRunning(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseStaleStopped(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseStaleCompleted(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
+    \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : \E scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E scope_fence_token \in OptionFenceTokenValues : \E scope_session_id \in OptionSessionIdValues : \E has_dependents_for_edit \in BOOLEAN : Checked_ClassifyMemberReleaseStaleDestroyed(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
     \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : Checked_CommitMemberRotationLiveKickoffRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)
     \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : Checked_CommitMemberRotationLiveKickoffStopped(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)
     \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E session_id \in OptionSessionIdValues : \E disposal \in MemberSessionDisposalValues : \E next_agent_runtime_id \in AgentRuntimeIdValues : \E next_fence_token \in FenceTokenValues : \E next_generation \in GenerationValues : \E runtime_mode \in SpawnPolicyRuntimeModeValues : \E external_addressable \in BOOLEAN : \E kickoff_objective_id \in StringValues : \E definition_wiring_exempt \in BOOLEAN : Checked_CommitMemberRotationRetiredKickoffRunning(agent_identity, agent_runtime_id, fence_token, generation, session_id, disposal, next_agent_runtime_id, next_fence_token, next_generation, runtime_mode, external_addressable, TRUE, kickoff_objective_id, definition_wiring_exempt)

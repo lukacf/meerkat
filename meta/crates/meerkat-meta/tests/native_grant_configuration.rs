@@ -1298,8 +1298,28 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
         );
         drop(held);
 
+        let registration = machine
+            .current_session_registration_witness(&session)
+            .await
+            .unwrap();
+        let mut releases = machine
+            .subscribe_live_attachment_releases(&registration)
+            .await
+            .unwrap();
+        if governed {
+            // A build change already releasing this member excludes a
+            // concurrent live add before anything reaches the router.
+            let release = machine.try_hold_build_update(&registration).await.unwrap();
+            assert!(matches!(attach().await, Err(LiveMcpAttachError::Stage(_))));
+            drop(release);
+            assert!(
+                !releases.has_changed().unwrap(),
+                "a release does not notify itself"
+            );
+        }
         let attached = attach().await;
         if governed {
+            assert!(machine.try_hold_build_update(&registration).await.is_none());
             let receipt = attached.as_ref().unwrap();
             assert!(receipt.outcome.staged && !receipt.outcome.persisted);
             let ready = receipt
@@ -1347,6 +1367,7 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
         );
 
         let attached = if let Ok(receipt) = attached {
+            assert!(machine.try_hold_build_update(&registration).await.is_none());
             use meerkat_runtime::tool_grant::{ToolGrantRequest, ToolGrantRevocation};
             let retire = || owner.try_retire_live_mcp_server(&session, receipt.attempt.clone());
             let held = runtime
@@ -1391,7 +1412,18 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
                 )
                 .await
                 .unwrap();
+            assert!(
+                !releases.has_changed().unwrap(),
+                "revocation leaves the attachment in place"
+            );
             retire().await.expect("both grants ended");
+            // Even without another run settlement a waiter can resume.
+            tokio::time::timeout(Duration::from_secs(2), releases.changed())
+                .await
+                .expect("retirement wakes a deferred edit")
+                .expect("registration still current");
+            // Retaining a superseded receipt does not keep a build pinned.
+            assert!(machine.try_hold_build_update(&registration).await.is_some());
             assert_eq!(
                 receipt.attempt.observe("lookup").await,
                 McpAttachmentReadiness::Superseded
@@ -1442,6 +1474,7 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
                 ))
             );
             assert_eq!(next.attempt.observe("lookup").await, ready);
+            assert!(machine.try_hold_build_update(&registration).await.is_none());
             Some(next)
         } else {
             None
@@ -1452,6 +1485,12 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
         handle.respawn(member.clone(), None).await.unwrap();
         let replacement = handle.resolve_bridge_session_id(&member).await.unwrap();
         assert_ne!(replacement, session);
+        assert!(machine.try_hold_build_update(&registration).await.is_none());
+        let successor = machine
+            .current_session_registration_witness(&replacement)
+            .await
+            .unwrap();
+        assert!(machine.try_hold_build_update(&successor).await.is_some());
         assert_eq!(
             attach().await.map(|r| r.outcome),
             Err(LiveMcpAttachError::Refused(

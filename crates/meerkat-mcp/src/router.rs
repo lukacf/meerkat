@@ -174,8 +174,18 @@ struct AttemptSender {
     // A weak observer of this router. Keep its original identity with the
     // connection the surface actually accepts, never just the server name.
     observed: Option<McpAttachmentAttempt>,
+    // Only the router owns this. Holding a receipt beyond retirement must
+    // never pin a member's registration.
+    live_hold: Option<Box<dyn Send + Sync>>,
 }
 pub(crate) type AttemptReceiver = tokio::sync::watch::Receiver<AttemptState>;
+
+/// Configured servers are reconstructed on a build. A live attachment
+/// belongs to its exact registration and returns a receipt for that attempt.
+pub(crate) enum GovernedAdd<'a> {
+    Configured,
+    Live(Box<dyn FnOnce(AttemptReceiver) -> McpAttachmentAttempt + Send + 'a>),
+}
 
 fn resolve_attempt(attempt: Option<&AttemptSender>, state: AttemptState) {
     if let Some(attempt) = attempt {
@@ -1460,6 +1470,7 @@ impl Default for RouterProjectionSnapshot {
 /// Lifecycle state is owned by the surface owner, not by this struct.
 struct ServerEntry {
     installed_attempt: Option<(McpAttachmentAttempt, u64)>,
+    live_hold: Option<Box<dyn Send + Sync>>,
     config: McpServerConfig,
     connection: Option<McpConnection>,
     tools: Vec<Arc<ToolDef>>,
@@ -2531,7 +2542,7 @@ impl McpRouter {
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
     ) -> Result<(), McpError> {
-        self.stage_add_governed_attempt(config, control, |_| None)
+        self.stage_add_governed_attempt(config, control, GovernedAdd::Configured)
             .map(|_| ())
     }
 
@@ -2540,21 +2551,34 @@ impl McpRouter {
         &mut self,
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
-        observe: impl FnOnce(AttemptReceiver) -> Option<McpAttachmentAttempt>,
+        origin: GovernedAdd<'_>,
     ) -> Result<Option<McpAttachmentAttempt>, McpError> {
         if control.server() != &config {
             return Err(McpError::AttachmentRefused(McpAttachmentRefusal::Mismatch));
         }
         let name = config.name.clone();
+        let (sender, state) = tokio::sync::watch::channel(AttemptState::Pending);
+        let (observed, live_hold) = match origin {
+            GovernedAdd::Configured => (None, None),
+            GovernedAdd::Live(observe) => {
+                let handle =
+                    self.surface_owner
+                        .runtime_handle()
+                        .ok_or(McpError::AttachmentRefused(
+                            McpAttachmentRefusal::Unavailable,
+                        ))?;
+                let hold = handle
+                    .try_hold_live_attachment()
+                    .map_err(|error| runtime_surface_error("HoldLiveAttachment", error))?;
+                (Some(observe(state)), Some(hold))
+            }
+        };
         self.stage_add_payload(config)?;
         self.staged_controls.insert(name.clone(), control);
-        // This add's own attempt; one it replaces before the boundary is
-        // superseded.
-        let (sender, state) = tokio::sync::watch::channel(AttemptState::Pending);
-        let observed = observe(state);
         let attempt = AttemptSender {
             sender,
             observed: observed.clone(),
+            live_hold,
         };
         resolve_attempt(
             self.staged_attempts.insert(name, attempt).as_ref(),
@@ -3053,6 +3077,9 @@ impl McpRouter {
                 ExternalToolSurfaceEffect::CloseSurfaceConnection { surface_id } => {
                     let conn = self.servers.get_mut(&surface_id.0).and_then(|entry| {
                         entry.tools.clear();
+                        // Removal keeps the server record for diagnostics.
+                        // Its retired connection no longer holds a build.
+                        entry.live_hold = None;
                         entry.connection.take()
                     });
                     self.spawn_close(surface_id.0.clone(), conn);
@@ -3305,7 +3332,7 @@ impl McpRouter {
         } = result;
         let server_name = obligation.surface_id.clone();
         // The exact attempt this accepted obligation scheduled, if governed.
-        let attempt = self
+        let mut attempt = self
             .pending_attempts
             .remove(&(server_name.clone(), obligation.pending_task_sequence));
         // The result (a connection, or an error after the process exited) now
@@ -3405,6 +3432,7 @@ impl McpRouter {
                         });
                         let config = conn.config().clone();
                         let new_entry = ServerEntry {
+                            live_hold: attempt.as_mut().and_then(|a| a.live_hold.take()),
                             installed_attempt: attempt
                                 .as_ref()
                                 .and_then(|a| a.observed.clone())
@@ -6973,6 +7001,7 @@ pub(crate) mod tests {
             server_name.to_string(),
             ServerEntry {
                 installed_attempt: None,
+                live_hold: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),
@@ -6991,6 +7020,7 @@ pub(crate) mod tests {
             server_name.to_string(),
             ServerEntry {
                 installed_attempt: None,
+                live_hold: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),

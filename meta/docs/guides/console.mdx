@@ -1488,73 +1488,94 @@ rules would accept a request with a particular authority label for a
 decision. New agent has no field for arbitrary authority labels. If the
 rules require one that the form cannot send, the host refuses the request.
 
-- Open **New agent** in the roster's header. Choose an existing **Profile**
-  and enter a name. You cannot rename the agent later. You can also give it
-  a display name, instructions, peers it can message and a first message.
-  Each profile and peer reads **Allowed**, **Needs approval** or **Not
-  allowed**. You cannot pick a blocked entry. A peer can also show the
-  reason its rule gives. The agent gets its first message once, when it
-  starts. Its profile decides how it runs unless you choose otherwise.
-- **Model**. The new agent inherits the profile's model. If
-  the host offers alternatives, leave **Use profile default** selected or
-  pick a model ID for this agent alone. Only choices the host permits for
-  this profile appear. With no alternatives, the form shows the default
-  without a picker. Changing the profile resets **Model** to the new
-  profile's default, even if both profiles offer the same ID.
-- **Preview** asks the gateway to check the draft, including
-  the model choice. It creates no agent and requests no approval. Editing
-  the draft clears the preview. Choose **Create agent** to submit the
-  request. The gateway checks it again.
-- New agent and Edit list two more settings, each choice in words.
-  **Reachability**: the agent can receive messages, or it is internal only
-  (nobody messages it, and it works only on what the team itself hands
-  it). **How it runs**: as its profile says, on its own (it works through
-  what it is sent by itself), or turn by turn (one turn for each thing it
-  is given). A create writes `addressability` and `runtime_mode_override`
-  only where you chose something else than the default, and an edit only
-  where you changed them. An edit can change how an agent runs but cannot
-  hand it back to the profile, so Edit lists "As its profile says" only
-  for an agent whose record names no way.
-- New agent and Edit have a **Tools** section: the agent's tools, by
-  family (for a new agent, those of the chosen profile). Each family
-  reads what the profile gives, what is stored for this agent, what its
-  next build mounts and what the agent has now. Under a family are its
-  single tools, each by its name. See
-  [Tools of one agent](#tools-of-one-agent) for what a person can
-  change there.
-- **Edit**, **Archive** and **Remove** are on an agent, in its roster drawer
-  and in the menu of its details. Edit changes the display name, the
-  instructions, the context, the labels, the profile, the peers and the
-  two settings above, and sends only what you changed, against the agent
-  as it was when the form
-  opened. If someone changed the agent in the meantime the change is
-  refused and the form offers **Read it again**: nothing is sent on its
-  own, and what you typed is replaced by the agent as it is now. The result
-  of an edit says when new instructions reach the agent.
-- A profile change is a change of its own under the host's rules. When you
-  pick another profile the Console asks the gateway what that change of
-  that agent would get and shows the answer at the field: allowed, a person
-  must decide it, or the refusal. Asking changes nothing; **Save changes**
-  is the change. A profile whose agents the host prepares before their
-  first use takes no agent that was not prepared for it: the field says
-  so, and a new agent is created in that profile instead.
-- **Archive** stops the agent and keeps its name, its record, its
-  conversation and its memory; **Unarchive** brings it back. An archive or a
-  removal of an agent that still owns mobs it created (a mob a member
-  release recorded as kept does not count) is refused: the
-  result says that the agent still has teams it created and that archiving
-  or removing it would remove them, and its Details hold the gateway's own
-  sentence. Have the agent destroy its mobs first, or keep the agent.
-  **Remove** is
-  for good: its confirmation says that the name can never be used again and
-  offers **Archive instead**. The confirmation of an archive and of a
-  removal says that the agent's last conversation is harvested and
-  distilled, as for any agent that leaves the team, and so does the result
-  of an archive, beside what the agent keeps. An archived agent left the
-  team at its archive: the confirmation of its removal says that its last
-  conversation was already harvested and distilled when it was archived,
-  and that it keeps what it has while it stays archived. A confirmation
-  takes focus on **Cancel**, and Escape or a click outside cancels it.
+#### Create an agent
+
+1. In the roster, choose **New agent**. Enter a permanent **Name** and
+   choose a **Profile**. You can change the **Display name** later. Profiles
+   and peers show **Allowed**, **Needs approval** or **Not allowed**.
+   You cannot select a blocked entry.
+2. Under **Model**, leave **Use profile default** selected or choose an ID
+   the host offers for this profile. Changing the profile resets the model
+   and any tool choices in the draft. Under **Tools**, choose **Show the
+   profile's tools** to review the defaults and request additions.
+3. Use **Standing instructions** for ongoing responsibilities and limits.
+   Under **Connections and startup**, select peers and optionally give the
+   agent a **First message**. It receives that message once at startup.
+4. Choose **Preview** to check the draft without creating an agent or
+   requesting approval. Editing clears the preview. **Create agent**
+   submits the request and the gateway checks it again.
+
+#### Edit a running agent
+
+From Meta 0.9.30, you can change a supported agent's model alongside its
+standing instructions and tools. The agent keeps its identity, session
+and conversation. The profile and other agents stay unchanged.
+
+1. Open **Agent Details** and check **Record** for the saved settings.
+   To see what the agent is using,
+   [check its session](#check-the-model-and-tools-of-a-session).
+   Choose **Edit** in the details pane or the roster drawer.
+2. In **Model**, choose an ID offered for this agent or **Use profile
+   default** to clear its override. Choosing an ID pins that model even
+   if it matches today's default. Leaving the field alone keeps the saved
+   choice. A model change must keep the current provider, server and
+   authentication settings. Where the host offers no change, the Console
+   shows the saved model when known.
+3. Edit the **Standing instructions** sections you want to change. Empty
+   sections are dropped. Emptying them all clears the agent's standing
+   instructions. Earlier turns stay intact. Under **Tools**, choose
+   **Show this agent's tools** to
+   [review or change its additions](#tools-of-one-agent).
+4. Choose **Review changes**. Check the proposed changes and the host's
+   preview. Review alone writes nothing. Use **Back to edit** to revise
+   the draft or **Save changes** to submit it. The gateway checks the
+   request again and may require approval. If the record has changed,
+   the save is refused. **Read it again** replaces your draft with the
+   latest record. Reapply and review your changes before submitting.
+5. After saving, check the session and open work in **Agent Details**.
+   Current and queued work can continue with the previous settings.
+   Instructions may still be awaiting delivery when a new run starts.
+   For a model or tool change, the runtime can release the agent once
+   idle and rebuild it on the same session at a later delivery. Check
+   again after it runs. Saving these settings leaves a dormant agent asleep.
+
+The runtime can refuse model or tool changes if it cannot safely release
+the member. Examples include a session that cannot be persisted, a member
+placed on another host or a member with a live MCP attachment. If the
+host still declares the agent in configuration, change it there or
+[adopt it first](/guides/long-term-agents#2-adopt-an-agent-your-configuration-declares).
+
+#### Other agent settings
+
+- Edit also lets you change the display name, group, context, labels and
+  peers. It sends only changed fields. Replacing the context replaces the
+  entire saved value.
+- **Reachability** lets the agent receive messages or keeps it internal to
+  the team. **How it runs** follows the profile or sets the agent to work
+  on its own or turn by turn. Once you override how it runs, Edit can
+  change that setting but cannot return it to the profile default.
+- Under **Profile**, choose **Change** to check a move against the host's
+  rules. A move clears the model override and changes tool defaults.
+  Save the move separately, then reopen **Edit** to choose a model.
+  If the destination profile requires host preparation, create a new agent
+  in that profile instead.
+
+#### Archive, restore or remove an agent
+
+- Choose **Archive** in the roster drawer or details menu to stop the
+  agent and keep its name, record, conversation and memory. To restore it,
+  open **Archived and waiting agents** under the roster and choose
+  **Unarchive**.
+- In the same menu or on an archived agent's row, choose **Remove**.
+  Confirming **Remove for good** is permanent. The name can never be
+  reused. For an active agent you can choose **Archive instead**.
+- If the agent still owns mobs it created, the gateway refuses to archive
+  or remove it. Have the agent destroy those mobs first or keep the agent.
+  A mob recorded as kept when the member was released does not count.
+- When an agent leaves the team, its last conversation is harvested and
+  distilled. Removing an archived agent skips that step because it already
+  ran at archive. Confirmations focus **Cancel**. Escape or a click outside
+  cancels before submission.
 - The confirmation of an archive, an unarchive and a removal says what the
   change will do to the schedules that target the agent, before anything is
   sent: how many will be paused, will run again or will be ended, and which
@@ -1595,6 +1616,9 @@ rules require one that the form cannot send, the host refuses the request.
   settle. They are read when you open the list. If the team's open requests
   cannot be read just then, the list says that it could not be read and to
   try again; it never reads as if nobody waited.
+
+#### Check the outcome of a change
+
 - A change answers in one of four ways. It is made. A person must decide it
   first: nothing has changed, the notice shows until when the decision is
   open, and **Withdraw request** takes the request back. The agent is being
@@ -1691,21 +1715,28 @@ planning another change.
 
 #### Check the model and tools of a session
 
-In **Agent Details**, choose **Check model and tools**. Compare the saved
-model with the session baseline and effective model. Turn and operation
-overrides and a pending switch can explain differences. The provider is
-**Unknown** unless the gateway names it.
+Open **Agent Details → Session settings** and choose **Check model and
+tools**. This also checks standing instructions. Each result comes from
+a separate read for the selected team and session. A tool list may take
+until the current run ends.
 
-**Live tools** lists the tools currently visible to the model. A recorded
-build describes an earlier observation of this session. A family marked
-**Usable** has at least one tool the agent can call. This does not establish
-that every tool in the family is callable.
+- Compare **Configured model** with **Effective model**. Open **Routing and
+  overrides** to check the session baseline, provider, turn or operation
+  overrides and any pending switch.
+- Under **Standing instructions**, compare **Saved instructions** with
+  **In effect**. **Read saved instructions** shows the text. **Pending**
+  can mean the change needs delivery, a new run or a new conversation.
+  **Blocked** gives the reason. **In use** confirms the current revision.
+- Compare **Saved families** and **Saved additions** with **Live tools**,
+  the tools visible to the model now. **Last recorded build** describes
+  an earlier observation. An addition marked **Usable** has a matching
+  live check for that tool. In **Tool families**, **Usable** means the
+  agent can call at least one tool in the family. Each call still goes
+  through policy.
 
-You can check members of the launch team and any loaded hosted team you
-may view. The check uses the selected team and the session shown in
-**Agent Details**. It leaves sleeping teams asleep. When the session
-changes or the gateway cannot supply a value, that value stays **Unknown**.
-Check again after edits.
+You can check the launch team and loaded hosted teams you may view.
+The check leaves sleeping teams asleep. If the gateway cannot confirm a
+value for this session, treat it as **Unknown**. Check again after changes.
 
 #### Tools of one agent
 
@@ -1736,16 +1767,12 @@ return to it.
 - **Nothing is removed.** A tool the profile gives cannot be taken from
   one agent. The section says that removal is not supported and offers no
   control for it.
-- A change reaches the agent the next time it is built, not in the middle
-  of what it is doing now.
-- On a host that records the tools of its members (the host of an
-  installed application does), and for a member it holds a record for, a
-  change reaches the agent only for the tools the member's record names.
-  A tool the record does not name is left out when the agent is built.
-  The save is not refused and the choice stays stored as it was saved.
-  What the agent has now is shown for a family, not for each single
-  tool, so the section does not say whether a single added tool was left
-  out; the host's log does.
+- Changes take effect when the agent is rebuilt from the saved choices.
+  They leave calls in progress and scoped grants alone. A host can limit
+  the build to tools in the member's existing tool record. An addition
+  outside that record can stay saved without becoming available. Check
+  [Session settings](#check-the-model-and-tools-of-a-session) for the
+  individual tool after the agent runs.
 
 Who may add a tool:
 

@@ -24,6 +24,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_identity_preparation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/identity_preparation.rs` — MobMachine host preparation realized by the shell: an identity never seated whose host's rule requires its preparation is unseated for it (a roster-owned one by the declared apply, derived again at each apply, a store-owned one by its create, from its row at a start), and a delivery to it is refused retryable; a settle without a construction commits its receipt and its row and leaves the entry owed its seat, which the shell seats Dormant from its spec or embodies for an owed kickoff, and a `constructed` preparation refuses that settle; a host asks for a held construction of the identity, an attempt the mob owns whose spawn ladder alone may open for the entry, and a settle naming that attempt, decided before its deadline and binding the identity's spec, accepts its activation, journaled by the settle's receipt; from then on no abort, expiry or newer attempt replaces it, and only the membership commit that publishes the construction or its failed publication ends it; an abort, the deadline or a refused construction ends a held attempt with the entry still pending, and an identity holds at most one attempt, emitting the construction resolved, settle resolved and construction ended effects
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
+- `mob_build_delivery_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine fences new deliveries to the exact live registration that owes release after a build edit
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
 - `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
 - `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome
@@ -4705,6 +4706,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AuthorizeExplicitResumeMemberHeldStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryPending`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryClear`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveStopped`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveCompleted`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveDestroyed`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
 - `ClassifyMemberReleaseRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7002,6 +7018,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `SpawnMemberWorkOrdersNotDeclared`
   - anchors: (unclaimed)
   - scenarios: `placed-spawn-member-work-orders`
+- `MemberBuildDeliveryClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `stopped_mob_holds_member_run_starts`

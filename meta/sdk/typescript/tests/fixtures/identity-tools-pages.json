@@ -197,6 +197,7 @@
     "profile": "worker",
     "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "spec_revision": 2,
+    "session_id": "01994f2d-a78f-77ab-b7fa-92f32fc2a485",
     "can_change": true,
     "access_configured": true,
     "removal": "not_supported",
@@ -212,16 +213,16 @@
         "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
         "tools": ["datetime"],
         "entries": [
-          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false}, "hand_back": {"allowed": true}},
-          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}}
+          {"name": "task_list", "title": "task_list", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "active": {"state": "on", "source": "live"}, "usable": {"state": "yes"}, "add": {"allowed": false}, "hand_back": {"allowed": true}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}}
         ]
       }
     ]

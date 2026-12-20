@@ -30,7 +30,7 @@ LEAVES = {
     "installation open", "installation settings show", "installation export",
 }
 SECRET_OPTION = re.compile(r"secret|passw|passphrase|token|credential|api.?key|^--key$|^--keys?$|private", re.I)
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 
 def parsers(parser, path=()):

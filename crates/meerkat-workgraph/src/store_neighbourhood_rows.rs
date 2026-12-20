@@ -43,7 +43,8 @@ use crate::store::item_read_probe;
 use crate::{
     CreateWorkItemRequest, FailedChildJoinPolicy, MemoryWorkGraphStore, ObserveReadinessRequest,
     SqliteWorkGraphStore, WorkAdmissionKey, WorkGraphError, WorkGraphEventFilter,
-    WorkGraphEventKind, WorkGraphFact, WorkGraphService, WorkItem, WorkItemId, WorkNamespace,
+    WorkGraphEventKind, WorkGraphFact, WorkGraphService, WorkGraphStore, WorkItem, WorkItemFilter,
+    WorkItemId, WorkNamespace,
 };
 
 fn service_over(path: &Path) -> WorkGraphService {
@@ -716,11 +717,23 @@ async fn a_joined_record_the_machine_cannot_class_is_held_to_the_same() {
         let events_before = events().await.len();
         let before = stored(&service, &parent).await;
 
+        // A claim needs this child's join, even with other work open.
+        let claim = claimed(&service, &parent).await;
+        assert!(
+            matches!(claim, Err(WorkGraphError::Store(_))),
+            "a live claim needs the complete join: {claim:?}"
+        );
+        assert_eq!(stored(&service, &parent).await, before);
+        assert_eq!(events().await.len(), events_before);
+
         let answered = closed_as(&service, &parent, "completed").await;
         if open_beside {
             answered.expect("the close beside open work");
             let events = events().await;
             let last = events.last().expect("the last event");
+            assert!(!last.facts.iter().any(|fact| matches!(
+                fact, WorkGraphFact::ItemReady { item_id, .. } if item_id == &parent.id
+            )));
             assert_eq!(last.kind, WorkGraphEventKind::Closed);
             assert_eq!(last.item_id.as_ref(), Some(&parent.id));
             assert!(
@@ -744,6 +757,103 @@ async fn a_joined_record_the_machine_cannot_class_is_held_to_the_same() {
             assert_eq!(events().await.len(), events_before, "no event was recorded");
         }
     }
+}
+
+/// A sibling participates in a live parent's readiness. After that parent
+/// closes, only the namespace may still need the sibling's terminality.
+#[tokio::test]
+async fn a_closed_parent_needs_no_sibling_join_on_child_close() {
+    for close_parent in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let service = service_over(&path);
+        created(&service, "still open").await;
+        let parent = created(&service, "a parent").await;
+        let sibling = created(&service, "a sibling").await;
+        let child = created(&service, "a child").await;
+        linked(&service, "parent", &sibling, &parent).await;
+        linked(&service, "parent", &child, &parent).await;
+        let sibling = closed_as(&service, &sibling, "completed")
+            .await
+            .expect("close the sibling");
+        if close_parent {
+            closed_as(&service, &parent, "completed")
+                .await
+                .expect("close the parent");
+        }
+        make_unclassifiable(&path, &sibling);
+        let before = stored(&service, &child).await;
+        let result = closed_as(&service, &child, "completed").await;
+        if close_parent {
+            result.expect("the closed parent cannot become ready");
+            let events = service
+                .events(WorkGraphEventFilter::default())
+                .await
+                .unwrap();
+            let last = events.last().expect("the child close");
+            assert_eq!(last.item_id.as_ref(), Some(&child.id));
+            assert_eq!(last.kind, WorkGraphEventKind::Closed);
+            assert!(!last.facts.iter().any(|fact| matches!(
+                fact,
+                WorkGraphFact::ItemReady { .. } | WorkGraphFact::NamespaceTerminal { .. }
+            )));
+        } else {
+            assert!(matches!(result, Err(WorkGraphError::Store(_))));
+            assert_eq!(stored(&service, &child).await, before);
+        }
+    }
+}
+
+/// SQLite walks newest first. Like memory, it must still check the older
+/// candidates if membership depends on their lifecycle.
+#[tokio::test]
+async fn a_bounded_sqlite_list_checks_lifecycle_beyond_the_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workgraph.sqlite3");
+    let store = Arc::new(SqliteWorkGraphStore::open(&path).expect("the store opens"));
+    let service = WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+    let older = finished_and_unlinked(&service, 1).await;
+    let newest = created(&service, "still open").await;
+    assert_eq!(written_last(&path), newest.id.as_str());
+    make_unclassifiable(&path, &older[0]);
+    let filter = WorkItemFilter {
+        limit: Some(1),
+        ..Default::default()
+    };
+    for selection in [
+        filter.clone(),
+        WorkItemFilter {
+            include_terminal: true,
+            statuses: vec![newest.status],
+            ..filter.clone()
+        },
+    ] {
+        assert!(matches!(
+            store.list_items(selection.clone()).await,
+            Err(WorkGraphError::Store(_))
+        ));
+        assert!(matches!(
+            store.list_items_with_targets(selection).await,
+            Err(WorkGraphError::Store(_))
+        ));
+    }
+    // With no lifecycle filter the first row settles the bounded read.
+    make_undecodable(&path, &older[0]);
+    let all = WorkItemFilter {
+        include_terminal: true,
+        ..filter
+    };
+    assert_eq!(store.list_items(all.clone()).await.unwrap(), vec![newest]);
+    assert!(
+        store
+            .list_items(WorkItemFilter {
+                limit: Some(0),
+                ..all
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A close that is joined to an open item asks nothing of the rest of its

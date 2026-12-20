@@ -311,11 +311,11 @@ answers the check from that WorkGraph:
   superseded too.
 - When the WorkGraph cannot be read, or the run's attention projection does
   not decode, the check answers unavailable, and the reason says which it
-  was. A run that named no item is checked against the list of the mob's
-  open work items. When that list does not answer inside one attempt,
-  Meerkat ends the attempt and reports that the check did not answer in
-  time; what the check had read is in the log, in a warning it writes as
-  it is dropped. The warning goes by the check's own clock.
+  was. For a run that named no item, Core checks both owner names in one
+  observation of the mob's open work. This includes claims past the first
+  1,000 items and claims with expired leases. If the read outlasts an
+  attempt, the check leaves the claims untouched. The log shows how
+  long the check waited on its own clock.
   `durable resume gate: a claim scan was dropped at the attempt's limit`
   says that the scan was unfinished after a whole attempt.
   `durable resume gate: a claim scan was dropped before the attempt's limit`

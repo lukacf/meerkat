@@ -2679,6 +2679,32 @@ impl WorkRegisterService {
         work: &WorkItemId,
         topic: &crate::WorkDecisionTopic,
     ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        let (citation, _) = self
+            .cite_current_operator_instruction_for_action_with_origin(session, slot, work, topic)
+            .await?;
+        Self::instruction_context(&citation, work, topic)
+    }
+
+    /// Find the sole operative approval of an instruction for this action
+    /// and verify it for the current host principal in the given session.
+    /// A competing ruling, an inherited approval or an exception prevents
+    /// discovery. The host authorizes the source on every read.
+    ///
+    /// As with [Self::cite_current_operator_instruction_with_origin], the
+    /// original message is optional only if none was committed. Keep it
+    /// with the authorized reader. For the bounded model reference use
+    /// [Self::current_operator_instruction_context_for_action] instead.
+    /// Neither read grants permission to act.
+    pub async fn cite_current_operator_instruction_for_action_with_origin(
+        &self,
+        session: &SessionId,
+        slot: &InstructionSlot,
+        work: &WorkItemId,
+        topic: &crate::WorkDecisionTopic,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
         self.instruction_principal()?;
         // Discover only the IDs needed to ask the host for one source.
         let (responsibility, proposal, ruling) = {
@@ -2702,7 +2728,7 @@ impl WorkRegisterService {
         let source = self
             .open_instruction_source(slot, &responsibility, &proposal)
             .await?;
-        let (citation, _) = self
+        let (citation, origin) = self
             .verify_instruction(
                 source.as_ref(),
                 slot,
@@ -2711,7 +2737,8 @@ impl WorkRegisterService {
                 Some(&request),
             )
             .await?;
-        Self::instruction_context(&citation, &request)
+        Self::check_instruction_action(&citation, &request)?;
+        Ok((citation, origin))
     }
 
     async fn open_instruction_source(
@@ -2999,13 +3026,14 @@ impl WorkRegisterService {
                 request.proposal,
             )
             .await?;
-        Self::instruction_context(&citation, request)
+        Self::check_instruction_action(&citation, request)?;
+        Self::instruction_context(&citation, request.work, request.topic)
     }
 
-    fn instruction_context(
+    fn check_instruction_action(
         citation: &WorkInstructionCitation,
         request: &WorkInstructionContextRequest<'_>,
-    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+    ) -> Result<(), WorkInstructionCitationError> {
         use WorkInstructionCitationError::Unrelated;
 
         let approval = citation.approval();
@@ -3017,6 +3045,15 @@ impl WorkRegisterService {
             return Err(Unrelated);
         }
 
+        Ok(())
+    }
+
+    fn instruction_context(
+        citation: &WorkInstructionCitation,
+        work: &WorkItemId,
+        topic: &crate::WorkDecisionTopic,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        let approval = citation.approval();
         // Only the operator entry supplies the instruction. In particular,
         // do not promote either the decider or the proposer to its author.
         #[derive(serde::Serialize)]
@@ -3043,8 +3080,8 @@ impl WorkRegisterService {
             responsibility_id: &approval.responsibility,
             proposal_id: &approval.proposal,
             ruling_id: &approval.id,
-            work_id: request.work,
-            topic: request.topic,
+            work_id: work,
+            topic,
             verdict_at_read: approval.verdict,
             expires_at: citation.expires_at(),
             grants_permission: false,

@@ -526,6 +526,19 @@ test("console contract route and method names stay synchronized with Rust http c
   }
 });
 
+test("the Instant Connect callback belongs to the provider and accepts signed events only", () => {
+  const schema = JSON.parse(readFileSync(resolve(process.cwd(), CONTRACT_V6_PATH), "utf8"));
+  const callback = schema.surfaces.rest.voice_transport_connected;
+  assert.equal(callback.method, "POST");
+  assert.equal(callback.path, "/console/voice/transport-connected");
+  assert.ok(!Object.values<string>(CONSOLE_REST_PATHS).includes(callback.path));
+  assert.deepEqual(callback.request.required_headers, ["webhook-id", "webhook-timestamp", "webhook-signature"]);
+  assert.equal(callback.request.max_body_bytes, 64 * 1024);
+  assert.equal(callback.request.event, "live.transport.connected");
+  assert.equal(callback.response.status, 204);
+  assert.deepEqual(callback.errors.map((error: ContractError) => error.status), [400, 401, 404, 413]);
+});
+
 test("console experience contract names required top-level projection fields", () => {
   const schema = JSON.parse(
     readFileSync(resolve(process.cwd(), "../docs/rct/console-rest-sse-contract-v0.6.0.json"), "utf8"),
@@ -1039,13 +1052,15 @@ test("contract v0.6.0 places the mob of a request on each of the twelve console 
   );
   assert.equal(taking.length, 12);
   // Blobs use their own id. MCP addresses tools inside JSON-RPC, and the
-  // token route manages the signed-in person at the gateway.
+  // token route manages the signed-in person at the gateway. The signed
+  // Live callback correlates by preparation reference on this process.
   assert.deepEqual(
     routes.filter(([, route]) => route.mob_scope === undefined).map(([door]) => door),
     [
       `GET ${CONSOLE_BLOB_PATH_PREFIX}{blob_id}`,
       `POST ${CONSOLE_REST_PATHS.mcp}`,
       `POST ${CONSOLE_REST_PATHS.mcpToken}`,
+      "POST /console/voice/transport-connected",
     ],
   );
   for (const [door, route] of taking) {

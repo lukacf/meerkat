@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway returns only `turn_injections` and a status of `unmeasured`
   or `unreadable`. Upgrade clients that expect numeric lifetime counts.
   Python reports missing counts as `None` and TypeScript as `null`.
+  Upgrade the gateway and SDKs together. The 0.9.28 Python and TypeScript
+  readers reject records with either of these new statuses.
 - **Announcement delivery in Rust.** Implementations of
   `NativeDelivery::input` now return `Result<Option<InputReading>, NativeUnavailable>`.
   Construct the reading with `InputReading::from_runtime` for a Core

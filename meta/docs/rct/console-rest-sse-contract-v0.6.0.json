@@ -1009,6 +1009,29 @@
           { "status": 503, "reason": "Token service unavailable" }
         ]
       },
+      "voice_transport_connected": {
+        "method": "POST",
+        "path": "/console/voice/transport-connected",
+        "admission": "Provider callback on an openai-live gateway with console_voice.instant_connect set to true. A Console bearer token cannot authorize this request. Automatic startup verifies the prepared session over the host connection and needs no callback.",
+        "request": {
+          "protocol": "Standard Webhooks",
+          "required_headers": ["webhook-id", "webhook-timestamp", "webhook-signature"],
+          "max_body_bytes": 65536,
+          "signature": "Send each header once. The gateway verifies the v1 signature over the original bytes with MEERKAT_LIVE_WEBHOOK_SECRET before decoding JSON. The timestamp must be within 300 seconds of the gateway clock.",
+          "event": "live.transport.connected",
+          "correlation": "For WebRTC, data.app.ref identifies an unexpired preparation on this process. Only the first matching event supplies data.session_id. The callback takes no mob selector."
+        },
+        "response": {
+          "status": 204,
+          "note": "Empty acknowledgement, including duplicate, unmatched and unrelated events. Receipt grants no access and does not start media."
+        },
+        "errors": [
+          { "status": 400, "reason": "Malformed signed event" },
+          { "status": 401, "reason": "Missing or invalid webhook authentication, including a stale timestamp" },
+          { "status": 404, "reason": "Signed callback unavailable, including automatic or disabled Instant Connect" },
+          { "status": 413, "reason": "Request body exceeds 64 KiB" }
+        ]
+      },
       "mcp_apps_resolve": {
         "method": "POST",
         "path": "/console/mcp-apps/resolve",

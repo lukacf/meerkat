@@ -966,9 +966,8 @@ impl AnnouncementService {
         }
     }
 
-    /// Mark a create as `mark_put` does, except that a refusal because a
-    /// record of the other kind holds the id makes the declared one
-    /// unmanaged: the reconciler never made that record.
+    /// An occupied slot can hold a record of the other kind or a new
+    /// installation. Neither belongs to this declaration.
     async fn mark_created<T, F>(
         &self,
         before: Option<&DeclarationMark>,
@@ -1200,6 +1199,17 @@ impl AnnouncementService {
         self.mark_put(before, base, put, managed, after_put).await
     }
 
+    async fn subscription_for_declaration(
+        &self,
+        id: &SubscriptionId,
+    ) -> Result<Option<Subscription>, AnnouncementStoreError> {
+        let id = id.clone();
+        self.stored("subscription_for_declaration", move |store| async move {
+            store.subscription_for_declaration(&id).await
+        })
+        .await
+    }
+
     async fn reconcile_subscription(
         &self,
         declared: &DeclaredSubscription,
@@ -1231,7 +1241,25 @@ impl AnnouncementService {
         let after_put = move |(_, mobs): (Subscription, BTreeSet<MobId>)| {
             Some(async move { self.after_subscription_put(&mobs).await })
         };
-        let Some(found) = self.subscription(&declared.subscription_id).await? else {
+        let found = match self
+            .subscription_for_declaration(&declared.subscription_id)
+            .await
+        {
+            Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => {
+                let refusal = unmanaged_record(base.kind, &base.id);
+                return self
+                    .mark_record(
+                        before,
+                        base,
+                        DeclarationStatus::Pending,
+                        Some(refusal),
+                        false,
+                    )
+                    .await;
+            }
+            other => other?,
+        };
+        let Some(found) = found else {
             if registration::Installation::declared(before, &digest).keep_absent()? {
                 return self
                     .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
@@ -1241,7 +1269,9 @@ impl AnnouncementService {
                 return Ok(());
             };
             let operation = step_operation("create-subscription", &id, &digest, None)?;
-            let put = self.put_subscription_record(&operation, request).await;
+            let put = self
+                .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+                .await;
             return self
                 .mark_created(before, base, put, managed, after_put)
                 .await;
@@ -1255,7 +1285,9 @@ impl AnnouncementService {
                 return Ok(());
             };
             let operation = step_operation("create-subscription", &id, &digest, None)?;
-            let put = self.put_subscription_record(&operation, request).await;
+            let put = self
+                .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+                .await;
             return self.mark_replayed(before, base, put, after_put).await;
         }
         if applied {
@@ -1275,8 +1307,12 @@ impl AnnouncementService {
             return Ok(());
         };
         let operation = step_operation("replace-subscription", &id, &digest, expected)?;
-        let put = self.put_subscription_record(&operation, request).await;
-        self.mark_put(before, base, put, managed, after_put).await
+        let put = self
+            .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+            .await;
+        // An independent installation may also have arrived since the read.
+        self.mark_created(before, base, put, managed, after_put)
+            .await
     }
 
     async fn reconcile_template(
@@ -1482,8 +1518,10 @@ impl AnnouncementService {
         mark: &DeclarationMark,
     ) -> Result<(), AnnouncementError> {
         let id = crate::mob_announcements::types::SubscriptionId::new(mark.id.clone())?;
-        let Some(subscription) = self.subscription(&id).await? else {
-            return Ok(());
+        let subscription = match self.subscription_for_declaration(&id).await {
+            Ok(None) | Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => return Ok(()),
+            Ok(Some(found)) => found,
+            Err(error) => return Err(error.into()),
         };
         if !Registration::Member(Some(&subscription)).is_live()? {
             return Ok(());
@@ -1494,13 +1532,20 @@ impl AnnouncementService {
             &mark.digest,
             Some(subscription.revision),
         )?;
-        self.change_subscription(
-            &operation,
-            &id,
-            subscription.revision,
-            SubscriptionChange::Cancel,
-        )
-        .await?;
+        self.ensure_authoritative()?;
+        let now = self.now();
+        let result = self
+            .stored("cancel_declared_subscription", move |store| async move {
+                store
+                    .cancel_declared_subscription(&operation, &id, subscription.revision, now)
+                    .await
+            })
+            .await;
+        match result {
+            Ok(()) => self.wake(),
+            Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 

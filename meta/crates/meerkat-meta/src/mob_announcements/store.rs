@@ -1021,6 +1021,53 @@ pub trait AnnouncementStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Read a direct declaration's registration. An independent occupant
+    /// or role child returns `SubscriptionIdTaken`, even when the id and
+    /// member match. The defaults for this and the two writes below are
+    /// for stores where a retained mark cannot outlive its installation
+    /// and meet a new occupant. Stores permitting id reuse must implement
+    /// all three together.
+    async fn subscription_for_declaration(
+        &self,
+        id: &SubscriptionId,
+    ) -> Result<Option<Subscription>> {
+        self.subscription(id).await
+    }
+
+    /// As [`Self::put_subscription_with_roster`], recording the declaration
+    /// as issuer on creation. Recheck the issuer before replacement and
+    /// before replay in the same transaction.
+    async fn put_declared_subscription(
+        &self,
+        operation: &OperationId,
+        request: PutSubscription,
+        facts: &RosterFacts,
+        now_ms: u64,
+    ) -> Result<Subscription> {
+        self.put_subscription_with_roster(operation, request, facts, now_ms)
+            .await
+    }
+
+    /// Cancel only a declaration's own installation. Recheck the issuer
+    /// in the write transaction, including when replaying an operation.
+    async fn cancel_declared_subscription(
+        &self,
+        operation: &OperationId,
+        id: &SubscriptionId,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.change_subscription(
+            operation,
+            id,
+            expected_revision,
+            SubscriptionChange::Cancel,
+            now_ms,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The declarations last applied, if any.
     async fn applied_declarations(&self) -> Result<Option<AppliedDeclarations>> {
         Ok(None)

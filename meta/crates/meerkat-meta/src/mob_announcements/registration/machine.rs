@@ -35,8 +35,8 @@ machine! {
             Maintain { selector: bool, delivery: bool },
             Reconfigure,
             ReplaceGeneration,
-            Pause,
-            Resume,
+            Pause { via_parent: bool },
+            Resume { via_parent: bool },
             Rebaseline,
             Cancel,
             Finish,
@@ -61,8 +61,8 @@ machine! {
             Repoint { reset_frontier: bool },
             Unchanged,
             Configured,
-            Paused { cascade: bool },
-            Renewed { cascade: bool },
+            Paused { cascade: bool, clear_parent_pause: bool },
+            Renewed { cascade: bool, clear_parent_pause: bool },
             ResetCursor,
             Cancel { cascade: bool },
             EndSource,
@@ -324,30 +324,38 @@ machine! {
             to Active
             emit Created
         }
+        // A direct member edit supersedes a parent pause. Clear it on
+        // resume and on a fresh direct pause (an older active checkpoint
+        // may still carry an obsolete hold). When the parent acts, its
+        // Child instruction already owns the link in this transaction.
         transition PauseOnce {
-            on input Pause
+            on input Pause { via_parent }
+            guard { !via_parent || (!self.template && !self.source) }
             guard { self.registration_phase == Phase::EditActive }
             guard { self.revision < u64::MAX }
             update { self.revision = self.revision + 1; }
             to Paused
-            emit Paused { cascade: self.template }
+            emit Paused { cascade: self.template, clear_parent_pause: !via_parent && !self.template && !self.source }
         }
         transition AlreadyPaused {
-            on input Pause
+            on input Pause { via_parent }
+            guard { !via_parent || (!self.template && !self.source) }
             guard { self.registration_phase == Phase::EditPaused }
             to Paused
             emit Unchanged
         }
         transition ResumeOnce {
-            on input Resume
+            on input Resume { via_parent }
+            guard { !via_parent || (!self.template && !self.source) }
             guard { self.registration_phase == Phase::EditPaused }
             guard { self.revision < u64::MAX }
             update { self.revision = self.revision + 1; }
             to Active
-            emit Renewed { cascade: self.template }
+            emit Renewed { cascade: self.template, clear_parent_pause: !via_parent && !self.template && !self.source }
         }
         transition AlreadyRunning {
-            on input Resume
+            on input Resume { via_parent }
+            guard { !via_parent || (!self.template && !self.source) }
             guard { self.registration_phase == Phase::EditActive }
             to Active
             emit Unchanged

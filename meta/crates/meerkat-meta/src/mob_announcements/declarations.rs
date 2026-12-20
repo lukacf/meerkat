@@ -458,6 +458,20 @@ pub fn role_child_id(template: &SubscriptionId, member: &Member) -> Result<Subsc
     SubscriptionId::new(format!("{template}/{}", &hex[..16]))
 }
 
+/// Locate a possible link in a store that predates issuer receipts.
+/// A caller-chosen id can also have this spelling. Only the stored
+/// binding can establish who installed the subscription.
+pub(super) fn role_template_candidate(
+    id: &SubscriptionId,
+    member: &Member,
+) -> Option<SubscriptionId> {
+    let (prefix, _) = id.as_str().rsplit_once('/')?;
+    let template = SubscriptionId::new(prefix).ok()?;
+    // A valid independent id can be too long to form a role child key.
+    let candidate = role_child_id(&template, member).ok()?;
+    (candidate == *id).then_some(template)
+}
+
 /// Refuse declarations no gateway applies, whatever the runtime holds:
 /// the whole declaration is refused, and at init the gateway fails closed.
 /// Bounds and shapes, duplicate ids (a source id once across every mob),

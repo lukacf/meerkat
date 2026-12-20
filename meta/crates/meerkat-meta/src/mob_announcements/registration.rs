@@ -4,7 +4,7 @@
 
 mod machine;
 use super::{
-    declarations::{DeclarationStatus, RoleTemplate, role_child_id},
+    declarations::{DeclarationStatus, RoleTemplate, role_child_id, role_template_candidate},
     sources::{AnnouncementSource, SourceChange, SourceState},
     store::{DeclarationMark, RoleChild, RoleChildStatus},
     types::{
@@ -18,10 +18,42 @@ use machine::{
     RegistrationPhase as Phase,
 };
 
+/// The caller supplies this fact through the store method, never through
+/// an operation id, subscription id or any field of the wire request.
+#[derive(Clone, Copy)]
+pub(super) enum DirectPut {
+    Runtime,
+    Declaration,
+}
+
+impl DirectPut {
+    /// Check the current issuer even on replay. A receipt alone cannot
+    /// attest to a declaration after retention removed the installation.
+    /// Caller replays still answer the original throughout retention.
+    pub fn installation(
+        self,
+        replay: bool,
+        read: impl FnOnce() -> Result<Option<MemberRecord>>,
+    ) -> Result<InstallationBy<'static>> {
+        match self {
+            Self::Runtime => Ok(InstallationBy::Independent),
+            Self::Declaration => {
+                if let Some(member) = read()? {
+                    member.check_declaration()?;
+                } else if replay {
+                    return Err(Error::OperationReused);
+                }
+                Ok(InstallationBy::Declared)
+            }
+        }
+    }
+}
+
 /// Creation takes an explicit issuer. Only a role template can install
 /// its member as a child.
 pub(super) enum InstallationBy<'a> {
     Independent,
+    Declared,
     Template(&'a RoleTemplate),
 }
 
@@ -29,6 +61,28 @@ pub(super) enum InstallationBy<'a> {
 pub(super) enum LegacyBinding {
     RoleLink,
     Independent,
+    Declared,
+}
+
+impl LegacyBinding {
+    fn issuer(self, child: &RoleChild) -> Issuer {
+        match self {
+            Self::RoleLink => Issuer::Template(child.template_id.clone()),
+            Self::Independent => Issuer::Independent,
+            Self::Declared => Issuer::Declared,
+        }
+    }
+
+    /// Before recording a new role refusal, retain any earlier direct
+    /// installation just as we retain the prior role link.
+    pub fn with_declaration(self, mark: Option<&DeclarationMark>) -> Self {
+        match self {
+            Self::Independent if mark.is_some_and(|mark| mark.managed && !mark.template) => {
+                Self::Declared
+            }
+            other => other,
+        }
+    }
 }
 
 pub(super) fn inconsistent() -> Error {
@@ -78,6 +132,7 @@ impl Decision {
         }
         let issuer = match role {
             InstallationBy::Independent => Issuer::Independent,
+            InstallationBy::Declared => Issuer::Declared,
             InstallationBy::Template(template) => {
                 if role_child_id(&template.id, &subscription.member)? != subscription.id {
                     return Err(inconsistent());
@@ -95,8 +150,14 @@ impl Decision {
     /// request cannot be used as a command to a child.
     pub fn into_cascade(self) -> Result<Cascade> {
         let change = match self.effect {
-            Effect::Paused { cascade: true } => SubscriptionChange::Pause,
-            Effect::Renewed { cascade: true } => SubscriptionChange::Resume,
+            Effect::Paused {
+                cascade: true,
+                clear_parent_pause: false,
+            } => SubscriptionChange::Pause,
+            Effect::Renewed {
+                cascade: true,
+                clear_parent_pause: false,
+            } => SubscriptionChange::Resume,
             Effect::Cancel { cascade: true } => SubscriptionChange::Cancel,
             _ => return Err(inconsistent()),
         };
@@ -118,6 +179,7 @@ impl Decision {
 #[serde(rename_all = "snake_case")]
 enum Issuer {
     Independent,
+    Declared,
     Template(SubscriptionId),
     // Only the absence of the field can select the previous format.
     #[default]
@@ -147,6 +209,42 @@ impl MemberRecord {
         self.subscription.state
     }
 
+    /// A direct edit can supersede a template hold. Locate at most one
+    /// candidate for the issued effect. Before issuer receipts, the role
+    /// child key only locates the link. The link must still establish the
+    /// installation through `linked_to` before any write.
+    pub fn pause_link(&self, decision: &Decision) -> Option<SubscriptionId> {
+        match decision.effect() {
+            Effect::Paused {
+                clear_parent_pause: true,
+                ..
+            }
+            | Effect::Renewed {
+                clear_parent_pause: true,
+                ..
+            } => {}
+            _ => return None,
+        }
+        match &self.issued_by {
+            Issuer::Independent | Issuer::Declared => None,
+            Issuer::Template(template) => Some(template.clone()),
+            Issuer::PriorFormat => {
+                role_template_candidate(&self.subscription.id, &self.subscription.member)
+            }
+        }
+    }
+
+    /// An old declaration mark belongs to the installation that earned
+    /// it. It cannot authorize a change to a new occupant of the slot.
+    pub fn check_declaration(&self) -> Result<()> {
+        match self.issued_by {
+            Issuer::Declared | Issuer::PriorFormat => Ok(()),
+            Issuer::Independent | Issuer::Template(_) => Err(Error::SubscriptionIdTaken {
+                subscription_id: self.subscription.id.clone(),
+            }),
+        }
+    }
+
     /// A pending request can name an occupied id. Recover only the
     /// registration installed for this particular child. An unrelated
     /// occupant is still present when the transaction tries a fresh put.
@@ -156,25 +254,42 @@ impl MemberRecord {
         legacy: impl FnOnce() -> Result<LegacyBinding>,
     ) -> Result<bool> {
         if self.issued_by.prior_format() {
-            self.issued_by = match legacy()? {
-                LegacyBinding::RoleLink => Issuer::Template(child.template_id.clone()),
-                LegacyBinding::Independent => Issuer::Independent,
-            };
+            self.issued_by = legacy()?.issuer(child);
         }
         Ok(self.child_owner(child)?.is_some())
     }
 
+    /// A direct edit reads the link without rewriting the installation.
+    /// A legacy role refusal rules out this template, but says nothing
+    /// about whether a direct declaration installed the subscription.
+    pub fn pause_belongs_to(
+        &self,
+        child: &RoleChild,
+        legacy: impl FnOnce() -> Result<LegacyBinding>,
+    ) -> Result<bool> {
+        let owner = if self.issued_by.prior_format() {
+            self.child_owner_for(child, &legacy()?.issuer(child))?
+        } else {
+            self.child_owner(child)?
+        };
+        Ok(owner.is_some() && child.paused_by_template)
+    }
+
     fn child_owner(&self, child: &RoleChild) -> Result<Option<Owner>> {
+        self.child_owner_for(child, &self.issued_by)
+    }
+
+    fn child_owner_for(&self, child: &RoleChild, issuer: &Issuer) -> Result<Option<Owner>> {
         if child.subscription_id != self.subscription.id {
             return Err(inconsistent());
         }
-        match &self.issued_by {
+        match issuer {
             Issuer::Template(template)
                 if *template == child.template_id && child.member == self.subscription.member =>
             {
                 Row::Member(Some(&self.subscription)).owner().map(Some)
             }
-            Issuer::Template(_) | Issuer::Independent => Ok(None),
+            Issuer::Template(_) | Issuer::Independent | Issuer::Declared => Ok(None),
             Issuer::PriorFormat => Err(inconsistent()),
         }
     }
@@ -358,9 +473,22 @@ impl Row<'_> {
     }
 
     pub fn change(self, expected: u64, change: SubscriptionChange) -> Result<Decision> {
+        self.change_via(expected, change, None)
+    }
+
+    pub fn change_via(
+        self,
+        expected: u64,
+        change: SubscriptionChange,
+        parent: Option<&Child>,
+    ) -> Result<Decision> {
+        if parent.is_some_and(|instruction| instruction.change() != Some(change)) {
+            return Err(inconsistent());
+        }
+        let via_parent = parent.is_some();
         let input = match change {
-            SubscriptionChange::Pause => Input::Pause,
-            SubscriptionChange::Resume => Input::Resume,
+            SubscriptionChange::Pause => Input::Pause { via_parent },
+            SubscriptionChange::Resume => Input::Resume { via_parent },
             SubscriptionChange::Cancel => Input::Cancel,
         };
         self.command(Some(expected), input)
@@ -368,9 +496,9 @@ impl Row<'_> {
 
     pub fn change_source(self, expected: u64, change: SourceChange) -> Result<Decision> {
         let input = match change {
-            SourceChange::Pause => Input::Pause,
+            SourceChange::Pause => Input::Pause { via_parent: false },
             SourceChange::Resume { rebaseline: true } => Input::Rebaseline,
-            SourceChange::Resume { rebaseline: false } => Input::Resume,
+            SourceChange::Resume { rebaseline: false } => Input::Resume { via_parent: false },
             SourceChange::End => Input::Finish,
         };
         self.command(Some(expected), input)

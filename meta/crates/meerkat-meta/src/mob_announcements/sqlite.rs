@@ -1168,6 +1168,13 @@ fn create_subscription(
     registration: RegistrationDecision,
     role: registration::InstallationBy<'_>,
 ) -> Result<Subscription> {
+    // Direct subscriptions and generated children share the template id
+    // space. A child refusal rolls back its route in the same savepoint.
+    if load_role_template(db, &request.id)?.is_some() {
+        return Err(AnnouncementStoreError::SubscriptionIdTaken {
+            subscription_id: request.id.clone(),
+        });
+    }
     let heads = log_heads(db)?;
     // A mob that has announced nothing yet is at head 0.
     let head_of = |mob_id: &MobId| heads.get(mob_id).copied().unwrap_or((0, 1));
@@ -1284,11 +1291,9 @@ fn put_subscription_in(
     request: &PutSubscription,
     facts: &RosterFacts,
     now_ms: u64,
+    installation: registration::InstallationBy<'_>,
+    fingerprint: &str,
 ) -> Result<Subscription> {
-    let fingerprint = request_fingerprint("put_subscription", request)?;
-    if let Some(result) = operation_result(db, operation, &fingerprint)? {
-        return decode(&result);
-    }
     request.selector.validate()?;
     let route = request
         .route
@@ -1305,20 +1310,7 @@ fn put_subscription_in(
         .put(request.expected_revision, false)?;
     let subscription = match *plan.effect() {
         RegistrationEffect::Created => {
-            // Subscriptions and role templates share an id space.
-            if load_role_template(db, &request.id)?.is_some() {
-                return Err(AnnouncementStoreError::SubscriptionIdTaken {
-                    subscription_id: request.id.clone(),
-                });
-            }
-            create_subscription(
-                db,
-                request,
-                facts,
-                now_ms,
-                plan,
-                registration::InstallationBy::Independent,
-            )?
+            create_subscription(db, request, facts, now_ms, plan, installation)?
         }
         RegistrationEffect::Configured => {
             let mut stored = existing.ok_or_else(registration::inconsistent)?;
@@ -1354,7 +1346,7 @@ fn put_subscription_in(
         }
         _ => return Err(registration::inconsistent()),
     };
-    record_operation(db, operation, &fingerprint, now_ms, &encode(&subscription)?)?;
+    record_operation(db, operation, fingerprint, now_ms, &encode(&subscription)?)?;
     Ok(subscription)
 }
 
@@ -1417,6 +1409,7 @@ fn change_subscription_in(
     id: &SubscriptionId,
     expected_revision: u64,
     change: SubscriptionChange,
+    parent: Option<&registration::Child>,
     now_ms: u64,
 ) -> Result<SubscriptionChangeOutcome> {
     let fingerprint = request_fingerprint(
@@ -1432,9 +1425,19 @@ fn change_subscription_in(
     }
     let mut stored: MemberRecord =
         load_member_record(db, id)?.ok_or(AnnouncementStoreError::UnknownSubscription)?;
-    let subscription = &mut stored.subscription;
-    let plan = Registration::Member(Some(subscription)).change(expected_revision, change)?;
+    if stored.subscription.id != *id {
+        return Err(registration::inconsistent());
+    }
+    let plan = Registration::Member(Some(&stored.subscription)).change_via(
+        expected_revision,
+        change,
+        parent,
+    )?;
     if *plan.effect() != RegistrationEffect::Unchanged {
+        if let Some(template) = stored.pause_link(&plan) {
+            clear_parent_pause(db, &template, &stored, now_ms)?;
+        }
+        let subscription = &mut stored.subscription;
         let retained = subscription.state.is_live();
         subscription.state = plan.subscription_state()?;
         subscription.revision = plan.revision();
@@ -1447,8 +1450,8 @@ fn change_subscription_in(
             write_subscription(db, &stored)?;
         }
         match *plan.effect() {
-            RegistrationEffect::Paused { cascade: false } => {}
-            RegistrationEffect::Renewed { cascade: false } => {
+            RegistrationEffect::Paused { cascade: false, .. } => {}
+            RegistrationEffect::Renewed { cascade: false, .. } => {
                 request_flush(db, &stored.subscription.member, now_ms)?
             }
             RegistrationEffect::Cancel { cascade: false } => {
@@ -4207,8 +4210,14 @@ fn change_source_in(
     let plan = Registration::Source(Some(&source)).change_source(expected_revision, change)?;
     if *plan.effect() != RegistrationEffect::Unchanged {
         match *plan.effect() {
-            RegistrationEffect::Paused { cascade: false }
-            | RegistrationEffect::Renewed { cascade: false }
+            RegistrationEffect::Paused {
+                cascade: false,
+                clear_parent_pause: false,
+            }
+            | RegistrationEffect::Renewed {
+                cascade: false,
+                clear_parent_pause: false,
+            }
             | RegistrationEffect::EndSource => {}
             RegistrationEffect::ResetCursor => source.rebaseline(),
             _ => return Err(registration::inconsistent()),
@@ -5702,17 +5711,26 @@ fn put_subscription_admitted_in(
     request: &PutSubscription,
     facts: &RosterFacts,
     now_ms: u64,
+    writer: registration::DirectPut,
 ) -> Result<std::result::Result<Subscription, SubscriptionRefusal>> {
-    // A replay of a committed put answers its original.
     let fingerprint = request_fingerprint("put_subscription", request)?;
-    if let Some(result) = operation_result(db, operation, &fingerprint)? {
+    let replay = operation_result(db, operation, &fingerprint)?;
+    let installation =
+        writer.installation(replay.is_some(), || load_member_record(db, &request.id))?;
+    if let Some(result) = replay {
         return Ok(Ok(decode(&result)?));
     }
     if let Some(refusal) = ensure_subscription_admitted(db, request, facts.get(&request.member))? {
         return Ok(Err(refusal));
     }
     Ok(Ok(put_subscription_in(
-        db, operation, request, facts, now_ms,
+        db,
+        operation,
+        request,
+        facts,
+        now_ms,
+        installation,
+        &fingerprint,
     )?))
 }
 
@@ -5785,6 +5803,46 @@ fn owned_topic_subscribers_in(
         .filter(|subscription| subscription.selector.mobs.contains(mob_id))
         .map(|subscription| subscription.member)
         .collect())
+}
+
+impl SqliteAnnouncementStore {
+    async fn put_direct(
+        &self,
+        operation: &OperationId,
+        request: PutSubscription,
+        facts: &RosterFacts,
+        now_ms: u64,
+        writer: registration::DirectPut,
+    ) -> Result<Subscription> {
+        let request = Arc::new(request);
+        let put = {
+            let (operation, request, facts) =
+                (operation.clone(), Arc::clone(&request), facts.clone());
+            move |db: &Connection| {
+                put_subscription_admitted_in(db, &operation, &request, &facts, now_ms, writer)
+            }
+        };
+        let refusal = match self.run(put).await? {
+            Ok(subscription) => return Ok(subscription),
+            Err(refusal) => refusal,
+        };
+        // A refusal leaves the store unchanged, then is counted on its own.
+        let key = AuditKey {
+            mob_id: refusal.mob_id,
+            source_id: Some(refusal.source_id),
+            generation: refusal.generation,
+            member: request.member.clone(),
+            action: AuditAction::SubscriptionRefused,
+            reason: refusal.reason,
+        };
+        if let Err(audit_error) = self.run(move |db| count_audit(db, &key, now_ms)).await {
+            tracing::warn!(
+                error = %audit_error,
+                "a refused subscription could not be audited"
+            );
+        }
+        Err(refusal.error)
+    }
 }
 
 #[async_trait]
@@ -5864,34 +5922,73 @@ impl AnnouncementStore for SqliteAnnouncementStore {
         facts: &RosterFacts,
         now_ms: u64,
     ) -> Result<Subscription> {
-        let request = Arc::new(request);
-        let put = {
-            let (operation, request, facts) =
-                (operation.clone(), Arc::clone(&request), facts.clone());
-            move |db: &Connection| {
-                put_subscription_admitted_in(db, &operation, &request, &facts, now_ms)
-            }
-        };
-        let refusal = match self.run(put).await? {
-            Ok(subscription) => return Ok(subscription),
-            Err(refusal) => refusal,
-        };
-        // A refusal leaves the store unchanged, then is counted on its own.
-        let key = AuditKey {
-            mob_id: refusal.mob_id,
-            source_id: Some(refusal.source_id),
-            generation: refusal.generation,
-            member: request.member.clone(),
-            action: AuditAction::SubscriptionRefused,
-            reason: refusal.reason,
-        };
-        if let Err(audit_error) = self.run(move |db| count_audit(db, &key, now_ms)).await {
-            tracing::warn!(
-                error = %audit_error,
-                "a refused subscription could not be audited"
-            );
-        }
-        Err(refusal.error)
+        self.put_direct(
+            operation,
+            request,
+            facts,
+            now_ms,
+            registration::DirectPut::Runtime,
+        )
+        .await
+    }
+
+    async fn put_declared_subscription(
+        &self,
+        operation: &OperationId,
+        request: PutSubscription,
+        facts: &RosterFacts,
+        now_ms: u64,
+    ) -> Result<Subscription> {
+        self.put_direct(
+            operation,
+            request,
+            facts,
+            now_ms,
+            registration::DirectPut::Declaration,
+        )
+        .await
+    }
+
+    async fn subscription_for_declaration(
+        &self,
+        id: &SubscriptionId,
+    ) -> Result<Option<Subscription>> {
+        let id = id.clone();
+        self.run(move |db| {
+            let Some(member) = load_member_record::<MemberRecord>(db, &id)? else {
+                return Ok(None);
+            };
+            member.check_declaration()?;
+            Ok(Some(member.subscription))
+        })
+        .await
+    }
+
+    async fn cancel_declared_subscription(
+        &self,
+        operation: &OperationId,
+        id: &SubscriptionId,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (operation, id) = (operation.clone(), id.clone());
+        self.run(move |db| {
+            let Some(member) = load_member_record::<MemberRecord>(db, &id)? else {
+                return Ok(());
+            };
+            member.check_declaration()?;
+            change_subscription_in(
+                db,
+                &operation,
+                &id,
+                expected_revision,
+                SubscriptionChange::Cancel,
+                None,
+                now_ms,
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn change_subscription(
@@ -5904,7 +6001,7 @@ impl AnnouncementStore for SqliteAnnouncementStore {
     ) -> Result<SubscriptionChangeOutcome> {
         let (operation, id) = (operation.clone(), id.clone());
         self.run(move |db| {
-            change_subscription_in(db, &operation, &id, expected_revision, change, now_ms)
+            change_subscription_in(db, &operation, &id, expected_revision, change, None, now_ms)
         })
         .await
     }
@@ -8151,6 +8248,45 @@ fn legacy_role_binding(record: &str) -> Result<registration::LegacyBinding> {
     })
 }
 
+/// A direct change consumes the old hold in the member transaction.
+/// Look up the proposed link by its primary key. Only a matching
+/// installation can receive the machine's instruction.
+fn clear_parent_pause(
+    db: &Connection,
+    template: &SubscriptionId,
+    stored: &MemberRecord,
+    now_ms: u64,
+) -> Result<()> {
+    let Some(record) = db
+        .prepare_cached(
+            "SELECT record FROM announcement_role_children
+             WHERE template_id = ?1 AND member = ?2 AND subscription_id = ?3",
+        )
+        .map_err(storage)?
+        .query_row(
+            params![
+                template.as_str(),
+                stored.subscription.member.key(),
+                stored.subscription.id.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+    else {
+        return Ok(());
+    };
+    let mut child: RoleChild = decode(&record)?;
+    if child.template_id != *template || child.member != stored.subscription.member {
+        return Err(registration::inconsistent());
+    }
+    if stored.pause_belongs_to(&child, || legacy_role_binding(&record))? {
+        child.paused_by_template = false;
+        write_role_child(db, &child, now_ms)?;
+    }
+    Ok(())
+}
+
 /// One projection for role capture, template replacement and the periodic
 /// sweep. Read the link and its registration in the same snapshot. A sweep
 /// can observe an empty slot only for the child the link actually names.
@@ -8483,9 +8619,10 @@ fn readmit_role_child_in(
 fn freeze_older_installation(db: &Connection, child: &RoleChild) -> Result<()> {
     let previous = db
         .prepare_cached(
-            "SELECT s.record, c.record FROM member_subscriptions s
+            "SELECT s.record, c.record, d.record FROM member_subscriptions s
              LEFT JOIN announcement_role_children c
                ON c.template_id = ?1 AND c.member = s.member AND c.subscription_id = s.id
+             LEFT JOIN announcement_declaration_records d ON d.kind = ?4 AND d.id = s.id
              WHERE s.id = ?2 AND s.member = ?3 AND json_type(s.record, '$.issued_by') IS NULL",
         )
         .map_err(storage)?
@@ -8493,13 +8630,20 @@ fn freeze_older_installation(db: &Connection, child: &RoleChild) -> Result<()> {
             params![
                 child.template_id.as_str(),
                 child.subscription_id.as_str(),
-                child.member.key()
+                child.member.key(),
+                DeclarationRecordKind::Subscription.as_str()
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(storage)?;
-    let Some((record, link)) = previous else {
+    let Some((record, link, mark)) = previous else {
         return Ok(());
     };
     let mut member: MemberRecord = decode(&record)?;
@@ -8507,9 +8651,13 @@ fn freeze_older_installation(db: &Connection, child: &RoleChild) -> Result<()> {
         return Err(registration::inconsistent());
     }
     registration::interest(&member.subscription)?;
-    member.linked_to(child, || match link {
-        Some(link) => legacy_role_binding(&link),
-        None => Ok(registration::LegacyBinding::Independent),
+    member.linked_to(child, || {
+        let binding = match link {
+            Some(link) => legacy_role_binding(&link)?,
+            None => registration::LegacyBinding::Independent,
+        };
+        let mark = mark.as_deref().map(decode).transpose()?;
+        Ok(binding.with_declaration(mark.as_ref()))
     })?;
     write_member_checkpoint(db, &member)
 }
@@ -8983,8 +9131,16 @@ fn cascade_role_template(
                     SubscriptionChange::Cancel => "role-child-cancel",
                 };
                 let operation = derived_operation(step, &found.id, found.revision)?;
-                change_subscription_in(db, &operation, &found.id, found.revision, change, now_ms)?
-                    .subscription
+                change_subscription_in(
+                    db,
+                    &operation,
+                    &found.id,
+                    found.revision,
+                    change,
+                    Some(&plan),
+                    now_ms,
+                )?
+                .subscription
             } else {
                 found
             };

@@ -73,20 +73,32 @@ fn the_registration_receipt_owns_cas_no_op_and_kind() {
         assert_eq!(step(&mut owner, I::Observe { expected: 0 }), E::Stale);
         assert_eq!(owner.state().generation, u64::from(source));
         assert_eq!(step(&mut owner, I::Begin { expected: 0 }), E::Stale);
-        assert!(owner.apply(I::Pause).is_err());
+        assert!(owner.apply(I::Pause { via_parent: false }).is_err());
         begin(&mut owner);
-        assert_eq!(step(&mut owner, I::Pause), E::Paused { cascade: template });
+        assert_eq!(
+            step(&mut owner, I::Pause { via_parent: false }),
+            E::Paused {
+                cascade: template,
+                clear_parent_pause: !template && !source
+            }
+        );
         let mut owner = Owner::recover_from_state(owner.state().clone()).unwrap();
         begin(&mut owner);
-        assert_eq!(step(&mut owner, I::Pause), E::Unchanged);
+        assert_eq!(
+            step(&mut owner, I::Pause { via_parent: false }),
+            E::Unchanged
+        );
         assert_eq!(owner.state().revision, 2);
         begin(&mut owner);
         assert_eq!(step(&mut owner, I::Reconfigure), E::Configured);
         assert_eq!(owner.state().registration_phase, Phase::Paused);
         begin(&mut owner);
         assert_eq!(
-            step(&mut owner, I::Resume),
-            E::Renewed { cascade: template }
+            step(&mut owner, I::Resume { via_parent: false }),
+            E::Renewed {
+                cascade: template,
+                clear_parent_pause: !template && !source
+            }
         );
         assert_eq!(owner.state().revision, 4);
         begin(&mut owner);
@@ -129,7 +141,13 @@ fn deferred_parent_feedback_never_resumes_a_member_paused_independently() {
         }
     );
     begin(&mut child);
-    step(&mut child, I::Pause);
+    assert_eq!(
+        step(&mut child, I::Pause { via_parent: true }),
+        E::Paused {
+            cascade: false,
+            clear_parent_pause: false
+        }
+    );
     for held in [false, true] {
         assert_eq!(
             step(&mut child, I::ParentPause { held }),
@@ -173,6 +191,53 @@ fn deferred_parent_feedback_never_resumes_a_member_paused_independently() {
             forget: true
         }
     );
+}
+
+#[test]
+fn a_direct_edit_replaces_the_previous_template_pause() {
+    for via_parent in [true, false] {
+        let mut child = Owner::new();
+        step(&mut child, I::Subscribe);
+        begin(&mut child);
+        step(&mut child, I::Pause { via_parent: true });
+        begin(&mut child);
+        assert_eq!(
+            step(&mut child, I::Resume { via_parent }),
+            E::Renewed {
+                cascade: false,
+                clear_parent_pause: !via_parent
+            }
+        );
+        let mut child = Owner::recover_from_state(child.state().clone()).unwrap();
+        begin(&mut child);
+        let E::Paused {
+            clear_parent_pause, ..
+        } = step(&mut child, I::Pause { via_parent: false })
+        else {
+            panic!("a direct pause must update the pause owner");
+        };
+        assert!(clear_parent_pause);
+        begin(&mut child);
+        assert_eq!(
+            step(&mut child, I::Pause { via_parent: false }),
+            E::Unchanged
+        );
+        assert_eq!(
+            step(
+                &mut child,
+                I::ParentResume {
+                    held: !clear_parent_pause
+                }
+            ),
+            E::Child {
+                issue: false,
+                retain_pause: false,
+                forget: false
+            }
+        );
+        assert_eq!(child.state().registration_phase, Phase::Paused);
+        assert_eq!(child.state().revision, 4);
+    }
 }
 
 #[test]
@@ -246,7 +311,7 @@ fn a_recovered_generation_cannot_wrap_or_mix_kinds() {
     row.revision = u64::MAX;
     let mut full = Owner::recover_from_state(row).unwrap();
     begin(&mut full);
-    assert!(full.apply(I::Pause).is_err());
+    assert!(full.apply(I::Pause { via_parent: false }).is_err());
     assert_eq!(full.state().revision, u64::MAX);
 }
 
@@ -292,6 +357,9 @@ fn registration_rows_only_install_an_issued_state_and_revision() {
         "registration::retirement(&record)?",
         "registration::child_held(",
         "member.linked_to(&child,",
+        "stored.pause_link(&plan)",
+        "clear_parent_pause(db, &template, &stored, now_ms)?",
+        "stored.pause_belongs_to(&child,",
         "QuietChild::Check",
         "registration.install(subscription, role)?",
         ".source_gone(",

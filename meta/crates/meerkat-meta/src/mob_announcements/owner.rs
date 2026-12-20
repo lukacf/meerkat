@@ -32,6 +32,7 @@ use super::native::{
     NativeStatus, NativeStatusError, NativeSubmitError, OwnerRefusal, PrepareError,
     route_contradiction,
 };
+use super::registration::DirectPut;
 use super::sources::{
     AdvanceSource, AnnouncementSource, AuditQuery, AuditRow, Coverage, MemberFacts, MemberPerson,
     PutSource, RecordSourceFailure, RosterFacts, SourceAdvance, SourceChange, SourceQuery,
@@ -2026,7 +2027,9 @@ impl AnnouncementService {
         operation: &OperationId,
         request: PutSubscription,
     ) -> Result<Subscription, AnnouncementError> {
-        let (subscription, mobs) = self.put_subscription_record(operation, request).await?;
+        let (subscription, mobs) = self
+            .put_subscription_record(operation, request, DirectPut::Runtime)
+            .await?;
         self.after_subscription_put(&mobs).await;
         Ok(subscription)
     }
@@ -2038,6 +2041,7 @@ impl AnnouncementService {
         &self,
         operation: &OperationId,
         mut request: PutSubscription,
+        writer: DirectPut,
     ) -> Result<(Subscription, BTreeSet<MobId>), AnnouncementError> {
         self.ensure_authoritative()?;
         let route = self.member_route(&request.member).await?;
@@ -2108,9 +2112,18 @@ impl AnnouncementService {
         let (operation, now) = (operation.clone(), self.now());
         let subscription = self
             .stored("put_subscription_with_roster", move |store| async move {
-                store
-                    .put_subscription_with_roster(&operation, request, &facts, now)
-                    .await
+                match writer {
+                    DirectPut::Runtime => {
+                        store
+                            .put_subscription_with_roster(&operation, request, &facts, now)
+                            .await
+                    }
+                    DirectPut::Declaration => {
+                        store
+                            .put_declared_subscription(&operation, request, &facts, now)
+                            .await
+                    }
+                }
             })
             .await
             .map_err(|error| match error {

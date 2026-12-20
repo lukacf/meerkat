@@ -4,7 +4,7 @@ description: "Offer work to a member or a person, decide the offers made to you,
 icon: "handshake"
 ---
 
-*Mirrored from Meerkat Meta main at [072fc6b9e998](https://github.com/lukacf/meerkat/commit/072fc6b9e99899c79d2125b8f4c363b01d5a53cf) on 2026-12-19; Meta version 0.9.28 at that commit.*
+*Mirrored from Meerkat Meta main at [6f16c68bf4dc](https://github.com/lukacf/meerkat/commit/6f16c68bf4dc47d4621d3ef8a25bc32ec5c41597) on 2026-12-20; Meta version 0.9.29 at that commit.*
 
 A work order is an offer of work from one party to another. You offer a
 piece of work to a member of your mob or to a person; they accept it or
@@ -924,6 +924,13 @@ a `cause`:
 
 A row with nothing undelivered has no `not_carried`. It is the stdio
 gateway's read: a Console caller does not get it, whatever its roles.
+
+After a restart the gateway reads both orders again. Each pass uses the
+same relay rules to deliver work and to report what is waiting. With a
+mob offline it can follow a hand-over in the stored orders, but it waits
+for both mobs to be loaded before writing. A pass that finds a decision
+still to deliver can therefore report `decision` even when the offer has
+already arrived. A failed read of one order leaves the others moving.
 
 Nothing is delivered on a timer. The gateway makes a pass when an order
 of a row moves, at an apply, when the exchange is opened and when a mob

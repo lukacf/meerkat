@@ -4,7 +4,7 @@ description: "Announce a development to a mob and deliver it, in bounded batches
 icon: "bullhorn"
 ---
 
-*Mirrored from Meerkat Meta main at [072fc6b9e998](https://github.com/lukacf/meerkat/commit/072fc6b9e99899c79d2125b8f4c363b01d5a53cf) on 2026-12-19; Meta version 0.9.28 at that commit.*
+*Mirrored from Meerkat Meta main at [6f16c68bf4dc](https://github.com/lukacf/meerkat/commit/6f16c68bf4dc47d4621d3ef8a25bc32ec5c41597) on 2026-12-20; Meta version 0.9.29 at that commit.*
 
 Mob announcements carry developments to the members that asked for them. The
 host, or a member through its tools, announces a development to a mob. Every
@@ -132,6 +132,32 @@ within per-member limits.
   have happened, at most twice per item; the hold policy keeps them for an
   operator instead.
 - An operator redelivers or dismisses what a batch holds.
+
+### Reading an admitted turn
+
+Core owns the turn outcome. The announcement handling machine uses its
+receipt and terminal evidence to decide whether to read again, follow a
+local input that absorbed this one, or record the result. It can follow
+up to four local hops. A peer lookup stays on the original batch.
+Unrecognized terminal evidence cannot certify success.
+
+Rust hosts implementing `NativeDelivery::input` return an `InputReading`.
+Pass the report from Core's `input_terminal_receipt_observation` to
+`InputReading::from_runtime`. One read distinguishes a pending receipt,
+a finalized one and an input that ended without one. Results and callback
+bodies stay out of the observation. The peer adapter
+`InputReading::from_peer` also accepts both older callback tags. Current
+senders report `callback_pending` for one or more callbacks.
+
+A peer proves an end without a receipt by providing a typed
+`terminal_outcome` and an explicit `null` completion. A phase alone
+cannot settle a batch. Meta asks again until the retention deadline
+and reports `unknown` if the answer is still incomplete.
+
+In `record_handling`, call
+`BatchHandling::decide` on the current record in the item transaction.
+Only its callback can obtain the item decisions. A duplicate final
+read makes no changes. A failed item write rolls back the entire read.
 
 ## When a subscription ends
 
@@ -271,6 +297,51 @@ member: a role template. Each member with the role gets its own child
 subscription at the first announcement the template matches, so members
 spawned later are covered, and a member that loses the role stops
 capturing at once and still receives what it was owed.
+
+### Registration changes
+
+Subscriptions, role templates and sources use the same registration
+machine for lifecycle changes. Each store transaction begins at the
+record it read. A stale change cannot install a new revision. A repeated
+pause does no work. Resuming a template wakes only the children it paused.
+Changing a child’s selector and delivery settings together advances the
+revision once and moves the frontier only when the selector changes.
+
+A role template controls only the subscriptions it installed. An
+independent subscription can already occupy the proposed child ID, even
+for the same member. The proposal stays pending and the independent
+subscription keeps capturing under its own selector. Pausing, resuming,
+replacing or cancelling the template leaves that subscription alone.
+
+The subscription checkpoint records its issuer at creation. Reusing the
+ID after retention creates a new checkpoint with its own issuer. Older
+stores use their recorded role link and member, including any refusal
+that identified an independent occupant. The public subscription response
+keeps its existing shape. If a pending request gets a new refusal, the
+store first preserves the original installation.
+
+The declaration view reads role links and their installed states together.
+Custom Rust stores that keep role children must implement
+`AnnouncementStore::role_child_registrations` with that same guarantee.
+Stores without children keep the empty default. Pausing and resuming a
+subscription keep the selector indexed, so matching announcements are
+still captured during a pause.
+
+Declaration reconciliation distinguishes a cancelled subscription from a
+subscription that ended when its member or mobs left. A missing end reason
+is a storage fault. The reconciler leaves the declaration available for a
+retry after repair.
+
+Retention may remove a retired subscription once all of its work is settled.
+The installation mark stays with the declaration or role template. Replaying
+the same declaration, including at a higher overall revision, leaves a cancelled
+subscription suppressed. Changing that record or its template permits a new
+installation. A pending declaration can still retry after retention.
+
+When a mob ends, a subscription that still names other mobs keeps its
+outstanding work. Losing its last mob ends the subscription. A template
+losing its host cancels its children. Starting a source again after it
+ended creates a fresh generation.
 
 ## Health and escalations
 

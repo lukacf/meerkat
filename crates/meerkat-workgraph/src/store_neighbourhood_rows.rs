@@ -1,8 +1,8 @@
 //! What a write of one item reads of the other items of its realm.
 //!
 //! A write judges the item it writes by the items an edge joins to it: its
-//! blockers and its children, and, where it closes the item, the parents it
-//! is a child of with their own blockers and children. Of the rest of its
+//! blockers and its children, and, where it closes the item, its parents
+//! and dependents with their own blockers and children. Of the rest of its
 //! namespace it asks one thing, and only where it makes its own item
 //! terminal: whether any other item is not. An item that no edge joins to
 //! the write is nothing more to it.
@@ -902,14 +902,11 @@ async fn a_close_joined_to_an_open_item_asks_nothing_of_the_rest_of_its_namespac
 }
 
 /// What the store reads for a write of one item, edge by edge and item by
-/// item. For any write: the edges that end at the item, of every kind, and
-/// the items they start from. For a close also: the parent edges that start
-/// from the item, those parents, the edges that end at each of them and the
-/// items those start from. Each edge is there once, in the order of the
-/// namespace's edge list, and the written item is not among the items.
-/// Nothing else of the namespace is: an edge that starts from the item and
-/// is no parent edge, an edge between two other items, and what a parent is
-/// itself a child of.
+/// item. Every write reads the incoming edges and their sources. A close
+/// also reads the parents and dependents of the written item with their
+/// own incoming edges and sources. Each edge appears once in namespace
+/// order. The read excludes the written item, unrelated edges and items,
+/// and the parents of parents.
 #[tokio::test]
 async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -930,6 +927,9 @@ async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
     let second_parent = item("second parent").await;
     let sibling = item("sibling").await;
     let parents_blocker = item("blocker of the first parent").await;
+    let dependent = item("dependent").await;
+    let other_blocker = item("other blocker").await;
+    let dependent_child = item("dependent child").await;
     let grandparent = item("grandparent").await;
     let apart = item("apart").await;
     let apart_too = item("apart too").await;
@@ -941,6 +941,9 @@ async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
     linked(&service, "parent", &written, &second_parent).await;
     linked(&service, "parent", &sibling, &first_parent).await;
     linked(&service, "blocks", &parents_blocker, &first_parent).await;
+    linked(&service, "blocks", &written, &dependent).await;
+    linked(&service, "blocks", &other_blocker, &dependent).await;
+    linked(&service, "parent", &dependent_child, &dependent).await;
     linked(&service, "parent", &first_parent, &grandparent).await;
     linked(&service, "blocks", &apart, &apart_too).await;
 
@@ -971,7 +974,10 @@ async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
             vec![
                 "Blocks blocker -> written",
                 "Blocks blocker of the first parent -> first parent",
+                "Blocks other blocker -> dependent",
+                "Blocks written -> dependent",
                 "Parent child -> written",
+                "Parent dependent child -> dependent",
                 "Parent sibling -> first parent",
                 "Parent written -> first parent",
                 "Parent written -> second parent",
@@ -981,7 +987,10 @@ async fn what_a_write_is_joined_to_is_read_once_each_and_nothing_else() {
                 "blocker",
                 "blocker of the first parent",
                 "child",
+                "dependent",
+                "dependent child",
                 "first parent",
+                "other blocker",
                 "related, ends at it",
                 "second parent",
                 "sibling",
@@ -1181,6 +1190,12 @@ async fn the_facts_of_a_write_are_the_same_on_a_file_as_in_memory() {
             .any(|line| line.starts_with("Closed plan:")),
         "and the close of that parent its own parent: {on_a_file:#?}"
     );
+    assert!(
+        events("ready(report at")
+            .iter()
+            .any(|line| line.starts_with("Closed data:")),
+        "the last blocker's close records readiness before any claim: {on_a_file:#?}"
+    );
     let done = events("namespace done");
     assert_eq!(done.len(), 1, "said once: {on_a_file:#?}");
     assert!(
@@ -1193,6 +1208,80 @@ async fn the_facts_of_a_write_are_the_same_on_a_file_as_in_memory() {
             .any(|line| line.starts_with("claim report, blocked: refused")),
         "an open blocker refuses a claim: {on_a_file:#?}"
     );
+}
+
+/// A close observes readiness under the same gates as a claim. It does
+/// not write the dependent or issue a second fact for a second edge.
+#[tokio::test]
+async fn only_the_last_completed_blocker_makes_a_dependent_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for service in [
+        service_in_memory(),
+        service_over(&dir.path().join("workgraph.sqlite3")),
+    ] {
+        let first = created(&service, "first").await;
+        let last = created(&service, "last").await;
+        let both = created(&service, "also a parent").await;
+        let dependent = created(&service, "dependent").await;
+        let awaiting_child = created(&service, "awaiting child").await;
+        let child = created(&service, "child").await;
+        let mut future = titled("deferred");
+        future.snoozed_until = Some(Utc::now() + Duration::days(1));
+        let deferred = service.create(future).await.expect("deferred");
+        let mut paused = titled("manual hold");
+        paused.status = Some(crate::WorkStatus::Blocked);
+        let held = service.create(paused).await.expect("held");
+        let busy = created(&service, "in progress").await;
+        let busy = claimed(&service, &busy).await.expect("claim");
+        let targets = [&dependent, &both, &awaiting_child, &deferred, &held, &busy];
+        linked(&service, "parent", &child, &awaiting_child).await;
+        linked(&service, "parent", &last, &both).await;
+        for target in targets {
+            linked(&service, "blocks", &first, target).await;
+            linked(&service, "blocks", &last, target).await;
+        }
+        for blocker in [&first, &last] {
+            closed_as(&service, blocker, "completed")
+                .await
+                .expect("close");
+            let events = service.events(Default::default()).await.expect("events");
+            let event = events.last().expect("close");
+            assert_eq!(event.kind, WorkGraphEventKind::Closed);
+            assert_eq!(event.item_id.as_ref(), Some(&blocker.id));
+            let ready = service.ready(Default::default()).await.expect("ready");
+            let expected: &[&WorkItem] = if blocker.id == first.id {
+                &[]
+            } else {
+                &[&dependent, &both]
+            };
+            assert_eq!(event.facts.len(), expected.len(), "{:?}", event.facts);
+            for item in expected {
+                assert!(event.facts.contains(&WorkGraphFact::ItemReady {
+                    item_id: item.id.clone(),
+                    item_revision: item.revision,
+                }));
+            }
+            for target in targets {
+                assert_eq!(ready.contains(target), expected.contains(&target));
+                assert_eq!(stored(&service, target).await, *target);
+            }
+        }
+        for status in ["failed", "cancelled"] {
+            let dependent = created(&service, "requires success").await;
+            let blocker = created(&service, status).await;
+            linked(&service, "blocks", &blocker, &dependent).await;
+            closed_as(&service, &blocker, status).await.expect("close");
+            let events = service.events(Default::default()).await.expect("events");
+            assert!(events.last().expect("close").facts.is_empty());
+            assert!(
+                !service
+                    .ready(Default::default())
+                    .await
+                    .expect("ready")
+                    .contains(&dependent)
+            );
+        }
+    }
 }
 
 /// A child fails under a parent that hands the failure on, and the claim of

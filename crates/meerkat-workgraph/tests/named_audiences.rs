@@ -2430,7 +2430,70 @@ async fn a_session_behind_a_surface_with_a_grant_set_by_hand_is_outside_for_read
     }
 }
 
+/// An otherwise public close can name a private item in its readiness
+/// facts. The event is judged as a whole, including the dependent.
+async fn a_blockers_close_respects_the_dependents_audience_rows(scene: Scene) {
+    let Scene {
+        host,
+        inside,
+        outside,
+        public,
+        ..
+    } = scene;
+    let dependent = host
+        .create_with_audience(request("private report"), audience())
+        .await
+        .expect("dependent");
+    host.link(LinkWorkItemsRequest {
+        realm_id: None,
+        namespace: None,
+        kind: WorkEdgeKind::Blocks,
+        from_id: public.id.clone(),
+        to_id: dependent.id.clone(),
+    })
+    .await
+    .expect("blocks");
+    let before = outside
+        .events(Default::default())
+        .await
+        .expect("outside events");
+    host.close(meerkat_workgraph::CloseWorkItemRequest {
+        id: public.id.clone(),
+        realm_id: None,
+        namespace: None,
+        expected_revision: public.revision,
+        status: meerkat_workgraph::WorkStatus::Completed,
+    })
+    .await
+    .expect("close public blocker");
+    let events = inside
+        .events(Default::default())
+        .await
+        .expect("inside events");
+    let close = events.last().expect("last event");
+    assert_eq!(close.item_id.as_ref(), Some(&public.id));
+    assert_eq!(
+        close.facts,
+        vec![meerkat_workgraph::WorkGraphFact::ItemReady {
+            item_id: dependent.id,
+            item_revision: dependent.revision,
+        }]
+    );
+    assert_eq!(
+        outside
+            .events(Default::default())
+            .await
+            .expect("outside events"),
+        before
+    );
+}
+
 // The rows over the shared scene, over both built-in stores.
+on_both_stores!(
+    a_blockers_close_respects_the_dependents_audience,
+    a_blockers_close_respects_the_dependents_audience_in_the_sqlite_store,
+    a_blockers_close_respects_the_dependents_audience_rows
+);
 on_both_stores!(
     a_reader_outside_a_named_audience_is_given_nothing_of_its_items,
     a_reader_outside_a_named_audience_is_given_nothing_of_its_items_in_the_sqlite_store,

@@ -650,19 +650,20 @@ An event may carry typed facts committed with the same mutation:
 
 These are ledger facts, not wake instructions. WorkGraph owns no timer.
 
-The facts of a write are derived from what its item is joined to. `item_ready`
-is decided by the edges that end at the item and the items they start from,
-its blockers and its children; a close also judges each parent of the item,
-by that parent's own children and blockers. The SQLite store reads those
-inside the write's transaction and decodes no other item or edge of the
-namespace. The key of each edge of the namespace is still passed over, once
-for each write and once more for each parent at a close: the edge table is
-keyed by an edge's kind and start, and the edges that end at an item are found
-by that pass. A write does not cost more with the finished items its namespace
-keeps, and a stored record that the build cannot decode fails a write only
-where the write is joined to it or would end the work of the namespace. What
-a write is joined to is read whole: a write of a parent reads each of its
-children, and the close of a child each child of its parent.
+A write checks readiness against the item's incoming edges, its blockers
+and its children. Closing an item also checks each direct parent and each
+item it blocks. For example, finishing the last blocker can produce
+`item_ready` for a dependent in the blocker's close event. This happens
+only if the dependent meets every readiness condition. A parent that is
+also a dependent appears once. The dependent keeps its current revision,
+so a revision alone cannot distinguish separate readiness observations.
+
+SQLite reads these records in the write transaction. A single pass over
+the namespace's edge keys finds incoming edges. On a close, a lookup by
+edge kind and start adds the parents and dependents to that pass. SQLite
+decodes only the matching edges and reads the joined items by key. A
+stored record that the build cannot decode fails a write only where the
+write is joined to it or would end the work of the namespace.
 `namespace_terminal` is asked only by a write that makes its own item
 terminal and is joined to no open item: a child closed under a parent that is
 still open does not ask. The store then reads the items of the namespace from

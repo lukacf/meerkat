@@ -140,6 +140,60 @@ async function runQueueControlsProof({ withWorkbench, openSidebarAgentChat }) {
   }, { isMobile: true, hasTouch: true });
 }
 
+async function runDecisionReferenceProof({ withWorkbench, openSidebarAgentChat }) {
+  const identity = "identity:luka";
+  const args = { work_id: "work_launch", ruling_id: "ruling_01a22f26-03b4-708c-980b-9eba72063ce7" };
+  const name = "workgraph_register_read";
+  const decider = {
+    source: "mob_member",
+    party: {
+      kind: "local", key: { kind: "agent", id: "mob/launch/agent/flight-director" },
+      seat: { member_generation: 7, mob_incarnation: "0190a7c8-1111-4222-8333-444455556666" },
+    },
+  };
+  const ruling = {
+    id: args.ruling_id, proposal: "proposal_check", responsibility: "resp_flight", decider,
+    state: "superseded", superseded_by: "ruling_hold", verdict: "approved",
+    grant: { reference: "flight-ops", source: { kind: "principal", key: { kind: "principal", id: "chief" } } },
+    affects: [args.work_id], scope: ["launch.check"], statement: "Start the countdown check.",
+    reason: "All stations have reported ready.", ruled_at: "2026-12-20T08:30:00Z",
+    exceptions: [{ text: "Keep ignition disabled." }],
+  };
+  const result = { ruling_id: ruling.id, trace: { decision: { ruling }, proposal: null } };
+  const frame = (i, kind, payload) => ({
+    id: "event-" + i, kind, payload, identity, cursor: "console:" + i, timestamp_ms: Date.now() - 10_000 + i,
+    session_id: "flight", run_id: "trace", interaction_id: "check",
+  });
+  const frames = [
+    frame(1, "user_input", { content: "Who authorized the countdown check?" }),
+    frame(2, "run_started", {}),
+    frame(3, "tool_call_requested", { id: "history", name, args }),
+    frame(4, "tool_result_received", {
+      id: "history", name, is_error: false, content: [{ type: "text", text: JSON.stringify(result) }],
+    }),
+    frame(5, "interaction_complete", { result: "The ruling has since been replaced." }),
+  ];
+  await withWorkbench({ width: 1280, height: 800 }, { timelineFramesByIdentity: { [identity]: frames } }, async (page, server) => {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: server.baseUrl });
+    await openSidebarAgentChat(page, "Identity Example");
+    const header = page.getByRole("button", { name: /workgraph_register_read/ });
+    await header.waitFor();
+    if (await header.getAttribute("aria-expanded") === "false") await header.click();
+    const decision = page.getByRole("region", { name: "Recorded decision" });
+    await decision.waitFor();
+    assert.match(await decision.innerText(), /Agent mob\/launch\/agent\/flight-director/);
+    await decision.getByText("Approved · Superseded").waitFor();
+    await decision.getByText("Keep ignition disabled.").waitFor();
+    await decision.getByText("Unavailable in this read").waitFor();
+    await page.setViewportSize({ width: 320, height: 600 });
+    await page.evaluate(() => document.fonts.ready);
+    assert.ok(await decision.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await decision.getByRole("button", { name: "Copy ruling reference" }).click();
+    await decision.getByRole("button", { name: "Copied" }).waitFor();
+    assert.deepEqual(JSON.parse(await page.evaluate(() => navigator.clipboard.readText())), args);
+  });
+}
+
 async function runToolDisclosureProof({ withWorkbench, openSidebarAgentChat }) {
   const identity = "identity:luka";
   const name = "read_project_schedule_and_upcoming_review_deadlines";
@@ -500,6 +554,7 @@ async function runPagedTurnRailProof({ withWorkbench, openSidebarAgentChat }) {
 module.exports = { scenarios: [
   { id: "chat-alert-placement", family: "console", backend: "mock", run: runAlertPlacementProof },
   { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
+  { id: "decision-reference", family: "console", backend: "mock", run: runDecisionReferenceProof },
   { id: "tool-disclosure", family: "console", backend: "mock", run: runToolDisclosureProof },
   { id: "quote-context", family: "console", backend: "mock", run: runQuoteContextProof },
   { id: "composer-interaction", family: "console", backend: "mock", run: runComposerInteractionProof },

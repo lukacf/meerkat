@@ -1774,6 +1774,65 @@ span.cc-conversation-turn-preview__file-icon::after {
   flex-direction: column;
   gap: 8px;
 }
+.cc-decision-record {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  border-inline-start: 3px solid var(--_cc-accent);
+  padding-inline-start: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
+}
+.cc-decision-record__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cc-decision-record__head .cc-copy-btn {
+  flex: none;
+  opacity: 1;
+  width: 32px;
+  height: 32px;
+}
+.cc-decision-record select {
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px;
+  font: inherit;
+}
+.cc-decision-record :is(code, small, dt) {
+  color: var(--_cc-foreground-muted);
+}
+.cc-decision-record :is(blockquote, p, dd) {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.cc-decision-record dl {
+  display: grid;
+  grid-template-columns: minmax(0, 9em) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+.cc-decision-record dl > div {
+  display: contents;
+}
+.cc-decision-record summary {
+  cursor: pointer;
+}
+.cc-decision-record details > :is(blockquote, p, div) {
+  margin-block: 6px;
+}
+@container (max-width: 480px) {
+  .cc-decision-record dl {
+    display: block;
+  }
+  .cc-decision-record dd {
+    margin-block-end: 6px;
+  }
+}
 .cc-tool-call__attachments {
   border-top: 1px solid var(--_cc-border-soft, rgba(255,255,255,0.08));
   padding: 10px 12px 12px;

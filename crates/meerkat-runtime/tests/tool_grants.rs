@@ -3731,6 +3731,139 @@ async fn a_build_reads_which_gated_servers_a_live_server_grant_covers() {
     }
 }
 
+/// Both sources offer the same tools. The session keeps its last open set
+/// until the next model request, but dispatch checks the current server even
+/// in that interval. The host must give a changed source a fresh server name.
+#[tokio::test]
+async fn a_fresh_mcp_server_inherits_neither_member_nor_session_server_grants() {
+    const OLD: &str = "tickets-1";
+    const NEW: &str = "tickets-2";
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let clock = FakeClock::at(T0);
+        let machine = durable.machine(&clock);
+        let member = member_subject();
+        let session = SessionId::new();
+        let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+        let owner = bindings.tool_visibility_owner();
+        let install = InstalledToolGrantGate {
+            gates_unconfigured_servers: true,
+            ..InstalledToolGrantGate::default()
+        };
+        owner.replace_tool_grant_gate(install.clone()).unwrap();
+        let grants = RuntimeSessionToolGrants::for_member_subject(
+            machine.tool_grant_service(),
+            machine.tool_grant_deadlines().clone(),
+            session.clone(),
+            &member,
+        );
+        let gate = ToolGrantGate::new(Arc::new(grants), install, owner.clone());
+        let request = |subject, server: &str, tools| ToolGrantRequest {
+            subject,
+            target: ToolGrantTarget::McpServer {
+                server: server.to_owned(),
+                tools,
+            },
+            issuer: ToolGrantIssuer::operator(),
+            reason: None,
+            window: ToolGrantWindow::For(Duration::from_mins(10)),
+            run_scope: None,
+        };
+        let read = BTreeSet::from([ToolName::from("read_ticket")]);
+        let by_session = ToolGrantSubject::session(session.clone());
+        let first = machine
+            .grant_tool(request(member.clone(), OLD, None), Some(&session))
+            .await
+            .unwrap();
+        let second = machine
+            .grant_tool(request(by_session, OLD, Some(read.clone())), None)
+            .await
+            .unwrap();
+        let call = |server, name, call_id| {
+            gate.admit_call(ToolGrantCall {
+                server: Some(server),
+                name,
+                call_id,
+                run_id: None,
+            })
+        };
+        let names = BTreeSet::from([
+            ToolName::from("read_ticket"),
+            ToolName::from("close_ticket"),
+        ]);
+        let boundary = async |server: &str| {
+            owner.extend_tool_grant_gate(server, names.clone()).unwrap();
+            let view = GatedToolView::new(
+                names.clone(),
+                BTreeMap::from([(server.to_owned(), names.clone())]),
+            );
+            let open = gate.open_names(&view, None).await.unwrap();
+            owner
+                .apply_tool_grant_open_set(open.into_inner().into_iter().collect())
+                .unwrap();
+            owner.visibility_state().unwrap().tool_grant_open_names
+        };
+        let servers = BTreeSet::from([OLD.to_owned(), NEW.to_owned()]);
+        let source = ToolProvenance::new(ToolSourceKind::Mcp, NEW);
+        assert!(gate.is_gated("read_ticket", Some(&source)));
+        assert_eq!(boundary(OLD).await, names, "{backend:?}");
+        call(OLD, "close_ticket", "old-identity").await.unwrap();
+
+        // Staging the new server grants nothing, even with both old grants live.
+        bindings
+            .external_tool_surface()
+            .stage_gated_add(NEW.to_owned(), T0)
+            .unwrap();
+        assert_eq!(
+            call(NEW, "read_ticket", "fresh").await,
+            Err(ToolGrantRefusal::Required)
+        );
+        assert!(boundary(NEW).await.is_empty());
+        assert_eq!(
+            gate.grants().granted_servers(&servers).await.unwrap(),
+            BTreeSet::from([OLD.to_owned()])
+        );
+
+        // Ending only the identity grant leaves the narrower session grant.
+        machine
+            .revoke_tool_grant(&first.record.grant_id, ToolGrantRevocation::default())
+            .await
+            .unwrap();
+        call(OLD, "read_ticket", "old-session").await.unwrap();
+        assert_eq!(
+            call(NEW, "read_ticket", "still-fresh").await,
+            Err(ToolGrantRefusal::Required)
+        );
+        machine
+            .revoke_tool_grant(&second.record.grant_id, ToolGrantRevocation::default())
+            .await
+            .unwrap();
+        assert!(
+            gate.grants()
+                .granted_servers(&servers)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The separate, narrower grant opens only the replacement read.
+        machine
+            .grant_tool(request(member, NEW, Some(read.clone())), Some(&session))
+            .await
+            .unwrap();
+        assert_eq!(boundary(NEW).await, read);
+        call(NEW, "read_ticket", "new-grant").await.unwrap();
+        assert_eq!(
+            call(NEW, "close_ticket", "new-other").await,
+            Err(ToolGrantRefusal::Required)
+        );
+        assert!(matches!(
+            call(OLD, "read_ticket", "old-after-replacement").await,
+            Err(ToolGrantRefusal::Revoked { .. })
+        ));
+    }
+}
+
 /// The view of a build that gates the MCP server `tickets`, whose server
 /// provides `open_ticket` and `close_ticket` now.
 fn tickets_view() -> GatedToolView {

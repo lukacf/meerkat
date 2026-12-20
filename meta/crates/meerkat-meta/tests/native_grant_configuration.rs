@@ -1195,3 +1195,182 @@ async fn a_governed_member_attaches_its_first_server_through_its_session_owner()
     assert!(!spawned(&denied).await, "a denied apply starts nothing");
     let _ = runtime.shutdown().await;
 }
+
+/// A reserved server and a narrow grant that applies now do not by themselves
+/// install a route. Exercise the real persistent member actor in each host
+/// composition, with the same descriptor and fixture apply control.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
+    use meerkat_core::mcp_attachment::{
+        LiveMcpAttachError, McpAttachmentReadiness, McpAttachmentRefusal,
+    };
+    use meerkat_core::tool_grant::{ToolGrantIssuer, ToolGrantSubject};
+    use meerkat_runtime::tool_grant::ToolGrantWindow;
+    use std::time::Duration;
+
+    for governed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mob = definition("reserved-route");
+        let worker = meerkat_mob::ProfileName::from("worker");
+        mob.profiles
+            .get_mut(&worker)
+            .unwrap()
+            .as_inline_mut()
+            .unwrap()
+            .tools
+            .grant_gated
+            .mcp_servers
+            .insert("tools".into());
+        let mut builder = UnifiedRuntime::builder()
+            .definition(mob)
+            .meerkat_config(fixture_provider_config())
+            .persistent_state(dir.path().join("state"));
+        if governed {
+            builder = builder
+                .native_grant_work_configuration(host_configuration())
+                .member_runtime_registration_hook(Arc::new(RecordingHook::default()))
+                .tool_consequence_policy_registry(host_registry(&Arc::new(
+                    std::sync::atomic::AtomicUsize::new(0),
+                )));
+        }
+        let runtime = builder.build().await.unwrap();
+        let machine = runtime_machine(&runtime);
+        let handle = runtime.mob_handle();
+        let member = meerkat_mob::ids::AgentIdentity::from("worker-1");
+        handle
+            .ensure_member(meerkat_mob::SpawnMemberSpec::new(worker, member.clone()))
+            .await
+            .unwrap();
+        let session = handle.resolve_bridge_session_id(&member).await.unwrap();
+        let gate = handle.member_grant_gate(&member).await.unwrap();
+        assert!(!gate.configured_servers.contains("tools"));
+        let target = meerkat::resolve_grant_target(
+            meerkat_contracts::ToolGrantTargetRequest::McpServer {
+                server: "tools".into(),
+                tools: Some(vec!["lookup".into()]),
+            },
+            &gate.named(),
+            &gate.ungated_servers,
+        )
+        .unwrap();
+        let issued = handle
+            .grant_member_tool(
+                &member,
+                meerkat_mob::MemberToolGrant {
+                    target,
+                    issuer: ToolGrantIssuer::operator(),
+                    reason: None,
+                    window: ToolGrantWindow::For(Duration::from_mins(10)),
+                    run_scope: None,
+                },
+                Some(&session),
+            )
+            .await
+            .unwrap();
+        let running = machine.tool_grant_gate(&session).await.unwrap();
+        assert!(running.gate.gates_server("tools"));
+        assert!(!running.attached_servers.contains("tools"));
+        assert_eq!(
+            meerkat::member_tool_grant_applies(
+                Some(&running),
+                &gate.not_mounted,
+                &gate.configured_servers,
+                &issued.record.target
+            ),
+            meerkat_contracts::WireToolGrantApplies::Now
+        );
+
+        let owner = runtime.mob_runtime().controller_pin_source().unwrap();
+        let attach = || {
+            owner.try_attach_live_mcp_server(&session, live_only(listing_server("tools"), Ok(())))
+        };
+        let held = runtime
+            .mob_runtime()
+            .session_service()
+            .unwrap()
+            .acquire_runtime_turn_finalization_guard(&session)
+            .await
+            .unwrap();
+        assert_eq!(
+            attach().await.map(|r| r.outcome),
+            Err(LiveMcpAttachError::Busy)
+        );
+        drop(held);
+
+        let attached = attach().await;
+        if governed {
+            let receipt = attached.as_ref().unwrap();
+            assert!(receipt.outcome.staged && !receipt.outcome.persisted);
+            let ready = receipt
+                .attempt
+                .wait("lookup", Duration::from_secs(40))
+                .await;
+            assert!(
+                matches!(ready, McpAttachmentReadiness::Usable { .. }),
+                "{ready:?}"
+            );
+        } else {
+            assert_eq!(
+                attached.as_ref().unwrap_err(),
+                &LiveMcpAttachError::Refused(McpAttachmentRefusal::Unavailable)
+            );
+        }
+        assert_eq!(
+            handle.resolve_bridge_session_id(&member).await.as_ref(),
+            Some(&session)
+        );
+        assert_eq!(
+            machine
+                .tool_grant_gate(&session)
+                .await
+                .unwrap()
+                .attached_servers
+                .contains("tools"),
+            governed
+        );
+        assert_eq!(
+            machine
+                .list_tool_grants(&issued.record.subject, Some(&session))
+                .await
+                .unwrap()
+                .grants,
+            [issued]
+        );
+        assert!(
+            machine
+                .list_tool_grants(&ToolGrantSubject::session(session.clone()), None)
+                .await
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+
+        // A fresh worker actor must never let the predecessor's handle report
+        // readiness or redirect a late attachment to the successor.
+        handle.respawn(member.clone(), None).await.unwrap();
+        let replacement = handle.resolve_bridge_session_id(&member).await.unwrap();
+        assert_ne!(replacement, session);
+        assert_eq!(
+            attach().await.map(|r| r.outcome),
+            Err(LiveMcpAttachError::Refused(
+                McpAttachmentRefusal::NotCurrent
+            ))
+        );
+        if let Ok(receipt) = attached {
+            assert_eq!(
+                receipt.attempt.observe("lookup").await,
+                McpAttachmentReadiness::NotCurrent
+            );
+        }
+        assert!(
+            !machine
+                .tool_grant_gate(&replacement)
+                .await
+                .unwrap()
+                .attached_servers
+                .contains("tools")
+        );
+        let _ = runtime.shutdown().await;
+    }
+}

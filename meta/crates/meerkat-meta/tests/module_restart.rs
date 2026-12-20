@@ -798,7 +798,7 @@ fn new_starts_cannot_outrun_the_same_modules_cleanup() {
             RuntimeMutationError::Runtime(RuntimeBoundaryError::Process(
                 ProcessBoundaryError::CleanupUnconfirmed { pid, .. }
             )) if pid == child
-        ))
+        ));
     };
     refused(runtime.spawn_member("retry", timeout).unwrap_err());
     refused(

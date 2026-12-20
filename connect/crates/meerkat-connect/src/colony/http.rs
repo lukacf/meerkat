@@ -1,5 +1,7 @@
 //! Trusted destination configuration. The portable team and agent messages
 //! cannot supply routes, account names, server parameters or login callbacks.
+#[cfg(test)]
+mod live_tests;
 #[cfg(unix)]
 mod lookup;
 mod prompt;
@@ -16,7 +18,11 @@ use meerkat::{
 use meerkat_auth_core::connector_oauth::ConnectorOAuthRefusal;
 use meerkat_connect::{
     hosted_read,
-    portable::{destination::SlackSecretSource, host::HostReads},
+    portable::{
+        destination::{HttpBinding, SlackSecretSource},
+        host::HostReads,
+        live::LiveReads,
+    },
     provisioning::slack::{self, SlackApp, SlackError, SlackRegistration},
 };
 use std::{
@@ -25,7 +31,14 @@ use std::{
     time::Duration,
 };
 
-type SlackSlot = Arc<OnceLock<SlackRegistration<SlackSecretSource>>>;
+// Keep the reviewed binding beside the secret source. The Core account
+// strategy only sees the immutable profile in this single publication.
+struct SlackRoute {
+    source: SlackSecretSource,
+    binding: HttpBinding,
+}
+
+type SlackSlot = Arc<OnceLock<SlackRegistration<SlackRoute>>>;
 pub(super) const ACCOUNT_MISMATCH: &str = "Sign-in refused. The account did not match the saved setup. Sign in again with the approved account. For Slack, check the workspace too.";
 const SLACK_PROFILE: &str = "Could not verify the reviewed Slack app for this account.";
 
@@ -75,6 +88,7 @@ pub(super) struct Accounts<'a> {
     auth: HostAuthService,
     slack: SlackSlot,
     sources: &'a DestinationReads,
+    live: Option<LiveReads>,
     confinement: HostConfinement,
 }
 
@@ -86,17 +100,25 @@ pub(super) struct Owner {
 
 impl Owner {
     pub fn for_reads(self, sources: &DestinationReads) -> Accounts<'_> {
-        // The resolver is already attached. Publish only the registration
-        // from the final, validated destination to its account strategy.
-        if let Some(registration) = sources.slack_registration() {
-            self.slack.get_or_init(|| registration);
-        }
-        Accounts {
+        self.for_destination(sources, None)
+    }
+
+    pub fn for_destination<'a>(
+        self,
+        sources: &'a DestinationReads,
+        live: Option<&LiveReads>,
+    ) -> Accounts<'a> {
+        let accounts = Accounts {
             auth: self.auth,
             slack: self.slack,
             confinement: self.confinement,
             sources,
-        }
+            live: live.cloned(),
+        };
+        // Replaying a committed Slack read must initialize the same Core
+        // strategy before any member can resume, even without opening the UI.
+        let _ = accounts.slack_app();
+        accounts
     }
 }
 
@@ -166,12 +188,40 @@ impl<'a> Accounts<'a> {
         Ok(self.status(server).await?.phase)
     }
 
-    fn target(&self, server: &Id) -> std::result::Result<&McpServerIdentity, &'static str> {
+    // Look up the host's immutable binding on every operation. A pending
+    // browser review has no entry here and cannot select an account.
+    fn binding(&self, server: &Id) -> Option<HttpBinding> {
         self.sources
             .http_reads()
             .get(server)
-            .map(|binding| binding.read.identity())
+            .cloned()
+            .or_else(|| self.live.as_ref()?.http_read(server).as_deref().cloned())
+    }
+
+    fn target(&self, server: &Id) -> std::result::Result<McpServerIdentity, &'static str> {
+        self.binding(server)
+            .map(|binding| binding.read.identity().clone())
             .ok_or("Unknown HTTP route.")
+    }
+
+    // An empty slot stays available for the first approved live Slack
+    // registration. A preview never publishes a profile or opens a secret.
+    fn slack_app(&self) -> Option<&SlackRegistration<SlackRoute>> {
+        if let Some(app) = self.slack.get() {
+            return Some(app);
+        }
+        let registration = self
+            .sources
+            .slack_registration()
+            .or_else(|| self.live.as_ref()?.slack_registration())?;
+        let binding = self.binding(&registration.profile.setup().server)?;
+        Some(self.slack.get_or_init(|| SlackRegistration {
+            profile: registration.profile,
+            settings: SlackRoute {
+                source: registration.settings,
+                binding,
+            },
+        }))
     }
 
     // Use the exact saved route used for sign-in. Never expose the account
@@ -185,8 +235,7 @@ impl<'a> Accounts<'a> {
     // Both startup and optional reads use the same validated destination.
     // This describes the configured limit, never login or grant status.
     pub(super) fn slack_page(&self) -> Option<(&str, u64)> {
-        let server = self.slack.get()?.profile.setup().server;
-        let binding = self.sources.http_reads().get(&server)?;
+        let binding = &self.slack_app()?.settings.binding;
         let limit = binding
             .read
             .public_arguments()
@@ -197,10 +246,10 @@ impl<'a> Accounts<'a> {
     }
 
     pub(super) fn slack_prompt(&self, server: &Id) -> bool {
-        let Some(app) = self.slack.get() else {
+        let Some(app) = self.slack_app() else {
             return false;
         };
-        matches!(app.settings, SlackSecretSource::BrowserPrompt)
+        matches!(app.settings.source, SlackSecretSource::BrowserPrompt)
             && self.target(server).is_ok_and(|target| {
                 target.server_url() == slack::ENDPOINT
                     && target.server_name() == app.profile.setup().server.as_str()
@@ -212,14 +261,14 @@ impl<'a> Accounts<'a> {
         &self,
         server: &Id,
     ) -> std::result::Result<bool, &'static str> {
-        Ok(self.slack_prompt(server) && !self.slack_installed(self.target(server)?).await?)
+        Ok(self.slack_prompt(server) && !self.slack_installed(&self.target(server)?).await?)
     }
 
     pub(super) async fn can_reload_slack(
         &self,
         server: &Id,
     ) -> std::result::Result<bool, &'static str> {
-        let target = self.target(server)?;
+        let target = &self.target(server)?;
         if target.server_url() != slack::ENDPOINT {
             return Ok(false);
         }
@@ -230,7 +279,7 @@ impl<'a> Accounts<'a> {
         &self,
         target: &McpServerIdentity,
     ) -> std::result::Result<bool, &'static str> {
-        let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+        let app = self.slack_app().ok_or(SLACK_PROFILE)?;
         app.profile
             .installed(&self.auth, target)
             .await
@@ -241,7 +290,7 @@ impl<'a> Accounts<'a> {
         &self,
         server: &Id,
     ) -> std::result::Result<meerkat::HostMcpAuthStatus, &'static str> {
-        let target = self.target(server)?;
+        let target = &self.target(server)?;
         let status = self
             .auth
             .mcp_status(target)
@@ -261,8 +310,8 @@ impl<'a> Accounts<'a> {
         target: &McpServerIdentity,
     ) -> std::result::Result<(), &'static str> {
         if target.server_url() == slack::ENDPOINT {
-            let app = self.slack.get().ok_or(SLACK_PROFILE)?;
-            match &app.settings {
+            let app = self.slack_app().ok_or(SLACK_PROFILE)?;
+            match &app.settings.source {
                 SlackSecretSource::File(path) => app
                     .profile
                     .install(&self.auth, target, || slack_secret(path))
@@ -284,8 +333,8 @@ impl<'a> Accounts<'a> {
         replacing: bool,
         request: impl Future<Output = std::result::Result<McpOAuthClientSecret, &'static str>>,
     ) -> std::result::Result<(), &'static str> {
-        let target = self.target(server)?;
-        let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+        let target = &self.target(server)?;
+        let app = self.slack_app().ok_or(SLACK_PROFILE)?;
         if !self.slack_prompt(server) || self.slack_installed(target).await? != replacing {
             return Err(SLACK_PROFILE);
         }
@@ -334,26 +383,31 @@ impl<'a> Accounts<'a> {
         }
     }
 
+    fn optional_binding(&self, server: &Id) -> Option<HttpBinding> {
+        self.binding(server)
+            .filter(|_| !self.sources.startup_servers().contains(server))
+    }
+
     pub(super) fn optional_account(&self, server: &Id) -> bool {
-        self.sources.http_reads().contains_key(server)
-            && !self.sources.startup_servers().contains(server)
+        self.optional_binding(server).is_some()
     }
 
     // Listing tools contacts the provider. Only execute after confirmation,
     // with the same stored account and host policy as the selected read.
     pub(super) async fn verify_optional_inputs(&self, server: &Id) -> &'static str {
-        if !self.optional_account(server)
-            || !matches!(self.phase(server).await, Ok(HostMcpAuthPhase::Authorized))
-        {
-            return "Check the optional account and sign in before checking service inputs.";
+        const SIGN_IN: &str =
+            "Check the optional account and sign in before checking service inputs.";
+        let Some(binding) = self.optional_binding(server) else {
+            return SIGN_IN;
+        };
+        if !matches!(self.phase(server).await, Ok(HostMcpAuthPhase::Authorized)) {
+            return SIGN_IN;
         }
         let Ok(resolver) = self.auth.mcp_oauth_authority() else {
             return "The host could not check this account. Refresh before retrying.";
         };
-        if self
-            .sources
-            .http_inputs_match(
-                server,
+        if binding
+            .inputs_match(
                 Arc::new(resolver),
                 &meerkat_mcp::HttpEgressProfile::trusted_host(),
             )
@@ -366,6 +420,9 @@ impl<'a> Accounts<'a> {
     }
 
     pub async fn verify_startup(&self, guided: bool) -> Result<()> {
+        if self.sources.startup_servers().is_empty() {
+            return Ok(());
+        }
         for server in self.sources.startup_servers() {
             let phase = self.phase(server).await?;
             if phase == HostMcpAuthPhase::Authorized {
@@ -414,14 +471,14 @@ impl<'a> Accounts<'a> {
         action: AccountAction,
         open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
     ) -> std::result::Result<&'static str, &'static str> {
-        let target = self.target(server)?;
+        let target = &self.target(server)?;
         if matches!(action, AccountAction::SetSlack | AccountAction::ReloadSlack) {
             if target.server_url() != slack::ENDPOINT {
                 return Err("This account does not use a Slack app.");
             }
-            let app = self.slack.get().ok_or(SLACK_PROFILE)?;
+            let app = self.slack_app().ok_or(SLACK_PROFILE)?;
             let replacing = action == AccountAction::ReloadSlack;
-            match &app.settings {
+            match &app.settings.source {
                 SlackSecretSource::File(path) if replacing => app
                     .profile
                     .replace_secret(&self.auth, target, || slack_secret(path))
@@ -660,7 +717,7 @@ mod tests {
         let server = Id::new("launch-documents").unwrap();
         let (_, owner) = http::Accounts::open(PROJECT, None, &Default::default()).unwrap();
         let accounts = owner.for_reads(&sources);
-        let target = accounts.target(&server).unwrap();
+        let target = &accounts.target(&server).unwrap();
         assert!(accounts.slack_prompt(&server));
         assert!(!accounts.slack_prompt(&Id::new("unknown").unwrap()));
         assert_eq!(accounts.can_set_slack(&server).await, Ok(true));

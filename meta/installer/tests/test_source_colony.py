@@ -11,7 +11,7 @@ import pytest
 from cli_support import cli
 from launchkit import local_team, source_colony as source
 from launchkit.meta_host_startup import CustodyError
-from launchkit.guide import LOCAL_COLONY_GUIDANCE
+from launchkit.guide import BROWSER_GUIDANCE, LOCAL_COLONY_GUIDANCE, TERMINAL_GUIDANCE
 from test_game_studio_guide import IDEA, answer, studio
 
 
@@ -68,7 +68,20 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert LOCAL_COLONY_GUIDANCE in captured[-1]
     assert "Open in Meta Console" in " ".join(captured[-1].split())
     assert "Connect services" in captured[-1]
+    assert BROWSER_GUIDANCE in captured[-1] and BROWSER_GUIDANCE not in terminal_prompt
+    assert "missing_sources" in captured[-1]
+    assert "Set needed_read to the host's exact request line alone" in captured[-1]
+    assert r"JSON escape \n" in captured[-1]
+    assert all(command not in captured[-1] for command in commands)
+    assert "browser cannot approve chat-only builds" in captured[-1]
     browser_prompt = " ".join(captured[-1].split())
+    assert "private_revision.source_html" in browser_prompt and "private_revision.feedback" in browser_prompt
+    assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
+
+
+def test_browser_guide_service_approvals():
+    browser_prompt = " ".join(BROWSER_GUIDANCE.split())
+    terminal_prompt = LOCAL_COLONY_GUIDANCE + TERMINAL_GUIDANCE
     assert "Local Node MCPB package" in browser_prompt
     assert "cannot satisfy a required startup read or a write" in browser_prompt
     assert "Never supply a trusted digest" in browser_prompt
@@ -77,10 +90,9 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert "/client/T…/C…" in slack and "Use a Slack channel link" in slack
     assert slack.index("Review service access") < slack.index("Approve service setup")
     assert slack.index("Review additional services") < slack.index("Apply additional services")
-    optional = slack.split('For an OPTIONAL read, "Deploy" first.', 1)[1]
+    optional = slack.split('during initial setup or restart, "Deploy" first.', 1)[1]
+    assert optional.index("Add account read") < optional.index("Review Slack secret setup")
     assert optional.index("Review Slack secret setup") < optional.index("Set Slack secret") < optional.index("Review sign-in")
-    assert "private_revision.source_html" in browser_prompt and "private_revision.feedback" in browser_prompt
-    assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
     assert "Show service access" in browser_prompt and "Show service access" not in terminal_prompt
     assert "Missing a service?" in browser_prompt
     assert "16 reads per member in total" in browser_prompt
@@ -92,17 +104,31 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     ]:
         steps = [browser_prompt.index(f'"{label}"') for label in path]
         assert steps == sorted(steps)
-        assert steps[-1] < browser_prompt.index("Neither addition grants access")
+        assert steps[-1] < browser_prompt.index("No addition grants access")
         assert path[0] not in terminal_prompt
     assert 'Under "Service access" review and confirm a separate member grant' in browser_prompt
     assert "Find a public server or package before stopping" in browser_prompt
     assert "replace any outdated schedules separately" in browser_prompt
     assert "Find a public server or package before stopping" not in terminal_prompt
-    assert "missing_sources" in captured[-1]
-    assert "Set needed_read to the host's exact request line alone" in captured[-1]
-    assert r"JSON escape \n" in captured[-1]
-    assert all(command not in captured[-1] for command in commands)
-    assert "browser cannot approve chat-only builds" in captured[-1]
+    assert "Add public search phrases" in browser_prompt
+    assert "Retirement does not free capacity" in browser_prompt
+    assert "Account reads cannot be edited or retired while running" in browser_prompt
+
+
+def test_running_account_read_requires_separate_sign_in_grant_and_idle_rebuild():
+    walkthrough = (Path(__file__).parents[1] / "COLONY.md").read_text()
+    for text in [BROWSER_GUIDANCE.split("To add an account read while running", 1)[1],
+                 walkthrough.split("#### Add a service with sign-in", 1)[1].split("### Retire a read", 1)[0]]:
+        section = " ".join(text.split())
+        steps = [section.index(label) for label in (
+            "Add a service with sign-in without stopping", "Review account read", "Add account read",
+            "Review sign-in", "separate member grant", "idle", "Review member rebuild", "Rebuild member",
+        )]
+        assert steps == sorted(steps)
+        assert "Sign in" in section.split("Review sign-in", 1)[1].split("separate member grant", 1)[0]
+        assert "next member build" in section
+        assert "one active direct grant" in section
+        assert "interrupt" in section
 
 
 def compiler_output(tmp_path):

@@ -1,7 +1,7 @@
 import { canonicalJson } from "./state.mjs";
 import { validInstallation } from "./colony-package.mjs";
 import { tokens } from "./colony-workbook.mjs";
-import { endpointHost, publicSearchError, slackAddress, suggestedRows, validServiceOrigin } from "./colony-services.mjs";
+import { endpointHost, hostedSource, publicSearchError, slackAddress, slackEndpoint, slackOperation, suggestedRows, validServiceOrigin } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -56,6 +56,8 @@ function readScope(row, ids) {
   return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
     object(row.target) && (row.server === null || text(row.server)) &&
     !Object.hasOwn(row, "public_search") && validPublicRead(row) && validInstalledRead(row) && validReadOrigin(row) &&
+    (!Object.hasOwn(row, "live_account") || (row.live_account === true && accountTarget(row) &&
+      !Object.hasOwn(row, "public_read") && !Object.hasOwn(row, "installed_read"))) &&
     typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
     validGrants(row.active, ids) &&
     (row.account_phase === undefined || (text(row.server) && row.public_read == null &&
@@ -390,7 +392,7 @@ export const accountPhases = {
 // means the operator approved a private file, a different source of the secret.
 const slackFlags = ["slack_prompt", "can_set_slack", "can_reload_slack"];
 const accountReviewFields = new Set([...readFields, ...slackFlags, "can_verify_inputs", "tool", "target", "server", "public_arguments",
-  "origin", "account_phase", "gated", "running_build", "complete", "active"]);
+  "origin", "account_phase", "live_account", "gated", "running_build", "complete", "active"]);
 
 function slackAction(row) {
   if (!slackFlags.some(key => Object.hasOwn(row, key))) return undefined;
@@ -443,8 +445,10 @@ function matchesAccess(details, command, controls) {
   if (candidates?.length !== 1) return false;
   const [selected] = candidates;
   const scope = row => canonicalJson([row.operation, row.resource, row.purpose, row.server, row.target, row.origin,
-    row.public_arguments, row.public_read, row.installed_read]);
+    row.public_arguments, row.public_read, row.installed_read, row.live_account]);
   if (!readScope(selected) || scope(selected) !== scope(read)) return false;
+  if (selected.live_account && !Object.keys(read).every(key => accountReviewFields.has(key) ||
+      (key === "session" && ["grant", "respawn"].includes(command.operation)))) return false;
   if (command.operation === "respawn") return true;
   // A local sign-in review can proceed even when the host cannot list grants.
   // Older hosts report the phase only in the review.
@@ -458,7 +462,10 @@ function matchesAccess(details, command, controls) {
       accessOperations(selected).includes(command.operation) && accessOperations(read).includes(command.operation);
   }
   if (!read.complete || !selected.complete || selected.active.length !== read.active.length) return false;
-  if (command.operation === "grant") return selected.gated && read.gated && read.active.length === 0;
+  if (command.operation === "grant") return selected.gated && read.gated && read.active.length === 0 &&
+    (!selected.live_account || (selected.account_phase === "authorized" &&
+      (read.account_phase === undefined || read.account_phase === "authorized") &&
+      (read.session === null || text(read.session))));
   if (command.operation !== "revoke" || details.grant_id !== command.grant_id) return false;
   const deadlines = new Map(selected.active.map(grant => [grant.grant_id, grant.expires_at_ms]));
   return deadlines.has(command.grant_id) &&
@@ -576,24 +583,64 @@ function matchesPublicAddition(details, command, controls) {
     ["16", "64"].includes(command.result_kib) && new TextEncoder().encode(command.arguments_json).length <= 16 * 1024;
 }
 
-const packageScope = ["member", "read_operation", "resource", "purpose"];
+const additionScope = ["member", "read_operation", "resource", "purpose"];
+
+export function liveAccounts(controls) {
+  if (controls?.live_account_reads !== true) return;
+  const hosted = Array.isArray(controls.hosted) ? controls.hosted.filter(item => {
+    if (!exactFields(item, ["hosted", "endpoint"]) || !endpointHost(item.endpoint) ||
+        slackAddress(item.endpoint) || !exactFields(item.hosted, ["identity", "strategy", "library_digest"])) return false;
+    const { identity, strategy, library_digest } = item.hosted;
+    return exactFields(identity, ["publisher", "name", "version"]) && readId(identity.publisher) &&
+      readId(identity.name) && visibleLine(identity.version) && readId(strategy) && sha256(library_digest);
+  }) : [];
+  return { hosted, slack: controls.live_slack_available === true };
+}
+
+function matchesAccountAddition(details, command, controls) {
+  const services = liveAccounts(controls);
+  if (!services || !exactFields(command, ["action", "binding_json", ...additionScope]) ||
+      !additionScope.every(key => readId(command[key]) && details[key] === command[key]) ||
+      details.operation !== command.action || !validTool(details.tool) || !readId(details.server) ||
+      !(details.session === null || text(details.session)) || !text(command.binding_json) ||
+      new TextEncoder().encode(command.binding_json).length > 16 * 1024) return false;
+  let binding;
+  try { binding = JSON.parse(command.binding_json); } catch { return false; }
+  if (binding?.confirm !== "read" || !text(binding.account) || binding.account !== details.account) return false;
+  const fields = ["deployment", "operation", ...additionScope, "tool", "server", "session",
+    "account", "url", "raw_operation", "arguments_json"];
+  if (binding.kind === "slack") {
+    return services.slack && exactFields(details, [...fields, "slack"]) &&
+      exactFields(binding.slack, ["app_id", "client_id", "callback_port", "browser_prompt"]) &&
+      binding.slack.browser_prompt === true && canonicalJson(details.slack) === canonicalJson(binding.slack) &&
+      details.url === slackEndpoint && details.raw_operation === slackOperation &&
+      details.arguments_json === canonicalJson({ channel_id: binding.channel, limit: binding.limit });
+  }
+  if (!text(binding.operation) || details.raw_operation !== binding.operation ||
+      !object(binding.public_arguments) || details.arguments_json !== canonicalJson(binding.public_arguments)) return false;
+  if (binding.kind === "hosted") return exactFields(details, [...fields, "hosted"]) &&
+    canonicalJson(details.hosted) === canonicalJson(binding.hosted) &&
+    text(details.url) && details.url === hostedSource(services, binding.hosted)?.endpoint;
+  return binding.kind === "oauth" && exactFields(details, fields) && endpointHost(binding.url) &&
+    !slackAddress(binding.url) && details.url === binding.url;
+}
 
 // The host allocates the tool. No model-provided search text or previous
 // package selection belongs to this read.
 function matchesPackageScope(selected, command) {
-  return exactFields(selected, ["selection_id", "tool", ...packageScope]) &&
+  return exactFields(selected, ["selection_id", "tool", ...additionScope]) &&
     validInventoryId(selected.selection_id) && validTool(selected.tool) &&
-    packageScope.every(key => readId(command[key]) && selected[key] === command[key]);
+    additionScope.every(key => readId(command[key]) && selected[key] === command[key]);
 }
 
 export function checkedPackageSelection(value, command) {
-  if (command.action !== "begin_live_package" || !exactFields(command, ["action", ...packageScope]) ||
+  if (command.action !== "begin_live_package" || !exactFields(command, ["action", ...additionScope]) ||
       !matchesPackageScope(value, command)) throw new Error("Could not verify the host’s package selection.");
   return value;
 }
 
 function matchesInstalledAddition(details, command, controls, selection) {
-  const fields = [...packageScope, "selection_id", "receipt_sha256", "raw_operation", "arguments_json"];
+  const fields = [...additionScope, "selection_id", "receipt_sha256", "raw_operation", "arguments_json"];
   const { selected, installed } = selection ?? {};
   return controls?.live_installed_reads === true && exactFields(command, ["action", ...fields]) &&
     exactFields(details, ["deployment", "operation", "tool", "software", ...fields]) &&
@@ -617,7 +664,12 @@ export function retirementSource(row) {
     return { receipt_sha256, raw_operation, public_arguments };
   }
   const read = row.public_read;
-  if (!exactFields(read, ["server", "url", "raw_operation", "public_arguments", "public_definition_sha256", "public_result_kib"]) ||
+  const fields = ["server", "url", "raw_operation", "public_arguments", "public_definition_sha256", "public_result_kib"];
+  if (read && Object.hasOwn(read, "public_search")) {
+    if (publicSearchError(read.public_search, read.public_arguments)) return;
+    fields.push("public_search");
+  }
+  if (!exactFields(read, fields) ||
       read.server !== row.tool || !endpointHost(read.url) || !validListedOperation(read.raw_operation) ||
       !object(read.public_arguments) || !sha256(read.public_definition_sha256) || ![16, 64].includes(read.public_result_kib)) return;
   const { server, ...source } = read;
@@ -628,7 +680,7 @@ function matchesRetirement(details, command, controls) {
   const row = configuredRead(controls, command.identity, command.tool);
   const source = retirementSource(row);
   return !!source && exactFields(command, ["action", "identity", "tool"]) &&
-    exactFields(details, ["deployment", "operation", "tool", ...packageScope, "source", "row_sha256"]) &&
+    exactFields(details, ["deployment", "operation", "tool", ...additionScope, "source", "row_sha256"]) &&
     details.operation === command.action && details.member === row.identity && details.tool === row.tool &&
     details.read_operation === row.operation && details.resource === row.resource && details.purpose === row.purpose &&
     sha256(details.row_sha256) && canonicalJson(details.source) === canonicalJson(source);
@@ -637,6 +689,7 @@ function matchesRetirement(details, command, controls) {
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls, selection) {
   if (command.action === "retire_live_read") return matchesRetirement(details, command, controls);
+  if (command.action === "add_account_read") return matchesAccountAddition(details, command, controls);
   if (command.action === "add_installed_read") return matchesInstalledAddition(details, command, controls, selection);
   if (command.action === "add_public_read") return matchesPublicAddition(details, command, controls);
   if (command.action === "review") {
@@ -674,7 +727,8 @@ export function accessOperations(row) {
   if (!validReadOrigin(row)) return [];
   const { server, complete, gated, active } = row;
   const operations = [];
-  if (complete && gated && active.length === 0) operations.push("grant");
+  if (complete && gated && active.length === 0 && (!row.live_account || row.account_phase === "authorized"))
+    operations.push("grant");
   if (complete && active.length && validGrants(active)) {
     if (server && gated && active.length === 1) operations.push("respawn");
     operations.push("revoke");
@@ -686,7 +740,7 @@ export function accessOperations(row) {
     if (!slack || slack === "reload_slack") operations.push("login");
     operations.push("logout");
     if (slack && slack !== "unknown") operations.push(slack);
-    if (operations.includes("grant") && row.account_phase !== "authorized") {
+    if ((operations.includes("grant") || row.live_account) && row.account_phase !== "authorized") {
       const next = slack === "set_slack" ? slack
         : row.account_phase && operations.includes("login") ? "login" : "account";
       return [next, ...operations.filter(action => action !== next)];

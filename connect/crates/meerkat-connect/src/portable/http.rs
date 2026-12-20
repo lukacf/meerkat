@@ -31,6 +31,8 @@ pub(crate) struct HttpRead {
 pub(crate) struct MemberHttp {
     pub reads: BTreeMap<String, HttpRead>,
     auth: Arc<dyn McpAuthResolver>,
+    #[cfg(feature = "colony-host")]
+    live: Option<super::live::LiveReads>,
 }
 
 impl MemberHttp {
@@ -38,6 +40,16 @@ impl MemberHttp {
         Self {
             reads: BTreeMap::new(),
             auth,
+            #[cfg(feature = "colony-host")]
+            live: None,
+        }
+    }
+
+    #[cfg(feature = "colony-host")]
+    pub(super) fn with_live(auth: Arc<dyn McpAuthResolver>, live: super::live::LiveReads) -> Self {
+        Self {
+            live: Some(live),
+            ..Self::new(auth)
         }
     }
 
@@ -53,7 +65,11 @@ impl MemberHttp {
         Ok(())
     }
 
-    pub(crate) fn install(&self, build: &mut SessionBuildOptions) -> Result<(), SessionError> {
+    pub(crate) fn install(
+        &self,
+        _member: &str,
+        build: &mut SessionBuildOptions,
+    ) -> Result<(), SessionError> {
         let servers: BTreeMap<_, _> = build.mcp_servers.iter().map(|s| (&s.name, s)).collect();
         if build.mcp_auth_resolver_override.is_some()
             || build.mcp_servers.len() != self.reads.len()
@@ -70,6 +86,10 @@ impl MemberHttp {
                 "the reviewed MCP profile or account source changed".into(),
             ));
         }
+        #[cfg(feature = "colony-host")]
+        if let Some(live) = &self.live {
+            install_live(live, _member, build)?;
+        }
         build.mcp_auth_resolver_override = Some(
             meerkat::encode_mcp_auth_resolver_override_for_service(self.auth.clone()),
         );
@@ -77,9 +97,66 @@ impl MemberHttp {
     }
 }
 
+// The hook has checked the roster identity, profile and realm. Only extend
+// that member's build, and only under the gates in the claimed definition.
+// A running member attaches through Core's own grant path separately.
+#[cfg(feature = "colony-host")]
+fn install_live(
+    live: &super::live::LiveReads,
+    member: &str,
+    build: &mut SessionBuildOptions,
+) -> Result<(), SessionError> {
+    let invalid = || SessionError::Unsupported("live account profile changed".into());
+    let gate = build.grant_gated_tools.as_ref().ok_or_else(invalid)?;
+    let aliases = super::live::account_names(member).collect::<BTreeMap<_, _>>();
+    if aliases.iter().any(|(server, alias)| {
+        !gate.mcp_servers.contains(server) || gate.tools.contains(alias.as_str())
+    }) || [build.host_tools.as_ref(), build.external_tools.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|dispatcher| {
+            dispatcher.tool_catalog().iter().any(|entry| {
+                aliases
+                    .values()
+                    .any(|alias| alias == entry.tool.name.as_str())
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    let bindings = live.member_http(member).ok_or_else(invalid)?;
+    live.install_account_guidance(member, build)?;
+    for binding in bindings {
+        let request = binding.read.request();
+        if aliases.get(request.server.as_str()) != Some(&request.tool) {
+            return Err(invalid());
+        }
+        let row = super::host::ReviewedRead {
+            identity: binding.member.clone(),
+            operation: request.access.operation,
+            resource: request.access.resource,
+            purpose: request.purpose,
+            name: request.tool.into(),
+            mcp_server: Some(request.server),
+            public_arguments: binding.read.public_arguments().clone(),
+        };
+        build.mcp_servers.push(binding.read.server().clone());
+        build.additional_instructions.get_or_insert_default().push(format!(
+            "Optional read {} on {} for {}. When {} is available, use exactly these public arguments {}. If you need this unavailable read, ask the operator with the review line\n{}",
+            row.operation, row.resource, row.purpose, row.name,
+            serde_json::json!(row.public_arguments), row.review_line()
+        ));
+    }
+    Ok(())
+}
+
 /// The builder has one call context provider for the whole team. Index the
 /// same reviewed reads by server so it can delegate without choosing a member.
-pub(crate) struct HttpPolicy(BTreeMap<String, Arc<FixedHttpRead>>);
+pub(crate) struct HttpPolicy {
+    fixed: BTreeMap<String, Arc<FixedHttpRead>>,
+    #[cfg(feature = "colony-host")]
+    live: Option<super::live::LiveReads>,
+}
 
 impl HttpPolicy {
     pub fn from_members(members: &BTreeMap<String, MemberHttp>) -> Result<Self, HostError> {
@@ -89,15 +166,31 @@ impl HttpPolicy {
                 return Err(HostError::InvalidHttpRead);
             }
         }
-        Ok(Self(servers))
+        Ok(Self {
+            fixed: servers,
+            #[cfg(feature = "colony-host")]
+            live: members.values().find_map(|member| member.live.clone()),
+        })
+    }
+
+    fn read(&self, name: &str) -> Option<Arc<FixedHttpRead>> {
+        if let Some(read) = self.fixed.get(name) {
+            return Some(read.clone());
+        }
+        #[cfg(feature = "colony-host")]
+        if let Some(live) = &self.live {
+            return live
+                .http_read(&Id::new(name).ok()?)
+                .map(|binding| binding.read.clone());
+        }
+        None
     }
 }
 
 #[async_trait]
 impl McpCallContextProvider for HttpPolicy {
     fn tool_mutation_class(&self, config: &McpServerConfig, operation: &str) -> ToolMutationClass {
-        self.0
-            .get(&config.name)
+        self.read(&config.name)
             .map_or(ToolMutationClass::Unknown, |read| {
                 read.tool_mutation_class(config, operation)
             })
@@ -109,8 +202,7 @@ impl McpCallContextProvider for HttpPolicy {
         context: &ToolDispatchContext,
     ) -> Result<Option<McpCallContext>, McpCallContextError> {
         let read = self
-            .0
-            .get(&target.config.name)
+            .read(&target.config.name)
             .ok_or(McpCallContextError::Denied)?;
         read.prepare(target, call, context).await
     }

@@ -208,7 +208,7 @@ impl SessionHook for ReadPlanHook {
         }
         let http = self.http.get(identity.as_str());
         if let Some(source) = http {
-            source.install(build)?;
+            source.install(identity.as_str(), build)?;
         }
         let mut installed = http.is_some() || discovery.is_some();
         if let Some(dispatcher) = self

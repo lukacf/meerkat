@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import time
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
@@ -72,6 +73,8 @@ _COMMANDS = {
         "controls": set(),
         **_PUBLIC_DISCOVERY,
         "inspect": {"url", "operation", "inventory_id"},
+        "lookup_account": {"url", "confirm"},
+        "add_account_read": _LIVE_READ_SCOPE | {"binding_json"},
         "add_public_read": _LIVE_READ_SCOPE | {"inventory_id", "url", "operation", "definition_sha256",
                                                "arguments_json", "result_kib"},
         "begin_live_package": _LIVE_READ_SCOPE,
@@ -119,6 +122,44 @@ def _validate_public_search(search, fixed):
                 or not all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9._+-]*", word) for word in phrase.split(" "))):
             raise ValueError
     if len(set(phrases)) != len(phrases):
+        raise ValueError
+
+
+def _account_domain(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or "?" in url or "#" in url):
+        raise ValueError
+    return parsed.hostname
+
+
+def _account_binding(binding):
+    # This is a closed wire shape. The host validates the selected service and
+    # public arguments. It collects Slack secrets through a separate prompt.
+    def exact(obj, **fields):
+        if obj.keys() != fields.keys() or any(type(obj[key]) is not expected for key, expected in fields.items()):
+            raise ValueError
+
+    if binding.get("confirm") != "read":
+        raise ValueError
+    kind = binding.get("kind")
+    if kind == "slack":
+        exact(binding, kind=str, account=str, confirm=str, channel=str, limit=int, slack=dict)
+        exact(binding["slack"], app_id=str, client_id=str, callback_port=int, browser_prompt=bool)
+        if binding["slack"]["browser_prompt"] is not True:
+            raise ValueError
+        return
+    call = dict(kind=str, account=str, confirm=str, operation=str, public_arguments=dict)
+    if kind == "oauth":
+        exact(binding, url=str, **call)
+        _account_domain(binding["url"])
+    elif kind == "hosted":
+        exact(binding, hosted=dict, **call)
+        exact(binding["hosted"], identity=dict, strategy=str, library_digest=str)
+        exact(binding["hosted"]["identity"], publisher=str, name=str, version=str)
+    else:
+        raise ValueError
+    if any(type(value) not in (str, bool, int) for value in binding["public_arguments"].values()):
         raise ValueError
 
 
@@ -182,17 +223,22 @@ def _command(action, command, origin):
             raise ValueError
     if "definition_sha256" in fields and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
         raise ValueError
-    if "arguments_json" in fields:
-        raw = command["arguments_json"]
+    if action == "control" and name == "lookup_account":
+        if command["confirm"] != "sign in " + _account_domain(command["url"]):
+            raise ValueError
+    for key in fields & {"arguments_json", "binding_json"}:
+        raw = command[key]
         if len(raw.encode()) > 16 * 1024:
             raise ValueError
-        arguments = _json(raw)
-        if not isinstance(arguments, dict):
+        value = _json(raw)
+        if not isinstance(value, dict):
             raise ValueError
-        if "public_search" in command:
-            _validate_public_search(command["public_search"], arguments)
         # Check nested Unicode and finite numbers, then relay the original text unchanged.
-        json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode()
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+        if key == "binding_json":
+            _account_binding(value)
+        elif "public_search" in command:
+            _validate_public_search(command["public_search"], value)
     if "receipt_sha256" in fields and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):
         raise ValueError
     if name in ("run_status", "run_inputs", "revise_build") and not _uuid(command["run_id"]):

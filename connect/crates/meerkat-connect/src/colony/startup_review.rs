@@ -191,6 +191,97 @@ pub(super) enum Binding {
     },
 }
 
+fn fixed_call(
+    route: &mut Value,
+    operation: String,
+    public_arguments: PublicReadArguments,
+    confirm: String,
+) -> Result<()> {
+    if confirm != "read" {
+        return Err(
+            "Confirm that each operation is read-only and scoped to the reviewed arguments and search phrases."
+                .into(),
+        );
+    }
+    line(&operation)?;
+    route["raw_operation"] = json!(operation);
+    route["public_arguments"] = json!(public_arguments);
+    Ok(())
+}
+
+// Both previews and the redacted restart inventory resolve hosted pins
+// locally, using the same retained library as the destination.
+pub(super) fn account_url(source: &Value) -> Result<String> {
+    match (source.get("url"), source.get("hosted")) {
+        (Some(Value::String(url)), None) => Ok(url.clone()),
+        (None, Some(pin)) => Ok(serde_json::from_value::<HostedReadPin>(pin.clone())?.resolve()?),
+        _ => Err("Expected one approved account endpoint.".into()),
+    }
+}
+
+impl Binding {
+    // Startup and a running destination accept the same reviewed account
+    // descriptors. The host supplies the member, server and published name.
+    pub(super) fn live_account(self) -> Result<Value> {
+        let mut route = json!({});
+        let (operation, arguments, confirm) = self.account_route(&mut route)?;
+        if let Some(slack) = route.get("slack")
+            && slack["browser_prompt"] != true
+        {
+            return Err("Choose the protected browser prompt for a live Slack account.".into());
+        }
+        fixed_call(&mut route, operation, arguments, confirm)?;
+        Ok(route)
+    }
+
+    fn account_route(self, route: &mut Value) -> Result<(String, PublicReadArguments, String)> {
+        Ok(match self {
+            Binding::Slack {
+                slack,
+                account,
+                channel,
+                limit,
+                confirm,
+            } => {
+                use meerkat_connect::provisioning::slack::{ENDPOINT, OPERATION};
+                route["url"] = json!(ENDPOINT);
+                route["account"] = json!(account);
+                route["slack"] = json!(slack);
+                let arguments =
+                    serde_json::from_value(json!({"channel_id":channel,"limit":limit}))?;
+                (OPERATION.to_owned(), arguments, confirm)
+            }
+            Binding::Oauth {
+                url,
+                account,
+                operation,
+                public_arguments,
+                confirm,
+            } => {
+                account_endpoint(&url)?;
+                line(&account)?;
+                route["url"] = json!(url);
+                route["account"] = json!(account);
+                (operation, public_arguments, confirm)
+            }
+            Binding::Hosted {
+                hosted,
+                account,
+                operation,
+                public_arguments,
+                confirm,
+            } => {
+                hosted.resolve()?;
+                line(&account)?;
+                route["hosted"] = json!(hosted);
+                route["account"] = json!(account);
+                (operation, public_arguments, confirm)
+            }
+            _ => return Err("Choose an account service.".into()),
+        })
+    }
+}
+
 struct Proposal {
     review_id: Uuid,
     digest: ContentDigest,
@@ -367,6 +458,15 @@ fn account_endpoint(value: &str) -> Result<url::Url> {
         return Err("Choose the registered Slack channel source for this service.".into());
     }
     Ok(parsed)
+}
+
+pub(super) fn confirm_lookup(url: &str, confirm: &str) -> Result<()> {
+    let parsed = account_endpoint(url)?;
+    let domain = parsed.domain().ok_or("Expected a public domain.")?;
+    if confirm != format!("sign in {domain}") {
+        return Err("Confirm the exact domain before signing in.".into());
+    }
+    Ok(())
 }
 
 fn line(text: &str) -> Result<()> {
@@ -1033,11 +1133,7 @@ impl Review {
                         "Finish the existing selection before discovering an account.".into(),
                     );
                 }
-                let parsed = account_endpoint(&url)?;
-                let domain = parsed.domain().ok_or("Expected a public domain.")?;
-                if confirm != format!("sign in {domain}") {
-                    return Err("Confirm the exact domain before signing in.".into());
-                }
+                confirm_lookup(&url, &confirm)?;
                 // Keep this ephemeral inventory out of public discovery, Finder
                 // and the destination. A later Prepare pins the operator's choice.
                 Ok(Box::pin(http::lookup_account(
@@ -1174,57 +1270,11 @@ impl Review {
                     }
                     (operation.to_string(), public_arguments, confirm)
                 }
-                Binding::Slack {
-                    slack,
-                    account,
-                    channel,
-                    limit,
-                    confirm,
-                } => {
-                    use meerkat_connect::provisioning::slack::{ENDPOINT, OPERATION};
-                    route["url"] = json!(ENDPOINT);
-                    route["account"] = json!(account);
-                    route["slack"] = json!(slack);
-                    let arguments =
-                        serde_json::from_value(json!({"channel_id":channel,"limit":limit}))?;
-                    (OPERATION.to_owned(), arguments, confirm)
-                }
-                Binding::Oauth {
-                    url,
-                    account,
-                    operation,
-                    public_arguments,
-                    confirm,
-                } => {
-                    account_endpoint(&url)?;
-                    line(&account)?;
-                    route["url"] = json!(url);
-                    route["account"] = json!(account);
-                    (operation, public_arguments, confirm)
-                }
-                Binding::Hosted {
-                    hosted,
-                    account,
-                    operation,
-                    public_arguments,
-                    confirm,
-                } => {
-                    hosted.resolve()?;
-                    line(&account)?;
-                    route["hosted"] = json!(hosted);
-                    route["account"] = json!(account);
-                    (operation, public_arguments, confirm)
-                }
+                account @ (Binding::Slack { .. }
+                | Binding::Oauth { .. }
+                | Binding::Hosted { .. }) => account.account_route(&mut route)?,
             };
-            if confirm != "read" {
-                return Err(
-                    "Confirm that each operation is read-only and scoped to the reviewed arguments and search phrases."
-                        .into(),
-                );
-            }
-            line(&operation)?;
-            route["raw_operation"] = json!(operation);
-            route["public_arguments"] = json!(public_arguments);
+            fixed_call(&mut route, operation, public_arguments, confirm)?;
             if scope.operator_reviewed {
                 optional.push(route);
             } else {

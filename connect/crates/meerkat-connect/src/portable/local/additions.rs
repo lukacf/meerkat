@@ -102,6 +102,8 @@ pub(super) enum ReadMode {
     Fixed,
     #[cfg(feature = "colony-host")]
     Live,
+    #[cfg(feature = "colony-host")]
+    LiveAccounts,
 }
 
 impl ReadMode {
@@ -121,6 +123,10 @@ impl ReadMode {
             super::super::host::reserve_live(&mut reserved, &_team.roster).ok()?;
             if stored == &desired_definition(&reserved) {
                 return Some(Self::Live);
+            }
+            super::super::host::reserve_accounts(&mut reserved, &_team.roster).ok()?;
+            if stored == &desired_definition(&reserved) {
+                return Some(Self::LiveAccounts);
             }
         }
         None
@@ -261,8 +267,10 @@ impl super::LocalDeployment<'_> {
         #[cfg(feature = "colony-host")]
         let (live_revision, live_reads) = match _mode {
             ReadMode::Fixed => (0, Vec::new()),
-            ReadMode::Live => {
-                let live = self.open_live(&store, expected.generation, &team).await?;
+            ReadMode::Live | ReadMode::LiveAccounts => {
+                let live = self
+                    .open_live(&store, expected.generation, &team, _mode)
+                    .await?;
                 (live.revision(), live.rows())
             }
         };
@@ -552,6 +560,8 @@ mod tests {
                 |_, _| true,
             )?
             .with_live_reads(),
+            #[cfg(feature = "colony-host")]
+            ReadMode::LiveAccounts => unreachable!("snapshot-only fixture"),
         };
         let initial =
             Box::pin(first.open_reviewed(root, Some(&selected), |_| panic!("snapshot only")))

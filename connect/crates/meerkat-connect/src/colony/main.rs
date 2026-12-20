@@ -487,7 +487,7 @@ async fn run_team(
     let inputs = if let Mode::Browser { live_revision, .. } = mode {
         inputs
             .with_browser_read_proposals()
-            .with_live_reads()
+            .with_live_accounts()
             .expect_live_revision(live_revision)
     } else {
         inputs
@@ -557,7 +557,15 @@ async fn run_team(
             receipt.previous_revision, receipt.committed_revision
         );
     }
-    let accounts = accounts.map(|owner| owner.for_reads(&local.destination));
+    let live_accounts = local
+        .live_reads
+        .as_ref()
+        .filter(|live| live.supports_accounts());
+    if accounts.is_none() && (!local.destination.http_reads().is_empty() || live_accounts.is_some())
+    {
+        return Err("required account owner unavailable".into());
+    }
+    let accounts = accounts.map(|owner| owner.for_destination(&local.destination, live_accounts));
     if let Some((server, action)) = account_action {
         let owner = accounts
             .as_ref()
@@ -565,9 +573,6 @@ async fn run_team(
         let message = Box::pin(owner.try_command(&server, action)).await?;
         println!("{message}");
         return Ok(None);
-    }
-    if !local.destination.startup_servers().is_empty() && accounts.is_none() {
-        return Err("required account owner unavailable".into());
     }
     let mut prepared = local.prepared;
     let selected = local.selection;

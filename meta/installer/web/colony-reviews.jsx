@@ -3,11 +3,11 @@ import { WorkbookExport } from "./colony-workbook.jsx";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
-import { Arguments, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
+import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
 import { visibleJson } from "./colony-finder.jsx";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
-  checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
+  checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, liveAccounts, nextRunAt, publicationOptions,
   readConflict, replacementAvailable, replacementDraft, retirementSource, revisionCommand, runOnceReview, validInventoryId, validListedOperation,
   validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
 
@@ -18,7 +18,7 @@ const actions = {
   set_slack: "Review Slack secret setup", reload_slack: "Review Slack secret reload",
 };
 const decisions = {
-  add_public_read: "Add public read", add_installed_read: "Add installed read",
+  add_account_read: "Add account read", add_public_read: "Add public read", add_installed_read: "Add installed read",
   retire_live_read: "Retire read",
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
   account: "Check account", login: "Sign in", logout: "Sign out",
@@ -95,6 +95,9 @@ function ReadAccess({ row, disabled, review, windows, rowRef, unique, verified }
           {actions.revoke}
         </button>}
     </div>)}
+    {row.live_account && <p>This service is configured for the next member build.
+      {row.account_phase !== "authorized" && " Confirm sign-in before granting access."}
+      {row.running_build && " Check the host’s grant receipt to see whether the member needs a rebuild."}</p>}
     {server && active.length === 1 && gated && complete &&
       <p>If access takes effect on the next build, wait until the member is idle before rebuilding.</p>}
     {operations.includes("account") && <p>Local account · <strong>{accountPhases[row.account_phase] ?? "Status unavailable"}</strong>
@@ -125,7 +128,7 @@ function ReadAccess({ row, disabled, review, windows, rowRef, unique, verified }
           Review {grantHours[duration]}-hour grant</button>)}
       </div>
     </details>}
-    {unique && row.can_retire === true && active.length > 0 &&
+    {unique && server === null && row.can_retire === true && active.length > 0 &&
       <p>Revoke each active grant before reviewing retirement of this read.</p>}
     {unique && retirementSource(row) && <button type="button" className="setup-action" disabled={disabled}
       aria-label={`Review retirement for ${identity} · ${tool}`}
@@ -169,11 +172,12 @@ function RecentPublicReads({ tools, disabled, perform, observation, clear }) {
 
 function SetupNotice({ canPrepare }) {
   const lookup = React.useContext(RunningRegistry);
-  if (lookup?.live || lookup?.livePackages) return <p>
+  if (lookup?.live || lookup?.livePackages || lookup?.accounts) return <p>
     {lookup.live && <>Inspect a public server and add a read without stopping the colony.
       {lookup.canSearch ? " You can approve exact search phrases alongside fixed arguments." : " Use fixed arguments."} </>}
     {lookup.livePackages && <>Add a fixed read from a Node MCPB package without stopping the colony.
       Review the software separately from the read. </>}
+    {lookup.accounts && <>Add a service with sign-in without stopping. Review the source before signing in. </>}
     Grant access separately under Service access.
     {canPrepare && " For other sources, review stopping the colony for setup."}</p>;
   return <p>Setup requires stopping the colony. Review the source and grant access separately.
@@ -346,10 +350,13 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
         <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
         {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} scope={scope} />}
         <Action onClick={() => keep(null)}>Remove address</Action>
-      </> : registryCount(lookup.remaining) && <Registry running live={lookup.live} livePackages={lookup.livePackages} canStop={lookup.canStop}
-        registry={search.scope === scope ? search.registry : undefined}
-        update={registry => setSearch({ scope, registry })} select={keep}
-        run={lookup.run} remaining={lookup.remaining} />}
+      </> : registryCount(lookup.remaining) &&
+        <Registry running live={lookup.live} livePackages={lookup.livePackages} signIn={!!lookup.accounts} canStop={lookup.canStop}
+          registry={search.scope === scope ? search.registry : undefined}
+          update={registry => setSearch({ scope, registry })} select={keep}
+          run={lookup.run} remaining={lookup.remaining} />}
+      {lookup.accounts && !lead?.archive_url && <LiveAccount key={JSON.stringify([lookup.accounts, lead?.endpoint])}
+        scope={scope} services={lookup.accounts} endpoint={lead?.endpoint} run={lookup.run} />}
       {lookup.livePackages && !lead?.endpoint && <>
         <p>Check this read with the host before selecting a package. This step won’t download, install or launch code.</p>
         <Action onClick={begin}>Set up a package without stopping</Action>
@@ -545,7 +552,7 @@ function MemberServices({ identity, origin, controls, disabled, onPrepareRead, s
   const rows = controls.reads?.filter(row => row.identity === identity &&
     configuredRead(controls, identity, row.tool) === row) ?? [];
   const lookup = React.useContext(RunningRegistry);
-  const canAdd = (onPrepareRead || lookup?.live || lookup?.livePackages) && !!controls.missing_reads;
+  const canAdd = (onPrepareRead || lookup?.live || lookup?.livePackages || lookup?.accounts) && !!controls.missing_reads;
   if (!rows.length && !canAdd) return null;
   const planned = canAdd ? controls.missing_reads.filter(scope => scope.identity === identity) : [];
   return <details>
@@ -585,7 +592,7 @@ function ManualRead({ identity, controls, disabled, onPrepareRead }) {
   }
   return <>
     <p>Add a new optional read for <strong><bdi>{identity}</bdi></strong> on this computer.
-      The host must check the scope{lookup?.live || lookup?.livePackages ? "" : " after stopping"}.</p>
+      The host must check the scope{lookup?.live || lookup?.livePackages || lookup?.accounts ? "" : " after stopping"}.</p>
     <fieldset disabled={disabled}>
       <ReadNames names={names} change={change} />
       {conflict && <p role="alert">{conflict}</p>}
@@ -909,6 +916,7 @@ function LiveReadReview({ details }) {
       <p>For a replacement, check Optional reads awaiting setup or return to workflow results.
         Review the new source and grant access separately.</p>
       {details.source.receipt_sha256 && <p>The installed package stays on disk.</p>}
+      <PublicSearchDetails read={details.source} />
       <p>Source to retire</p>
       <pre tabIndex={0}>{JSON.stringify(details.source, null, 2)}</pre>
     </> : <AdditionDetails details={details} />}
@@ -917,7 +925,15 @@ function LiveReadReview({ details }) {
 
 function AdditionDetails({ details }) {
   return <>
-    {details.operation === "add_installed_read" ? <>
+    {details.operation === "add_account_read" ? <>
+      <p>Server · <code>{details.server}</code> · <code>{details.raw_operation}</code> at <code>{details.url}</code></p>
+      <p>Account · <code><bdi>{details.account}</bdi></code></p>
+      {details.hosted && <p>Library SHA-256 · <code>{details.hosted.library_digest}</code></p>}
+      {details.slack && <p>After approval, choose Review Slack secret setup under Service access.
+        Enter the secret only in the host’s protected window.</p>}
+      <p>Sign in separately. The member may need a rebuild after the grant.</p>
+      <p>Fixed public arguments</p>
+    </> : details.operation === "add_installed_read" ? <>
       <Software software={details.software} />
       <p>Installation receipt · <code>{details.receipt_sha256}</code></p>
       <LaunchWarning />
@@ -948,7 +964,7 @@ function Decision({ pending, disabled, decide, replacement }) {
   const confirmLabel = duration ? `Grant access for ${duration}` : signInAgain ? "Sign in again" : decisions[pending.operation];
   return <section className="portable-workflows" aria-label="Host review">
     <h4 ref={heading} tabIndex={-1}>{redundant ?? pending.summary}</h4>
-    {["add_public_read", "add_installed_read", "retire_live_read"].includes(pending.operation) &&
+    {["add_public_read", "add_installed_read", "add_account_read", "retire_live_read"].includes(pending.operation) &&
       <LiveReadReview details={pending.details} />}
     {redundant ? <p>Member grants stay unchanged.</p>
       : phase && <p>Local account · <strong>{accountPhases[phase]}</strong></p>}
@@ -1086,7 +1102,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     if (busy || locked.current || (pending && !decision)) return;
     const packageStep = Object.hasOwn(packageSteps, action);
     const addingInstalled = action === "add_installed_read";
-    const addingRead = action === "add_public_read" || addingInstalled;
+    const addingAccount = action === "add_account_read";
+    const lookupAccount = action === "lookup_account";
+    const addingRead = action === "add_public_read" || addingInstalled || addingAccount;
+    if ((addingAccount || lookupAccount) && controls?.live_account_reads !== true) return;
     if (action === "add_public_read" && (controls?.live_public_reads !== true ||
         controls.preview_public !== true || command.inventory_id !== inventoryId ||
         (command.public_search && controls.live_public_search !== true))) return;
@@ -1100,11 +1119,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     const checkingInstallation = action === "check_installation";
     const previewing = action === "discover" || action === "inspect";
     if (action === "controls" || action === "retire_live_read") setInventoryId(null);
-    if (["controls", "begin_live_package", "review", "add_public_read", "retire_live_read", "run_once", "daily", "unschedule",
+    if (["controls", "begin_live_package", "review", "add_public_read", "add_account_read", "retire_live_read", "run_once", "daily", "unschedule",
       "publish", "revise_build", "confirm", "cancel"].includes(action)) setPackageSelection(null);
     // Leave the live editor mounted until a matching host offer arrives.
     // A rejected argument can be corrected against the same inspection.
-    if (!comparing && !checkingInstallation && !previewing && !packageStep && !addingRead && action !== "registry") {
+    if (!comparing && !checkingInstallation && !previewing && !lookupAccount && !packageStep && !addingRead && action !== "registry") {
       if (!["controls", "run_results", "run_status"].includes(action)) setKept(new Map());
       if (action === "run_results") {
         setKept(current => new Map([...current].filter(([, row]) => !row.runId || row.runId === command.run_id)));
@@ -1116,6 +1135,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     setError("");
     setMessage("");
     try {
+      if (lookupAccount) {
+        setProgress("Complete temporary sign-in in the provider’s browser window…");
+        const result = await request(command);
+        if (panel.current) selection(result);
+        return;
+      }
       if (packageStep) {
         setProgress(packageSteps[action]);
         const result = await request(command);
@@ -1316,6 +1341,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setError("The host could not verify this revision. Check that the listed build is saved privately and refresh before trying again. Nothing was confirmed.");
         return;
       }
+      if (lookupAccount || addingAccount) {
+        setError(lookupAccount
+          ? "Could not verify the temporary account lookup. Check the endpoint before signing in again."
+          : "Could not verify the account review. Check the read, account and fixed arguments. Nothing was confirmed.");
+        return;
+      }
       if (addingRead) {
         setError(addingInstalled
           ? "Could not verify the host review. Check the installed read and fixed arguments. If the selection expired, close package setup and start again. Nothing was confirmed."
@@ -1330,10 +1361,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setKept(new Map());
         setControls(null);
       }
+      const liveGrant = command.operation === "grant" && configuredRead(controls, command.identity, command.tool)?.live_account;
       if (action === "retire_live_read") {
         setControls(current => current && { ...current, reads: null, missing_reads: undefined });
         setError("Could not verify retirement. Choose Refresh to check the read and its grants. Nothing was confirmed.");
-      } else if (action === "review" && (command.operation === "revoke" || accountOperations.includes(command.operation))) {
+      } else if (action === "review" && (liveGrant || command.operation === "revoke" || accountOperations.includes(command.operation))) {
         // The host may have observed a different account or grant list.
         // Keep the calendar available while the operator refreshes access.
         setControls(current => current && { ...current, reads: null, missing_reads: undefined });
@@ -1458,8 +1490,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // ability to stop this revision. Each live source has its own host flag.
   const live = controls?.preview_public === true && controls.live_public_reads === true;
   const livePackages = controls?.live_installed_reads === true;
-  const registry = livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
-    ? { remaining: controls.registry_remaining, preview: controls.preview_public === true,
+  const accounts = liveAccounts(controls);
+  const registry = accounts || livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
+    ? { accounts, remaining: controls.registry_remaining, preview: controls.preview_public === true,
       live, livePackages, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
       inventoryId, run: perform, kept, keep,
       selected: packageSelection, closePackage: () => setPackageSelection(null) } : null;

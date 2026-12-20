@@ -79,7 +79,11 @@ impl SavedSource {
     /// operator-visible fields as an approved file-backed read.
     pub(super) fn live(row: &Value) -> Result<Self> {
         let binding = &row["source"];
-        let source = if binding.get("receipt_sha256").is_some() {
+        let source = if binding.get("account").is_some() {
+            Source::Account {
+                origin: origin(&super::account_url(binding)?)?,
+            }
+        } else if binding.get("receipt_sha256").is_some() {
             if binding.as_object().is_none_or(|fields| fields.len() != 3)
                 || !binding["public_arguments"].is_object()
             {
@@ -177,5 +181,32 @@ fn live_installation_shows_the_receipt_and_operation_without_call_arguments() ->
         .unwrap()
         .remove("public_arguments");
     assert!(SavedSource::live(&row).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn live_account_inventory_discloses_only_the_approved_origin_and_read_scope() -> Result<()> {
+    use serde_json::json;
+
+    let mut row = json!({
+        "member":"researcher:main", "operation":"documents.read",
+        "resource":"meeting-notes", "purpose":"research", "tool":"read_notes",
+        "source":{"server":"service", "account":"operator", "raw_operation":"get_notes",
+                  "url":"https://docs.example.org/private/mcp",
+                  "public_arguments":{"topic":"private-topic"}}
+    });
+    let mut expected = json!({
+        "member":"researcher:main", "operation":"documents.read",
+        "resource":"meeting-notes", "purpose":"research", "tool":"read_notes",
+        "operator_reviewed":true, "kind":"account", "origin":"https://docs.example.org"
+    });
+    assert_eq!(serde_json::to_value(SavedSource::live(&row)?)?, expected);
+    let hosted = crate::http::candidates()?.into_iter().next().unwrap();
+    row["source"]["hosted"] = hosted["hosted"].clone();
+    assert!(SavedSource::live(&row).is_err());
+    row["source"].as_object_mut().unwrap().remove("url");
+    expected["origin"] = json!(origin(hosted["endpoint"].as_str().unwrap())?);
+    assert_eq!(serde_json::to_value(SavedSource::live(&row)?)?, expected);
     Ok(())
 }

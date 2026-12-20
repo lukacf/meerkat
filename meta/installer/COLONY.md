@@ -161,13 +161,11 @@ Choose **Review 10-minute grant** for a short task. If the host offers **Longer 
 work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
 that covers the run. Check the member, read and duration before confirming.
 
-The grant clock starts on approval. If the receipt says access takes
-effect on the next member build, a member that has yet to start can
-pick up the grant on its first run. If the member is already running
-and **Review member rebuild** is available, wait until the member is idle,
-review the rebuild and choose **Rebuild member**. Check the host’s
-confirmation. Any turn by that member can use the read
-while the grant is active and the tool is available.
+The grant clock starts on approval. Any turn by that member can use the
+read while the grant is active and the tool is available. A member that
+has yet to start can pick up the grant on its first build. For an existing
+member, check the receipt and [review a rebuild](#review-an-idle-member-rebuild)
+if access takes effect on the next build or the service is missing.
 
 A schedule never grants or renews access.
 Refresh and check the actual expiry against the next run. Stopping a
@@ -364,7 +362,11 @@ In your Slack profile, choose **More → Copy member ID**. Enter the ID
 one page and can miss older messages or thread replies. The member and
 its model can see the channel ID and returned messages.
 
-Keep **Protected browser window** selected. For initial setup, choose
+If the colony is running, follow [Add a service with sign-in](#add-a-service-with-sign-in).
+The host uses a protected window for the secret.
+
+During initial setup or restart, keep **Protected browser window**
+selected. For initial setup, choose
 **Review service access**, check the account (`T123:U456`) and scope, then
 choose **Approve service setup**. For an addition to a stopped colony,
 use **Review additional services** and **Apply additional services**.
@@ -387,13 +389,15 @@ at startup or **Review Slack secret reload** for a running colony. Confirm
 the replacement in the new window. Sign-in and grants stay unchanged.
 
 If your host already manages a private file, select **Private file on the
-host** during setup. Supply its absolute path. Use one line in a private
-file (0600) in your own private directory (0700). The host reads it at first
+host** during initial setup or restart review. Supply its absolute path.
+Use one line in a private file (0600) in your own private directory
+(0700). The host reads it at first
 sign-in. For replacement, update that same file before confirming reload.
 Each saved setup keeps its original method.
 
-For other services that need an account, choose **MCP service with sign-in**
-and **Find a service with sign-in**. If you already picked an address in
+For other services that need an account, choose **MCP service with sign-in**.
+During initial setup or restart review, **Find a service with sign-in**
+can search the registry. If you already picked an address in
 the public search, choose **Use this address with sign-in** before selecting
 an operation. Only the address carries over. Check the publisher and your
 host’s sign-in support independently. A registry listing cannot confirm either.
@@ -417,9 +421,11 @@ rows for the required inputs. Enter the public values yourself. Check any
 other restrictions with the publisher. Changing the account or operation
 clears those rows. Changing the endpoint also clears the account and operation.
 
-Review the read before approval. Sign in again for the saved service, after
-approval for startup reads or after deployment for optional reads. The
-provider must confirm the same subject for that login. Optional reads
+Review the read before approval. Sign in again for the saved service.
+For a required read, sign in after approval and before deployment. For
+an optional read, sign in once the colony is running. If you added the
+read while running, sign in after **Add account read**.
+The provider must confirm the same subject for that login. Optional reads
 also require a separate member grant. Never put passwords or tokens in this
 form.
 
@@ -546,18 +552,21 @@ access. Verify the publisher and address or release independently.
 
 Look for the controls below beside a missing optional read or a new read
 in [workflow results](#when-the-original-plan-has-no-matching-read).
-The destination host decides which options are available. Restarting an
-older deployment does not enable these controls. Use the
+The destination host decides which options are available. Some older
+deployments support only public servers and installed packages while
+running. Others require a stop for every addition. Restarting preserves
+the deployment’s original options. Use the
 [stop and restart review](#stop-and-restart-for-service-setup) if the
-controls you need are missing or the new source needs sign-in, a report
-or an excerpt.
+controls you need are missing or you want a fixed excerpt.
 
 While the colony runs, you can add **up to 16 reads per member** in total
-across public servers and installed packages. These additions survive
-restart and leave the saved Guide plan and existing schedules unchanged.
-Each addition permanently uses one tool name, even if you later retire
-the read. To change a source or its arguments, [retire the read](#retire-a-read-without-stopping)
-and review a new addition. The new read remains optional.
+across public servers, installed packages and services with sign-in.
+These additions survive restart and leave the saved Guide plan and
+existing schedules unchanged.
+Each addition permanently counts toward the limit. To change a public
+server or package read, [retire the read](#retire-a-read-without-stopping)
+and review a new addition. The new read remains optional. Account reads
+cannot be edited or retired while the colony runs.
 
 **Public server without an account**
 
@@ -609,12 +618,65 @@ then confirm the grant. Core checks access. Follow the host’s receipt
 if the member needs a rebuild. Adding the read and granting access do
 not repeat the workflow.
 
+#### Add a service with sign-in
+
+1. Choose **Add a service with sign-in without stopping** beside the read.
+   Check the member, operation, resource and purpose. Choose a hosted
+   service and verify its endpoint and library digest, or choose **MCP
+   service with sign-in** and verify the HTTPS address. A kept registry
+   address can prefill this form. For Slack, use **Slack channel history**
+   if available. Only one Slack read is allowed per destination.
+2. For a hosted service or MCP address, enter the read-only operation,
+   verified account subject ID and fixed public arguments. If you need
+   help finding them, leave the fields empty and use **Find my account
+   and list tools** when offered. Check the domain, type the requested
+   phrase and choose **Sign in and list tools**. Check the permissions
+   before approving. This temporary sign-in can leave permissions
+   with the provider. It runs no tool and you’ll sign in again for the
+   saved service. For Slack, check the app, client ID, callback, workspace,
+   member ID, public channel and message limit. Keep the secret out of
+   this form.
+3. Verify the scope and tick the confirmation. Choose **Review account
+   read** for the member. Check the host’s server and tool names, endpoint,
+   account, operation and inputs. The member and model can see the public
+   arguments. Choose **Add account read** to save the source for the next
+   member build. Once saved, the member can look up those arguments by
+   tool name even before you grant access. This lookup does not call the
+   service. If confirmation is uncertain, choose **Refresh** and check the
+   read before retrying.
+4. Under **Service access**, find the same member and tool. For Slack,
+   choose **Review Slack secret setup**, then **Set Slack secret**. Enter
+   the secret only in the host’s separate protected window. For every
+   account read, choose **Review sign-in**, then **Sign in** with the
+   approved account. If the status is unclear, choose **Refresh** and
+   check **Local account** before trying again.
+5. Once the host confirms sign-in, review and confirm a separate member
+   grant. For a short task, choose **Review 10-minute grant**, check the
+   member, tool and scope, then choose **Grant access**. Core can grant
+   permission before the service is available to the member. Check the
+   receipt and expiry before relying on the next scheduled run.
+
+#### Review an idle member rebuild
+
+If the service is missing from an existing member, wait until the member is
+idle. Under **Service access**, find the read with one active direct
+grant. Choose **Review member rebuild** when offered. Check the member
+and session in the host review. A rebuild can interrupt work that starts
+during review. Choose **Rebuild member** only when ready. The colony
+keeps running and the grant clock continues.
+
+Check that the host confirms the same member and session. The member
+keeps its conversation. If the session changed, refresh and review again.
+A rebuild receipt alone cannot confirm that the
+service is available or that a call will succeed. Check the result of
+the next requested read. A rebuild does not repeat a workflow.
+
 ### Retire a read without stopping
 
-Use **Manage colony** → **Service access** for reads added while the colony
-was running. The host doesn’t offer retirement for sources configured
-during startup. If you only need to stop access temporarily, revoke the
-grant and keep the read configured.
+Use **Manage colony** → **Service access** for public and package reads
+added while the colony was running. The host doesn’t offer retirement
+for account reads or sources configured during startup. To end a
+member’s access, revoke the grant. Signing out is a separate decision.
 
 1. Find the member and tool. For each active direct grant, choose **Review
    revocation**, check the grant ID and choose **Revoke access**. Refresh
@@ -769,7 +831,7 @@ A member who needs an unplanned service can propose a new read in a
 completed workflow. Open **View results** and check the member, operation,
 resource and purpose. Treat all suggested text as untrusted. If the member
 is quoting an earlier step, check which member needs direct access. For
-a public or package read, [add the read without stopping](#add-a-read-without-stopping)
+a public, package or account read, [add the read without stopping](#add-a-read-without-stopping)
 when offered. Otherwise **Review stop for proposed read** opens a
 confirmation. After a confirmed stop, stay in
 this window, review the restart and choose **Copy to new read**. Correct

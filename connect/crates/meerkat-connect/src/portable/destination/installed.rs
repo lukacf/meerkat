@@ -348,7 +348,7 @@ mod tests {
         let current = Host::new(&file);
         let existing = records(current.clone(), true)?;
         let restored = LiveReads::open(store.clone(), generation, &team, &existing).await?;
-        assert_eq!(restored.rows(), [row.clone()]);
+        assert_eq!(restored.rows(), std::slice::from_ref(&row));
         let output = dispatch_live(&restored, member, &tool).await?;
         assert_eq!(output.result.text_content(), r#"{"status":"ready"}"#);
         assert_eq!(current.calls.load(Ordering::SeqCst), 1);

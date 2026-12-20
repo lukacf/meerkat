@@ -450,6 +450,94 @@ async def test_public_preview_only_relays_the_selected_running_host_request(api,
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_live_lookup_needs_explicit_domain_confirmation_and_leaves_no_saved_account(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    url = "https://maps.example/mcp"
+    lookup = {"action": "lookup_account", "url": url, "confirm": "sign in maps.example"}
+    api.client.control.reset_mock()
+    for patch in ({"confirm": "sign in other.example"}, {"confirm": True}, {"account": "other"},
+                  {"token": "private"}, {"callback": "other"}, {"inputs": []}, {"grant": True},
+                  {"url": "https://user:pass@maps.example/"}, {"url": url + "?token=private"},
+                  {"url": url + "#private"}, {"url": "http://maps.example/"}):
+        response = await api.post("control", instance=instance, command={**lookup, **patch})
+        assert response.status_code == 422 and "private" not in response.text
+    api.client.control.assert_not_called()
+
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=lookup)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    result = {"url": url, "account": "verified-operator", "operations": ["get_map"]}
+    api.client.control.side_effect = [host, result, host]
+    assert (await api.post("control", instance=instance, command=lookup)).json() == result
+    api.client.control.assert_awaited_with(api.selection["sha256"], lookup, instance)
+    assert "verified-operator" not in (await api.get()).text
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_live_account_review_relays_only_one_public_descriptor_to_the_running_host(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "add_account_read", "member": "editor:main", "read_operation": "places.read",
+               "resource": "venue", "purpose": "check-location"}
+    call = {"account": "verified-operator", "operation": "get_map", "confirm": "read",
+            "public_arguments": {"region": "west", "open": False, "number": 42}}
+    oauth = {**call, "kind": "oauth", "url": "https://maps.example/mcp"}
+    pin = {"identity": {"publisher": "example", "name": "maps", "version": "1"},
+           "strategy": "hosted", "library_digest": "a" * 64}
+    hosted = {**call, "kind": "hosted", "hosted": pin}
+    app = {"app_id": "A123", "client_id": "123.456", "callback_port": 3118, "browser_prompt": True}
+    slack = {"kind": "slack", "account": "T123:U456", "channel": "C789", "limit": 20, "slack": app,
+             "confirm": "read"}
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    request = {**command, "binding_json": json.dumps(oauth)}
+    assert (await api.post("setup", review_id=str(uuid4()), command=request)).status_code == 422
+    for field in request:
+        assert (await control({k: v for k, v in request.items() if k != field})).status_code == 422
+        assert (await control({**request, field: True})).status_code == 422
+    for extra in ({"server": "mine"}, {"tool": "mine"}, {"grant": True}, {"confirm": "apply"},
+                  {"client_secret": "private"}, {"bindings": [oauth]},
+                  {"public_search": {"parameter": "query", "phrases": ["C++ guide"]}}):
+        assert (await control({**request, **extra})).status_code == 422
+    for invalid in (
+        {**oauth, "confirm": "login"}, {**oauth, "kind": "public"}, {**oauth, "access_token": "private"},
+        {**oauth, "url": "https://maps.example/?token=private"}, {**oauth, "public_arguments": {"x": {}}},
+        {**hosted, "hosted": {**pin, "identity": {**pin["identity"], "secret": "private"}}},
+        {**slack, "slack": {**app, "secret_file": "/private"}}, {**slack, "slack": {**app, "client_secret": "private"}},
+        {**slack, "slack": {**app, "browser_prompt": False}}, {**slack, "slack": {**app, "browser_prompt": 1}},
+        {**slack, "slack": {**app, "callback_port": True}}, {**slack, "limit": False},
+    ):
+        response = await control({**command, "binding_json": json.dumps(invalid)})
+        assert response.status_code == 422 and "private" not in response.text
+    raw = json.dumps(oauth)
+    limit = raw.ljust(16 * 1024)
+    for invalid in ("", "null", "[]", raw + "{}", raw.replace("42", "42, \"number\": 1"),
+                    raw.replace("42", "1e999"), raw.replace("west", r"\ud800"), limit + " "):
+        assert (await control({**command, "binding_json": invalid})).status_code == 422
+    api.client.control.assert_not_called()
+
+    for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
+        api.client.control.return_value = status
+        assert (await control(request)).status_code == 409
+        api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+        api.client.control.reset_mock()
+    for binding in (limit, json.dumps(hosted), json.dumps(slack)):
+        request = {**command, "binding_json": binding}
+        review = {"review_id": str(uuid4()), "details": {"operation": "add_account_read"}}
+        api.client.control.side_effect = [host, review]
+        assert (await control(request)).json() == review
+        assert api.client.control.await_count == 2
+        api.client.control.assert_awaited_with(api.selection["sha256"], request, instance)
+        api.client.control.reset_mock()
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_live_package_commands_require_separate_selection_launch_and_install(api):
     host = await _deploy(api)
     instance = host["instance"]
@@ -1282,7 +1370,7 @@ async def test_closing_forge_during_stop_preserves_uncertainty(api):
     api.client.control.side_effect = None
     assert (await api.get()).json()["status"] == "unconfirmed"
 
-async def test_account_lookup_stays_in_setup_and_never_binds_or_persists_the_reply(api):
+async def test_setup_account_lookup_never_binds_or_persists_the_reply(api):
     plan_id = (await api.post("plan")).json()["review_id"]
     command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
     for patch in ({"account": "other"}, {"callback": "other"}, {"confirm": True}, {"operation": "read"}, {"inputs": []}):

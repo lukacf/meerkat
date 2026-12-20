@@ -1452,7 +1452,7 @@ fn change_subscription_in(
         match *plan.effect() {
             RegistrationEffect::Paused { cascade: false, .. } => {}
             RegistrationEffect::Renewed { cascade: false, .. } => {
-                request_flush(db, &stored.subscription.member, now_ms)?
+                request_flush(db, &stored.subscription.member, now_ms)?;
             }
             RegistrationEffect::Cancel { cascade: false } => {
                 db.execute(

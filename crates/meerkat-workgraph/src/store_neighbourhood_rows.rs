@@ -716,11 +716,23 @@ async fn a_joined_record_the_machine_cannot_class_is_held_to_the_same() {
         let events_before = events().await.len();
         let before = stored(&service, &parent).await;
 
+        // A claim needs this child's join, even with other work open.
+        let claim = claimed(&service, &parent).await;
+        assert!(
+            matches!(claim, Err(WorkGraphError::Store(_))),
+            "a live claim needs the complete join: {claim:?}"
+        );
+        assert_eq!(stored(&service, &parent).await, before);
+        assert_eq!(events().await.len(), events_before);
+
         let answered = closed_as(&service, &parent, "completed").await;
         if open_beside {
             answered.expect("the close beside open work");
             let events = events().await;
             let last = events.last().expect("the last event");
+            assert!(!last.facts.iter().any(|fact| matches!(
+                fact, WorkGraphFact::ItemReady { item_id, .. } if item_id == &parent.id
+            )));
             assert_eq!(last.kind, WorkGraphEventKind::Closed);
             assert_eq!(last.item_id.as_ref(), Some(&parent.id));
             assert!(

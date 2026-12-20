@@ -3611,7 +3611,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 
     async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
-        Ok(self.inner.read().await.list_items(&filter))
+        self.inner.read().await.list_items(&filter)
     }
 
     async fn read_namespace_graph(
@@ -3658,7 +3658,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         filter: WorkItemFilter,
     ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
         let guard = self.inner.read().await;
-        let items = guard.list_items(&filter);
+        let items = guard.list_items(&filter)?;
         let targets = guard.targets_of(&items);
         Ok((items, targets))
     }
@@ -5493,7 +5493,7 @@ impl MemoryWorkGraphState {
 
     /// The items `filter` selects, most recently updated first, cut at its
     /// limit.
-    fn list_items(&self, filter: &WorkItemFilter) -> Vec<WorkItem> {
+    fn list_items(&self, filter: &WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
         // Most recently updated first, so a limit keeps the newest items.
         let compare = |left: &WorkItem, right: &WorkItem| {
             right
@@ -5503,11 +5503,11 @@ impl MemoryWorkGraphState {
         };
         if let Some(limit) = filter.limit {
             let mut items = Vec::with_capacity(limit.min(1024));
-            for item in self
-                .items
-                .values()
-                .filter(|item| item_matches_filter(item, filter))
-            {
+            for item in self.items.values() {
+                if !item_matches_filter(item, filter)? {
+                    continue;
+                }
+
                 let index = items
                     .binary_search_by(|existing| compare(existing, item))
                     .unwrap_or_else(|index| index);
@@ -5518,16 +5518,16 @@ impl MemoryWorkGraphState {
                     }
                 }
             }
-            return items;
+            return Ok(items);
         }
-        let mut items = self
-            .items
-            .values()
-            .filter(|item| item_matches_filter(item, filter))
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut items = Vec::new();
+        for item in self.items.values() {
+            if item_matches_filter(item, filter)? {
+                items.push(item.clone());
+            }
+        }
         items.sort_by(compare);
-        items
+        Ok(items)
     }
 
     /// One namespace's items and edges, with the time they were observed.
@@ -6324,33 +6324,28 @@ fn execution_binding_matches_filter(
 /// Whether `item` is one `filter` selects: the one rule of the built-in
 /// stores' item list, and of the service where it selects a reader's rows
 /// from an observation of the namespace it already holds.
-pub(crate) fn item_matches_filter(item: &WorkItem, filter: &WorkItemFilter) -> bool {
-    if let Some(realm_id) = &filter.realm_id
-        && &item.realm_id != realm_id
+pub(crate) fn item_matches_filter(
+    item: &WorkItem,
+    filter: &WorkItemFilter,
+) -> Result<bool, WorkGraphError> {
+    if filter
+        .realm_id
+        .as_ref()
+        .is_some_and(|realm| realm != &item.realm_id)
+        || (!filter.all_namespaces
+            && filter
+                .namespace
+                .as_ref()
+                .is_some_and(|namespace| namespace != &item.namespace))
     {
-        return false;
+        return Ok(false);
     }
-    if !filter.all_namespaces
-        && let Some(namespace) = &filter.namespace
-        && &item.namespace != namespace
-    {
-        return false;
-    }
-    if !filter.statuses.is_empty() && !filter.statuses.contains(&item.status) {
-        return false;
-    }
-    // The terminality verdict (which lifecycle phases are terminal) is a machine
-    // fact owned by WorkGraphLifecycleMachine, not this filter. We drive the
-    // machine's ClassifyTerminality over the item's recovered state and mirror the
-    // verdict, failing closed: an item the machine cannot classify is treated as
-    // terminal so it is never surfaced as live work when terminals are excluded.
-    if !filter.include_terminal && WorkGraphMachine::classify_terminality(item).unwrap_or(true) {
-        return false;
-    }
-    filter
-        .labels
-        .iter()
-        .all(|label| item.labels.contains(label))
+    WorkGraphMachine::matches_work_set(
+        item,
+        &filter.statuses,
+        &filter.labels,
+        filter.include_terminal,
+    )
 }
 
 /// The derived facts of one item write, read from every item and edge of
@@ -6426,32 +6421,39 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     items.push(current.clone());
     let scoped_edges = joined_edges;
 
-    let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
-    let previous_ready = previous
-        .map(|item| item_ready_with_graph(item, event.at, &items, scoped_edges))
-        .transpose()?
-        .unwrap_or(false);
-    let previous_expired_claim = previous
-        .and_then(|item| item.claim.as_ref())
-        .filter(|claim| claim.expiry_observed_at.is_none())
-        .and_then(|claim| claim.lease_expires_at)
-        .is_some_and(|lease_expires_at| lease_expires_at <= event.at);
-    if (current_ready && !previous_ready)
-        || (matches!(event.kind, WorkGraphEventKind::Claimed) && previous_ready)
-        || (matches!(event.kind, WorkGraphEventKind::Released)
-            && previous_expired_claim
-            && current_ready)
-        || (matches!(event.kind, WorkGraphEventKind::ReadinessObserved) && current_ready)
-    {
-        push_fact_once(
-            event,
-            WorkGraphFact::ItemReady {
-                item_id: current.id.clone(),
-                item_revision: previous
-                    .filter(|_| matches!(event.kind, WorkGraphEventKind::Claimed))
-                    .map_or(current.revision, |item| item.revision),
-            },
-        );
+    let current_terminal = WorkGraphMachine::classify_terminality(current)?;
+    // ItemReady describes live work. Once the owner has witnessed this
+    // item's end, its own readiness cannot contribute a fact. Do not
+    // demand a child-join verdict just to discard it on close. A parent
+    // that may become ready and the namespace still need their own facts.
+    if !current_terminal {
+        let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
+        let previous_ready = previous
+            .map(|item| item_ready_with_graph(item, event.at, &items, scoped_edges))
+            .transpose()?
+            .unwrap_or(false);
+        let previous_expired_claim = previous
+            .and_then(|item| item.claim.as_ref())
+            .filter(|claim| claim.expiry_observed_at.is_none())
+            .and_then(|claim| claim.lease_expires_at)
+            .is_some_and(|lease_expires_at| lease_expires_at <= event.at);
+        if (current_ready && !previous_ready)
+            || (matches!(event.kind, WorkGraphEventKind::Claimed) && previous_ready)
+            || (matches!(event.kind, WorkGraphEventKind::Released)
+                && previous_expired_claim
+                && current_ready)
+            || (matches!(event.kind, WorkGraphEventKind::ReadinessObserved) && current_ready)
+        {
+            push_fact_once(
+                event,
+                WorkGraphFact::ItemReady {
+                    item_id: current.id.clone(),
+                    item_revision: previous
+                        .filter(|_| matches!(event.kind, WorkGraphEventKind::Claimed))
+                        .map_or(current.revision, |item| item.revision),
+                },
+            );
+        }
     }
     if previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed) {
         for edge in scoped_edges.iter().filter(|edge| {
@@ -6502,7 +6504,6 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
         }
     }
 
-    let current_terminal = WorkGraphMachine::classify_terminality(current)?;
     let newly_terminal = previous
         .map(|previous| {
             WorkGraphMachine::classify_terminality(previous)
@@ -6782,19 +6783,8 @@ pub(crate) fn child_join_disposition_with_graph(
     let children = edges
         .iter()
         .filter(|edge| edge.kind == crate::types::WorkEdgeKind::Parent && edge.to_id == item.id)
-        .filter_map(|edge| items.iter().find(|candidate| candidate.id == edge.from_id));
-    let mut active = 0u64;
-    let mut failed = 0u64;
-    let mut cancelled = 0u64;
-    for child in children {
-        match child.status {
-            crate::types::WorkStatus::Completed => {}
-            crate::types::WorkStatus::Failed => failed = failed.saturating_add(1),
-            crate::types::WorkStatus::Cancelled => cancelled = cancelled.saturating_add(1),
-            _ => active = active.saturating_add(1),
-        }
-    }
-    WorkGraphMachine::classify_child_join(item, active, failed, cancelled)
+        .map(|edge| items.iter().find(|candidate| candidate.id == edge.from_id));
+    WorkGraphMachine::child_join_for(item, children)
 }
 
 pub(crate) fn unresolved_blocker_count_with_graph(
@@ -12301,7 +12291,7 @@ fn list_sqlite_item_rows<R>(
     let mut items = Vec::new();
     for row in rows {
         let row = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if item_matches_filter(item(&row), filter) {
+        if item_matches_filter(item(&row), filter)? {
             items.push(row);
             if filter.limit.is_some_and(|limit| items.len() >= limit) {
                 break;

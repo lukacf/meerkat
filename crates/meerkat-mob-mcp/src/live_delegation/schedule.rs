@@ -593,25 +593,32 @@ impl VoiceWorkGraph {
             .iter()
             .filter(|item| item.labels.contains(&channel_label) && item.status == WorkStatus::Open)
         {
-            let unresolved = snapshot
+            let mut failed = Vec::new();
+            let mut waiting = false;
+            for edge in snapshot
                 .edges
                 .iter()
                 .filter(|edge| edge.kind == WorkEdgeKind::Blocks && edge.to_id == item.id)
-                .filter_map(|edge| items_by_id.get(&edge.from_id).copied())
-                .filter(|blocker| blocker.status != WorkStatus::Completed)
-                .collect::<Vec<_>>();
-            if !unresolved.is_empty()
-                && unresolved.iter().all(|blocker| {
-                    matches!(blocker.status, WorkStatus::Failed | WorkStatus::Cancelled)
-                })
             {
-                blockers_failed.insert(
-                    item.id.clone(),
-                    unresolved
-                        .into_iter()
-                        .map(|blocker| (blocker.id.clone(), blocker.title.clone()))
-                        .collect(),
-                );
+                let Some(blocker) = items_by_id.get(&edge.from_id).copied() else {
+                    waiting = true;
+                    break;
+                };
+                match meerkat::WorkGraphMachine::terminal_outcome(blocker)
+                    .map_err(|error| format!("voice work blocker observation failed: {error}"))?
+                {
+                    Some(meerkat::WorkItemEnd::Completed) => {}
+                    Some(meerkat::WorkItemEnd::Failed | meerkat::WorkItemEnd::Cancelled) => {
+                        failed.push((blocker.id.clone(), blocker.title.clone()));
+                    }
+                    None => {
+                        waiting = true;
+                        break;
+                    }
+                }
+            }
+            if !waiting && !failed.is_empty() {
+                blockers_failed.insert(item.id.clone(), failed);
             }
         }
         Ok(ChannelReadiness {
@@ -632,19 +639,18 @@ impl VoiceWorkGraph {
             .map_err(|error| format!("voice work snapshot failed: {error}"))?;
         let label = channel_work_label(channel_id);
         let operation = operation_id.to_string();
-        Ok(snapshot
-            .items
-            .into_iter()
-            .find(|item| {
-                !matches!(
-                    item.status,
-                    WorkStatus::Completed | WorkStatus::Failed | WorkStatus::Cancelled
-                ) && item.labels.contains(&label)
-                    && item.evidence_refs.iter().any(|evidence| {
-                        evidence.kind == OPERATION_EVIDENCE_KIND && evidence.id == operation
-                    })
-            })
-            .map(|item| item.id))
+        for item in snapshot.items {
+            if item.labels.contains(&label)
+                && item.evidence_refs.iter().any(|evidence| {
+                    evidence.kind == OPERATION_EVIDENCE_KIND && evidence.id == operation
+                })
+                && !meerkat::WorkGraphMachine::classify_terminality(&item)
+                    .map_err(|error| format!("voice work observation failed: {error}"))?
+            {
+                return Ok(Some(item.id));
+            }
+        }
+        Ok(None)
     }
 
     /// Claim `item` for the exact worker about to run it.
@@ -773,10 +779,13 @@ impl VoiceWorkGraph {
                 ));
             }
         };
-        if matches!(
-            current.status,
-            WorkStatus::Completed | WorkStatus::Failed | WorkStatus::Cancelled
-        ) {
+        if meerkat::WorkGraphMachine::classify_terminality(&current).map_err(|error| {
+            WorkItemCloseFailure::from_error(
+                WorkItemClosePhase::Read,
+                &error,
+                format!("voice work item {item} terminality unavailable"),
+            )
+        })? {
             return Ok(WorkItemCloseOutcome::AlreadyTerminal);
         }
         if let Some(summary) = result_summary.filter(|summary| !summary.trim().is_empty()) {

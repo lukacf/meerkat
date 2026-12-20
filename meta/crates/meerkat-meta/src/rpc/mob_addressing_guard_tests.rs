@@ -1790,7 +1790,7 @@ const NOT_YET: PerMobReads = Some(false);
 const READS_PER_MOB: PerMobReads = Some(true);
 
 /// Not a route of one mob: the request doors take their mob per method,
-/// and the blob route is the host's.
+/// and host services resolve no mob.
 const NOT_ONE_MOBS_ROUTE: PerMobReads = None;
 
 /// Every route of the console's router: its path, the handler the router
@@ -1904,6 +1904,14 @@ const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
         RouteMob::HostFact,
         NOT_ONE_MOBS_ROUTE,
     ),
+    // A signed provider event correlates a preparation on this host by
+    // reference. It cannot select a mob or address a member.
+    (
+        "/console/voice/transport-connected",
+        "crate::console_voice::instant::webhook",
+        RouteMob::HostFact,
+        NOT_ONE_MOBS_ROUTE,
+    ),
     // The Console's MCP door, mounted where the host switched it on. A
     // request door too: each of its tools is one Console method, answered by
     // the tail of `POST /console/rpc` (`console_rpc_for_caller`), which takes
@@ -2012,7 +2020,7 @@ fn router_mounts(text: &str) -> usize {
 /// a route added to any of them changes its count here, and is given the
 /// mob it serves in the same change.
 const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
-    ("http_console.rs", 23),
+    ("http_console.rs", 24),
     (FILES, 2),
     ("http_flow_editor.rs", 9),
     ("http_sse.rs", 4),

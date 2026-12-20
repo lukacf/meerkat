@@ -136,10 +136,16 @@ function RegistryListing({ item }) {
 }
 
 export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false,
-  running = false, live = false, livePackages = false, canStop = false, packageSearch = false }) {
+  running = false, live = false, livePackages = false, liveSlack = false, canStop = false, packageSearch = false }) {
   const publicOnly = running && !canStop && !livePackages;
   const packagesOnly = running && !canStop && !live && !signIn;
-  const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
+  // A host without live account setup may offer Slack after a stop.
+  // An occupied Slack slot stays occupied across restarts.
+  const allowSlack = liveSlack || (canStop && !signIn);
+  const { keyword = "", fromFinder, next, emptyPage } = registry;
+  // A controls refresh can change availability while a page is open.
+  const eligible = item => !item.endpoint || !slackAddress(item.endpoint) || (allowSlack && item.endpoint === slackEndpoint);
+  const listings = running ? registry.listings?.filter(eligible) : registry.listings;
   const [searchNumber, setSearchNumber] = useState(0);
   const finder = packageSearch && packageFinderAvailable(packageSearch.services);
   const exhausted = remaining === 0;
@@ -165,7 +171,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       // Both kinds share one running request and its continuation. Stopped
       // setup searches within the source type the operator already chose.
       const results = running ? [
-        ...(canStop ? result.listings : packagesOnly ? [] : result.listings.filter(item => !slackAddress(item.endpoint))),
+        ...(packagesOnly ? [] : result.listings.filter(eligible)),
         ...(publicOnly ? [] : result.packages ?? []),
       ]
         : packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
@@ -216,7 +222,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       {running ? <Action onClick={() => choose(item)}>Keep package for setup</Action>
         : <Action disabled={!packageSearch.clean} onClick={() => choose(item)}>Fill archive URL and directory digest</Action>}
     </div> : <div key={listingKey(item)}>
-      {running && <strong>Public server</strong>}
+      {running && <strong>{slackAddress(item.endpoint) ? "Slack · Sign-in required" : "Public server"}</strong>}
       <RegistryListing item={item} />
       <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)}
         onClick={() => choose(running ? item : item.endpoint)}>{running ? "Keep for setup" : "Use this address"}</Action>
@@ -322,6 +328,15 @@ function PublicRead({ draft, change, inventory, discover, run, selectUrl, useSig
     {!switchToSlack && !draft.publicSearch &&
       <ColonyFinder services={services} run={run} finderReview={finderReview} draft={draft} listed={listed} change={change} />}
     {draft.finderLead && <LinkedSuggestion draft={draft} change={change} />}
+  </>;
+}
+
+export function SlackRegistration({ account, slack, children }) {
+  return <>
+    <p>Slack account · <code><bdi>{account}</bdi></code> · App <code>{slack.app_id}</code> · Client <code>{slack.client_id}</code></p>
+    <p>Registered callback · <code>{slackCallback(slack.callback_port)}</code></p>
+    {children}
+    <SlackScope />
   </>;
 }
 
@@ -453,6 +468,10 @@ function SlackRead({ draft, change, optional, scope, live }) {
   </>;
 }
 
+function slackDraft() {
+  return { source: "slack", kind: "slack", browser_prompt: true };
+}
+
 function Source({ scope, services, draft, replace, optional, selected, registryLead, live = false, ...actions }) {
   const { kind, hosted } = draft;
   const keptPackage = registryLead?.archive_url && packageAllowed(services, optional) ? registryLead : undefined;
@@ -470,7 +489,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
   const choose = source => {
     const [type, index] = source.split(":");
     if (type === "hosted") replace({ source, kind: type, ...services.hosted[index] });
-    else if (type === "slack") replace({ source, kind: type, browser_prompt: true });
+    else if (type === "slack") replace(slackDraft());
     else if (type === "profile") {
       const profile = services.profiles[index];
       replace({ source, kind: "public", profile, url: profile.endpoint, operation: profile.operation });
@@ -570,29 +589,45 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
 
 // Reuse the stopped host’s binding format without carrying over setup
 // privileges, search suggestions or any private sign-in state.
-export function LiveAccount({ scope, services, run, endpoint }) {
+export function LiveAccount({ scope, services, run, endpoint, keyword }) {
   const { identity: member, operation, resource, purpose } = scope;
   const read = { member, operation, resource, purpose };
-  const [draft, replace] = useState(() => endpoint && !slackAddress(endpoint)
-    ? { kind: "oauth", source: "oauth", url: endpoint } : {});
+  const panel = useRef(null);
+  // A registry entry can select the built-in form, never provide any of
+  // its registration, workspace, channel or account fields.
+  const keptSlack = services.slack && endpoint === slackEndpoint;
+  const [draft, replace] = useState(() => {
+    if (keptSlack) return slackDraft();
+    if (endpoint && !slackAddress(endpoint)) return { kind: "oauth", source: "oauth", url: endpoint };
+    return {};
+  });
+  function openSlack() {
+    replace(slackDraft());
+    panel.current.open = true;
+    panel.current.querySelector("summary").focus();
+  }
   let binding, error;
   if (draft.confirmed) {
     try {
       [binding] = prepareReads({ ...services, required: [], optional: [read] }, [draft]).bindings;
     } catch (failure) { error = failure.message; }
   }
-  return <details aria-label="Account service setup">
-    <summary>Add a service with sign-in without stopping</summary>
-    <p>Review the source first. Then sign in and grant access separately under Service access.
-      An existing member may need a rebuild before it can use the service.</p>
-    <Source live optional scope={read} services={services} draft={draft} replace={replace} run={run} />
-    {error && <p role="alert">{error}</p>}
-    <Action disabled={!binding} onClick={() => {
-      replace({ ...draft, confirmed: false });
-      run({ action: "add_account_read", member, read_operation: operation, resource, purpose,
-        binding_json: JSON.stringify(binding) });
-    }}>Review account read for <bdi>{member}</bdi></Action>
-  </details>;
+  return <>
+    {services.slack && !endpoint && !draft.source && keyword?.toLowerCase() === "slack" &&
+      <Action onClick={openSlack}>Use built-in Slack channel history</Action>}
+    <details ref={panel} open={keptSlack || undefined} aria-label="Account service setup">
+      <summary>Add a service with sign-in without stopping</summary>
+      <p>Review the source first. Then sign in and grant access separately under Service access.
+        An existing member may need a rebuild before it can use the service.</p>
+      <Source live optional scope={read} services={services} draft={draft} replace={replace} run={run} />
+      {error && <p role="alert">{error}</p>}
+      <Action disabled={!binding} onClick={() => {
+        replace({ ...draft, confirmed: false });
+        run({ action: "add_account_read", member, read_operation: operation, resource, purpose,
+          binding_json: JSON.stringify(binding) });
+      }}>Review account read for <bdi>{member}</bdi></Action>
+    </details>
+  </>;
 }
 
 function Review({ prepared, services, edit, run }) {
@@ -660,13 +695,10 @@ function ReviewedSources({ rows, services }) {
     </>}
     {row.server && <>
       <p>{row.server} · {row.url ?? hostedSource(services, row.hosted).endpoint} · {row.raw_operation}</p>
-      {row.slack ? <>
-        <p>Slack account · <code>{row.account}</code> · App <code>{row.slack.app_id}</code> · Client <code>{row.slack.client_id}</code></p>
-        <p>Registered callback · <code>{slackCallback(row.slack.callback_port)}</code></p>
+      {row.slack ? <SlackRegistration account={row.account} slack={row.slack}>
         {row.slack.browser_prompt ? <SlackPrompt /> :
           <p>Private client secret file on the host · <code><bdi>{row.slack.secret_file}</bdi></code></p>}
-        <SlackScope />
-      </> : <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>}
+      </SlackRegistration> : <p>{row.account ? <>Account subject · <code>{row.account}</code></> : "No account"}</p>}
       {row.public_definition_sha256 && <>
         <p>{publicResultLimit(row)}</p>
         <p>Definition SHA-256 <code>{row.public_definition_sha256}</code></p>
@@ -861,7 +893,7 @@ function newReadKey(hint, services, addition, registryLead) {
       addition?.retry_sha256 || services.interrupted ||
       (!validProposedRead(hint) && !validManualRead(hint)) || !services.extend_members?.includes(hint.identity)) return null;
   // A change of purpose cannot create another read for an existing target.
-  if ([...services.required, ...(services.optional ?? [])].some(row => row.member === hint.identity &&
+  if ([...services.required, ...(services.optional ?? []), ...(services.live_reads ?? [])].some(row => row.member === hint.identity &&
       row.operation === hint.operation && row.resource === hint.resource)) return null;
   return JSON.stringify([epoch, hint.manual, hint.identity, hint.operation, hint.resource, hint.purpose, hint.public_search,
     registryLead && registryKey(registryLead)]);
@@ -905,7 +937,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
   const lead = services.allow_public === true && (validRegistryLead(registryLead) ||
     (services.allow_packages === true && services.package_node_missing !== true && validRegistryPackage(registryLead)))
     ? registryLead : undefined;
-  const proposalKey = newReadKey(requestedRead, services, addition, lead);
+  const proposalKey = valid && newReadKey(requestedRead, services, addition, lead);
   const newRead = !addition?.pending && proposalKey;
   const copied = newRead && creating === newRead;
   const selected = extension
@@ -1108,7 +1140,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
         {ready && <p role="status">{newRead
           ? <>Deploy now to keep the existing setup without adding {requestedRead.manual ? "your read" : "the proposed read"}.</>
           : <>Ready to deploy. The host checks required operations during startup.
-            {!!optional.length && " Review optional access after deployment."}</>}</p>}
+            {!!(optional.length || services.live_reads?.length) && " Review optional access after deployment."}</>}</p>}
         {uncertain && <p>Check the account again before deploying.</p>}
       </>}
     </fieldset>

@@ -3,7 +3,7 @@ import { WorkbookExport } from "./colony-workbook.jsx";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
-import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
+import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit, SlackRegistration } from "./colony-services.jsx";
 import { finderAvailable, LiveFinder, visibleJson } from "./colony-finder.jsx";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
@@ -257,7 +257,7 @@ function PublicPreview({ url, scope, previousRequest }) {
   const [definition, setDefinition] = useState(null);
   const domain = endpointHost(url);
   if (!domain) return null;
-  if (slackAddress(url)) return <p>Use Slack channel history during setup. Slack needs a registered account.</p>;
+
   const confirm = `inspect ${domain}`;
   function discover() {
     setPermission("");
@@ -360,19 +360,24 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
         <Action onClick={() => keep(null)}>Remove package</Action>
       </> : lead ? <>
         <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
-        {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} scope={scope}
-          previousRequest={registry?.finderRequest} />}
+        {slackAddress(lead.endpoint)
+          ? <p>{lookup.accounts?.slack
+            ? "Use Slack channel history below. Verify the built-in Slack address and register your app."
+            : "Slack channel history requires a registered app. Review setup after stopping the colony."}</p>
+          : lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} scope={scope}
+            previousRequest={registry?.finderRequest} />}
         <Action onClick={() => keep(null)}>Remove address</Action>
       </> : registryCount(lookup.remaining) && <>
         {/* Searches retain the Finder request. A manual edit drops it, so
             another suggestion can replace only a Finder-supplied keyword. */}
         {lookup.remaining > 0 && (!registry?.keyword || registry.finderRequest) &&
           <LiveFinder finder={lookup.finder} publicSearch={scope.public_search} change={update} />}
-        <Registry running live={lookup.live} livePackages={lookup.livePackages} signIn={!!lookup.accounts} canStop={lookup.canStop}
+        <Registry running live={lookup.live} livePackages={lookup.livePackages} liveSlack={lookup.accounts?.slack}
+          signIn={!!lookup.accounts} canStop={lookup.canStop}
           registry={registry} update={update} select={keep} run={lookup.run} remaining={lookup.remaining} />
       </>}
       {lookup.accounts && !lead?.archive_url && <LiveAccount key={JSON.stringify([lookup.accounts, lead?.endpoint])}
-        scope={scope} services={lookup.accounts} endpoint={lead?.endpoint} run={lookup.run} />}
+        scope={scope} services={lookup.accounts} endpoint={lead?.endpoint} keyword={registry?.keyword} run={lookup.run} />}
       {lookup.livePackages && !lead?.endpoint && <>
         <p>Check this read with the host before selecting a package. This step won’t download, install or launch code.</p>
         <Action onClick={begin}>Set up a package without stopping</Action>
@@ -573,7 +578,7 @@ function MemberServices({ identity, origin, controls, disabled, onPrepareRead, s
   const canAdd = (onPrepareRead || lookup?.live || lookup?.livePackages || lookup?.accounts) && !!controls.missing_reads;
   if (!rows.length && !canAdd) return null;
   const planned = canAdd ? controls.missing_reads.filter(scope => scope.identity === identity) : [];
-  return <details>
+  return <details aria-label={`Services for ${identity}`}>
     <summary>{canAdd ? "Missing a service?" : "Check this member’s services"}</summary>
     {rows.length > 0 && <>
       <p>Already configured for <strong><bdi>{identity}</bdi></strong>. Check access without stopping the colony.</p>
@@ -945,10 +950,11 @@ function AdditionDetails({ details }) {
   return <>
     {details.operation === "add_account_read" ? <>
       <p>Server · <code>{details.server}</code> · <code>{details.raw_operation}</code> at <code>{details.url}</code></p>
-      <p>Account · <code><bdi>{details.account}</bdi></code></p>
+      {details.slack ? <SlackRegistration account={details.account} slack={details.slack}>
+        <p>This uses the destination’s only Slack read. After approval, choose Review Slack secret setup under Service access.
+          Enter the secret only in the host’s protected window.</p>
+      </SlackRegistration> : <p>Account · <code><bdi>{details.account}</bdi></code></p>}
       {details.hosted && <p>Library SHA-256 · <code>{details.hosted.library_digest}</code></p>}
-      {details.slack && <p>After approval, choose Review Slack secret setup under Service access.
-        Enter the secret only in the host’s protected window.</p>}
       <p>Sign in separately. The member may need a rebuild after the grant.</p>
       <p>Fixed public arguments</p>
     </> : details.operation === "add_installed_read" ? <>
@@ -1352,6 +1358,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setError("The workflow changed. Check the current recipients before starting a new run.");
       }
       if (!registryCount(next.registry_remaining)) setKept(new Map());
+      else if (next.live_account_reads === true && next.live_slack_available !== true) {
+        // Another window may have filled the only slot since this selection.
+        setKept(current => new Map([...current].filter(([, { item }]) => !item.endpoint || !slackAddress(item.endpoint))));
+      }
       setControls(next);
     } catch (failure) {
       if (finding) {

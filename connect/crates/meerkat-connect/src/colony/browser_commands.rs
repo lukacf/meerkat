@@ -1066,8 +1066,12 @@ impl<'a> Host<'a> {
     async fn apply(&self, effect: Effect<'_>) -> Result<String> {
         let message = match effect {
             Effect::AddAccountRead(row) => {
+                let slack = row["source"].get("slack").is_some();
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
                 Box::pin(live.commit(row)).await.map_err(|_| "The account read could not be confirmed. Refresh the colony before retrying.")?;
+                if slack {
+                    return Ok("Slack read saved for the next member build. Choose Review Slack secret setup under Service access, then sign in and review access separately.".into());
+                }
                 return Ok("Account read saved for the next member build. Sign in and review access separately. A running member may need a rebuild.".into());
             }
             Effect::AddPublicRead(row) | Effect::AddInstalledRead(row) => {

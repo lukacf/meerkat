@@ -711,17 +711,40 @@ async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp
 
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
 async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path):
+    binding = {"kind": "oauth", "url": "https://calendar.invalid/private/mcp",
+               "account": "reviewed-account", "operation": "calendar_read",
+               "public_arguments": {"calendar": "release-week"}, "confirm": "read"}
+    await _running_account_read(tmp_path, binding, origin="https://calendar.invalid",
+                                route={"url": binding["url"], "raw_operation": binding["operation"]},
+                                arguments=binding["public_arguments"], private=(binding["account"], "/private/mcp"))
+
+
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_running_slack_read_requires_protected_setup_before_sign_in_and_grant(tmp_path):
+    settings = {"app_id": "AEXAMPLE", "client_id": "123.456", "callback_port": 3118, "browser_prompt": True}
+    binding = {"kind": "slack", "slack": settings, "account": "TWORK:UREADER",
+               "channel": "CNEWS", "limit": 30, "confirm": "read"}
+    await _running_account_read(tmp_path, binding, origin="https://mcp.slack.com",
+                                route={"url": "https://mcp.slack.com/mcp", "raw_operation": "slack_read_channel",
+                                       "slack": settings},
+                                arguments={"channel_id": "CNEWS", "limit": 30},
+                                private=("TWORK", "UREADER", settings["app_id"], settings["client_id"]))
+
+
+async def _running_account_read(tmp_path, binding, *, origin, route, arguments, private):
     home = tmp_path.resolve()
     client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None,
                           colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
     team = _team()
-    scope = {"member": "editor:main", "read_operation": "documents.read",
-             "resource": "release-calendar", "purpose": "check-dates"}
-    missing = {"identity": scope["member"], "operation": scope["read_operation"],
-               "resource": scope["resource"], "purpose": scope["purpose"]}
-    binding = {"kind": "oauth", "url": "https://calendar.invalid/private/mcp",
-               "account": "reviewed-account", "operation": "calendar_read",
-               "public_arguments": {"calendar": "release-week"}, "confirm": "read"}
+    slack = binding["kind"] == "slack"
+    declared = {"member": "editor:main", "operation": "documents.read",
+                "resource": "release-calendar", "purpose": "check-dates"}
+    missing = {"identity": declared["member"], "operation": declared["operation"],
+               "resource": declared["resource"], "purpose": declared["purpose"]}
+    # OAuth fills the skipped slot. Slack adds a new read alongside it.
+    requested = {**declared, "resource": "release-updates"} if slack else declared
+    scope = {"member": requested["member"], "read_operation": requested["operation"],
+             "resource": requested["resource"], "purpose": requested["purpose"]}
     addition = {**scope, "binding_json": json.dumps(binding)}
     instance = exited = None
 
@@ -736,25 +759,34 @@ async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path
 
     async def check_signed_out(details):
         controls = await command("controls")
-        assert controls["missing_reads"] == [] and controls["public_read_tools"] == []
+        assert controls["missing_reads"] == ([missing] if slack else [])
+        assert controls["public_read_tools"] == []
         assert not controls["runs"] and not controls["schedules"]
         row, = controls["reads"]
-        assert {key: row[key] for key in missing} == missing
+        assert {key: row[key] for key in missing} == {**missing, "resource": requested["resource"]}
         assert row["live_account"] and row["account_phase"] == "authorization_required"
         assert row["gated"] and row["complete"] and not row["active"]
-        assert row["origin"] == "https://calendar.invalid" and row["server"] == details["server"]
-        assert row["tool"] == details["tool"] and row["public_arguments"] == binding["public_arguments"]
+        assert row["origin"] == origin and row["server"] == details["server"]
+        assert row["tool"] == details["tool"] and row["public_arguments"] == arguments
         assert row["target"] == {"kind": "mcp_server", "server": row["server"], "tools": [row["tool"]]}
         assert "can_verify_inputs" not in row and "can_retire" not in row
-        assert binding["account"] not in json.dumps(controls) and "/private/mcp" not in json.dumps(controls)
+        for value in private:
+            assert value not in json.dumps(controls)
         read = {"identity": row["identity"], "tool": row["tool"]}
         for wrong in ({"identity": "research:main"}, {"tool": row["server"]}):
             assert "error" in await command("review", operation="account", **{**read, **wrong})
         for operation in ("grant", "verify_inputs", "respawn"):
             assert "error" in await command("review", operation=operation, **read)
-        # Review local readiness only. Never confirm a login or contact the service.
-        for operation in ("account", "login"):
+        assert controls["live_slack_available"] is (not slack)
+        if slack:
+            assert row["slack_prompt"] is True and row["can_set_slack"] is True
+            assert "can_reload_slack" not in row
+            for operation in ("login", "reload_slack"):
+                assert "error" in await command("review", operation=operation, **read)
+        # Cancel before opening a protected prompt or contacting the service.
+        for operation in ("account", "set_slack" if slack else "login"):
             offer = await command("review", operation=operation, **read)
+            assert offer["details"]["operation"] == operation
             assert offer["details"]["read"] == row
             assert "message" in await command("cancel", review_id=offer["review_id"])
         assert (await command("controls"))["reads"] == [row]
@@ -767,14 +799,20 @@ async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path
         await plan.setup({"action": "authorize", "review_id": preview["review_id"],
                           "destination_sha256": preview["destination_sha256"], "confirm": team.project})
         base, = plan.services["saved_sources"]
+        assert "live_reads" not in plan.services
         exited = await plan.deploy(str(uuid4()))
         original = await _running(client, team.digest, exited)
         instance = original["instance"]
         before = await command("controls")
         assert before["live_account_reads"] is True and before["missing_reads"] == [missing]
+        assert before["live_slack_available"] is True
         assert before["reads"] == []
-        for wrong in ({"purpose": "other"}, {"binding_json": json.dumps({**binding, "confirm": "login"})}):
+        for wrong in ({"resource": declared["resource"], "purpose": "other"},
+                      {"binding_json": json.dumps({**binding, "confirm": "login"})}):
             assert "error" in await command("add_account_read", **{**addition, **wrong})
+        if slack:
+            unprotected = {**binding, "slack": {**binding["slack"], "browser_prompt": False}}
+            assert "error" in await command("add_account_read", **scope, binding_json=json.dumps(unprotected))
         cancelled = await command("add_account_read", **addition)
         assert "message" in await command("cancel", review_id=cancelled["review_id"])
         stale = await command("add_account_read", **addition)
@@ -786,11 +824,15 @@ async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path
         assert details["deployment"] and details["server"] != details["tool"]
         assert details == {**scope, "operation": "add_account_read", "deployment": details["deployment"],
                            "tool": details["tool"], "server": details["server"], "session": details["session"],
-                           "url": binding["url"], "account": binding["account"], "raw_operation": binding["operation"],
-                           "arguments_json": '{"calendar":"release-week"}'}
+                           **route, "account": binding["account"],
+                           "arguments_json": json.dumps(arguments, separators=(",", ":"))}
         pending = await command("controls")
         assert pending["reads"] == [] and pending["missing_reads"] == [missing]
-        assert "message" in await command("confirm", review_id=review["review_id"])
+        assert "live_slack_available" not in pending
+        confirmed = await command("confirm", review_id=review["review_id"])
+        assert "message" in confirmed
+        if slack:
+            assert "Review Slack secret setup" in confirmed["message"]
         assert "error" in await command("confirm", review_id=review["review_id"])
         assert "error" in await command("add_account_read", **addition)
         row = await check_signed_out(details)
@@ -801,13 +843,19 @@ async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path
         try:
             services = restored.services
             assert services["ready"] and services["destination_sha256"] == preview["destination_sha256"]
-            assert not services["additions_sha256"] and services["addition"] is None
+            assert not services["additions_sha256"]
+            saved = {**requested, "tool": row["tool"]}
+            if slack:
+                assert services["live_reads"] == [saved]
+                slot, = services["addition"]["missing"]
+                assert {key: slot[key] for key in declared} == declared
+            else:
+                assert "live_reads" not in services and services["addition"] is None
             assert services["saved_sources"] == [base, {
-                "kind": "account", "operator_reviewed": True, "member": scope["member"], "tool": row["tool"],
-                "operation": scope["read_operation"], "resource": scope["resource"], "purpose": scope["purpose"],
-                "origin": row["origin"]}]
-            for private in (binding["account"], "/private/mcp", binding["operation"], "release-week"):
-                assert private not in json.dumps(services)
+                **saved, "kind": "account", "operator_reviewed": True, "origin": row["origin"]}]
+            for value in (*private, route["raw_operation"], *arguments.values()):
+                if isinstance(value, str):
+                    assert value not in json.dumps(services)
             exited = await restored.deploy(str(uuid4()))
             running = await _running(client, team.digest, exited)
             instance = running["instance"]

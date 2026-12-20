@@ -4086,3 +4086,30 @@ test("a kept manual listing reaches only its copied read at the same host revisi
     }
   }
 });
+
+test("new live account, public and package reads survive restart without consuming a skipped slot or a file pin", async t => {
+  const live = { ...need, resource: "release-updates", tool: "events_2" };
+  const source = { ...live, kind: "account", operator_reviewed: true, origin: "https://mcp.slack.com" };
+  const current = { ...stopped, live_reads: [live], saved_sources: [savedExcerpt, source] };
+  const { document, ready, calls, render } = await mount(t, current);
+  assert.equal(ready.at(-1), true);
+  assert.match(document.body.textContent, /Optional sources \(1\).*mcp.slack.com.*events_2.*Skipped optional reads \(2\)/);
+  const verify = patch => savedSourceSummary({ ...current, ...patch });
+  const installed = { ...live, kind: "installed", operator_reviewed: true, raw_operation: "events", receipt_sha256: "c".repeat(64) };
+  for (const row of [source, { ...source, kind: "public", origin: "https://docs.example" }, installed]) {
+    const result = verify({ saved_sources: [savedExcerpt, row] });
+    assert.deepEqual(result.optional, [row]);
+    assert.equal(result.skipped.length, 2);
+  }
+  for (const patch of [{ live_reads: undefined }, { live_reads: [live, live] }, { live_reads: [{ ...live, tool: "other" }] },
+    { live_reads: [{ ...live, purpose: "other" }] }, { saved_sources: [savedExcerpt] }, { saved_sources: undefined },
+    { saved_sources: [savedExcerpt, { ...live, operator_reviewed: true, kind: "excerpt" }] },
+    { additions_sha256: ["d".repeat(64)] }]) assert.equal(verify(patch), null);
+  await render({ ...current, live_reads: [] });
+  assert.equal(ready.at(-1), false);
+  assert.match(document.body.textContent, /could not verify the saved sources/);
+  await render({ ...current, live_reads: [], saved_sources: [savedExcerpt] });
+  assert.equal(ready.at(-1), true);
+  assert.doesNotMatch(document.body.textContent, /events_2/);
+  assert.deepEqual(calls, []);
+});

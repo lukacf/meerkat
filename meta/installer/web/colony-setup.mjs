@@ -10,19 +10,26 @@ function requiredScopes(rows) {
     JSON.stringify([member, operation, resource, purpose])).sort());
 }
 
-// The portable file stays unchanged. Each additional local read must have
-// its own committed update in host order and an optional saved source.
+// The portable file stays unchanged. Stopped additions have ordered file
+// pins. New live scopes belong to the host's active tool inventory instead.
 function matchesLocalReads(services, roster, declared) {
-  const { extend_members = [], local_reads = [], additions_sha256: pins, saved_sources } = services;
-  if (!Array.isArray(extend_members) || !Array.isArray(local_reads)) return false;
-  if (!extend_members.length && !local_reads.length) return true;
+  const { extend_members = [], local_reads = [], live_reads = [], additions_sha256: pins, saved_sources } = services;
+  if (![extend_members, local_reads, live_reads].every(Array.isArray)) return false;
+  if (!extend_members.length && !local_reads.length && !live_reads.length) return true;
   const members = new Set(roster.map(row => row.identity));
   if (services.authorized !== true || new Set(extend_members).size !== extend_members.length ||
       !extend_members.every(member => members.has(member))) return false;
-  if (!local_reads.length) return true;
+  if (!local_reads.length && !live_reads.length) return true;
   if (!Array.isArray(pins) || new Set(pins).size !== pins.length || !Array.isArray(saved_sources)) return false;
   const key = row => JSON.stringify([row.member, row.operation, row.resource]);
   const scopes = new Set(declared.map(key));
+  for (const row of live_reads) {
+    if (!row || Object.keys(row).length !== 5 || !members.has(row.member) ||
+        ![row.operation, row.resource, row.purpose, row.tool].every(present) || scopes.has(key(row))) return false;
+    scopes.add(key(row));
+    if (!saved_sources.some(source => source?.operator_reviewed === true &&
+        source.tool === row.tool && key(source) === key(row) && source.purpose === row.purpose)) return false;
+  }
   let offset = 0;
   return local_reads.every(row => {
     if (!row || Object.keys(row).length !== 5 || !members.has(row.member) ||

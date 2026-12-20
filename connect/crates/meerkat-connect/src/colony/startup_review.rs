@@ -747,6 +747,10 @@ impl Review {
                 );
             }
             view["local_reads"] = json!(update.local_reads);
+            let live_reads = sources::additional_live_reads(team, &update.live_reads)?;
+            if !live_reads.is_empty() {
+                view["live_reads"] = Value::Array(live_reads);
+            }
             let has_node = public && node().is_some();
             if public && !has_node {
                 view["package_node_missing"] = json!(true);

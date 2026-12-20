@@ -254,34 +254,40 @@ the member's output, which can omit messages or contain mistakes.
 
 #### Check numbers against messages
 
-For one row per number, ask for the three columns **ID**, **Original** and
-**Value**, in that order. The writer should repeat the whole message in
-**Original** for each number. Open **Review Excel download**, paste the
-original messages into **Original messages** and select **Check pasted
-messages**. Put one message per line with a tab after the ID. The check
-runs locally and does not send the pasted text to the team.
-
-Forge skips IDs and reads ASCII digits with an optional adjacent sign
-and a decimal point between digits. It counts dates and ranges too.
-For example, `5-10` gives 5 and -10, and `1,000` gives 1 and 0. Use a
-different table layout for other conventions. A leading decimal point,
-Unicode minus sign or exponent prevents this check.
-
-A single reader can also supply the rows. Ask it to return a JSON extract
-like this, keeping the number strings in order and reporting any gaps.
+For one row per number, ask a reader to copy each message once with its
+ID and full text. Use strings for IDs, including timestamps. For example,
+a reader can return this JSON for one message with two lines.
 
 ```json
-{"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
+{"messages":[{"id":"007","text":"Sale -3\nNext +2"}],"gaps":[]}
 ```
 
-On the reader’s result, choose **Review Excel download** and then **Review
-number table**. Forge builds the rows locally from that extract alone.
-The number table is unavailable if the reader reports gaps or the numbers
-disagree with the message text. Check against the originals before saving.
+Choose **Review Excel download** and then **Review number table**.
+Forge calculates the values locally. The example produces two rows with
+the same ID and full message, one for −3 and one for 2. A message without
+numbers produces no rows. Ask the reader to record missing IDs, truncation
+or missing history in **gaps**. Reported gaps prevent a number table.
 A Slack page can omit older messages and thread replies.
 
+Check the rows against the originals. In **Original message format**,
+choose **JSON array for multiline messages** and paste the original array,
+for example `[{"id":"007","text":"Sale -3\nNext +2"}]`. For single-line
+messages you can also paste one ID, a tab and the message per line in the
+default format. Select **Check pasted messages**. The check runs locally
+and never sends pasted text to the team.
+
+Forge skips IDs and reads ASCII digits with an optional adjacent sign
+and a decimal point between digits. It counts digits in dates, links,
+mentions and ranges too. For example, `5-10` gives 5 and -10, and
+`1,000` gives 1 and 0. Use a different table layout for other conventions.
+A leading decimal point, Unicode minus sign or exponent prevents this check.
+
+Older readers can return `{"lines":[{"id":"007","original":"Sale -3","numbers":["-3"]}],"gaps":[]}`.
+Each single-line message must still match its supplied number strings exactly.
+
 If you have a separate writer, pass the reader’s extract directly to it.
-Forge compares the writer’s **ID**, **Original** and **Value** rows with
+Ask the writer to repeat the full message for each number. Forge compares
+the writer’s **ID**, **Original** and **Value** rows with
 that input when you open the writer’s Excel preview.
 
 Agreement with the reader cannot establish that the reader copied every

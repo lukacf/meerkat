@@ -4729,3 +4729,60 @@ test("losing the Slack slot preserves a different service chosen for setup", asy
   await ui.click("Refresh");
   assert.ok(ui.button("Remove address") && ui.text().includes(runningLead.endpoint));
 });
+
+const fullMessages = [{ id: "007", text: "=Sale -3\nNext +2" }, { id: "042", text: "none" }];
+
+test("Excel extracts multiline numbers locally and requires a fresh comparison after a format change", async t => {
+  const { click, button, document, edit, text, calls } = await reviewExtract(t, JSON.stringify({ messages: fullMessages, gaps: [] }));
+  await click("Review number table");
+  const cells = () => [...document.querySelectorAll(".workbook-preview td")].map(cell => cell.textContent);
+  assert.deepEqual(cells(), ["007", fullMessages[0].text, "-3", "007", fullMessages[0].text, "2"]);
+  assert.match(text(), /No independent check yet/);
+  const panel = '[aria-label="Check number table"] ';
+  await edit(panel + "select", "json");
+  await edit(panel + "textarea", JSON.stringify(fullMessages));
+  await click("Check pasted messages");
+  assert.match(text(), /All rows match the pasted messages/);
+  await edit(panel + "select", "lines");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Check pasted messages");
+  assert.ok(button("Download Excel workbook").disabled);
+  await edit(panel + "select", "json");
+  await edit(panel + "textarea", JSON.stringify([{ id: "007", text: "=Sale -3\nNext +5" }]));
+  await click("Check pasted messages");
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  assert.equal(cells().at(-1), "5");
+  let url;
+  document.defaultView.HTMLAnchorElement.prototype.click = function () { url = this.href; };
+  await click("Download Excel workbook");
+  const bytes = new TextDecoder().decode(await (await fetch(url)).arrayBuffer());
+  assert.ok(bytes.includes("=Sale -3\nNext +5") && bytes.includes("<v>5</v>") && !bytes.includes("<f>"));
+  assert.deepEqual(calls.map(cmd => cmd.action), ["controls", "run_results"]);
+});
+
+test("the writer has to match every number in the original messages, including the second line", async t => {
+  const { click, button, text, document } = await numberPreview(t,
+    [["007", fullMessages[0].text, -3]], { messages: fullMessages, gaps: [] });
+  assert.match(text(), /Expected 2 rows and found 1/);
+  assert.ok(button("Download Excel workbook").disabled);
+  await click("Review rebuilt table");
+  assert.equal(document.querySelectorAll(".workbook-preview tbody tr").length, 2);
+});
+
+test("the reader's coverage statement remains mandatory for multiline number tables", async t => {
+  const { button, text } = await reviewExtract(t, JSON.stringify({ messages: fullMessages, gaps: ["older history"] }));
+  assert.match(text(), /reader reported gaps/);
+  assert.ok(!button("Review number table"));
+});
+
+test("Excel holds the writer download when a message extract ends before its coverage statement", async t => {
+  const ui = await mount(t, command => command.action === "controls" ? runs : { ...results,
+    outputs: [{ ...outputs[0], text: '{"messages":[{"id":"007","text":"Sale -3"}]' },
+      { ...outputs[1], text: JSON.stringify({ headers: numberHeaders, rows: [["007", "Sale -3", -3]] }) }] });
+  await ui.click("View results");
+  const previews = [...ui.document.querySelectorAll("button")].filter(b => b.textContent === "Review Excel download");
+  await act(async () => previews[1].click());
+  assert.ok(ui.button("Download Excel workbook").disabled);
+  assert.match(ui.text(), /empty gaps array/);
+});

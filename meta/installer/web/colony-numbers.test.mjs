@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { excerptNumbers, readerNumbers } from "./colony-numbers.mjs";
+import { excerptNumbers, messageNumbers, readerNumbers } from "./colony-numbers.mjs";
 
 const line = { id: "007", original: "  北 🦊\t+003.10, -2, -2  ", numbers: ["+003.10", "-2", "-2"] };
 const skipped = { id: "1000", original: "none", numbers: [] };
@@ -102,4 +102,50 @@ test("direct preview recognizes a complete extract while the writer check flags 
   assert.deepEqual(readerNumbers(reader, direct), excerptNumbers(paste));
   rejected(readerNumbers(JSON.stringify({ lines, gaps: ["partial"] }), direct));
   rejected(readerNumbers(JSON.stringify({ lines: [{ ...line, numbers: ["-2"] }], gaps: [] }), direct));
+});
+
+const messages = [
+  { id: "007", text: "=Sale -3\nChanged to +002.50\r\nAgain -3" },
+  { id: "222", text: "none" },
+  { id: "042", text: "unshipped 0" },
+];
+const messageReply = JSON.stringify({ messages, gaps: [] });
+
+test("message text supplies the numbers locally, preserving whole multiline cells, signs and duplicates", () => {
+  const expected = { report: { structured: true, rows: 4, totals: [], table: [
+    ["ID", "Original", "Value"],
+    ...[-3, 2.5, -3].map(value => ["007", messages[0].text, value]),
+    ["042", messages[2].text, 0],
+  ] } };
+  assert.deepEqual(readerNumbers(messageReply, { direct: true }), expected);
+  assert.deepEqual(readerNumbers("```json\n" + messageReply + "\n```"), expected);
+  assert.deepEqual(messageNumbers(JSON.stringify(messages, null, 2)), expected);
+  assert.equal(readerNumbers('{"messages":["unrelated"]}', { direct: true }), null);
+  assert.equal(readerNumbers('{"messages":["unrelated"]}'), null);
+  rejected(readerNumbers(JSON.stringify({ messages })));
+  rejected(readerNumbers(messageReply.slice(0, messageReply.indexOf(',"gaps"'))));
+  rejected(readerNumbers('{"messages":[' + " ".repeat(524288)));
+  rejected(readerNumbers(JSON.stringify({ messages, gaps: ["incomplete page"] })));
+  rejected(readerNumbers(JSON.stringify({ messages, gaps: [], lines })));
+  rejected(readerNumbers(messageReply.replace('"messages":', '"messages":[],"messages":')));
+  rejected(messageNumbers(messageReply));
+  rejected(messageNumbers("id\t4"));
+  rejected(messageNumbers(" ".repeat(524288) + JSON.stringify(messages)));
+  rejected(messageNumbers(JSON.stringify(Array(1001).fill(messages[2]))));
+});
+
+test("a malformed message list never yields a partial table or weakens the original line checks", () => {
+  for (const row of [null, {}, { id: 2, text: "1" }, { id: "x", text: false },
+    { id: "x\ny", text: "1" }, { id: "x", text: "9\u0000" }, { id: "x", text: "1\n.02" },
+    { id: "x", text: "1.000000002" }, { id: "x", text: "9".repeat(4097) },
+    { ...messages[0], numbers: ["9"] }, { ...messages[0], original: "12" }]) {
+    const list = [messages[2], row];
+    rejected(messageNumbers(JSON.stringify(list)));
+    rejected(readerNumbers(JSON.stringify({ messages: list, gaps: [] })));
+  }
+  const dup = '[{"id":"x","te\\u0078t":"9","text":"1"}]';
+  rejected(messageNumbers(dup));
+  rejected(readerNumbers('{"messages":' + dup + ',"gaps":[]}'));
+  rejected(readerNumbers('{"lines":[{"id":"a","original":"1"}],"gaps":[]}'));
+  rejected(readerNumbers(JSON.stringify({ lines: [{ id: "x", original: "1\n2", numbers: ["1", "2"] }], gaps: [] })));
 });

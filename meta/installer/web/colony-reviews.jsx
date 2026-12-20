@@ -166,7 +166,7 @@ function registryCount(n) {
   return Number.isInteger(n) && n >= 0 && n <= 8;
 }
 
-function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
+function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, repeated = false }) {
   const lookup = React.useContext(RunningRegistry);
   const [search, setSearch] = useState({});
   const supported = !!lookup;
@@ -198,8 +198,10 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
         run={lookup.run} remaining={lookup.remaining} />}
     </fieldset>}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
+      aria-label={proposed ? `Review stop for proposed read · ${identity} · ${origin[1]}` : undefined}
       onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && { registryLead: lead }) })}>
       {proposed ? "Review stop for proposed read" : suggested ? "Review stop for suggested read" : "Review stop for setup"}
+      {repeated && <> · <bdi>{identity}</bdi></>}
     </button>}
   </>;
 }
@@ -405,7 +407,36 @@ function ManualRead({ identity, controls, disabled, onPrepareRead }) {
   </>;
 }
 
-function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess }) {
+function ProposedRead({ runId, output, inputs, proposals, disabled, onPrepareRead }) {
+  const scope = output.proposed_read;
+  // The host attributes a proposal to the step that returned it. The request
+  // line itself has no member name. Compare only checked direct inputs from
+  // this run, never the model's prose or the optional public search phrase.
+  const matches = inputs.filter(source => source.member !== output.member &&
+    source.proposed_read?.operation === scope.operation && source.proposed_read.resource === scope.resource &&
+    source.proposed_read.purpose === scope.purpose);
+  return <section aria-label="Proposed service read" className="colony-proposed-read" tabIndex={-1} ref={node => {
+    if (node) proposals.current.set(output, node);
+    else proposals.current.delete(output);
+  }}>
+    <h4>Untrusted member proposal · New optional read</h4>
+    {matches.length > 0 && <div className="colony-read-attribution" role="note">
+      <strong>Check who needs access</strong>
+      <p><bdi>{output.member}</bdi> received the same read request from an earlier step and may be quoting it.
+        Check whether <bdi>{output.member}</bdi> needs its own access before setting up this read.</p>
+      {matches.map(source => <button key={source.step} type="button" className="setup-action" disabled={disabled}
+        onClick={() => proposals.current.get(source)?.focus()}>
+        Show request from <bdi>{source.member}</bdi> · <bdi>{source.step}</bdi>
+      </button>)}
+    </div>}
+    <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
+      The host must check the proposed scope.</p>
+    <ReadSetup origin={[runId, output.step]} scope={scope} disabled={disabled} onPrepareRead={onPrepareRead}
+      kind="proposal" repeated={matches.length > 0} />
+  </section>;
+}
+
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess, proposals }) {
   const access = accessRequestRead(controls, output.member, output.access_request);
   return <div>
     <h4>{output.step} · {output.member}</h4>
@@ -427,12 +458,8 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, co
       <h4>Member suggestion · Unconfigured optional read</h4>
       <ReadSetup origin={[runId, output.step]} scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
     </section>}
-    {output.proposed_read && <section aria-label="Proposed service read">
-      <h4>Untrusted member proposal · New optional read</h4>
-      <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
-        The host must check the proposed scope.</p>
-      <ReadSetup origin={[runId, output.step]} scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
-    </section>}
+    {output.proposed_read && <ProposedRead runId={runId} output={output} inputs={inputs}
+      proposals={proposals} disabled={disabled} onPrepareRead={onPrepareRead} />}
     {!output.access_request && !output.proposed_read && !output.missing_read &&
       <MemberServices identity={output.member} origin={[runId, output.step]} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead}
         showAccess={showAccess} />}
@@ -445,6 +472,7 @@ function RunTime({ value }) {
 
 function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead, copy, showAccess }) {
   const [query, setQuery] = useState("");
+  const proposals = useRef(new Map());
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
   if (!Object.keys(controls.workflows).length) return null;
@@ -483,7 +511,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
         return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
+          inputs={inputs} proposals={proposals} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
           onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;

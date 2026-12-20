@@ -20,6 +20,7 @@ type Preparation = {
 
 export type PreparedVoicePeer = Preparation & {
   readonly preparationId: string;
+  readonly startup?: "automatic";
   readonly offerSdp: string;
   readonly answerSdp: string;
   readonly expiresAt: number;
@@ -105,8 +106,10 @@ export function createInstantConnect(
       }, PREPARE_TIMEOUT_MS, signal);
       signal.throwIfAborted();
       if (!result || typeof result !== "object" || Array.isArray(result)) return cancel();
-      const { preparation_id: preparationId, answer_sdp: answerSdp, expires_at: expires } =
+      const { preparation_id: preparationId, answer_sdp: answerSdp, expires_at: expires, startup: mode } =
         result as Record<string, unknown>;
+      if (mode !== undefined && mode !== "automatic") return cancel();
+      const startup = mode === "automatic" ? mode : undefined;
       if (typeof preparationId !== "string" || !preparationId.trim() ||
         typeof answerSdp !== "string" || !answerSdp.trim() ||
         typeof expires !== "number" || !Number.isSafeInteger(expires) || !Number.isSafeInteger(expires * 1000)) return cancel();
@@ -114,7 +117,7 @@ export function createInstantConnect(
       const expiresAt = Math.min(now + MAX_IDLE_MS, expires * 1000 - EXPIRY_MARGIN_MS);
       if (expiresAt <= now) return cancel();
       env.clearTimeout(timer);
-      slot = { phase: "ready", value: { ...value, preparationId, offerSdp, answerSdp, expiresAt } };
+      slot = { phase: "ready", value: { ...value, preparationId, offerSdp, answerSdp, expiresAt, startup } };
       timer = env.setTimeout(cancel, expiresAt - now);
     } catch {
       // Older hosts, unsupported transceivers and network failures all leave

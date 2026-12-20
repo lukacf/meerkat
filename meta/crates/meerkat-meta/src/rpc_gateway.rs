@@ -10062,6 +10062,7 @@ comms = true
     #[cfg(feature = "openai-live")]
     #[test]
     fn console_voice_registration_shares_only_the_configured_external_authority() {
+        use crate::public_live_config::InstantConnectMode;
         let options = json!({
             "auth_config":{"provider":"jwt","shared_secret":"test-console-signing-key",
                 "email_allowlist":["voice@example.com"]},
@@ -10086,8 +10087,26 @@ comms = true
         assert_eq!(peer.registration.voice, console.voice);
         assert_eq!(peer.registration.live_model(), "gpt-live-1.2");
         assert_eq!(peer.registration.live_model(), console.live_model());
-        assert!(console.instant_connect);
-        assert!(!peer.registration.instant_connect);
+        assert_eq!(console.instant_connect, InstantConnectMode::SignedWebhook);
+        assert_eq!(
+            peer.registration.instant_connect,
+            InstantConnectMode::Disabled
+        );
+        let mut automatic = options.clone();
+        automatic["console_voice"]["instant_connect"] = json!("automatic");
+        let paired = parse(&automatic).expect("automatic host");
+        assert_eq!(
+            paired.console_voice.expect("Console").instant_connect,
+            InstantConnectMode::Automatic
+        );
+        assert_eq!(
+            paired
+                .openai_live
+                .expect("peer")
+                .registration
+                .instant_connect,
+            InstantConnectMode::Disabled
+        );
         assert_eq!(
             console.session_instructions.as_deref(),
             Some("Console only.")
@@ -10258,7 +10277,7 @@ comms = true
                 },
                 voice: "marin".to_string(),
                 webrtc_camera: false,
-                instant_connect: false,
+                instant_connect: crate::public_live_config::InstantConnectMode::Disabled,
                 session_instructions: Some(
                     "Synthetic system prompt for the voice profile.".to_string()
                 ),
@@ -12978,7 +12997,7 @@ fn parse_gateway_runtime_options(
             // credential, model selection, playback policy or ticket preparation.
             parsed.openai_live = Some(GatewayOpenAiLiveOption {
                 registration: crate::public_live_config::PublicLiveRegistration {
-                    instant_connect: false,
+                    instant_connect: crate::public_live_config::InstantConnectMode::Disabled,
                     session_instructions: Some(guidance.to_string()),
                     ..registration.clone()
                 },

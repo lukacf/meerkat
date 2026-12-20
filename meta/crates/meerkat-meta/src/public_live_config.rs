@@ -5,6 +5,18 @@ use meerkat_core::{AuthBindingRef, BindingId, BindingOrigin, ProfileId, RealmId}
 use serde::Deserialize;
 use serde_json::Value;
 
+/// The Console host fixes one startup policy for all its prepared peers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InstantConnectMode {
+    #[default]
+    Disabled,
+    /// The provider reports the connected session to a signed webhook.
+    SignedWebhook,
+    /// The browser can report a locator. The provider must independently
+    /// confirm this prepared session on the server's sideband.
+    Automatic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicLiveRegistration {
     pub principal: String,
@@ -14,8 +26,8 @@ pub struct PublicLiveRegistration {
     /// Select GPT Live 1.2 for WebRTC camera input. The peer still
     /// controls whether to offer video and when to start sharing.
     pub webrtc_camera: bool,
-    /// Console-only. A signed provider webhook correlates the pending transport.
-    pub instant_connect: bool,
+    /// Console-only. Independent of video selection and disabled by default.
+    pub instant_connect: InstantConnectMode,
     pub session_instructions: Option<String>,
     /// Bounds and model for the concurrent context summary.
     pub summary: ConsoleVoiceSummaryConfig,
@@ -137,16 +149,17 @@ impl PublicLiveRegistration {
     /// Console registration accepts prepared transports only at explicit host opt-in.
     pub fn parse_console(value: &Value) -> Result<Self, String> {
         let mut registration = value.clone();
-        let enabled = match registration
+        let mode = match registration
             .as_object_mut()
             .and_then(|fields| fields.remove("instant_connect"))
         {
-            None => false,
-            Some(Value::Bool(value)) => value,
-            _ => return Err("instant_connect must be a boolean".into()),
+            None | Some(Value::Bool(false)) => InstantConnectMode::Disabled,
+            Some(Value::Bool(true)) => InstantConnectMode::SignedWebhook,
+            Some(Value::String(value)) if value == "automatic" => InstantConnectMode::Automatic,
+            _ => return Err("instant_connect must be false, true or \"automatic\"".into()),
         };
         let mut result = Self::parse(&registration)?;
-        result.instant_connect = enabled;
+        result.instant_connect = mode;
         Ok(result)
     }
 
@@ -188,7 +201,7 @@ impl PublicLiveRegistration {
             },
             voice: nonempty(&wire.voice, "voice")?,
             webrtc_camera: wire.webrtc_camera,
-            instant_connect: false,
+            instant_connect: InstantConnectMode::Disabled,
             session_instructions: wire
                 .session_instructions
                 .map(|instructions| nonempty(&instructions, "session_instructions"))
@@ -221,25 +234,30 @@ mod tests {
     #[test]
     fn instant_connect_is_an_explicit_console_only_option() {
         let mut value = registration();
-        assert!(
-            !PublicLiveRegistration::parse_console(&value)
+        assert_eq!(
+            PublicLiveRegistration::parse_console(&value)
                 .expect("default")
-                .instant_connect
+                .instant_connect,
+            InstantConnectMode::Disabled
         );
-        for flag in [true, false] {
-            value["instant_connect"] = serde_json::json!(flag);
-            assert_eq!(
-                PublicLiveRegistration::parse_console(&value)
-                    .expect("flag")
-                    .instant_connect,
-                flag
-            );
+        for (selection, mode) in [
+            (json!(true), InstantConnectMode::SignedWebhook),
+            (json!(false), InstantConnectMode::Disabled),
+            (json!("automatic"), InstantConnectMode::Automatic),
+        ] {
+            value["instant_connect"] = selection;
+            let parsed = PublicLiveRegistration::parse_console(&value).expect("selection");
+            assert_eq!(parsed.instant_connect, mode);
+            assert!(!parsed.webrtc_camera);
             assert!(PublicLiveRegistration::parse(&value).is_err());
         }
         for invalid in [
-            serde_json::json!(null),
-            serde_json::json!("true"),
-            serde_json::json!(1),
+            json!(null),
+            json!("true"),
+            json!("Automatic"),
+            json!("automatic "),
+            json!(1),
+            json!({"startup":"automatic"}),
         ] {
             value["instant_connect"] = invalid;
             assert!(PublicLiveRegistration::parse_console(&value).is_err());

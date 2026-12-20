@@ -25,6 +25,17 @@ const controls = {
 };
 
 describe("voice controls", () => {
+  it("limits rolling input captions to the focused active call", () => {
+    const state = { ...activeState, activeChannelId: "a", inputCaption: "Ephemeral speech" };
+    const view = render(<VoiceBar state={state} {...controls} focusAvailable />);
+    expect(screen.getByTestId("voice-input-caption")).toHaveTextContent("Ephemeral speech");
+    view.rerender(<VoiceBar state={state} {...controls} focusAvailable={false} />);
+    expect(screen.queryByText("Ephemeral speech")).not.toBeInTheDocument();
+    view.rerender(<VoiceBar state={{ ...state, phase: "closing" }} {...controls} focusAvailable />);
+    expect(screen.queryByText("Ephemeral speech")).not.toBeInTheDocument();
+  });
+
+
   it("only offers camera sharing on the connected call that supports it", () => {
     const view = render(<VoiceBar state={activeState} {...controls} />);
     const camera = () => screen.queryByRole("button", { name: /camera/i });

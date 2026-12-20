@@ -871,7 +871,17 @@ function buildGateway() {
   return artifact.executable;
 }
 
+// The Instant Connect acceptance shares the loopback authentication, binary
+// preflight and teardown, but needs just one agent and no shell or peer tools.
+async function launchAutomaticGateway(binary, apiKey, directory, env, sessionInstructions) {
+  return launchGateway(binary, apiKey, null, directory, {
+    automatic: { env, sessionInstructions }, rustLog: "off",
+  });
+}
+
 async function launchGateway(binary, apiKey, facts, directory, options = {}) {
+  const { automatic } = options;
+  const report = automatic ? () => {} : log;
   const workspace = path.join(directory, "workspace");
   fs.mkdirSync(path.join(workspace, "config"), { recursive: true, mode: 0o700 });
   const principal = "voice-acceptance@localhost";
@@ -894,7 +904,10 @@ external_addressable = true
 runtime_mode = "autonomous_host"
 peer_description = "Original background agent for the voice acceptance conversation."
 [profiles.primary.tools]
-comms = true
+${automatic ? `comms = false
+shell = false
+[wiring]
+role_wiring = []` : `comms = true
 [profiles.keeper]
 model = "gpt-5.5"
 external_addressable = true
@@ -904,7 +917,7 @@ peer_description = "Keeper verifies word requests immediately and holds launch/o
 comms = true
 shell = true
 [wiring]
-role_wiring = [{ a = "primary", b = "keeper" }]
+role_wiring = [{ a = "primary", b = "keeper" }]`}
 `);
   fs.writeFileSync(path.join(workspace, "config", "console.toml"), `
 title = "Paid Voice Acceptance"
@@ -962,13 +975,13 @@ provider_default = true
   await new Promise((resolve, reject) => { proxy.once("error", reject); proxy.listen(0, "127.0.0.1", resolve); });
   const url = `http://127.0.0.1:${proxy.address().port}`;
   const gateway = spawn(binary, [], { cwd: workspace,
-    env: { ...childEnv(), OPENAI_API_KEY: apiKey, XDG_STATE_HOME: path.join(directory, "xdg"),
+    env: { ...(automatic?.env ?? childEnv()), OPENAI_API_KEY: apiKey, XDG_STATE_HOME: path.join(directory, "xdg"),
       RUST_LOG: options.rustLog ?? "warn,meerkat_meta=info,meerkat::experimental_gpt_live=info,meerkat::session_runtime::live_orchestration=info,meerkat_openai::public_live=info" },
     stdio: ["pipe", "pipe", "pipe"] });
   const stderr = readline.createInterface({ input: gateway.stderr });
   const logPath = path.join(directory, "gateway.log");
   fs.writeFileSync(logPath, "", { mode: 0o600 });
-  stderr.on("line", line => fs.appendFileSync(logPath, `${redact(line)}\n`));
+  if (!automatic) stderr.on("line", line => fs.appendFileSync(logPath, `${redact(line)}\n`));
   const stdout = readline.createInterface({ input: gateway.stdout });
   let init;
   stdout.on("line", line => {
@@ -999,8 +1012,12 @@ provider_default = true
       http_listen: "127.0.0.1:0", http_public_base_url: url,
       auth_config: { provider: "jwt", shared_secret: signingKey, email_allowlist: [principal] },
       console_voice: { principal, realm, auth_binding: { realm, binding: "openai" }, voice: "marin",
-        session_instructions: "Be concise. Use client delegation to the existing background agent for EVERY substantive task, including word reversal and keeper checks. Never solve those tasks yourself. Say verified results and exact code words clearly. When a later background or peer result updates a pending task, announce the NEW result promptly, not just the initial pending answer. Announce each verified operation result once; do not spontaneously repeat its code. No unsolicited recaps or greetings on reopen. Never present commentary as user input." },
-      identity_roster: [
+        ...(automatic ? { instant_connect: "automatic", webrtc_camera: true } : {}),
+        session_instructions: automatic?.sessionInstructions ?? "Be concise. Use client delegation to the existing background agent for EVERY substantive task, including word reversal and keeper checks. Never solve those tasks yourself. Say verified results and exact code words clearly. When a later background or peer result updates a pending task, announce the NEW result promptly, not just the initial pending answer. Announce each verified operation result once; do not spontaneously repeat its code. No unsolicited recaps or greetings on reopen. Never present commentary as user input." },
+      identity_roster: automatic ? [
+        { identity: PRIMARY, profile: "primary", display_name: LABEL, addressability: "addressable",
+          labels: { display_name: LABEL } },
+      ] : [
         { identity: PRIMARY, profile: "primary", display_name: LABEL, addressability: "addressable",
           labels: { display_name: LABEL },
           additional_instructions: [
@@ -1036,15 +1053,15 @@ provider_default = true
     const preflight = async (label, target) => {
       const entry = { label, started: Date.now(), budgetMs: Math.max(1, startupDeadline - Date.now()) };
       preflights.push(entry);
-      const persist = () => fs.writeFileSync(path.join(directory, "startup.json"), JSON.stringify(preflights, null, 2), { mode: 0o600 });
+      const persist = () => !automatic && fs.writeFileSync(path.join(directory, "startup.json"), JSON.stringify(preflights, null, 2), { mode: 0o600 });
       persist();
-      log("startup-preflight", { label, budgetMs: entry.budgetMs });
+      report("startup-preflight", { label, budgetMs: entry.budgetMs });
       try {
         const response = await fetch(target, { signal: AbortSignal.timeout(entry.budgetMs) });
         const bytes = Buffer.from(await response.arrayBuffer());
         Object.assign(entry, { elapsedMs: Date.now() - entry.started, status: response.status });
         persist();
-        log("startup-preflight-complete", entry);
+        report("startup-preflight-complete", entry);
         return { status: response.status, bytes };
       } catch (error) {
         Object.assign(entry, { elapsedMs: Date.now() - entry.started, error: redact(error.message) });
@@ -1065,9 +1082,9 @@ provider_default = true
     const currentBundle = servedBundle.bytes.equals(
       fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", "console-app.js")))
       && servedCss.bytes.equals(fs.readFileSync(path.join(__dirname, "dist", "console-app.css")));
-    if (options.allowStaleBundle) log("embedded-console-bundle", { matchesCurrentBuild: currentBundle });
+    if (options.allowStaleBundle) report("embedded-console-bundle", { matchesCurrentBuild: currentBundle });
     else assert.ok(currentBundle, "Gateway embeds a stale console: prepare npm run build, then rebuild the openai-live binary");
-    log("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1.1" });
+    report("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1.1" });
     return { url, stop };
   } catch (error) {
     await stop();
@@ -1077,7 +1094,7 @@ provider_default = true
 
 // Runs in Chromium. All WebRTC, fetch, and native data-channel behavior remains
 // real. AudioContext taps observe decoded samples without bypassing UI muting.
-function instrumentBrowser() {
+function instrumentBrowser({ prepared = false } = {}) {
   const state = window.voiceAcceptance = { events: [], samples: [], peers: [], inputs: [], inputClocks: [],
     contexts: [], gains: [], sends: [], transportSamples: [], samplingErrors: [], timeline: [] };
   // Activation timeline: named marks on the page's performance clock.
@@ -1207,13 +1224,21 @@ function instrumentBrowser() {
     // An unconnected destination stays live but stops generating RTP once a
     // finite WAV ends. Live context injection needs a continuous input clock,
     // including actual silence; keep zero PCM flowing without audible padding.
-    const silence = capture.createConstantSource();
-    silence.offset.value = 0;
-    silence.connect(output);
+    const silence = prepared ? capture.createOscillator() : capture.createConstantSource();
+    if (prepared) {
+      // A live clock behind zero gain keeps silent RTP moving while the
+      // gateway authorizes the already-attached disabled microphone.
+      state.zero = capture.createGain();
+      state.zero.gain.value = 0;
+      silence.connect(state.zero).connect(output);
+    } else {
+      silence.offset.value = 0;
+      silence.connect(output);
+    }
     silence.start();
     state.inputClocks.push({ source: silence, output, stopped: false });
     state.inputs.push(output);
-    meter(output.stream, "microphone", state.peers.length);
+    meter(output.stream, "microphone", prepared ? state.peers.at(-1).acceptanceId : state.peers.length);
     state.output = output;
     for (const track of output.stream.getTracks()) track.acceptanceMicrophone = true;
     mark("getUserMedia:end");
@@ -1226,7 +1251,7 @@ async function browserState(page) {
     return { observedAt: performance.now(), events: state.events, samples: state.samples, sends: state.sends,
       timeline: state.timeline,
       capture: { state: state.capture.state, time: state.capture.currentTime },
-      inputClocks: state.inputClocks.map(clock => ({ stopped: clock.stopped, value: clock.source.offset.value })),
+      inputClocks: state.inputClocks.map(clock => ({ stopped: clock.stopped, value: clock.source.offset?.value ?? state.zero.gain.value })),
       transportSamples: state.transportSamples, samplingErrors: state.samplingErrors,
       peers: state.peers.map(peer => ({ id: peer.acceptanceId, state: peer.connectionState,
         receivers: peer.getReceivers().map(receiver => receiver.track.readyState) })),
@@ -1239,6 +1264,10 @@ async function mark(page) {
 }
 async function speak(page, names) {
   const encoded = names.map(name => fs.readFileSync(path.join(ASSETS, `${name}.wav`)).toString("base64"));
+  return speakEncoded(page, encoded);
+}
+
+async function speakEncoded(page, encoded) {
   const start = await mark(page);
   const duration = await page.evaluate(async files => {
     const state = window.voiceAcceptance;
@@ -2177,3 +2206,5 @@ async function main() {
   }
 }
 if (require.main === module) main().catch(error => { console.error(redact(error.stack)); process.exitCode = 1; });
+
+module.exports = { PRIMARY, LABEL, launchAutomaticGateway, instrumentBrowser, speakEncoded, poll, assertRetiredChannelGuard };

@@ -235,7 +235,7 @@ class TestBuilderChain:
         builder.console_voice(config, instant_connect=False)
         options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
         assert options["console_voice"] == config.to_dict()
-        for invalid in (None, 1, 0, "true", "false"):
+        for invalid in (None, 1, 0, "true", "false", "auto", "Automatic", "automatic "):
             with pytest.raises(TypeError, match="instant_connect"):
                 builder.console_voice(config, instant_connect=invalid)
         for invalid in ("", "  ", 1, False):
@@ -245,6 +245,27 @@ class TestBuilderChain:
             builder.openai_live(config, instant_connect=True)
         with pytest.raises(TypeError):
             builder.openai_live(config, external_live_session_instructions="Private speaker.")
+
+    def test_console_voice_automatic_is_explicit_and_independent_of_camera(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        builder = Meta.builder().console_voice(config, instant_connect="automatic")
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        expected = {**config.to_dict(), "instant_connect": "automatic"}
+        assert options["console_voice"] == expected
+        assert "openai_live" not in options
+        builder.console_voice(config, instant_connect="automatic", webrtc_camera=True)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {**expected, "webrtc_camera": True}
+        builder.console_voice(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == config.to_dict()
+        with pytest.raises(TypeError):
+            builder.openai_live(config, instant_connect="automatic")
 
     def test_openai_live_reaches_public_runtime_option(self):
         b = Meta.builder().openai_live(

@@ -121,7 +121,7 @@ class MetaBuilderConfig:
     console_mcp: bool | None = None
     # Each host registration opts in independently.
     console_voice_webrtc_camera: bool = False
-    console_voice_instant_connect: bool = False
+    console_voice_instant_connect: bool | Literal["automatic"] = False
     console_voice_external_live_session_instructions: str | None = None
     openai_live_webrtc_camera: bool = False
     openai_live_playback_policy: Literal[
@@ -556,7 +556,7 @@ class MetaBuilder:
         config: OpenAiLiveGatewayConfig,
         *,
         webrtc_camera: bool = False,
-        instant_connect: bool = False,
+        instant_connect: bool | Literal["automatic"] = False,
         external_live_session_instructions: str | None = None,
     ) -> MetaBuilder:
         """Register authenticated console voice via ``runtime_options.console_voice``.
@@ -565,8 +565,10 @@ class MetaBuilder:
         gateway. The principal must match the authenticated console subject.
         Set ``webrtc_camera=True`` to use GPT Live 1.2 and let the caller
         choose when to share a camera. Voice alone defaults to GPT Live 1.1.
-        Set ``instant_connect=True`` to let Console prepare a WebRTC ticket
-        without opening the microphone. Requires a configured Live webhook.
+        Instant Connect is off by default. Set ``instant_connect=True`` to
+        prepare a WebRTC ticket with a signed Live webhook, or use
+        ``instant_connect="automatic"`` to prepare without a webhook.
+        Preparation opens neither the microphone nor the camera.
         Supplying ``external_live_session_instructions`` also enables strict
         stdio Live under the same principal, binding and playback policy.
         Only those external calls use the supplied trusted instructions.

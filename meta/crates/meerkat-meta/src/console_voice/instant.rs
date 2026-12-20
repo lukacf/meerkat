@@ -1,5 +1,6 @@
-//! Short-lived transport correlation for Console. Neither preparation nor a
-//! signed callback admits a channel. The live machine still owns activation.
+//! Short-lived transport correlation for Console. Preparing an offer,
+//! receiving a signed callback or locating a session cannot admit a channel.
+//! The live machine still owns activation.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use hmac::{Hmac, Mac};
-use meerkat::experimental_gpt_live::{PublicGptLivePreparedConnection, parse_connected_webhook};
+use meerkat::experimental_gpt_live::{
+    PublicGptLivePreparedConnection, parse_connected_webhook, valid_automatic_session_id,
+};
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -41,10 +44,16 @@ fn nonce() -> Result<String, VoiceError> {
 
 type Signature = Hmac<Sha256>;
 
-/// The provider reference never travels to the browser. Its separate
-/// preparation id is meaningful only with the original audience and offer.
+/// One immutable correlation policy per host. An automatic host has no
+/// signing key. A signed host never accepts a locator from the browser.
+enum Startup {
+    SignedWebhook(Box<Signature>),
+    Automatic,
+}
+
+/// A preparation id is meaningful only with the original audience and offer.
 pub(crate) struct InstantBook {
-    signing: Signature,
+    startup: Startup,
     slots: Mutex<HashMap<String, Slot>>,
 }
 
@@ -85,7 +94,7 @@ impl Drop for Reservation {
 }
 
 impl Reservation {
-    pub(crate) fn webhook_ref(&self) -> &str {
+    pub(crate) fn reference(&self) -> &str {
         &self.reference
     }
 
@@ -99,11 +108,14 @@ impl Reservation {
         if slot.expires_at <= now() {
             return Err(VoiceError::Closed);
         }
-        let answer = json!({
+        let mut answer = json!({
             "preparation_id": self.id,
             "answer_sdp": ticket.answer_sdp(),
             "expires_at": slot.expires_at,
         });
+        if self.book.is_automatic() {
+            answer["startup"] = json!("automatic");
+        }
         slot.state = State::Prepared {
             ticket,
             session: None,
@@ -114,6 +126,17 @@ impl Reservation {
 }
 
 impl InstantBook {
+    pub(crate) fn automatic() -> Arc<Self> {
+        Arc::new(Self {
+            startup: Startup::Automatic,
+            slots: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn is_automatic(&self) -> bool {
+        matches!(self.startup, Startup::Automatic)
+    }
+
     pub(crate) fn configured() -> Result<Arc<Self>, String> {
         let secret = std::env::var("MEERKAT_LIVE_WEBHOOK_SECRET")
             .map_err(|_| "Instant Connect requires MEERKAT_LIVE_WEBHOOK_SECRET".to_owned())?;
@@ -127,8 +150,9 @@ impl InstantBook {
 
     fn new(key: &[u8]) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
-            signing: Signature::new_from_slice(key)
-                .map_err(|_| "Invalid signing secret".to_owned())?,
+            startup: Startup::SignedWebhook(Box::new(
+                Signature::new_from_slice(key).map_err(|_| "Invalid signing secret".to_owned())?,
+            )),
             slots: Mutex::new(HashMap::new()),
         }))
     }
@@ -171,7 +195,13 @@ impl InstantBook {
         id: &str,
         key: &[String],
         offer_sdp: &str,
+        browser_locator: Option<String>,
     ) -> Result<(PublicGptLivePreparedConnection, String), VoiceError> {
+        match (&self.startup, browser_locator.as_deref()) {
+            (Startup::SignedWebhook(_), None) => {}
+            (Startup::Automatic, Some(id)) if valid_automatic_session_id(id) => {}
+            _ => return Err(VoiceError::InvalidRequest),
+        }
         let (ticket, expiry, result, _guard) = {
             let mut slots = self.slots.lock().map_err(|_| VoiceError::HostFailed)?;
             let slot = slots.get_mut(id).ok_or(VoiceError::RequestConflict)?;
@@ -180,6 +210,19 @@ impl InstantBook {
                 || !matches!(&slot.state, State::Prepared {ticket, ..} if ticket.matches_offer(offer_sdp))
             {
                 return Err(VoiceError::RequestConflict);
+            }
+            // Consume even on later verification failure. This untrusted id
+            // locates a sideband only. The provider must match the ticket's
+            // unique marker before releasing any private context.
+            if let Some(locator) = browser_locator {
+                let Some(Slot {
+                    state: State::Prepared { ticket, .. },
+                    ..
+                }) = slots.remove(id)
+                else {
+                    return Err(VoiceError::RequestConflict);
+                };
+                return Ok((ticket, locator));
             }
             let (tx, rx) = oneshot::channel();
             let State::Prepared { ticket, session } =
@@ -213,6 +256,9 @@ impl InstantBook {
     /// One callback per random app reference. Retries and unrelated signed
     /// events are acknowledged without allocating anything or restarting work.
     pub(crate) fn connected(&self, reference: &str, session_id: String) {
+        if self.is_automatic() {
+            return;
+        }
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
@@ -253,7 +299,10 @@ impl InstantBook {
         {
             return false;
         }
-        let mut mac = self.signing.clone();
+        let Startup::SignedWebhook(signing) = &self.startup else {
+            return false;
+        };
+        let mut mac = signing.as_ref().clone();
         mac.update(id.as_bytes());
         mac.update(b".");
         mac.update(timestamp.as_bytes());
@@ -275,6 +324,9 @@ pub(crate) async fn webhook(
     let Some(book) = controller.as_ref().and_then(|voice| voice.instant_book()) else {
         return StatusCode::NOT_FOUND;
     };
+    if book.is_automatic() {
+        return StatusCode::NOT_FOUND;
+    }
     if !book.valid(&headers, &body, now()) {
         return StatusCode::UNAUTHORIZED;
     }
@@ -307,6 +359,7 @@ mod tests {
         headers.insert("webhook-timestamp", "1000".parse().unwrap());
         headers.insert("webhook-signature", signed.parse().unwrap());
         assert!(book.valid(&headers, body, 1000));
+        assert!(!InstantBook::automatic().valid(&headers, body, 1000));
         assert!(!book.valid(&headers, b"{}", 1000));
         assert!(!book.valid(&headers, body, 1301));
         assert!(!book.valid(&headers, body, 699));
@@ -326,7 +379,7 @@ mod tests {
         ));
         let removed = reservations.pop().unwrap();
         let id = removed.id.clone();
-        assert_ne!(removed.webhook_ref(), id);
+        assert_ne!(removed.reference(), id);
         drop(removed);
         let _next = book.reserve(vec![]).expect("reclaimed");
         assert!(!book.slots.lock().unwrap().contains_key(&id));

@@ -655,6 +655,8 @@ export class MetaBuilder {
    * Register authenticated console voice (`runtime_options.console_voice`).
    * Requires persistent sessions, console auth, and an `openai-live` gateway.
    * The principal must match the authenticated console subject.
+   * Set `instantConnect` to `true` for signed webhook startup or
+   * `"automatic"` for webhook-free startup. The default is off.
    */
   consoleVoice(config: ConsoleVoiceGatewayConfig): this {
     this._config.consoleVoiceConfig = config;

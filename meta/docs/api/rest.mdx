@@ -644,6 +644,31 @@ console's fetch timeout, should stay above 45 seconds.
 
 JSON-RPC 2.0 endpoint for console and runtime operations.
 
+For [Console voice](/guides/console#start-voice-faster-with-instant-connect),
+`meta/console/voice/prepare` accepts `identity` and `offer_sdp` for the
+launch mob. It requires an authenticated caller with `agent.view` and
+`agent.send` on a writable, authoritative gateway. The response contains
+`preparation_id`, `answer_sdp` and `expires_at` (Unix seconds). Automatic
+mode also returns `startup: "automatic"`. Keep the answer in memory on
+the peer that created the offer until the user starts the call.
+
+When claiming that preparation, add `preparation_id` to the ordinary
+`live/webrtc/answer` request with the original offer and channel receipts.
+In automatic mode only, include `prepared_session_id` from the browser's
+`session.started` event. The gateway verifies the provider session
+independently. Both methods return `Cache-Control: private, no-store`.
+
+### `POST /console/voice/transport-connected`
+
+Only hosts configured with `"instant_connect": true` accept this provider
+callback. Automatic and disabled hosts return **404**. Forward the original
+body and webhook headers to the process that prepared the connection.
+The gateway verifies the webhook signature with
+`MEERKAT_LIVE_WEBHOOK_SECRET`. A Console bearer token cannot authorize a
+callback. A bad signature returns **401** and malformed signed event data
+returns **400**. A **204** response acknowledges delivery, including a
+duplicate or unrelated event. It grants no media access.
+
 ### `POST /console/rpc/multipart`
 
 Multipart JSON-RPC endpoint. Supported methods:

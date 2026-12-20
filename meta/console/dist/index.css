@@ -33777,6 +33777,21 @@ button.workgraph-drawer__link-title:focus-visible {
   content: "\b7";
   margin-right: 8px;
 }
+.voice-bar__input-caption {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: end;
+  margin-top: 6px;
+}
+.voice-bar__input-caption > span {
+  color: var(--_cc-foreground-muted);
+  font-size: 12px;
+  line-height: 20px;
+}
+.voice-bar__input-caption .voice-preview__tail {
+  max-height: 40px;
+}
 .voice-bar__message {
   margin: 6px 0 0;
   color: var(--_cc-foreground-muted);
@@ -33958,6 +33973,21 @@ button.workgraph-drawer__link-title:focus-visible {
   }
   .voice-bar__body {
     gap: 6px;
+  }
+  .voice-bar__input-caption {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 10px;
+    align-items: end;
+    margin-top: 6px;
+  }
+  .voice-bar__input-caption > span {
+    color: var(--_cc-foreground-muted);
+    font-size: 12px;
+    line-height: 20px;
+  }
+  .voice-bar__input-caption .voice-preview__tail {
+    max-height: 40px;
   }
   .voice-bar__message {
     margin: 3px 0 0;

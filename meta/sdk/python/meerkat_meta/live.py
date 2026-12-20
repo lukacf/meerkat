@@ -191,15 +191,17 @@ class OpenAiLiveGatewayConfig:
         self,
         *,
         webrtc_camera: bool = False,
-        instant_connect: bool = False,
+        instant_connect: bool | Literal["automatic"] = False,
         external_live_session_instructions: str | None = None,
     ) -> dict[str, Any]:
         """Serialize Console-only host options without changing stdio defaults."""
         result = self.to_dict(webrtc_camera=webrtc_camera)
-        if not isinstance(instant_connect, bool):
-            raise TypeError("console voice instant_connect must be a boolean")
-        if instant_connect:
+        if instant_connect is True:
             result["instant_connect"] = True
+        elif isinstance(instant_connect, str) and instant_connect == "automatic":
+            result["instant_connect"] = "automatic"
+        elif instant_connect is not False:
+            raise TypeError('console voice instant_connect must be a boolean or "automatic"')
         if external_live_session_instructions is not None:
             result["external_live"] = {
                 "session_instructions": _non_empty(

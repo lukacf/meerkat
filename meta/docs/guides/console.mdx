@@ -1868,9 +1868,9 @@ for the external channel) and serves
 `build_reference_app_router_with_live(decisions)`; the decision state must
 require app auth, for example `parse_console_auth_config` with
 `provider: "oidc"` for a Google-fronted console. See the Unified Runtime guide.
-Credentials stay on the server. The console checks readiness for the selected
-agent before offering voice and checks it again before microphone capture;
-registration or model availability alone does not enable the button.
+Credentials stay on the server. Console checks whether the selected agent
+can use voice before offering the button. It checks again when you click,
+in parallel with the browser's microphone permission request.
 
 Click the waveform button to start a conversation with the selected agent
 as its background agent. Voice defaults to `gpt-live-1.1`. Audio connects without waiting for a
@@ -1903,40 +1903,61 @@ previously sent frames. An interruption, replacement or hangup ends sharing.
 Start a new share explicitly. If a source is unavailable or H.264 negotiation
 fails, voice can continue.
 
-**Reduce startup time with Instant Connect.** This option needs a project
-API key with Live write access and a gateway that can receive a signed
-[OpenAI transport event](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#start-an-instant-connect-session-from-your-server).
-Leave it off for an ordinary local gateway without a webhook.
+#### Start voice faster with Instant Connect
 
-1. Route HTTPS POST requests for `/console/voice/transport-connected` to
-   the gateway serving the call. Preserve the unmodified body and webhook
-   headers. Subscribe that endpoint to `live.transport.connected` in the
-   same OpenAI project. Only the callback route needs to be reachable by
-   the provider.
+For a typical Console, including a local gateway, set
+`"instant_connect": "automatic"` inside `console_voice`. Use the same
+OpenAI binding with Live write access. The gateway needs no inbound
+provider connection, webhook or signing secret. The setting is off by
+default and works with audio alone or with `webrtc_camera` enabled.
+
+| Gateway setting | Python builder | TypeScript builder |
+| --- | --- | --- |
+| `"automatic"` (recommended) | `gateway.console_voice(config, instant_connect="automatic")` | `gateway.consoleVoice({ ...config, instantConnect: "automatic" })` |
+| `true` (signed webhook) | `gateway.console_voice(config, instant_connect=True)` | `gateway.consoleVoice({ ...config, instantConnect: true })` |
+| Omitted or `false` | `gateway.console_voice(config)` | `gateway.consoleVoice(config)` |
+
+When you focus an eligible chat, Console can prepare a short-lived WebRTC
+connection. It keeps the answer in memory without applying it. Your
+microphone, camera and screen stay off. Preparation sends no private
+instructions or conversation history and starts no call.
+
+Click the waveform button to start. In automatic mode, the browser attaches
+a muted microphone track and applies the prepared answer while the gateway
+opens the call. The gateway checks the provider's own session record before
+sending private context over its server connection. The browser can receive
+the startup event and live transcript updates. It cannot send provider
+commands. The microphone stays muted until the gateway activates the call
+and the media connection is ready.
+
+If no preparation is ready or it has expired, you can start voice normally.
+If verification fails after startup begins, Console ends that attempt.
+Click again to start a new call.
+
+**Keep an existing signed webhook.** Boolean `true` still selects
+[server startup with a signed transport event](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#start-an-instant-connect-session-from-your-server).
+Use this option when the gateway should receive the session ID directly
+from the provider. It requires a project API key with Live write access.
+
+1. Subscribe an HTTPS endpoint in the same OpenAI project to
+   `live.transport.connected`. Forward the original body and webhook headers
+   to `POST /console/voice/transport-connected` on the gateway serving the
+   call. Only that route needs to be reachable by the provider.
 2. Set `MEERKAT_LIVE_WEBHOOK_SECRET` in the gateway environment to the
-   endpoint's signing secret. Keep it out of the browser and agent settings.
-3. Enable `"instant_connect": true` on `console_voice`. The Python builder
-   accepts `instant_connect=True` and the TypeScript builder accepts
-   `instantConnect: true`. The video option is independent.
+   endpoint's signing secret. Keep it out of browser and agent settings.
+3. Set `"instant_connect": true` in `console_voice`. If a signed event
+   fails to arrive, check delivery to that gateway before trying again.
 
-Console can prepare a short-lived WebRTC offer for the focused chat before
-you click. Preparation sends transport information only. It leaves the
-microphone and camera closed and starts no conversation. If there is no
-usable prepared connection when you click, voice starts normally. If a
-prepared connection is selected but its signed event fails to arrive,
-check callback delivery and start the call again.
+#### Microphone and context readiness
 
-The microphone is requested during the click, alongside the gateway readiness
-check (**Allow microphone access**); a negative readiness releases it again
-without opening a channel. Startup then distinguishes **Starting voice** from
-**Connecting audio**. As soon as the microphone is open the primary status reads
-**Listening, you can talk**; nothing about context gates it. Context
-preparation is a secondary hint beside that status: **Context arriving** while
-the initial summary is read, generated, and sent (the tooltip names the stage),
-then **Context supplied** once the provider acknowledged it, which does not
-mean the model has recalled or spoken it. Context failures stay visible
-without disabling the connected audio; a failed status read is shown separately
-and retried.
+When you click, Console asks for microphone access while it checks gateway
+readiness. A negative answer releases the microphone without opening a
+channel. Startup distinguishes **Starting voice** from **Connecting audio**.
+**Listening, you can talk** means the microphone is ready. You can speak
+while **Context arriving** shows the progress of the background summary.
+The tooltip names the current step. **Context supplied** means the provider
+acknowledged the summary. Context failures stay visible while audio
+continues. Console retries a failed status read.
 
 Context preparation is a separate, tool-free summary request using the background
 agent's credentials; it does not change that agent's model or reasoning

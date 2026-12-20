@@ -33,7 +33,9 @@ use crate::live_wiring::{
     AuthenticatedHttpLiveAuthority, LiveCapabilityProvider, LiveOperation, LiveRpcHandler,
     LiveRpcResponseDeliveryCustody, LiveSurfaceAuthority, capture_live_rpc_response_delivery,
 };
-use crate::public_live_config::{ConsoleVoiceSummaryConfig, PublicLiveRegistration};
+use crate::public_live_config::{
+    ConsoleVoiceSummaryConfig, InstantConnectMode, PublicLiveRegistration,
+};
 use crate::unified_runtime::UnifiedRuntime;
 
 const PROFILE: &str = "openai.gpt-live-1.client-context.v1";
@@ -292,18 +294,14 @@ impl ConsoleVoiceController {
         summary_override: Option<(LiveContextSummaryPolicy, String)>,
         external: Option<crate::live_wiring::ExternalLivePeer>,
     ) -> Result<(Self, Option<LiveRpcHandler>), String> {
-        let instant = if registration.instant_connect {
+        let instant = match registration.instant_connect {
+            InstantConnectMode::Disabled => None,
+            InstantConnectMode::Automatic => Some(InstantBook::automatic()),
             #[cfg(test)]
-            let book = if summary_override.is_some() {
-                InstantBook::for_test()
-            } else {
-                InstantBook::configured()?
-            };
-            #[cfg(not(test))]
-            let book = InstantBook::configured()?;
-            Some(book)
-        } else {
-            None
+            InstantConnectMode::SignedWebhook if summary_override.is_some() => {
+                Some(InstantBook::for_test())
+            }
+            InstantConnectMode::SignedWebhook => Some(InstantBook::configured()?),
         };
         let summary_config = registration.summary.clone();
         let access = runtime
@@ -492,6 +490,7 @@ pub(crate) mod tests {
     pub(crate) struct ProviderCapture {
         creates: AtomicUsize,
         preparation: StdMutex<Option<Value>>,
+        automatic_commands: StdMutex<Vec<Value>>,
         body: StdMutex<Option<Value>>,
         disconnect: tokio::sync::Notify,
         disconnected: tokio::sync::Notify,
@@ -574,24 +573,40 @@ pub(crate) mod tests {
             }
             async fn attach(
                 State(capture): State<Arc<ProviderCapture>>,
+                axum::extract::Path(session_id): axum::extract::Path<String>,
                 upgrade: WebSocketUpgrade,
             ) -> axum::response::Response {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    if capture.preparation.lock().expect("prepare").is_some() {
-                        let Some(Ok(SocketMessage::Text(text))) = socket.recv().await else {
-                            return;
-                        };
-                        let start: Value = serde_json::from_str(&text).expect("startup");
-                        assert_eq!(start["type"], "session.start");
-                        *capture.body.lock().expect("start") = Some(start);
-                    }
-                    let model = capture.body.lock().expect("capture").as_ref().expect("create body")["session"]["model"].clone();
-                    let session = json!({"id":"console_voice_fixture","model":model,"status":"active","expires_at":12345.5});
+                    let preparation = capture.preparation.lock().expect("prepare").clone();
+                    let automatic = preparation.as_ref().and_then(|body| body.get("session"));
+                    let session = if let Some(config) = automatic {
+                        // Echo exactly the session sent on preparation. A
+                        // different connection has a different startup marker.
+                        let mut session = config.clone();
+                        if session_id == "live_other" {
+                            session["instructions"] = json!("Different connection.");
+                        }
+                        session["id"] = json!(session_id);
+                        session["status"] = json!("active");
+                        session["expires_at"] = json!(4102444800_u64);
+                        session
+                    } else {
+                        if preparation.is_some() {
+                            let Some(Ok(SocketMessage::Text(text))) = socket.recv().await else {
+                                return;
+                            };
+                            let start: Value = serde_json::from_str(&text).expect("startup");
+                            assert_eq!(start["type"], "session.start");
+                            *capture.body.lock().expect("start") = Some(start);
+                        }
+                        let model = capture.body.lock().expect("capture").as_ref().expect("create body")["session"]["model"].clone();
+                        json!({"id":"console_voice_fixture","model":model,"status":"active","expires_at":12345.5})
+                    };
                     socket.send(SocketMessage::Text(json!({
                         "type":"session.started","event_id":"started","session":session
                     }).to_string().into())).await.expect("session started");
                     let mut held_summary_acks: Vec<Value> = Vec::new();
-                    let mut summary_released = false;
+                    let mut summary_released = automatic.is_some();
                     loop {
                         let message = tokio::select! {
                             () = capture.disconnect.notified() => {
@@ -633,11 +648,14 @@ pub(crate) mod tests {
                         let Some(Ok(message)) = message else { break; };
                         let SocketMessage::Text(text) = message else { continue; };
                         let event: Value = serde_json::from_str(&text).expect("provider command");
+                        if automatic.is_some() {
+                            capture.automatic_commands.lock().expect("capture").push(event.clone());
+                        }
                         match event["type"].as_str() {
                             Some("session.instructions.append") => {
                                 capture.instructions_received.fetch_add(1, Ordering::SeqCst);
                                 socket.send(SocketMessage::Text(json!({
-                                    "type":"session.instructions.appended","event_id":"instructions-ack",
+                                    "type":"session.instructions.appended","event_id":format!("instructions-ack-{}", capture.instructions_received.load(Ordering::SeqCst)),
                                     "client_event_id":event["event_id"],"start_ms":0.0,"end_ms":0.0
                                 }).to_string().into())).await.expect("instructions acknowledgement");
                             }
@@ -658,7 +676,7 @@ pub(crate) mod tests {
                                 capture.thinking_received.fetch_add(1, Ordering::SeqCst);
                                 if summary_released {
                                     socket.send(SocketMessage::Text(json!({
-                                        "type":"session.thinking.appended","event_id":"thinking-ack",
+                                        "type":"session.thinking.appended","event_id":format!("thinking-ack-{}",capture.thinking_received.load(Ordering::SeqCst)),
                                         "client_event_id":event["event_id"],"start_ms":0.0,"end_ms":0.0
                                     }).to_string().into())).await.expect("thinking acknowledgement");
                                     capture.summary_acknowledged.fetch_add(1, Ordering::SeqCst);
@@ -818,6 +836,18 @@ pub(crate) mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+        if matches!(
+            method,
+            crate::console_voice::VOICE_PREPARE_METHOD | meerkat_live::LIVE_WEBRTC_ANSWER_METHOD
+        ) {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|header| header.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
         serde_json::from_slice(
             &axum::body::to_bytes(response.into_body(), 1024 * 1024)
                 .await
@@ -1199,7 +1229,7 @@ pub(crate) mod tests {
             factory,
             config,
             provider_url,
-            false,
+            InstantConnectMode::Disabled,
         )
     }
 
@@ -1210,7 +1240,7 @@ pub(crate) mod tests {
         factory: &meerkat::AgentFactory,
         config: &Config,
         provider_url: &str,
-        instant: bool,
+        instant: InstantConnectMode,
     ) -> ConsoleVoiceController {
         let policy = LiveContextSummaryPolicy::new(
             Arc::new(Summary {
@@ -1224,10 +1254,18 @@ pub(crate) mod tests {
             Duration::from_secs(30),
         )
         .expect("summary policy");
+        let selection = match instant {
+            InstantConnectMode::Disabled => json!(false),
+            InstantConnectMode::SignedWebhook => json!(true),
+            InstantConnectMode::Automatic => json!("automatic"),
+        };
+        let guidance = (instant == InstantConnectMode::Automatic)
+            .then_some("Private guidance for this Console call.");
         let registration = PublicLiveRegistration::parse_console(&json!({
             "principal":"voice@example.com","realm":"voice",
             "auth_binding":{"realm":"voice","binding":"openai"},"voice":"marin",
-            "instant_connect":instant, "webrtc_camera":instant
+            "session_instructions":guidance, "instant_connect":selection,
+            "webrtc_camera":instant != InstantConnectMode::Disabled
         }))
         .expect("registration");
         let ctx = Arc::new(crate::live_wiring::attach_live(
@@ -3194,7 +3232,7 @@ pub(crate) mod tests {
             &rt.factory,
             &rt.config,
             &rt.provider.url,
-            true,
+            InstantConnectMode::SignedWebhook,
         );
         let capture = &rt.provider.capture;
         let principal = "voice@example.com";
@@ -3268,6 +3306,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn console_voice_instant_connect_keeps_private_start_bound_to_one_pending_answer() {
+        exercise_prepared_call(InstantConnectMode::SignedWebhook, "console_voice_fixture").await;
+    }
+
+    #[tokio::test]
+    async fn console_voice_instant_connect_automatic_releases_guidance_only_after_receipt() {
+        exercise_prepared_call(InstantConnectMode::Automatic, "live_auto").await;
+    }
+
+    #[tokio::test]
+    async fn console_voice_instant_connect_automatic_rejects_another_session_without_commands() {
+        exercise_prepared_call(InstantConnectMode::Automatic, "live_other").await;
+    }
+
+    async fn exercise_prepared_call(mode: InstantConnectMode, locator: &str) {
+        let automatic = mode == InstantConnectMode::Automatic;
         let _guard = SHARED_HOST_TEST_LOCK.lock().await;
         let rt = RealRuntime::start("instant").await;
         let controller = configured_console_host(
@@ -3277,7 +3330,7 @@ pub(crate) mod tests {
             &rt.factory,
             &rt.config,
             &rt.provider.url,
-            true,
+            mode,
         );
         let (app, token) = console_app(&rt.runtime, &controller);
         let capture = &rt.provider.capture;
@@ -3308,6 +3361,11 @@ pub(crate) mod tests {
         .await;
         let ticket = &response["result"];
         assert_eq!(ticket["answer_sdp"], "v=0\r\nPREPARED_ANSWER", "{response}");
+        if automatic {
+            assert_eq!(ticket["startup"], "automatic");
+        } else {
+            assert!(ticket.get("startup").is_none());
+        }
         assert!(ticket["expires_at"].is_u64());
         assert!(ticket["preparation_id"].is_string());
         assert!(!ticket.to_string().contains("provider-only-id"));
@@ -3318,9 +3376,19 @@ pub(crate) mod tests {
             .clone()
             .expect("ticket request");
         assert_eq!(sent["transport"]["sdp"], offer);
-        assert!(sent.get("session").is_none());
-        let webhook_ref = sent["app"]["ref"].as_str().expect("opaque ref");
-        assert!(!ticket.to_string().contains(webhook_ref));
+        let webhook_ref = if automatic {
+            assert_eq!(sent["session"]["model"], "gpt-live-1.2");
+            assert!(sent["session"].get("input").is_none());
+            assert!(sent.get("app").is_none());
+            assert!(!sent.to_string().contains("Private guidance"));
+            assert!(!sent.to_string().contains("agent-a"));
+            "unused"
+        } else {
+            assert!(sent.get("session").is_none());
+            let reference = sent["app"]["ref"].as_str().expect("opaque ref");
+            assert!(!ticket.to_string().contains(reference));
+            reference
+        };
         // A matching verified webhook alone can't spend the connection or
         // expose any session context. A separate open and answer are needed.
         let now = chrono::Utc::now().timestamp();
@@ -3358,7 +3426,14 @@ pub(crate) mod tests {
                 )
                 .await
                 .expect("callback response");
-            assert_eq!(callback.status(), expected);
+            assert_eq!(
+                callback.status(),
+                if automatic {
+                    axum::http::StatusCode::NOT_FOUND
+                } else {
+                    expected
+                }
+            );
         }
         assert!(capture.body.lock().expect("startup").is_none());
         assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
@@ -3374,13 +3449,27 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        let params = json!({
+        let mut params = json!({
             "identity":"agent-a","channel_id":pending["channel_id"],
             "pending_receipt":pending["pending_receipt"],
             "readiness_receipt":registered["result"]["readiness_receipt"],
             "token":pending["transport"]["token"],"offer_sdp":offer,
             "preparation_id":ticket["preparation_id"]
         });
+        if automatic {
+            let missing = rpc(&app, &token, "live/webrtc/answer", params.clone()).await;
+            assert!(missing["error"].is_object());
+            params["prepared_session_id"] = json!(locator);
+        }
+        let mut orphan = params.clone();
+        orphan
+            .as_object_mut()
+            .expect("object")
+            .remove("preparation_id");
+        orphan["prepared_session_id"] = json!("live_orphan");
+        let failed = rpc(&app, &token, "live/webrtc/answer", orphan).await;
+        assert!(failed["error"].is_object());
+        assert!(!failed.to_string().contains("live_orphan"));
         assert_eq!(
             controller
                 .dispatch_channel(
@@ -3397,6 +3486,17 @@ pub(crate) mod tests {
             ("pending_receipt", json!("wrong")),
             ("token", json!("wrong")),
             ("preparation_id", Value::Null),
+            (
+                "prepared_session_id",
+                if automatic {
+                    json!("live_invalid/locator")
+                } else {
+                    json!("live_untrusted")
+                },
+            ),
+            ("prepared_session_id", json!(false)),
+            ("session_id", json!("live_other")),
+            ("prepared_session_id", Value::Null),
         ] {
             let mut invalid = params.clone();
             invalid[name] = value;
@@ -3404,12 +3504,28 @@ pub(crate) mod tests {
             assert!(failed["error"].is_object(), "{failed}");
         }
         let answer = rpc(&app, &token, "live/webrtc/answer", params.clone()).await;
+        assert!(!answer.to_string().contains(locator));
+        let replay = rpc(&app, &token, "live/webrtc/answer", params).await;
+        assert!(replay["error"].is_object(), "{replay}");
+        assert!(!replay.to_string().contains(locator));
+        if locator == "live_other" {
+            assert!(answer["error"].is_object(), "{answer}");
+            assert!(
+                capture
+                    .automatic_commands
+                    .lock()
+                    .expect("commands")
+                    .is_empty()
+            );
+            assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
+            controller.shutdown().await.expect("voice shutdown");
+            rt.runtime.shutdown().await;
+            return;
+        }
         assert_eq!(
             answer["result"]["answer_sdp"], ticket["answer_sdp"],
             "{answer}"
         );
-        let replay = rpc(&app, &token, "live/webrtc/answer", params).await;
-        assert!(replay["error"].is_object(), "{replay}");
         let status = rpc(
             &app,
             &token,
@@ -3422,6 +3538,13 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status["result"]["phase"], "pending", "{status}");
         assert!(capture.body.lock().expect("startup").is_none());
+        assert!(
+            capture
+                .automatic_commands
+                .lock()
+                .expect("commands")
+                .is_empty()
+        );
         let delivered = rpc(
             &app,
             &token,
@@ -3450,14 +3573,29 @@ pub(crate) mod tests {
             },
         )
         .await;
-        let start = capture
-            .body
-            .lock()
-            .expect("start")
-            .clone()
-            .expect("session.start");
-        assert_eq!(start["session"]["model"], "gpt-live-1.2");
-        assert!(start["session"]["instructions"].is_string());
+        if automatic {
+            assert!(capture.body.lock().expect("startup").is_none());
+            let commands = capture.automatic_commands.lock().expect("commands");
+            assert!(commands.iter().all(|command| matches!(
+                command["type"].as_str(),
+                Some("session.instructions.append" | "session.thinking.append")
+            )));
+            let guidance = commands
+                .iter()
+                .filter(|command| command["type"] == "session.instructions.append")
+                .filter_map(|command| command["content"].as_str())
+                .collect::<String>();
+            assert!(guidance.contains("Private guidance for this Console call."));
+        } else {
+            let start = capture
+                .body
+                .lock()
+                .expect("start")
+                .clone()
+                .expect("session.start");
+            assert_eq!(start["session"]["model"], "gpt-live-1.2");
+            assert!(start["session"]["instructions"].is_string());
+        }
         assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
         controller.shutdown().await.expect("voice shutdown");
         rt.runtime.shutdown().await;
@@ -4288,12 +4426,21 @@ impl ConsoleVoiceHost for Host {
         // The credential is resolved through the same binding and grant as
         // the actual open. No member context or instructions leave here.
         let reservation = book.reserve(preparation_key(&grant, identity))?;
-        let prepared = self
-            .0
-            .authority
-            .prepare_instant_connect(&grant.session, offer_sdp, reservation.webhook_ref())
-            .await
-            .map_err(|_| VoiceError::Unavailable)?;
+        let authority = &self.0.authority;
+        let prepared = if book.is_automatic() {
+            authority
+                .prepare_automatic_instant_connect(
+                    &grant.session,
+                    offer_sdp,
+                    reservation.reference(),
+                )
+                .await
+        } else {
+            authority
+                .prepare_instant_connect(&grant.session, offer_sdp, reservation.reference())
+                .await
+        }
+        .map_err(|_| VoiceError::Unavailable)?;
         check_share_access(&grant, &self.0.access, identity)?;
         reservation.commit(prepared)
     }
@@ -4515,11 +4662,13 @@ impl Session {
 
     /// Exchange a one-use preparation for this pending channel's provider
     /// transport. The regular strict answer below still checks both receipts
-    /// and owns delivery. The browser cannot supply a provider session id.
+    /// and owns delivery. Automatic startup accepts an untrusted browser
+    /// locator. Only the provider's replay on the sideband can confirm it.
     async fn bind_prepared(
         &self,
         private_owner_key: Option<&str>,
         id: &str,
+        browser_locator: Option<String>,
         params: &Value,
     ) -> Result<(), VoiceError> {
         let book = self
@@ -4536,6 +4685,11 @@ impl Session {
         else {
             return Err(VoiceError::InvalidRequest);
         };
+        // Reject malformed or extra fields before spending the ticket.
+        // Keep the strict answer shape owned by the shared handler.
+        if !crate::live_wiring::valid_webrtc_answer_shape(params) {
+            return Err(VoiceError::InvalidRequest);
+        }
         let field = |key: &str| params.get(key).and_then(Value::as_str);
         if field("identity") != Some(self.identity.as_str())
             || field("channel_id") != Some(pending.channel_id.as_str())
@@ -4550,7 +4704,7 @@ impl Session {
         let key = preparation_key(&self.grant, &self.identity);
         // Only this call's answer is reserved. No registry, arbiter or
         // delivery lock is held while waiting for the verified webhook.
-        let (prepared, session_id) = book.claim(id, &key, offer).await?;
+        let (prepared, session_id) = book.claim(id, &key, offer, browser_locator).await?;
         check_share_access(&self.grant, &self.shared.access, &self.identity)?;
         if self.pending().channel_id != pending.channel_id {
             return Err(VoiceError::RequestConflict);
@@ -4763,17 +4917,27 @@ impl ConsoleVoiceSession for Session {
             .and_then(Value::as_str)
             .ok_or(VoiceError::InvalidRequest)?
             .to_string();
-        let _answer = if method == meerkat_live::LIVE_WEBRTC_ANSWER_METHOD {
+        let answer = method == meerkat_live::LIVE_WEBRTC_ANSWER_METHOD;
+        if (params.get("prepared_session_id").is_some() && params.get("preparation_id").is_none())
+            || (!answer && params.get("preparation_id").is_some())
+        {
+            return Err(VoiceError::InvalidRequest);
+        }
+        let _answer = if answer {
             let guard = self.answering.try_lock().map_err(|_| VoiceError::Busy)?;
-            if let Some(id) = params
-                .as_object_mut()
-                .and_then(|p| p.remove("preparation_id"))
-            {
+            let fields = params.as_object_mut().ok_or(VoiceError::InvalidRequest)?;
+            if let Some(id) = fields.remove("preparation_id") {
                 let id = id
                     .as_str()
                     .filter(|id| super::valid_request_atom(id))
                     .ok_or(VoiceError::InvalidRequest)?;
-                self.bind_prepared(private_owner_key, id, &params).await?;
+                let locator = match fields.remove("prepared_session_id") {
+                    None => None,
+                    Some(Value::String(value)) => Some(value),
+                    Some(_) => return Err(VoiceError::InvalidRequest),
+                };
+                self.bind_prepared(private_owner_key, id, locator, &params)
+                    .await?;
             }
             Some(guard)
         } else {

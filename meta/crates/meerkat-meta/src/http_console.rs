@@ -3614,7 +3614,7 @@ pub async fn console_rpc_handler(
     uri: Uri,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
-    let private_transport = is_transport_preparation(&request);
+    let private_transport = is_private_voice_transport(&request);
     let response = console_rpc_with_resolver(state, voice, None, headers, uri, request).await;
     console_rpc_response(response, private_transport)
 }
@@ -3635,7 +3635,7 @@ async fn console_rpc_route(
     let personal = mcp_tokens::available(&state);
     let names_the_door = mcp_door::mounted(&state)
         && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
-    let private_transport = is_transport_preparation(&request);
+    let private_transport = is_private_voice_transport(&request);
     let (status, Json(mut response)) =
         console_rpc_with_resolver(state, voice, resolver, headers, uri, request).await;
     if names_the_door {
@@ -3644,9 +3644,11 @@ async fn console_rpc_route(
     console_rpc_response((status, Json(response)), private_transport)
 }
 
-fn is_transport_preparation(request: &Value) -> bool {
-    request.get("method").and_then(Value::as_str)
-        == Some(crate::console_voice::VOICE_PREPARE_METHOD)
+fn is_private_voice_transport(request: &Value) -> bool {
+    matches!(
+        request.get("method").and_then(Value::as_str),
+        Some(crate::console_voice::VOICE_PREPARE_METHOD | meerkat_live::LIVE_WEBRTC_ANSWER_METHOD)
+    )
 }
 
 fn console_rpc_response(

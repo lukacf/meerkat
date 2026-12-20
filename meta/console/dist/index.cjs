@@ -119062,6 +119062,10 @@ var VoiceBar = import_react145.default.memo(function VoiceBar2(props) {
             videoStatus && /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("span", { className: "voice-bar__camera-status", role: "status", "data-tone": sharing ? "live" : state.cameraError ? "warn" : "info", children: videoStatus })
           ] })
         ] }),
+        audioReady && state.inputCaption && /* @__PURE__ */ (0, import_jsx_runtime168.jsxs)("div", { className: "voice-bar__input-caption", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("span", { children: "You \xB7 Live caption" }),
+          /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("div", { className: "voice-preview__tail", children: /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("span", { dir: "auto", "data-testid": "voice-input-caption", children: state.inputCaption }) })
+        ] }),
         interactive && state.audioDeviceError && /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.audioDeviceError }),
         state.error && /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
         contextMessage && /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
@@ -124110,7 +124114,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c3002ec6c386".trim() : "";
+  const named = true ? "c64e99107a34".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {
@@ -124931,13 +124935,15 @@ function createInstantConnect(env2, onCameraChange) {
       }, PREPARE_TIMEOUT_MS, signal);
       signal.throwIfAborted();
       if (!result || typeof result !== "object" || Array.isArray(result)) return cancel();
-      const { preparation_id: preparationId, answer_sdp: answerSdp, expires_at: expires2 } = result;
+      const { preparation_id: preparationId, answer_sdp: answerSdp, expires_at: expires2, startup: mode } = result;
+      if (mode !== void 0 && mode !== "automatic") return cancel();
+      const startup = mode === "automatic" ? mode : void 0;
       if (typeof preparationId !== "string" || !preparationId.trim() || typeof answerSdp !== "string" || !answerSdp.trim() || typeof expires2 !== "number" || !Number.isSafeInteger(expires2) || !Number.isSafeInteger(expires2 * 1e3)) return cancel();
       const now3 = env2.now();
       const expiresAt = Math.min(now3 + MAX_IDLE_MS, expires2 * 1e3 - EXPIRY_MARGIN_MS);
       if (expiresAt <= now3) return cancel();
       env2.clearTimeout(timer3);
-      slot = { phase: "ready", value: { ...value, preparationId, offerSdp, answerSdp, expiresAt } };
+      slot = { phase: "ready", value: { ...value, preparationId, offerSdp, answerSdp, expiresAt, startup } };
       timer3 = env2.setTimeout(cancel, expiresAt - now3);
     } catch {
       if (slot?.value.abort === abort) discard();
@@ -125032,6 +125038,8 @@ var REPLACEMENT_UNVERIFIED_MESSAGE = "Voice connection could not be verified. Ch
 var TRANSPORT_LOST_MESSAGE = "Voice connection was lost. Check your network and start voice again.";
 var AUDIO_INTERRUPTED_MESSAGE = "Browser audio was interrupted. Check audio permissions and start voice again.";
 var LIVE_SPEECH_MAX_ITEMS = 400;
+var INPUT_CAPTION_MAX_CHARS = 256;
+var INPUT_CAPTION_DISPLAY_MS = 6e3;
 var NO_VIDEO = {
   camera: void 0,
   cameraError: null,
@@ -125263,7 +125271,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
   const publish = (patch2) => {
     snapshot = { ...snapshot, ...patch2 };
     if (patch2.phase && patch2.phase !== "active") {
-      snapshot = { ...snapshot, ...NO_VIDEO, ...NO_AUDIO_DEVICES };
+      snapshot = { ...snapshot, ...NO_VIDEO, ...NO_AUDIO_DEVICES, inputCaption: void 0 };
     }
     for (const listener of listeners2) listener();
   };
@@ -125820,7 +125828,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     }
     void read2();
   }
-  function consumeMessage(attempt, data) {
+  function consumeMessage(attempt, data, onStarted) {
     if (!owns(attempt) || typeof data !== "string") return;
     let event;
     try {
@@ -125828,6 +125836,10 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
       event = parsed;
     } catch {
+      return;
+    }
+    if (event.type === "session.started") {
+      onStarted?.(event.session);
       return;
     }
     if (event.type === "error") {
@@ -125841,12 +125853,27 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       const itemId2 = typeof event.item_id === "string" ? event.item_id : null;
       const delta = typeof event.delta === "string" ? event.delta : typeof event.text === "string" ? event.text : null;
       if (itemId2 && delta !== null) accumulateLiveSpeech(itemId2, "user", delta);
+      else if (event.item_id === void 0 && !snapshot.microphoneMuted) {
+        displayInputCaption(attempt, event);
+      }
       return;
     }
     if (type === "session.input_transcript.done") {
       const itemId2 = typeof event.item_id === "string" ? event.item_id : null;
       if (itemId2) finalizeLiveSpeech(itemId2, "user", typeof event.text === "string" ? event.text : null);
     }
+  }
+  function displayInputCaption(attempt, event) {
+    const { event_id, delta, start_ms, end_ms } = event;
+    if (typeof event_id !== "string" || !event_id || typeof delta !== "string" || !delta || typeof start_ms !== "number" || !Number.isFinite(start_ms) || typeof end_ms !== "number" || !Number.isFinite(end_ms) || end_ms < start_ms) return;
+    const tail = (snapshot.inputCaption ?? "") + delta.slice(-2 * INPUT_CAPTION_MAX_CHARS);
+    const inputCaption = Array.from(tail).slice(-INPUT_CAPTION_MAX_CHARS).join("");
+    if (attempt.inputCaptionTimer !== void 0) env2.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = env2.setTimeout(() => {
+      attempt.inputCaptionTimer = void 0;
+      if (owns(attempt)) publish({ inputCaption: void 0 });
+    }, INPUT_CAPTION_DISPLAY_MS);
+    publish({ inputCaption });
   }
   function accumulateLiveSpeech(itemId2, speaker, delta) {
     const existing = snapshot.liveSpeech.find((item) => item.itemId === itemId2 && item.speaker === speaker);
@@ -125910,6 +125937,8 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     if (changed) publish({ liveSpeech: next });
   }
   function stopCaptionObservation(attempt) {
+    if (attempt.inputCaptionTimer !== void 0) env2.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = void 0;
     const observation2 = attempt.captionObservation;
     attempt.captionObservation = void 0;
     observation2?.abort.abort();
@@ -126033,8 +126062,22 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     peer.oniceconnectionstatechange = connectionChanged;
     const channel = prepared?.channel ?? peer.createDataChannel("oai-events");
     attempt.channel = channel;
+    let onStarted;
+    const started = prepared?.startup === "automatic" ? new Promise((resolve) => {
+      onStarted = (session) => {
+        onStarted = void 0;
+        const id = session && typeof session === "object" && !Array.isArray(session) ? session.id : void 0;
+        if (typeof id !== "string" || !/^live_[A-Za-z0-9_-]{1,128}$/.test(id)) {
+          fail(attempt, "The prepared voice connection returned an invalid start event. Start voice again.");
+          return;
+        }
+        resolve(id);
+      };
+    }) : void 0;
     channel.onmessage = (event) => {
-      if (attempt.peer === peer) consumeMessage(attempt, event.data);
+      if (attempt.peer === peer && attempt.channel === channel) {
+        consumeMessage(attempt, event.data, event.isTrusted ? onStarted : void 0);
+      }
     };
     channel.onopen = () => {
       if (attempt.peer === peer) attempt.onTransportChange?.();
@@ -126045,6 +126088,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     channel.onerror = () => {
       transportLost(attempt, peer, "The voice data connection failed. Start voice again.");
     };
+    return started;
   }
   function wireMicrophone(attempt, sender2) {
     const context = attempt.context;
@@ -126068,6 +126112,16 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       peer.addTrack(track, stream);
     }
   }
+  function attachPreparedMicrophone(attempt, sender2) {
+    const attached = wireMicrophone(attempt, sender2);
+    if (!attached) throw new VoiceError("The microphone is unavailable. Start voice again.");
+    return connecting(attempt, attached);
+  }
+  async function applyAutomaticAnswer(attempt, prepared) {
+    await attachPreparedMicrophone(attempt, prepared.sender);
+    assertOwns(attempt);
+    await prepared.peer.setRemoteDescription({ type: "answer", sdp: prepared.answerSdp });
+  }
   async function activatePending(attempt, pending, prepared) {
     assertOwns(attempt);
     attempt.pending = pending;
@@ -126080,10 +126134,10 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       if (prepared.peer !== attempt.peer || prepared.webrtcCamera !== pending.webrtcCamera) {
         throw new VoiceError("Live settings changed. Start voice again.");
       }
-      const attached = wireMicrophone(attempt, prepared.sender);
-      if (!attached) throw new VoiceError("The microphone is unavailable. Start voice again.");
-      await connecting(attempt, attached);
-      assertOwns(attempt);
+      if ("applied" in prepared) {
+        await attachPreparedMicrophone(attempt, prepared.sender);
+        assertOwns(attempt);
+      }
       sdp = prepared.offerSdp;
     } else {
       preparePeer(attempt);
@@ -126122,6 +126176,11 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     assertOwns(attempt);
     if (readiness.channelId !== pending.channelId) throw new VoiceError("Voice playback authority did not match the session.");
     attempt.readiness = readiness;
+    let sessionHint;
+    if (prepared && "started" in prepared) {
+      sessionHint = await connecting(attempt, prepared.started);
+      assertOwns(attempt);
+    }
     const answer = await connecting(attempt, env2.rpc("live/webrtc/answer", {
       identity: pending.targetIdentity,
       channel_id: pending.channelId,
@@ -126129,7 +126188,8 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
       readiness_receipt: readiness.readinessReceipt,
       token: pending.transport.token,
       offer_sdp: sdp,
-      ...prepared ? { preparation_id: prepared.preparationId } : {}
+      ...prepared ? { preparation_id: prepared.preparationId } : {},
+      ...sessionHint ? { prepared_session_id: sessionHint } : {}
     }, VOICE_CONNECT_TIMEOUT_MS));
     assertOwns(attempt);
     if (!answer || typeof answer !== "object" || typeof answer.answer_sdp !== "string" || !answer.answer_sdp.trim()) {
@@ -126333,7 +126393,8 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         identity: attempt.target.identity,
         request_id: attempt.requestId
       }, VOICE_CONNECT_TIMEOUT_MS);
-      const raw = await connecting(attempt, prepared ? Promise.all([opening, prepared.applied]).then(([raw2]) => raw2) : opening);
+      const applying = prepared && ("applied" in prepared ? prepared.applied : applyAutomaticAnswer(attempt, prepared));
+      const raw = await connecting(attempt, applying ? Promise.all([opening, applying]).then(([raw2]) => raw2) : opening);
       assertOwns(attempt);
       attempt.active = await activatePending(attempt, parseConsolePending(raw), prepared);
       assertOwns(attempt);
@@ -126474,10 +126535,14 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         });
         const ticket = instant.take(attempt.target.identity);
         if (ticket) {
-          preparePeer(attempt, ticket);
-          const applied = ticket.peer.setRemoteDescription({ type: "answer", sdp: ticket.answerSdp });
-          void applied.catch(() => fail(attempt, "The prepared connection failed. Start voice again."));
-          prepared = { ...ticket, applied };
+          const started = preparePeer(attempt, ticket);
+          if (started) {
+            prepared = { ...ticket, started };
+          } else {
+            const applied = ticket.peer.setRemoteDescription({ type: "answer", sdp: ticket.answerSdp });
+            void applied.catch(() => fail(attempt, "The prepared connection failed. Start voice again."));
+            prepared = { ...ticket, applied };
+          }
         }
         removePagehide ?? (removePagehide = env2.onPagehide(() => {
           pageHidden = true;
@@ -126553,7 +126618,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     },
     toggleMicrophone() {
       if (!current || !owns(current)) return;
-      publish({ microphoneMuted: !snapshot.microphoneMuted });
+      publish({ microphoneMuted: !snapshot.microphoneMuted, inputCaption: void 0 });
       gates(current);
       resumeAudio(current);
     },

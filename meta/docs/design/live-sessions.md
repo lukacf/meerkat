@@ -99,15 +99,20 @@ authenticated host additionally publishes
 authorization grant.
 
 Call `meta/console/voice/readiness {identity}` for the selected target. The
-result is exactly `{identity, available}`, echoing the requested identity, and uses the shared
-`probe_execution_readiness` authority: current durable source, configured
-binding, AuthMachine and credential resolution, with no summary, channel
-reservation, or Live provider-session open. Credential acquisition/refresh can
-perform I/O; the HTTP observation is bounded to five seconds.
+result echoes `identity` and reports `available`. An eligible Instant Connect
+target also returns `instant_connect: true` and a `webrtc_camera` boolean.
+This is a capability flag in **both** preparation modes. The host selects
+the mode, and the preparation response tells the browser how to proceed.
+An unavailable target can report an external owner via `reason` and `holder`.
+The shared `probe_execution_readiness` authority checks the durable source,
+configured binding, AuthMachine and credentials. The check can perform I/O
+to acquire or refresh credentials. It creates no summary, channel reservation
+or provider session. The HTTP observation is bounded to five seconds.
 
 Require an exact identity echo and combine the result with view/send affordances to show the
 action. The UI may retain it briefly (about five seconds) for display, but the
-controller calls readiness freshly before acquiring the microphone or opening.
+controller checks again at Start in parallel with microphone permission.
+It waits for both results before requesting an open.
 Failure, malformed data, a missing/mismatched identity echo, an obsolete target request, or false is unavailable. Open
 independently revalidates. Keep hang-up controls after readiness revocation.
 An existing voice on the same exact target does not make authentication
@@ -140,47 +145,98 @@ refers only to frame uploads.
 
 ### Instant Connect transport preparation
 
-An authenticated, writable Console can opt into [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#use-instant-connect)
-with `console_voice.instant_connect: true` and a project webhook. The
-default is off. The process reads the endpoint signing key from
-`MEERKAT_LIVE_WEBHOOK_SECRET` at host composition. A Rust registration
-literal must set `instant_connect` explicitly. Use `parse_console` to parse
-this option. The public stdio registration rejects it.
+[Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#use-instant-connect)
+moves the WebRTC offer exchange ahead of Start. Configure
+`console_voice.instant_connect` on the host. A Rust
+`PublicLiveRegistration` literal uses `InstantConnectMode` for this field.
+`PublicLiveRegistration::parse_console` accepts the wire values below.
+The public stdio registration rejects this field. Choosing video with
+`webrtc_camera` is independent.
 
-1. A visible, focused, eligible chat may prepare once per focus. The
-   authenticated `meta/console/voice/prepare` request carries only identity
-   and an offer from the original peer. The gateway checks view and send
-   access, resolves the live target and calls `POST /v1/live/connections`
-   with a random application reference. It omits the session entirely.
-   No device, history, instruction, voice reservation or tool is used.
-2. The browser keeps an opaque preparation ID, SDP answer and expiry in
-   memory. The gateway retains up to 32 preparations and limits them to
-   120 seconds or provider expiry, whichever comes first. The browser
-   disposes of an idle peer after at most 90 seconds or on focus loss.
-   A future preparation uses a new peer. Expiry does not refresh a ticket
-   in the background.
-3. Start applies the answer on the original peer in parallel with ordinary
-   permission and readiness checks. During normal channel binding the browser
-   submits its preparation ID alongside its original offer. A claim requires
-   the same authenticated audience, requested identity, canonical member,
-   session and offer. Claim consumes the slot even if the request is cancelled.
-4. The project delivers `live.transport.connected` to
-   `POST /console/voice/transport-connected` on this gateway. Verify the
-   [Standard Webhooks signature](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
-   over the raw body with a five-minute timestamp tolerance. Only the first
-   matching callback supplies the provider session ID. It can arrive before
-   or after the claim. A claim waits up to eight seconds within its validity
-   window. Keep routing sticky to the same gateway process.
-5. The verified ID permits the pending sideband attachment. The ordinary
-   Live authority still owns admission, answer receipt and activation.
-   On delivery the broker sends the configured session and seed privately
-   and waits for `session.started`. A failed prepared attempt is torn down.
-   It does not initiate a second provider conversation.
+| Gateway value | Rust variant | How the gateway finds the provider session |
+| --- | --- | --- |
+| Omitted or `false` | `Disabled` | Ordinary on-demand offer exchange |
+| `"automatic"` | `Automatic` | Browser reports a locator. Gateway checks the provider's startup replay. |
+| `true` | `SignedWebhook` | Gateway verifies an inbound project event. Browser supplies no session ID. |
+
+#### Routing and privacy
+
+| Route | Information exchanged |
+| --- | --- |
+| Browser to `POST /console/rpc` | `meta/console/voice/prepare {identity, offer_sdp}` returns `preparation_id`, `answer_sdp` and `expires_at` in Unix seconds. Only automatic mode adds `startup: "automatic"`. |
+| Gateway to `POST /v1/live/connections` | The original offer plus either a public startup configuration or a random webhook reference. The provider ticket ID and API key stay off the browser. |
+| Browser to `live/webrtc/answer` on the Console RPC route | The exact original offer, ordinary pending and readiness receipts, transport token and `preparation_id`. Only automatic startup requires `prepared_session_id`. |
+| Provider to `POST /console/voice/transport-connected` | Signed mode only. Automatic and disabled hosts return 404. |
+| Gateway to provider sideband | The server verifies the selected session. It supplies private instructions and context only after the browser acknowledges answer delivery. |
+
+Keep preparation, open, answer and any signed callback on the same gateway
+process. Preparation requires an authenticated principal, a writable
+authoritative Console and view and send access to a member of the launch
+mob. The standard audience rules hide private members. Preparation and
+answer responses use `Cache-Control: private, no-store`. Keep SDP, tickets
+and provider identifiers out of logs and the transcript.
+
+A visible, focused chat may prepare one idle peer. Console gathers ICE
+candidates without requesting a device or applying the remote answer.
+Preparation reserves no voice owner and carries no private guidance or
+history. The gateway holds at most 32 preparations, valid for at most 120
+seconds and never beyond provider expiry. The browser retains a ready
+peer for at most 90 seconds and drops it on focus loss. No background
+refresh runs. If Start finds no usable ticket it uses ordinary startup.
+
+Each claim must match the authenticated audience, requested identity,
+canonical member, durable session and original offer byte for byte. A
+successful claim consumes that slot even if later verification fails or
+the request is cancelled. A prepared attempt that fails closes without
+automatically starting another provider conversation.
+
+#### Automatic startup
+
+This is the recommended mode for a local or ordinary Console. It requires
+no inbound provider callback, webhook subscription or signing secret.
+
+1. The gateway prepares a public session configuration with the selected
+   model and voice, client delegation, a fresh neutral connection reference
+   and an empty history. The reference is visible to the browser. It
+   grants no authority. The data channel allows no client commands and
+   permits only `session.started`, `session.input_transcript.delta` and
+   `session.output_transcript.delta` from the provider.
+2. On Start the browser installs its event handler. After the permission
+   and readiness checks it attaches a disabled microphone track to provide
+   silence and applies the stored answer on the original peer in parallel
+   with normal open. The browser supplies the ID from `session.started`
+   as the untrusted `prepared_session_id` locator.
+3. The gateway attaches an observer to that session. The provider's first
+   sideband event must replay `session.started` with the expected ID,
+   reference, model, voice, client delegation, event permissions and empty
+   input. A mismatch or timeout detaches the observer without issuing
+   commands to the unverified session.
+4. After verification and answer delivery, the gateway sends trusted
+   guidance and ordered history separately over the sideband, awaiting
+   provider receipts. History stays context data. The already running
+   session receives no second `session.start`. Normal activation and
+   transport readiness still gate microphone transmission and playback.
+
+#### Signed webhook startup
+
+Boolean `true` preserves server-controlled startup. The gateway reads
+`MEERKAT_LIVE_WEBHOOK_SECRET` at composition. The preparation includes
+a random application reference and omits the session configuration.
+At Start the browser can apply the saved answer in parallel with
+permission and readiness checks. The gateway rejects a browser-supplied
+session ID in this mode.
+
+The project sends `live.transport.connected` to the callback route.
+Verify the [Standard Webhooks signature](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+over the original body with a five-minute timestamp tolerance. The first
+matching event supplies the session ID before or after claim. A claim
+waits up to eight seconds within its validity window. The gateway attaches
+to the pending session and, after answer delivery, sends the private
+configuration and seed once and waits for `session.started`.
 
 The bounded audit in `specs/machines/meerkat_machine/live_instant_connect_audit.sh`
-checks both event orders against the generated admission and binding actions.
-The HTTP tests cover the signature boundary and the browser tests cover
-device gating. No model of a callback proves microphone or speaker behavior.
+checks automatic verification and both signed event orders against the
+generated admission and binding actions. Browser tests cover device gating.
 
 ### Console registration
 
@@ -420,7 +476,9 @@ to manufacture `playback_complete`. Public output callbacks remain
 loss-intolerant when the owner emits them, but are not guaranteed once per
 spoken utterance.
 
-After `live/webrtc/answer`, apply the remote SDP and then call
+For an ordinary offer, apply the remote SDP returned by `live/webrtc/answer`.
+For a prepared peer, confirm it matches the answer already applied at
+Start. Do not apply it twice. In both cases call
 `meta/console/voice/answer_received {identity, request_id, channel_id}`.
 Its `{accepted: true}` response settles the retained upstream HTTP answer
 publication custody. Only then poll strict status for activation and release

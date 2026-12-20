@@ -6,8 +6,7 @@ from pathlib import Path
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-SOURCE = ("https://github.com/lukacf/meerkat/tree/integration/connect-forge/"
-          "connect/crates/meerkat-connect/examples/workbook")
+SOURCE = (HERE / "source-url.txt").read_text(encoding="ascii").rstrip()
 
 
 def encode(value):

@@ -217,3 +217,17 @@ sha256sum -c meta-installer-<version>-<target>.zip.sha256
 
 Each package's README states the destination it supports. Nothing else is
 qualified.
+
+## Refresh the published downloads
+
+After verifying the public Linux ZIP, update the installer links and archive
+names in `meta/docs/forge/quickstart.mdx` and `meta/docs/forge/reference.mdx`.
+In the Linux example, update the download URL in `release`, the ZIP name
+in `archive` and the attested source commit in `source_sha`.
+Check the runtime versions against the extracted package and update the
+compatibility and pairing guidance for that platform. Keep the Apple Silicon download
+on its own verified release until a replacement is available.
+
+In the same change, remove the two Linux documentation entries held at
+`0.3.2` from `allow` in `ci/inrepo-version-pins.json`.
+Run `make verify-version-parity` from the repository root.

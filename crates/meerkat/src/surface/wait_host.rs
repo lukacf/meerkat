@@ -471,7 +471,7 @@ enum TimerLeft {
 /// What one delivery pass over the owed wakes of a store did.
 #[derive(Debug, Default)]
 pub(crate) struct WorkWaitDeliveryPass {
-    /// Keys of the wakes delivered and recorded as delivered.
+    /// Keys of the wakes this pass recorded as delivered.
     pub(crate) delivered: Vec<String>,
     /// Keys of the wakes that ended as undeliverable: their recipient no
     /// longer exists, or this host delivers no wake to it and the wait's
@@ -2886,10 +2886,20 @@ impl WorkGraphWaitHost {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(verdict) => {
+                    // Another host can settle a wake while this delivery is in
+                    // flight. Count only what this pass recorded in the wait.
                     self.forget_owed(&wake.wake_key);
                     pass.note_settled(owed);
-                    pass.delivered.push(wake.wake_key.clone());
+                    if verdict == WorkWaitWakeDeliveryOutcome::Recorded {
+                        pass.delivered.push(wake.wake_key.clone());
+                    } else if verdict != WorkWaitWakeDeliveryOutcome::AlreadyDelivered {
+                        tracing::warn!(
+                            wake_key = %wake.wake_key,
+                            ?verdict,
+                            "a delivery reported admission but the workgraph wait had a different outcome"
+                        );
+                    }
                 }
                 Err(error) => self.leave_owed(
                     owed,
@@ -2909,15 +2919,17 @@ impl WorkGraphWaitHost {
                     )
                     .await
                 {
-                    Ok(_) => {
-                        tracing::warn!(
-                            wake_key = %wake.wake_key,
-                            %detail,
-                            "a workgraph wait wake ended as undeliverable: its recipient no longer exists"
-                        );
+                    Ok(verdict) => {
                         self.forget_owed(&wake.wake_key);
                         pass.note_settled(owed);
-                        pass.ended_undeliverable.push(wake.wake_key.clone());
+                        if verdict == WorkWaitWakeDeliveryOutcome::EndedUndeliverable {
+                            tracing::warn!(
+                                wake_key = %wake.wake_key,
+                                %detail,
+                                "a workgraph wait wake ended as undeliverable: its recipient no longer exists"
+                            );
+                            pass.ended_undeliverable.push(wake.wake_key.clone());
+                        }
                     }
                     Err(error) => self.leave_owed(
                         owed,

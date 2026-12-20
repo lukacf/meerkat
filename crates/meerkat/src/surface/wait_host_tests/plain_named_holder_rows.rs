@@ -3903,3 +3903,235 @@ mod undecided_holder {
         assert_eq!(facts["item_id"], json!(parent_id.to_string()), "{facts}");
     }
 }
+
+/// A completed item and a reassigned one both have old timeout records.
+/// Recovery must keep the old recipients separate from a fresh wait on the
+/// reassigned item, even when the same session waits again.
+async fn historical_owner_wakes(mut fx: Fixture) {
+    let clock = SetClock::at(Utc::now());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    let waiter = SessionId::new();
+    let tools = fx.tools_of_session(&waiter);
+    let first = fx
+        .item_claimed_by("build", json!({"kind": "principal", "id": "svc:builder"}))
+        .await;
+    let second = fx.item_claimed_by("release", agent_named("release")).await;
+    let deadline = Utc::now() + chrono::Duration::hours(1);
+    let build = wait_id_of(&open_wait(&tools, &first, deadline).await);
+    let release = wait_id_of(&open_wait(&tools, &second, deadline).await);
+    host.shutdown().await;
+
+    let timed_out = fx.stored(&release).await.due_at();
+    clock.set(timed_out);
+    let initial = adapter
+        .observe_and_deliver_workgraph_wakes(timed_out)
+        .await
+        .expect("wait host");
+    assert!(initial.failures.is_empty(), "{initial:?}");
+    assert_eq!(initial.delivered.len(), 2);
+    let builder = fx.stored(&build).await;
+    let legacy = fx.stored(&release).await;
+    for old in [&builder, &legacy] {
+        assert!(matches!(old.status, WorkWaitStatus::TimedOut { .. }));
+        assert_eq!(
+            old.wake_state(WorkWaitWakeRecipientKind::Waiter),
+            WorkWaitWakeState::Delivered
+        );
+        assert_eq!(
+            old.wake_state(WorkWaitWakeRecipientKind::Owner),
+            WorkWaitWakeState::Owed
+        );
+    }
+
+    fx.close(&first).await;
+    let released = fx
+        .tool(
+            "workgraph_release",
+            json!({
+                "id": second["id"], "expected_revision": second["revision"]
+            }),
+        )
+        .await;
+    let owner = SessionId::new();
+    let claimed = fx
+        .tool(
+            "workgraph_claim",
+            json!({
+                "id": second["id"], "expected_revision": released["item"]["revision"],
+                "owner": { "key": session_owner(&owner) }
+            }),
+        )
+        .await;
+    let host = fx.start(&adapter);
+    let fresh = wait_id_of(
+        &open_wait(
+            &tools,
+            &claimed["item"],
+            deadline + chrono::Duration::hours(1),
+        )
+        .await,
+    );
+    host.shutdown().await;
+    drop(adapter);
+    assert_ne!(fresh, release);
+    assert_eq!(fx.sessions.attempts().len(), 2);
+
+    // The new host starts with the fresh wait due. Neither of the historical
+    // wakes may be retargeted to the current owner or re-wake the waiter.
+    fx.sessions = Arc::new(RecordingSessionHost::default());
+    clock.set(fx.stored(&fresh).await.due_at());
+    let adapter = fx.adapter_observing_at(&clock);
+    let host = fx.start(&adapter);
+    fx.until_the_wait(&fresh, "fresh waiter and owner woken on startup", |wait| {
+        wait.wake_state(WorkWaitWakeRecipientKind::Waiter) == WorkWaitWakeState::Delivered
+            && wait.wake_state(WorkWaitWakeRecipientKind::Owner) == WorkWaitWakeState::Delivered
+    })
+    .await;
+    // Join the startup pass on its lock before shutting down the driver.
+    let pass = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("wait host");
+    host.shutdown().await;
+    assert!(
+        pass.failures.is_empty() && pass.reported.is_empty(),
+        "{pass:?}"
+    );
+    assert!(
+        pass.delivered.is_empty() && !pass.owes_a_redrive(),
+        "{pass:?}"
+    );
+    assert_eq!(pass.still_owed.len(), 2);
+    assert_eq!(
+        owed_under(&pass, &holders_key(&build)).reason,
+        WorkWaitWakeOwedReason::NotDeliveredByThisHost
+    );
+    assert_eq!(
+        owed_under(&pass, &holders_key(&release)).reason,
+        WorkWaitWakeOwedReason::NoMemberWokenHere
+    );
+    assert_eq!(fx.stored(&build).await, builder);
+    assert_eq!(fx.stored(&release).await, legacy);
+
+    // Only the legacy name ages out. A fresh host still reads the principal
+    // as owed, and the legacy wake's false delivery bit cannot revive it.
+    clock.set(may_end_at(&legacy));
+    let aged = adapter
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("wait host");
+    assert_eq!(aged.ended_undeliverable, vec![holders_key(&release)]);
+    assert_eq!(
+        holders_wake(&fx, REALM, &release).await,
+        WorkWaitWakeState::Undeliverable
+    );
+    let restarted = fx.adapter_observing_at(&clock);
+    let again = restarted
+        .deliver_owed_workgraph_wakes()
+        .await
+        .expect("wait host");
+    assert_eq!(again.reported, vec![holders_key(&build)]);
+    assert_eq!(again.still_owed.len(), 1);
+    assert!(
+        !again.owes_a_redrive() && again.delivered.is_empty(),
+        "{again:?}"
+    );
+    assert_eq!(fx.stored(&build).await, builder);
+    assert!(fx.mobs.asked().is_empty() && fx.mobs.attempts().is_empty());
+    assert_eq!(fx.sessions.attempts().len(), 2);
+    let delivered = fx.sessions.delivered();
+    assert!(
+        delivered.iter().any(|wake| wake.session_id == waiter
+            && wake.key == format!("workgraph-wait:{fresh}:waiter"))
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|wake| wake.session_id == owner && wake.key == holders_key(&fresh))
+    );
+}
+
+#[tokio::test]
+async fn historical_owner_wakes_do_not_displace_a_fresh_wait_on_restart() {
+    historical_owner_wakes(fixture()).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = meerkat_workgraph::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+        .expect("open WorkGraph");
+    historical_owner_wakes(fixture_over(Arc::new(store))).await;
+}
+
+/// A member delivery begins before the deadline plus the fixed age. While
+/// the answer is in flight, another host observes the age and the wait ends
+/// its owner wake. The first host must not report a second end or a delivery
+/// that the wait did not record.
+#[tokio::test]
+async fn a_late_member_answer_cannot_claim_a_wake_already_ended_by_recovery() {
+    for refusal in [None, Some(DeliveryFailureReason::TargetMissing)] {
+        let realm = realm_of("crew");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let open_store = || {
+            Arc::new(meerkat_workgraph::SqliteWorkGraphStore::open(&path).expect("open WorkGraph"))
+        };
+        let fx = fixture_over_in(open_store(), &realm);
+        fx.mobs.enroll("crew", "release", &SessionId::new());
+        let clock = SetClock::at(Utc::now());
+        let adapter = fx.adapter_observing_at(&clock);
+        let host = fx.start(&adapter);
+        let item = fx.item_claimed_by("release", agent_named("release")).await;
+        let deadline = Utc::now() + chrono::Duration::hours(1);
+        let wait_id =
+            wait_id_of(&open_wait(&fx.tools_of_session(&SessionId::new()), &item, deadline).await);
+        host.shutdown().await;
+        let wait = stored_in(&fx, &realm, &wait_id).await;
+        let end = may_end_at(&wait);
+        let before = end - chrono::Duration::seconds(1);
+        clock.set(before);
+        let initial = adapter
+            .observe_and_deliver_workgraph_wakes(before)
+            .await
+            .expect("wait host");
+        assert_eq!(
+            initial.delivered,
+            vec![format!("workgraph-wait:{wait_id}:waiter")]
+        );
+        let occurrence = an_occurrence_of_the_one_carrier(&fx).await;
+        let gate = Arc::new(Gate::default());
+        *fx.mobs.gate.lock().expect("gate") = Some(gate.clone());
+        *fx.mobs.refuse_with.lock().expect("refusal") = refusal;
+        let recovery = SharedScheduleTargetAdapter::new(
+            fx.schedules.clone(),
+            fx.sessions.clone(),
+            fx.mobs.clone(),
+        )
+        .with_workgraph_waits_observed_by(open_store(), clock.source());
+        let pending = adapter.deliver_owed_workgraph_wakes_within(&occurrence);
+        tokio::pin!(pending);
+        tokio::select! {
+            () = gate.entered.notified() => {}
+            pass = &mut pending => panic!("expected a member delivery in flight: {pass:?}"),
+        }
+        clock.set(end);
+        let recovered = recovery
+            .deliver_owed_workgraph_wakes()
+            .await
+            .expect("wait host");
+        gate.release.notify_one();
+        let late = pending.await.expect("wait host");
+        assert_eq!(recovered.ended_undeliverable, vec![holders_key(&wait_id)]);
+        assert_eq!(
+            holders_wake(&fx, &realm, &wait_id).await,
+            WorkWaitWakeState::Undeliverable
+        );
+        assert_eq!(fx.mobs.attempts(), vec![holders_key(&wait_id)]);
+        assert_eq!(fx.mobs.delivered().len(), usize::from(refusal.is_none()));
+        assert!(
+            late.delivered.is_empty()
+                && late.ended_undeliverable.is_empty()
+                && late.still_owed.is_empty()
+                && !late.owes_a_redrive(),
+            "{late:?}"
+        );
+    }
+}

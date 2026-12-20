@@ -435,6 +435,8 @@ struct RecordingMobHost {
     /// While set, the lane fails every delivery for good with this reason.
     refuse_with: Mutex<Option<DeliveryFailureReason>>,
     delivered: Mutex<Vec<MemberDelivery>>,
+    /// Hold one member delivery while a second wait host recovers the store.
+    gate: Mutex<Option<Arc<Gate>>>,
     /// The idempotency key of every identity delivery asked of a mob this
     /// host holds, admitted or not.
     attempts: Mutex<Vec<String>>,
@@ -612,6 +614,11 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             .lock()
             .expect("attempts")
             .push(identity.idempotency_key.clone());
+        let gate = self.gate.lock().expect("gate").take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(ScheduleDomainError::DeliveryRepairDeferred {
                 detail: "the mob is stopped".to_string(),

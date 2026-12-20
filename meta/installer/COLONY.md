@@ -473,6 +473,12 @@ word with an ASCII letter or digit. You can also use dots, underscores,
 plus signs and hyphens within a word. Separate words with single spaces.
 For optional reads, the member still needs a separate access grant.
 
+A successful public MCP read tells the member which operation and
+arguments the host sent in `public_call`. For a search with multiple
+approved phrases, this identifies the selected phrase. The service's
+own text is separate and untrusted. Members can quote these public
+arguments in their replies, so keep private data out of them.
+
 For a public read, **Result text limit per read** starts at 16 KiB. Choose
 64 KiB before approval if the member needs longer results. More text may
 increase model costs. The host tells the member when it returns only a

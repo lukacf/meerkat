@@ -22,12 +22,14 @@ const UNLISTED: &str = "https://other.example.com";
 /// The host the rows' requests name.
 const GATEWAY: &str = "gateway.example.com";
 
+const LIVE_CALLBACK: &str = "/console/voice/transport-connected";
+
 /// Every shared route of the Console's router, with the method it serves, in the
 /// router's order. The list is the router's by a row of its own
 /// (`the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer`).
 /// The last is the MCP door's, which the router mounts where the launch
 /// switched the door on: the rows' routers switch it on.
-const DOORS: [(&str, &str); 16] = [
+const DOORS: [(&str, &str); 17] = [
     ("GET", "/console/gating/stream"),
     ("GET", "/console/experience"),
     ("GET", "/console/modules"),
@@ -43,8 +45,17 @@ const DOORS: [(&str, &str); 16] = [
     ("POST", "/console/rpc"),
     ("POST", "/console/rpc/multipart"),
     ("GET", "/blobs/blob-1"),
+    ("POST", LIVE_CALLBACK),
     ("POST", "/console/mcp"),
 ];
+
+// The source guard sees every mount, including those behind feature flags.
+// Exercise the origin policy on exactly the routes present in this build.
+fn mounted_doors() -> impl Iterator<Item = (&'static str, &'static str)> {
+    DOORS
+        .into_iter()
+        .filter(|(_, path)| cfg!(feature = "openai-live") || *path != LIVE_CALLBACK)
+}
 
 /// An answer's status, its header lines in order of name, and its body.
 type Answer = (StatusCode, Vec<(String, String)>, String);
@@ -317,7 +328,7 @@ async fn every_console_door_answers_a_listed_origins_preflight() {
     for (access, setting) in [(None, "absent"), (Some(&enforcing), "on")] {
         let listing = listing_router(access);
         let plain = plain_router(access);
-        for (method, path) in DOORS {
+        for (method, path) in mounted_doors() {
             let what = format!("access control {setting}: {method} {path}");
             let unlisted = answer(&listing, preflight(method, path, UNLISTED)).await;
             assert_eq!(
@@ -372,7 +383,7 @@ async fn every_console_door_refuses_a_listed_origin_while_access_control_is_off(
     let bob = bob();
     for (access, setting) in [(None, "absent"), (Some(&disabled), "disabled")] {
         let listing = listing_router(access);
-        for (method, path) in DOORS {
+        for (method, path) in mounted_doors() {
             let what = format!("access control {setting}: {method} {path}");
             let (_, _, of_the_route) =
                 answer(&listing, bare(request(method, path, None, None))).await;
@@ -403,6 +414,32 @@ async fn every_console_door_refuses_a_listed_origin_while_access_control_is_off(
                 !refused.2.contains("jsonrpc"),
                 "{what}: the refusal is no JSON-RPC answer: {}",
                 refused.2
+            );
+        }
+    }
+}
+
+/// Neither a listed origin nor a signed-in user enables a provider callback.
+/// This router has no voice controller. Only builds that mount the route
+/// answer under the listed-origin layer.
+#[tokio::test]
+async fn a_listed_origin_cannot_enable_the_live_callback() {
+    let listing = listing_router(Some(&access_control(true)));
+    let bob = bob();
+    for bearer in [None, Some(bob.as_str())] {
+        let (status, headers, body) = answer(
+            &listing,
+            bare(request("POST", LIVE_CALLBACK, Some(LISTED), bearer)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        if cfg!(feature = "openai-live") {
+            assert_readable_by_the_listed_page(&headers, LIVE_CALLBACK);
+        } else {
+            assert!(
+                headers
+                    .iter()
+                    .all(|(name, _)| !name.starts_with("access-control-"))
             );
         }
     }
@@ -572,7 +609,7 @@ async fn a_request_of_no_listed_origin_is_answered_as_without_the_list() {
         let listing = listing_router(access);
         let plain = plain_router(access);
         for origin in origins {
-            for (method, path) in DOORS {
+            for (method, path) in mounted_doors() {
                 let what = format!("access control {setting}: {origin:?}: {method} {path}");
                 let answered = answer(&listing, bare(request(method, path, origin, None))).await;
                 assert_eq!(

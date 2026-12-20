@@ -158,8 +158,8 @@ impl InstantBook {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test() -> Arc<Self> {
-        Self::new(b"test only").expect("fixture key")
+    pub(crate) fn for_test() -> Result<Arc<Self>, String> {
+        Self::new(b"test only")
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, key: Vec<String>) -> Result<Reservation, VoiceError> {
@@ -344,10 +344,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn instant_connect_signature_covers_original_bytes_and_timestamp() {
-        let book = InstantBook::for_test();
+    fn instant_connect_signature_covers_original_bytes_and_timestamp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let book = InstantBook::for_test()?;
         let body = b"{ \"event\": true }";
-        let mut mac = Signature::new_from_slice(b"test only").expect("fixture");
+        let mut mac = Signature::new_from_slice(b"test only").map_err(|_| "fixture key")?;
         mac.update(b"event.1000.");
         mac.update(body);
         let signed = format!(
@@ -355,33 +356,44 @@ mod tests {
             STANDARD.encode(mac.finalize().into_bytes())
         );
         let mut headers = HeaderMap::new();
-        headers.insert("webhook-id", "event".parse().unwrap());
-        headers.insert("webhook-timestamp", "1000".parse().unwrap());
-        headers.insert("webhook-signature", signed.parse().unwrap());
+        headers.insert("webhook-id", "event".parse()?);
+        headers.insert("webhook-timestamp", "1000".parse()?);
+        headers.insert("webhook-signature", signed.parse()?);
         assert!(book.valid(&headers, body, 1000));
         assert!(!InstantBook::automatic().valid(&headers, body, 1000));
         assert!(!book.valid(&headers, b"{}", 1000));
         assert!(!book.valid(&headers, body, 1301));
         assert!(!book.valid(&headers, body, 699));
-        headers.append("webhook-id", "event".parse().unwrap());
+        headers.append("webhook-id", "event".parse()?);
         assert!(!book.valid(&headers, body, 1000));
+        Ok(())
     }
 
     #[test]
-    fn instant_connect_reservations_are_bounded_and_dropped_on_cancel() {
-        let book = InstantBook::for_test();
+    fn instant_connect_reservations_are_bounded_and_dropped_on_cancel() -> Result<(), String> {
+        let book = InstantBook::for_test()?;
         let mut reservations: Vec<_> = (0..MAX_PREPARATIONS)
-            .map(|_| book.reserve(vec![]).expect("available"))
-            .collect();
+            .map(|_| book.reserve(vec![]))
+            .collect::<Result<_, _>>()
+            .map_err(|err| format!("reserving available slot: {err:?}"))?;
         assert!(matches!(
             book.reserve(vec![]),
             Err(VoiceError::RequestCapacity)
         ));
-        let removed = reservations.pop().unwrap();
+        let removed = reservations.pop().ok_or("no reservation to cancel")?;
         let id = removed.id.clone();
         assert_ne!(removed.reference(), id);
         drop(removed);
-        let _next = book.reserve(vec![]).expect("reclaimed");
-        assert!(!book.slots.lock().unwrap().contains_key(&id));
+        let _next = book
+            .reserve(vec![])
+            .map_err(|err| format!("reclaiming slot: {err:?}"))?;
+        assert!(
+            !book
+                .slots
+                .lock()
+                .map_err(|_| "poisoned slots")?
+                .contains_key(&id)
+        );
+        Ok(())
     }
 }

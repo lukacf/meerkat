@@ -81,7 +81,10 @@ them.
     `LiveHeldProviderTurnAbandoned` down by one (72–280 become 71–279).
     The corresponding `PartialOrd` positions in
     `MeerkatMachineEffectVariant` also shift by one. Match by name and
-    rebuild numeric lookup tables.
+    rebuild numeric lookup tables. If an external serializer stores
+    effect numbers, decode old records with their original schema before
+    migrating them. Reading the old number with the new schema can select
+    a different effect.
   - `TransitionId` adds `ObserveBoundaryCancellation`,
     `ObserveBoundaryCancellationInertInitializing`,
     `ObserveBoundaryCancellationInertIdle`,

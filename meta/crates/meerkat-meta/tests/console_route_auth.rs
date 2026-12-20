@@ -708,9 +708,13 @@ fn console_contract_names_the_mob_of_a_request_on_every_door() {
             let door = format!("{method} {path}");
             // A blob uses its id. MCP tools take a mob inside their arguments,
             // and token management belongs to the signed-in person on this host.
+            // A signed Live event names a preparation on this process.
             if matches!(
                 door.as_str(),
-                "GET /blobs/{blob_id}" | "POST /console/mcp" | "POST /console/mcp/token"
+                "GET /blobs/{blob_id}"
+                    | "POST /console/mcp"
+                    | "POST /console/mcp/token"
+                    | "POST /console/voice/transport-connected"
             ) {
                 assert!(route.get("mob_scope").is_none(), "{door}");
                 without_route_scope.push(door);
@@ -759,7 +763,8 @@ fn console_contract_names_the_mob_of_a_request_on_every_door() {
         [
             "GET /blobs/{blob_id}",
             "POST /console/mcp",
-            "POST /console/mcp/token"
+            "POST /console/mcp/token",
+            "POST /console/voice/transport-connected"
         ],
         "each route without a route-level mob exactly once"
     );

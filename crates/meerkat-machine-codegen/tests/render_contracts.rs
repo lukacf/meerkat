@@ -1329,10 +1329,38 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
     );
 }
 
-/// MeerkatMachine's replay of a live channel's close appends and moves
-/// nothing published. `AbandonQueuedInput` and `QueuedInputAbandonResolved`,
-/// the last input and effect 0.9.19 published, keep their indexes (427 and
-/// 266), and the replay's two inputs and two effects come after them, next
+// The last effect published in 0.9.19 was at index 266. The 0.9.29
+// compaction change removed CheckCompaction (71) from the effect list.
+// The input and transition lists have no corresponding deletion.
+const QUEUED_INPUT_ABANDON_RESOLVED_INDEX: usize = 266 - 1;
+
+#[test]
+fn meerkat_compaction_removes_one_effect_before_the_published_tail() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    for name in ["Effect", "EffectKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert!(!variants.iter().any(|v| v == "CheckCompaction"), "{name}");
+        assert_eq!(
+            &variants[70..=71],
+            ["SilentIntentApplied", "RecordTerminalOutcome"],
+            "{name} at the removed effect"
+        );
+        // The last 0.9.28 effect and the first two additions in 0.9.29.
+        assert_eq!(
+            &variants[279..=281],
+            [
+                "LiveHeldProviderTurnAbandoned",
+                "TurnBoundaryCompletionPlanned",
+                "TurnExtractionEntered",
+            ],
+            "{name} at the 0.9.28 boundary"
+        );
+    }
+}
+
+/// Live close replay follows the last input and effect published in 0.9.19,
+/// accounting for the subsequent removal of CheckCompaction. Its two inputs
+/// and two effects come after AbandonQueuedInput and QueuedInputAbandonResolved, next
 /// to each other and in their declared order, in `Input`, `InputKind`,
 /// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
 /// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
@@ -1354,7 +1382,7 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
     );
     let effect = (
         "QueuedInputAbandonResolved",
-        266,
+        QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
         ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
     );
     for (name, (published_last, published_index, appended)) in [
@@ -1369,7 +1397,7 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
                 .iter()
                 .position(|variant| variant == published_last),
             Some(published_index),
-            "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
+            "`{name}::{published_last}`, the last variant 0.9.19 published, is at its expected index"
         );
         let first = variants
             .iter()
@@ -1455,7 +1483,7 @@ fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
     assert_eq!(
         variants.get(published_index).map(AsRef::as_ref),
         Some(published_last),
-        "the last member 0.9.19 published in `{list}` does not stand at its published index"
+        "the last member 0.9.19 published in `{list}` is at the wrong index"
     );
     let mut behind = published_index;
     for member in appended {
@@ -1474,12 +1502,9 @@ fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
 /// carry, the commit that takes, the outstanding classification and the
 /// empty resume's keep input for a carried end) is appended behind the lists
 /// 0.9.19 published. In `Input`, `InputKind`, `Effect`, `EffectKind` and
-/// `TransitionId` the last member that release published keeps its index,
-/// and this line's members stand behind it in the order they were
-/// declared: five inputs, three effects, and nine arms in five phases
-/// each. By itself the row holds the place of that one published member:
-/// that no published discriminant moved is true together with the check
-/// that compares the whole published lists as an exact prefix. The row
+/// `TransitionId` the last member that release published is at its expected
+/// index after the 0.9.29 effect removal. Five inputs, three effects and nine
+/// arms in five phases each follow in declaration order. The row
 /// does not hold which other appended member stands between or after
 /// this line's.
 #[test]
@@ -1500,12 +1525,17 @@ fn meerkat_completion_carry_members_stand_behind_the_published_lists_in_their_or
     for (list, appended, published_last, published_index) in [
         ("Input", &inputs[..], "AbandonQueuedInput", 427),
         ("InputKind", &inputs[..], "AbandonQueuedInput", 427),
-        ("Effect", &effects[..], "QueuedInputAbandonResolved", 266),
+        (
+            "Effect",
+            &effects[..],
+            "QueuedInputAbandonResolved",
+            QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
+        ),
         (
             "EffectKind",
             &effects[..],
             "QueuedInputAbandonResolved",
-            266,
+            QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
         ),
     ] {
         let variants = enum_variant_names(&rendered, list);

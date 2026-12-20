@@ -21425,7 +21425,12 @@ mod turn_ticket_tests {
         let other_key = delivery_key("done");
         let done = outcomes.admit(&owner, Some(other_key.clone()));
         outcomes.settle(&owner, done, text("answer"));
-        tokio::time::advance(SETTLED_TURN_RETENTION - Duration::from_secs(1)).await;
+        tokio::time::advance(
+            SETTLED_TURN_RETENTION
+                .checked_sub(Duration::from_secs(1))
+                .expect("retention covers the final second"),
+        )
+        .await;
         assert_eq!(
             outcomes.reusable_delivery_ticket(&owner, &other_key),
             Some(done)

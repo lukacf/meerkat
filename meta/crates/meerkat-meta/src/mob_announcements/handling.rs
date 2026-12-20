@@ -398,6 +398,10 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    #[expect(
+        clippy::panic,
+        reason = "An extra lookup fails this single-read test fixture"
+    )]
     fn classify(wire: &Value) -> HandlingRead {
         let Probe::Record(read) = HandlingProbe::begin(false, false, 42)
             .unwrap()
@@ -977,6 +981,10 @@ mod tests {
 
     /// Only a pending handling moves, and a final read settles it.
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "Invoking either forbidden item callback must fail the test"
+    )]
     fn a_final_handling_is_never_read_again() {
         let pending = BatchHandling::pending(1);
         let again = pending

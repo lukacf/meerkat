@@ -356,8 +356,8 @@ function LivePackage({ selected, scope, lead, lookup }) {
 
 function RunningSource({ scope, disabled, lookup, lead, keep }) {
   const [search, setSearch] = useState({});
-  const registry = search.scope === scope ? search.registry : undefined;
-  const update = registry => setSearch({ scope, registry });
+  const registry = search.scope === scope && search.version === lookup.version ? search.registry : undefined;
+  const update = registry => setSearch({ scope, registry, version: lookup.version });
   // A scope may appear in multiple workflow results and in the plan. Only
   // the exact editor that started the active selection may use its receipt.
   const [selected, setSelected] = useState(null);
@@ -387,6 +387,7 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
         {lookup.remaining > 0 && (!registry?.keyword || registry.finderRequest) &&
           <LiveFinder finder={lookup.finder} publicSearch={scope.public_search} change={update} />}
         <Registry running live={lookup.live} livePackages={lookup.livePackages} liveSlack={lookup.accounts?.slack}
+          livePackageFinder={lookup.packageFinder} publicSearch={scope.public_search}
           signIn={!!lookup.accounts} canStop={lookup.canStop}
           registry={registry} update={update} select={keep} run={lookup.run} remaining={lookup.remaining} />
       </>}
@@ -413,7 +414,7 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, rep
     {suggested && public_search && <>
       <p>Suggested public search · Untrusted model text</p>
       <pre><bdi>{public_search}</bdi></pre>
-      <p>Check for private details before sharing. {lookup?.finder
+      <p>Check for private details before sharing. {lookup?.finder || lookup?.packageFinder
         ? "Review the exact public request before sending it to Finder."
         : "Nothing has been sent to Finder."}</p>
     </>}
@@ -1101,6 +1102,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // Refresh closes the results. Keep only chosen listings in this deployment,
   // keyed to the same validated read and (for suggestions) run and step.
   const [kept, setKept] = useState(() => new Map());
+  const [registryVersion, setRegistryVersion] = useState(0);
   // A new list retires the previous list and any inspected definition.
   const [inventoryId, setInventoryId] = useState(null);
   const [finderReview, setFinderReview] = useState(null);
@@ -1155,13 +1157,20 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     if (busy || locked.current || (pending && !decision)) return;
     const finding = action.startsWith("finder_");
     const asking = action === "finder_query";
+    const findingPackage = action === "finder_packages" || (asking && finderReview?.mode === "packages");
     if (finding) {
-      if (!finder) return;
+      const route = findingPackage ? packageFinder : finder;
+      if (!route) return;
       if (asking) {
         if (!finderReview || command.review_id !== finderReview.review_id || command.confirm !== "find") return;
       } else {
-        if (!finder.models.includes(command.model)) return;
-        if (action === "finder_preview") {
+        if (!route.models.includes(command.model)) return;
+        if (findingPackage) {
+          const ids = command.package_ids;
+          if (Object.keys(command).length !== 4 || typeof command.need !== "string" ||
+              !Array.isArray(ids) || !ids.length || ids.length > 16 || new Set(ids).size !== ids.length ||
+              !ids.every(id => typeof id === "string" && /^[0-9a-f]{64}$/.test(id))) return;
+        } else if (action === "finder_preview") {
           if (command.mode !== "keywords") return;
         } else if (!["finder_select", "finder_draft"].includes(action) ||
             !inventoryId || command.inventory_id !== inventoryId) return;
@@ -1399,9 +1408,16 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         // Another window may have filled the only slot since this selection.
         setKept(current => new Map([...current].filter(([, { item }]) => !item.endpoint || !slackAddress(item.endpoint))));
       }
+      setRegistryVersion(version => version + 1);
       setControls(next);
     } catch (failure) {
       if (finding) {
+        if (findingPackage) {
+          setError(asking
+            ? "Finder returned no usable package suggestion. Review a fresh request or choose a package manually."
+            : "Could not verify the Finder request. Check the model and public request. If the packages expired, search the registry again.");
+          return;
+        }
         setError(asking
           ? "Finder returned no usable suggestion. If the listing expired, list the tools again. Review a fresh request or continue manually."
           : "Could not verify the Finder request. Check the model and public request. If the listing expired, list the tools again.");
@@ -1599,15 +1615,17 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // Manual package selection does not require a directory search or the
   // ability to stop this revision. Each live source has its own host flag.
   const live = controls?.preview_public === true && controls.live_public_reads === true;
-  const finder = live && finderAvailable(controls) && {
+  const livePackages = controls?.live_installed_reads === true;
+  const route = controls && finderAvailable(controls) && {
     models: controls.finder_models, providers: controls.finder_providers, inventoryId, run: perform, finderReview,
   };
-  const livePackages = controls?.live_installed_reads === true;
+  const finder = live && route;
+  const packageFinder = livePackages && controls.live_package_finder === true && route;
   const accounts = liveAccounts(controls);
   const registry = accounts || livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
     ? { accounts, remaining: controls.registry_remaining, preview: controls.preview_public === true,
       live, livePackages, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
-      inventoryId, run: perform, kept, keep, finder,
+      inventoryId, run: perform, kept, keep, finder, packageFinder, version: registryVersion,
       selected: packageSelection, closePackage: () => setPackageSelection(null) } : null;
   return <RunningRegistry.Provider value={registry}>
     {reviews}{renderBackground?.(controls)}

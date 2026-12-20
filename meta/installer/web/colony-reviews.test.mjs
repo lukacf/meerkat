@@ -4285,6 +4285,134 @@ async function installRelease({ enter, click, button }) {
   await click("Install and allow launch");
 }
 
+const packageFinderSnapshot = { ...finderSnapshot, live_installed_reads: true, live_package_finder: true };
+const packageHelp = "Help me choose a package";
+const keepSuggestion = "Keep suggested package for setup";
+const searchMaps = "Search public registry for “maps”";
+const packagePage = { listings: [runningLead], packages: [runningPackage], package_ids: ["a".repeat(64)], registry_remaining: 7 };
+const packageQuestion = { ...finderQuestion("packages"), packages: packagePage.packages };
+const packageAnswer = { package: runningPackage, rationale: "Look up <b>maps</b>." };
+
+test("running package Finder reuses a public request only by choice and keeps a suggestion without starting setup", async t => {
+  const answers = [{ keywords: ["maps"] }, packageAnswer];
+  const ui = await runningPackages(t, {
+    registry: () => packagePage, finder_preview: () => ({ finder: finderQuestion("keywords") }),
+    finder_packages: () => ({ finder: packageQuestion }), finder_query: () => answers.shift(),
+  }, packageFinderSnapshot);
+  const { calls, click, button, document, field } = ui;
+  await openLiveFinder(ui, keywordHelp);
+  await click("Review Finder request");
+  await click("Send to model");
+  await click("Copy “maps” to registry search");
+  await click("Close Finder");
+  await click(searchMaps);
+  await openLiveFinder(ui, packageHelp, "Reuse public request");
+  assert.ok(button("Keep for setup") && button("Keep package for setup"));
+  await click("Review Finder request");
+  assert.deepEqual(calls.at(-1), { action: "finder_packages", ...finderFields, package_ids: packagePage.package_ids });
+  const review = document.querySelector(finderPanel("Finder request review"));
+  assert.deepEqual([...review.querySelectorAll("pre")].map(node => node.textContent),
+    [finderFields.need, JSON.stringify({ packages: packagePage.packages }, null, 2)]);
+  for (const value of [runningLead.endpoint, packagePage.package_ids[0], missing.identity, missing.purpose])
+    assert.ok(!review.textContent.includes(value));
+  await click("Send to model");
+  assert.deepEqual(calls.at(-1), finderQuery);
+  const suggestion = document.querySelector(finderPanel("Suggested package"));
+  assert.ok(suggestion.textContent.includes(packageAnswer.rationale) && !suggestion.querySelector("b"));
+  assert.ok(!button("Remove package") && !button("Send to model"));
+  await click(keepSuggestion);
+  assert.ok(button("Remove package") && !button(keepSuggestion) && !field("HTTPS release archive URL"));
+  assert.deepEqual(calls.map(row => row.action), ["controls", "finder_preview", "finder_query", "registry", "finder_packages", "finder_query"]);
+  await click(beginPackage);
+  assert.deepEqual(calls.at(-1), { action: "begin_live_package", ...packageScope });
+  await click("Fill archive URL and directory digest");
+  assert.equal(field("HTTPS release archive URL").value, runningPackage.archive_url);
+  assert.equal(field("Directory or release SHA-256").value, runningPackage.archive_sha256);
+  assert.equal(field("Independent SHA-256 pin").value, "");
+  assert.ok(button("Download and inspect package").disabled && !button("Install and allow launch"));
+  assert.equal(calls.length, 7);
+});
+
+test("running package Finder needs both package controls and unambiguous host IDs, independently of public reads", async t => {
+  let snapshot = { ...packageFinderSnapshot, live_public_reads: false, preview_public: false };
+  let page = packagePage;
+  const { click, edit, button, calls } = await runningPackages(t, { controls: () => snapshot, registry: () => page });
+  async function search() {
+    await edit(".colony-running-registry input", "maps");
+    await click(searchMaps);
+    assert.ok(button("Keep package for setup"));
+  }
+  await search();
+  assert.ok(button(packageHelp) && !button(keywordHelp) && !button("Keep for setup"));
+  const other = { ...runningPackage, version: "2.0" };
+  const [id] = packagePage.package_ids;
+  for (const package_ids of [undefined, [], [id], ["invalid", id], [id, id]]) {
+    page = { ...packagePage, packages: [runningPackage, other], package_ids };
+    await click(searchMaps);
+    assert.ok(!button(packageHelp) && button("Keep package for setup"));
+  }
+  page = packagePage;
+  for (const change of [{ live_package_finder: undefined }, { live_package_finder: "true" },
+    { finder_models: [] }, { finder_providers: {} }]) {
+    snapshot = { ...packageFinderSnapshot, ...change };
+    await click("Refresh");
+    await search();
+    assert.ok(!button(packageHelp));
+  }
+  snapshot = { ...packageFinderSnapshot, live_installed_reads: "true" };
+  await click("Refresh");
+  await edit(".colony-running-registry input", "maps");
+  await click(searchMaps);
+  assert.ok(!button(packageHelp) && !button(beginPackage) && button("Keep for setup"));
+  assert.ok(calls.every(row => ["controls", "registry"].includes(row.action)));
+});
+
+test("running package Finder binds paged packages to their IDs and rejects stale, mixed or substituted replies", async t => {
+  const packages = Array.from({ length: 17 }, (_, i) => ({ ...runningPackage, version: "1." + i }));
+  const package_ids = packages.map((_, i) => i.toString(16).padStart(64, "0"));
+  const finder = { ...packageQuestion, packages: packages.slice(0, 16) };
+  let preview = { finder }, result;
+  const ui = await runningPackages(t, {
+    registry: command => command.after ? { ...packagePage, packages, package_ids, registry_remaining: 0 }
+      : { ...packagePage, packages: [packages[0]], package_ids: [package_ids[0]], next_after: "b".repeat(64) },
+    finder_packages: () => preview, finder_query: () => result,
+  }, packageFinderSnapshot);
+  const { click, edit, button, calls, text } = ui;
+  await edit(".colony-running-registry input", "maps");
+  await click(searchMaps);
+  await click("Load more");
+  const form = await openLiveFinder(ui, packageHelp);
+  assert.match(form.textContent, /Only the first 16 packages/);
+  for (preview of [{ finder: { ...finder, tool: "extra" } }, { finder, lead: finderLead },
+    { finder: { ...finder, packages: [...finder.packages].reverse() } }]) {
+    await click("Review Finder request");
+    assert.deepEqual(calls.at(-1), { action: "finder_packages", ...finderFields, package_ids: package_ids.slice(0, 16) });
+    assert.ok(!button("Send to model") && button("Keep package for setup"));
+  }
+  preview = { finder };
+  const answer = { ...packageAnswer, package: packages[1] };
+  for (result of [{ ...answer, package: packages[16] }, { ...answer, lead: finderLead },
+    { ...answer, finder_error: "private diagnostic" }, { ...answer, rationale: "" }]) {
+    await click("Review Finder request");
+    await click("Send to model");
+    assert.ok(!button(keepSuggestion) && !button("Send to model") && !text().includes("private diagnostic"));
+  }
+  result = answer;
+  await click("Review Finder request");
+  await click("Send to model");
+  assert.ok(button(keepSuggestion));
+  await click("Refresh");
+  assert.ok(!button(keepSuggestion) && !button(packageHelp));
+  await edit(".colony-running-registry input", "maps");
+  await click(searchMaps);
+  await openLiveFinder(ui, packageHelp);
+  preview = { finder: { ...finder, packages: [packages[0]] } };
+  await click("Review Finder request");
+  assert.ok(button("Send to model"));
+  await click(searchMaps);
+  assert.ok(!button("Send to model") && !button(keepSuggestion));
+});
+
 test("a running registry package requires distinct launch, installation, binding and member grant decisions", async t => {
   const ui = await runningPackages(t);
   const { calls, edit, enter, click, document, button, verify, text } = ui;

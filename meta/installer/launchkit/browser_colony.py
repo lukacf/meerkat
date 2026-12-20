@@ -50,6 +50,7 @@ _PUBLIC_DISCOVERY = {
 _LIVE_FINDER_PREVIEWS = {
     "finder_preview": {"model", "mode", "need"},
     "finder_select": {"model", "need", "url", "inventory_id"},
+    "finder_packages": {"model", "need", "package_ids"},
     "finder_draft": {"model", "need", "url", "inventory_id", "operation", "definition_sha256"},
 }
 _LIVE_READ_SCOPE = {"member", "read_operation", "resource", "purpose"}
@@ -215,7 +216,7 @@ def _command(action, command, origin):
         if name == "finder_preview" and command["mode"] != "keywords":
             raise ValueError
         need = command["need"]
-        if (not all(command[key].strip() for key in fields) or need.strip() != need
+        if (not all(command[key].strip() for key in fields - {"package_ids"}) or need.strip() != need
                 or len(need.encode()) > 256 or re.search(r"[\x00-\x1f\x7f-\x9f]", need)):
             raise ValueError
     if action == "control" and name == "finder_query":

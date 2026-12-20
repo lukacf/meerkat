@@ -8,7 +8,7 @@ import {
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { PackageRead, RegistryPackage } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
-import { ColonyFinder, emptyPublicEndpoint, finderAvailable, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
+import { ColonyFinder, emptyPublicEndpoint, finderAvailable, LiveFinder, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
 import { validManualRead, validProposedRead, validReadHint, validReadLabel, validReadNames, validReadOperation } from "./colony-reviews.mjs";
 
 function inspectedFields(draft, services) {
@@ -135,7 +135,7 @@ function RegistryListing({ item }) {
   </>;
 }
 
-export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false,
+export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, livePackageFinder, publicSearch,
   running = false, live = false, livePackages = false, liveSlack = false, canStop = false, packageSearch = false }) {
   const publicOnly = running && !canStop && !livePackages;
   const packagesOnly = running && !canStop && !live && !signIn;
@@ -147,7 +147,10 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   const eligible = item => !item.endpoint || !slackAddress(item.endpoint) || (allowSlack && item.endpoint === slackEndpoint);
   const listings = running ? registry.listings?.filter(eligible) : registry.listings;
   const [searchNumber, setSearchNumber] = useState(0);
-  const finder = packageSearch && packageFinderAvailable(packageSearch.services);
+  const finder = running ? livePackageFinder : packageSearch && packageFinderAvailable(packageSearch.services);
+  // Running pages mix endpoints and packages. IDs index only the packages,
+  // in the same order across pages and in the model disclosure.
+  const packages = running ? listings?.filter(item => item.archive_url) : listings;
   const exhausted = remaining === 0;
   const details = useRef(null);
   useEffect(() => {
@@ -180,7 +183,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
       update({ keyword, finderRequest: registry.finderRequest, listings: [...unique.values()], next,
-        ...(finder && { packageIds: packageIds(previous, after ? registry.packageIds : [], result) }),
+        ...(finder && { packageIds: packageIds(after ? packages : [], after ? registry.packageIds : [], result) }),
         emptyPage: unique.size === previous.length });
     });
   }
@@ -214,6 +217,9 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
           packageSearch={{ tool: packageSearch.tool, listings, ids: registry.packageIds, finderRequest: registry.finderRequest }}
           change={choose} />}
     </>}
+    {running && finder && packages?.length > 0 && registry.packageIds?.length === packages.length &&
+      <LiveFinder key={searchNumber} finder={finder} packageSearch={{ listings: packages, ids: registry.packageIds }}
+        publicSearch={publicSearch} previousRequest={registry.finderRequest} change={item => choose(item)} />}
     {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and {running && !publicOnly ? "each address or release" : "endpoint"} independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
     {listings?.map(item => packageSearch || (running && item.archive_url) ? <div key={packageKey(item)}>

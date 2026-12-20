@@ -532,6 +532,14 @@ details before copying it. Only **Send to model** sends the reviewed
 question to the provider. Copy a suggested keyword into the registry form
 and check it before searching. Web search is off.
 
+If the registry returns MCPB packages and the host offers package setup,
+choose **Help me choose a package**. Review the public request and up to
+16 displayed records before sending them to the model. Check the suggested
+release and choose **Keep suggested package for setup** to use it in the
+next review. This leaves the software on the publisher’s server. Verify the
+publisher and archive digest independently before approving installation.
+If the registry window expires, search again.
+
 For a kept public server, two more questions are available when the host
 supports them. **Help me choose an operation** shares the server address
 and the listed operation names. **Help me draft arguments** shares the

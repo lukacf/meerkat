@@ -1,11 +1,11 @@
 //! Finder can advise on a public read. Its only authority is a single
 //! operator-confirmed question about the host's current listing or schema.
-use super::{Commands, Host, REVIEW_TTL, Request, Result, Review, STALE, Window};
+use super::{Commands, Host, REVIEW_TTL, Request, Result, Review, STALE, Window, packages};
 use crate::{
     ContentDigest, Id, PortableTeam,
-    startup_review::finder::{Mode, Question, providers},
+    startup_review::finder::{LiveSource, Mode, Question, providers},
 };
-use meerkat_connect::provisioning::http::{PublicInspection, PublicInventory};
+use meerkat_connect::provisioning::research::registry::Registry;
 use meerkat_core::Config;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,8 +15,8 @@ use uuid::Uuid;
 const INVALID: &str = "Choose a team model and enter a public question of 1–256 bytes.";
 const EXPIRED: &str = "Review the public question again before asking Finder.";
 
-// Other startup modes can contact search services. A running colony only
-// offers keywords, the current listing and the inspected operation.
+// Other startup modes can contact search services. Only keywords can
+// be requested without a current listing or an inspected operation.
 pub(super) fn keywords<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> std::result::Result<Mode, D::Error> {
@@ -26,8 +26,29 @@ pub(super) fn keywords<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+pub(super) fn package_ids<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<ContentDigest>, D::Error> {
+    let ids = Vec::<ContentDigest>::deserialize(input)?;
+    if !(1..=16).contains(&ids.len()) || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id))
+    {
+        return Err(serde::de::Error::custom(
+            "expected 1–16 distinct package IDs",
+        ));
+    }
+    Ok(ids)
+}
+
+fn package_registry<'a>(review: &Review, registry: &'a mut Window) -> Result<&'a Registry> {
+    if !packages::available(review) {
+        return Err(STALE);
+    }
+    registry.package_registry()
+}
+
 enum Source {
     Keywords,
+    Packages,
     Inventory {
         id: Uuid,
         url: String,
@@ -41,13 +62,11 @@ enum Source {
 }
 
 impl Source {
-    fn resolve<'a>(
-        &self,
-        registry: &'a mut Window,
-    ) -> Result<(Option<&'a PublicInventory>, Option<&'a PublicInspection>)> {
+    fn resolve<'a>(&self, review: &Review, registry: &'a mut Window) -> Result<LiveSource<'a>> {
         match self {
-            Self::Keywords => Ok((None, None)),
-            Self::Inventory { id, url } => Ok((Some(registry.inventory(*id, url)?), None)),
+            Self::Keywords => Ok(LiveSource::Keywords),
+            Self::Packages => Ok(LiveSource::Packages(package_registry(review, registry)?)),
+            Self::Inventory { id, url } => Ok(LiveSource::Inventory(registry.inventory(*id, url)?)),
             Self::Inspection {
                 id,
                 url,
@@ -55,7 +74,7 @@ impl Source {
                 digest,
             } => {
                 let (_, inspection) = registry.inspection(*id, url, operation, digest.as_str())?;
-                Ok((None, Some(inspection)))
+                Ok(LiveSource::Inspection(inspection))
             }
         }
     }
@@ -73,36 +92,47 @@ impl Pending {
     async fn query(
         self,
         team: &PortableTeam,
-        config: &Config,
+        host: &Host<'_>,
         registry: &mut Window,
         review_id: Uuid,
         confirm: String,
     ) -> Result<Value> {
-        let (inventory, inspection) = self.source.resolve(registry)?;
-        let answer = Box::pin(
-            self.question
-                .query_live(team, config, review_id, confirm, inventory, inspection),
-        )
+        let source = self.source.resolve(host.review, registry)?;
+        let answer = Box::pin(self.question.query_live(
+            team,
+            host.inputs.config,
+            review_id,
+            confirm,
+            source,
+        ))
         .await
         .map_err(|_| EXPIRED)?;
         // A slow model can outlive the listing or the shared registry window.
         // The answer must still refer to a choice the operator can use.
-        self.source.resolve(registry)?;
+        self.source.resolve(host.review, registry)?;
         Ok(answer)
     }
 }
 
 impl Commands {
-    fn finder_team<'a>(&mut self, host: &Host<'a>) -> Result<&'a PortableTeam> {
-        if self.registry(host.review).is_none() || host.review.live_reads.is_none() {
+    fn finder_team<'a>(&mut self, review: &'a Review) -> Result<&'a PortableTeam> {
+        if self.registry(review).is_none() || review.live_reads.is_none() {
             return Err(STALE);
         }
-        host.review.finder_team.as_deref().ok_or(STALE)
+        review.finder_team.as_deref().ok_or(STALE)
     }
 
-    pub(super) fn finder_controls(&mut self, host: &Host<'_>, controls: &mut Value) {
-        if let Ok(team) = self.finder_team(host) {
-            let routes = providers(team, host.inputs.config);
+    pub(super) fn finder_controls(
+        &mut self,
+        review: &Review,
+        config: &Config,
+        controls: &mut Value,
+    ) {
+        if let Ok(team) = self.finder_team(review) {
+            let routes = providers(team, config);
+            if !routes.is_empty() && controls["live_installed_reads"] == true {
+                controls["live_package_finder"] = json!(true);
+            }
             controls["finder_models"] = json!(routes.keys().collect::<Vec<_>>());
             controls["finder_providers"] = json!(routes);
         }
@@ -122,20 +152,19 @@ impl Commands {
     pub(super) async fn finder(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
         // Take before checking the host or awaiting the provider. A refusal,
         // cancellation or lost reply must never make this approval reusable.
-        let config = host.inputs.config;
         if let Request::FinderQuery { review_id, confirm } = request {
             let pending = self.take_question(host.review, review_id)?;
             host.check()?;
-            let team = self.finder_team(host)?;
+            let team = self.finder_team(host.review)?;
             let answer = pending
-                .query(team, config, &mut self.registry, review_id, confirm)
+                .query(team, host, &mut self.registry, review_id, confirm)
                 .await?;
             host.check()?;
             return Ok(answer);
         }
         host.check()?;
-        let team = self.finder_team(host)?;
-        self.preview_question(request, host.review, team, config)
+        let team = self.finder_team(host.review)?;
+        self.preview_question(request, host.review, team, host.inputs.config)
     }
 
     fn preview_question(
@@ -149,6 +178,21 @@ impl Commands {
             Request::FinderPreview { model, mode, need } => (
                 Question::preview(team, config, model, mode, need),
                 Source::Keywords,
+            ),
+            Request::FinderPackages {
+                model,
+                need,
+                package_ids,
+            } => (
+                Question::packages(
+                    team,
+                    config,
+                    model,
+                    need,
+                    package_registry(review, &mut self.registry)?,
+                    &package_ids,
+                ),
+                Source::Packages,
             ),
             Request::FinderSelect {
                 model,
@@ -185,7 +229,10 @@ impl Commands {
             }
             _ => return Err(STALE),
         };
-        let question = question.map_err(|_| INVALID)?;
+        let question = question.map_err(|_| match source {
+            Source::Packages => "Choose current package listings, a team model and a public question of 1–256 bytes.",
+            _ => INVALID,
+        })?;
         let reply = json!({"finder":question});
         self.question = Some(Box::new(Pending {
             offered: Instant::now(),
@@ -209,10 +256,16 @@ mod tests {
         json!({"action":"finder_preview","mode":"keywords","need":"Transit","model":MODEL})
     }
 
-    fn selections() -> [Value; 2] {
+    fn package_request() -> Value {
+        json!({"action":"finder_packages","need":"Transit","model":MODEL,
+            "package_ids":[ContentDigest::of_bytes(b"transit")]})
+    }
+
+    fn selections() -> [Value; 3] {
         let url = "https://example.org/mcp";
         let inventory_id = Uuid::new_v4();
         [
+            package_request(),
             json!({"action":"finder_select","need":"Transit","model":MODEL,"url":url,
                 "inventory_id":inventory_id}),
             json!({"action":"finder_draft","need":"Transit","model":MODEL,"url":url,
@@ -223,9 +276,9 @@ mod tests {
 
     #[test]
     fn running_finder_only_accepts_typed_selections_and_confirmation() {
-        let [select, draft] = selections();
+        let [packages, select, draft] = selections();
         let query = json!({"action":"finder_query","review_id":Uuid::new_v4(),"confirm":"find"});
-        for request in [preview(), select, draft, query] {
+        for request in [preview(), packages, select, draft, query] {
             assert!(serde_json::from_value::<Request>(request.clone()).is_ok());
             for key in request.as_object().unwrap().keys() {
                 let mut missing = request.clone();
@@ -244,6 +297,12 @@ mod tests {
                 "need",
                 "url",
                 "inventory_id",
+                "tool",
+                "packages",
+                "package_ids",
+                "selection_id",
+                "archive_url",
+                "archive_sha256",
             ] {
                 if request.get(field).is_none() {
                     let mut extra = request.clone();
@@ -258,6 +317,7 @@ mod tests {
             json!("suggest"),
             json!("select"),
             json!("draft"),
+            json!("packages"),
             json!({"keywords":null}),
             Value::Null,
         ] {
@@ -265,6 +325,93 @@ mod tests {
             request["mode"] = mode;
             assert!(serde_json::from_value::<Request>(request).is_err());
         }
+    }
+
+    #[test]
+    fn package_selection_requires_one_to_sixteen_distinct_ordered_digests() {
+        let ids = (0_u8..17)
+            .map(|n| ContentDigest::of_bytes(&[n]))
+            .collect::<Vec<_>>();
+        let mut request = package_request();
+        request["package_ids"] = json!(&ids[..16]);
+        assert!(matches!(
+            serde_json::from_value::<Request>(request.clone()),
+            Ok(Request::FinderPackages { package_ids, .. }) if package_ids == ids[..16]
+        ));
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!(ids[0]),
+            json!([null]),
+            json!(["A".repeat(64)]),
+            json!(["a".repeat(63)]),
+            json!([ids[0], ids[1], ids[0]]),
+            json!(ids),
+        ] {
+            request["package_ids"] = bad;
+            assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn package_finder_requires_live_installation_and_an_available_team_model()
+    -> crate::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = toolkit_store::SqliteStore::open(root.path().join("finder.sqlite"))?;
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let existing = crate::catalog(
+            &team,
+            Some(include_bytes!(
+                "../../../examples/portable_team/launch-brief.history.json"
+            )),
+        )?;
+        let live = meerkat_connect::portable::live::LiveReads::open(
+            store,
+            Uuid::new_v4(),
+            &team,
+            &existing,
+        )
+        .await?;
+        let mut review = Review {
+            finder_team: Some(team.into()),
+            allow_public: true,
+            live_reads: Some(live),
+            ..Default::default()
+        };
+        let mut commands = Commands::default();
+        let config = Config::default();
+        let mut view = json!({});
+        commands.finder_controls(&review, &config, &mut view);
+        assert_eq!(view["finder_models"], json!([MODEL]));
+        assert!(view.get("live_package_finder").is_none());
+        let enabled = |review: &Review, config: &Config| {
+            let mut view = json!({"live_installed_reads":true});
+            Commands::default().finder_controls(review, config, &mut view);
+            view["live_package_finder"] == true
+        };
+        assert!(enabled(&review, &config));
+        let mut blocked = Config::default();
+        blocked.confinement.all = Some(meerkat_core::LaunchConfinement::TrustedHost);
+        assert!(!enabled(&review, &blocked));
+        let team = commands.finder_team(&review)?;
+        assert!(
+            commands
+                .preview_question(
+                    serde_json::from_value(package_request())?,
+                    &review,
+                    team,
+                    &config,
+                )
+                .is_err()
+        );
+        assert!(commands.question.is_none());
+        assert_eq!(commands.registry.remaining(), 8);
+        review.allow_public = false;
+        assert!(!enabled(&review, &config));
+        review.allow_public = true;
+        review.live_reads = None;
+        assert!(!enabled(&review, &config));
+        Ok(())
     }
 
     #[test]

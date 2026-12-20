@@ -52,6 +52,12 @@ pub(super) enum Request {
         mode: crate::startup_review::finder::Mode,
         need: String,
     },
+    FinderPackages {
+        model: String,
+        need: String,
+        #[serde(deserialize_with = "finder::package_ids")]
+        package_ids: Vec<super::ContentDigest>,
+    },
     FinderSelect {
         model: String,
         need: String,
@@ -426,13 +432,14 @@ impl Commands {
                 host.check()?;
                 let mut controls = host.controls().await?;
                 self.registry_controls(host.review, &mut controls);
-                self.finder_controls(host, &mut controls);
+                self.finder_controls(host.review, host.inputs.config, &mut controls);
                 if self.review_available() {
                     accounts::controls(host, &mut controls);
                 }
                 Ok(controls)
             }
             Request::FinderPreview { .. }
+            | Request::FinderPackages { .. }
             | Request::FinderSelect { .. }
             | Request::FinderDraft { .. }
             | Request::FinderQuery { .. } => Box::pin(self.finder(request, host)).await,

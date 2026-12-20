@@ -24,7 +24,8 @@ Set MEERKAT_TEST_COLONY_LIVE_PACKAGE=1 with the live config to
 send one workflow to the team after its approved package survives restart.
 MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER=1 also searches the public registry
 and asks the team model to select a result and, separately, draft arguments
-for the approved local fixture. No registry result is downloaded.
+for the approved local fixture. With the live installed read, it also
+checks a fresh selection after deployment. No registry result is downloaded.
 """
 import asyncio
 from base64 import b64encode
@@ -135,6 +136,17 @@ def _package_request(home, numbers):
             "confirm": "example.org"}
 
 
+async def _package_candidates(request):
+    page = await request("registry", keyword="mcpb", confirm="search")
+    packages, ids = page["packages"][:16], page["package_ids"][:16]
+    assert 1 <= len(ids) == len(packages)
+    # An opt-in public registry check. Never download or execute a result.
+    matches = [row for row in packages if row["name"].endswith("/uk-air-quality")]
+    assert len(matches) == 1, "The live MCPB directory has changed"
+    question = {"model": "claude-opus-5-5", "need": "Read UK air quality observations"}
+    return packages, ids, matches[0], question
+
+
 @skipUnless(os.environ.get("MEERKAT_TEST_COLONY_HOST") and os.environ.get("CONNECT_FIXTURE_NODE"),
             "requires the native colony host and a trusted Node 22.2+ executable")
 async def test_installed_read_requires_separate_install_binding_and_grant(tmp_path):
@@ -146,7 +158,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
     selected_node = Path(node).resolve(strict=True)
     config = (Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
               if os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE") == "1" else None)
-    live_finder = os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER") == "1"
+    live_finder = config is not None and os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER") == "1"
     env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
     if config:
         (home / "node").symlink_to(selected_node)
@@ -195,13 +207,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
             return (await plan.setup({"action": action, **fields}))["result"]
 
         assert plan.services["allow_package_finder"]
-        page = await setup("registry", keyword="mcpb", confirm="search")
-        packages, ids = page["packages"][:16], page["package_ids"][:16]
-        assert 1 <= len(ids) == len(packages)
-        # An opt-in public registry check. Never download or execute a result.
-        matches = [row for row in packages if row["name"].endswith("/uk-air-quality")]
-        assert len(matches) == 1, "The live MCPB directory has changed"
-        request = {"model": "claude-opus-5-5", "need": "Read UK air quality observations"}
+        packages, ids, expected, request = await _package_candidates(setup)
         for invalid in (["0" * 64], ids[:1] * 2):
             await _expect_rejection(setup("finder_packages", tool=read["tool"], package_ids=invalid, **request))
         preview = (await setup("finder_packages", tool=read["tool"], package_ids=ids, **request))["finder"]
@@ -209,7 +215,7 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         assert preview == {**challenge, **request, "provider": "anthropic", "mode": "packages", "packages": packages}
         reply = await setup("finder_query", **challenge, confirm="find")
         assert set(reply) == {"package", "rationale"}, reply.get("finder_error")
-        assert reply["package"] == matches[0] and reply["rationale"]
+        assert reply["package"] == expected and reply["rationale"]
         await _expect_rejection(setup("finder_query", **challenge, confirm="find"))
         assert plan.services["installed"] == [] and plan.services["registry_remaining"] == 7
 
@@ -287,7 +293,6 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
         missing, = plan.services["addition"]["missing"]
         assert {key: missing[key] for key in scope} == scope
         if live_finder:
-            assert config is not None
             await review_packages(plan)
         cancelled = await installation(plan)
         await plan.setup({"action": "skip"})
@@ -469,6 +474,22 @@ async def test_running_installed_read_requires_separate_install_binding_and_gran
         assert before["live_installed_reads"] and not before["reads"]
         assert before["missing_reads"] == [{"identity": scope["member"], "operation": scope["read_operation"],
                                             "resource": scope["resource"], "purpose": scope["purpose"]}]
+        if config and os.environ.get("MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER") == "1":
+            assert before["live_package_finder"] is True
+            packages, ids, expected, request = await _package_candidates(command)
+            assert "error" in await command("finder_packages", package_ids=["0" * 64], **request)
+            question = (await command("finder_packages", package_ids=ids, **request))["finder"]
+            assert question == {**request, "mode": "packages", "packages": packages,
+                                "provider": "anthropic", "review_id": question["review_id"]}
+            approval = {"review_id": question["review_id"], "confirm": "find"}
+            result = await command("finder_query", **approval)
+            assert set(result) == {"package", "rationale"}, result.get("finder_error")
+            assert result["package"] == expected and result["rationale"]
+            assert "error" in await command("finder_query", **approval)
+            after = await command("controls")
+            assert after["registry_remaining"] == before["registry_remaining"] - 1
+            assert after["missing_reads"] == before["missing_reads"] and not after["reads"]
+        # Only the separately reviewed fixture is installed below.
         selection, installed, consumed = await _install_running_package(command, fixture, scope)
         read = {"identity": scope["member"], "tool": selection["tool"]}
         assert "error" in await command("review", operation="grant", **read)

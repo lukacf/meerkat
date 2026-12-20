@@ -130,7 +130,7 @@ function validKeywords(terms) {
 
 function checkResult(result, mode, task) {
   const unusable = "No usable suggestion. Try another public description or choose a source below.";
-  if (task?.live) {
+  if (task?.live && mode !== "packages") {
     // Live suggestions have one destination. Refuse mixed replies, including
     // a keyword alongside a lead or public arguments alongside a listing.
     if (Object.keys(result ?? {}).length !== 1) throw new Error(unusable);
@@ -272,14 +272,16 @@ function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts
   </div>;
 }
 
-function PackageSuggestion({ package: item, rationale, change, finderRequest }) {
+function PackageSuggestion({ package: item, rationale, change, finderRequest, live }) {
   return <section aria-label="Suggested package">
     <h4>Unverified package suggestion</h4>
     <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
     <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
     <p>Finder’s rationale · <bdi>{rationale}</bdi></p>
-    <p>Verify the publisher and get the independent pin separately. Copying won’t download, launch or install software.</p>
-    <Action onClick={() => change(item, finderRequest)}>Copy suggested archive URL and directory digest</Action>
+    <p>Verify the publisher and get the independent pin separately. {live ? "Keeping a suggestion" : "Copying"} won’t download, launch or install software.</p>
+    <Action onClick={() => change(item, finderRequest)}>
+      {live ? "Keep suggested package for setup" : "Copy suggested archive URL and directory digest"}
+    </Action>
   </section>;
 }
 
@@ -405,7 +407,7 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
         <Action primary onClick={send}>{route.send ?? "Send to model"}</Action>
       </div>
     </section> : <Action disabled={!valid} onClick={preview}>Review Finder request</Action>}
-    {result && (mode === "packages" ? <PackageSuggestion {...result} change={change} />
+    {result && (mode === "packages" ? <PackageSuggestion {...result} change={change} live={task.live} />
       : task ? <ReadSuggestion {...result} change={change} /> : <Suggestion {...result} {...destination} />)}
   </>;
 }
@@ -418,12 +420,22 @@ export function finderAvailable(services) {
     models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]));
 }
 
+function packageTask({ tool, ids, listings }, live) {
+  return {
+    label: "Help me choose a package", mode: "packages",
+    command: { action: "finder_packages", ...(!live && { tool }), package_ids: ids.slice(0, 16) },
+    shared: { packages: listings.slice(0, 16) },
+    notice: "Finder shares only the public request and the displayed registry records with the model. It cannot verify software or supply an independent pin." +
+      (listings.length > 16 ? " Only the first 16 packages are included." : ""),
+  };
+}
+
 // A running editor has exactly one task at a time. The listing handle binds
 // the host's snapshot without adding it to the model disclosure.
-export function LiveFinder({ finder, draft, listed, change, publicSearch, previousRequest }) {
+export function LiveFinder({ finder, draft, listed, packageSearch, change, publicSearch, previousRequest }) {
   if (!finder) return null;
   const { models, providers, inventoryId, run, finderReview } = finder;
-  const task = draft ? readTask(draft, listed) : {
+  const task = packageSearch ? packageTask(packageSearch, true) : draft ? readTask(draft, listed) : {
     ...modes.keywords, mode: "keywords", command: { action: "finder_preview", mode: "keywords" },
   };
   if (!task) return null;
@@ -437,13 +449,7 @@ export function LiveFinder({ finder, draft, listed, change, publicSearch, previo
 export function ColonyFinder({ services, run, finderReview, drafts, transfer, draft, listed, change, requestedRead, packageSearch }) {
   const { finder_models: models, finder_providers: providers } = services;
   if (!finderAvailable(services)) return null;
-  const task = packageSearch ? {
-    label: "Help me choose a package", mode: "packages",
-    command: { action: "finder_packages", tool: packageSearch.tool, package_ids: packageSearch.ids.slice(0, 16) },
-    shared: { packages: packageSearch.listings.slice(0, 16) },
-    notice: "Finder shares only the public request and the displayed registry records with the model. It cannot verify software or supply an independent pin." +
-      (packageSearch.listings.length > 16 ? " Only the first 16 packages are included." : ""),
-  } : draft && readTask(draft, listed);
+  const task = packageSearch ? packageTask(packageSearch, false) : draft && readTask(draft, listed);
   if (draft && (!services.allow_public || !task)) return null;
   // The planner owns a single-use request. Never reuse it with a changed
   // destination model or read scope, or after closing Finder.

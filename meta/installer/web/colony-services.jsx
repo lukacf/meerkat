@@ -28,7 +28,7 @@ function inspectedFields(draft, services) {
   return null;
 }
 
-function Arguments({ rows = [], searching, required, change }) {
+export function Arguments({ rows = [], searching, required, change }) {
   const edit = (index, patch) => change(rows.map((row, i) => index === i ? { ...row, ...patch } : row));
   return <>
     <h4>Fixed public arguments</h4>
@@ -56,6 +56,23 @@ function Arguments({ rows = [], searching, required, change }) {
       Add argument
     </Action>}
   </>;
+}
+
+export function ResultLimit({ value = 16, change }) {
+  return <>
+    <Field label="Result text limit per read" value={value} onChange={change}>
+      <option value="16">16 KiB (default)</option>
+      <option value="64">64 KiB</option>
+    </Field>
+    <p>The host truncates longer results. A larger limit can increase model costs.</p>
+  </>;
+}
+
+export function ReadOnlyCheck({ resource, confirmed, change }) {
+  return <p><label><input type="checkbox" checked={!!confirmed}
+    onChange={event => change(event.target.checked)} />
+    I verified that this operation is read-only and these arguments limit all results to <strong>{resource}</strong>.
+  </label></p>;
 }
 
 function PublicSearch({ search, change, full }) {
@@ -118,7 +135,10 @@ function RegistryListing({ item }) {
   </>;
 }
 
-export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, running = false, packageSearch = false }) {
+export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false,
+  running = false, live = false, livePackages = false, canStop = false, packageSearch = false }) {
+  const publicOnly = running && !canStop && !livePackages;
+  const packagesOnly = running && !canStop && !live;
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const [searchNumber, setSearchNumber] = useState(0);
   const finder = packageSearch && packageFinderAvailable(packageSearch.services);
@@ -144,7 +164,10 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       if (result.registry_failed) throw new Error("The last public registry search failed.");
       // Both kinds share one running request and its continuation. Stopped
       // setup searches within the source type the operator already chose.
-      const results = running ? [...result.listings, ...(result.packages ?? [])]
+      const results = running ? [
+        ...(canStop ? result.listings : packagesOnly ? [] : result.listings.filter(item => !slackAddress(item.endpoint))),
+        ...(publicOnly ? [] : result.packages ?? []),
+      ]
         : packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
       const unique = new Map([...previous, ...results].map(item => [registryKey(item), item]));
       const token = result.next_after;
@@ -157,9 +180,12 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   }
 
   return <details ref={details}>
-    <summary>{packageSearch ? "Find an MCPB package" : running ? "Find a public server or package before stopping" : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
-    {running && <p>Keeping a result does not contact a server, download a package or stop the colony.
-      The host checks whether it can run Node MCPB packages during setup.</p>}
+    <summary>{packageSearch || packagesOnly ? "Find an MCPB package"
+      : running && !publicOnly ? "Find a public server or package" + (live || livePackages ? "" : " before stopping")
+      : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
+    {publicOnly ? <p>Keeping a result does not contact the server. Only public reads without an account are available here.</p>
+      : running && <p>Keeping a result does not contact a server, download a package or stop the colony.
+        The host checks whether it can run Node MCPB packages during setup.</p>}
     {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
       Choosing an address won’t contact the service or sign you in.</p>}
     <p>Send one public product keyword to the MCP Registry. Omit private names and credentials.</p>
@@ -182,7 +208,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
           packageSearch={{ tool: packageSearch.tool, listings, ids: registry.packageIds, finderRequest: registry.finderRequest }}
           change={choose} />}
     </>}
-    {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and {running ? "each address or release" : "endpoint"} independently before connecting.</p>}
+    {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and {running && !publicOnly ? "each address or release" : "endpoint"} independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
     {listings?.map(item => packageSearch || (running && item.archive_url) ? <div key={packageKey(item)}>
       {running && <strong>MCPB package</strong>}
@@ -195,7 +221,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       <Action disabled={running ? !validRegistryLead(item) : !!url || !endpointHost(item.endpoint)}
         onClick={() => choose(running ? item : item.endpoint)}>{running ? "Keep for setup" : "Use this address"}</Action>
     </div>)}
-    {emptyPage && <p role="status">No new eligible {packageSearch ? "packages" : running ? "servers or packages" : "servers"} on this page.{!next && !exhausted && " Try another keyword."}</p>}
+    {emptyPage && <p role="status">No new eligible {packageSearch || packagesOnly ? "packages" : running && !publicOnly ? "servers or packages" : "servers"} on this page.{!next && !exhausted && " Try another keyword."}</p>}
     {canFind && !url && emptyPage && !listings.length &&
       <p>For a public server address, try “Help me find a service” above and choose “Research with web search”.</p>}
     {next && <>
@@ -535,17 +561,9 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       {kind === "public" && <>
         <PublicSearch search={draft.publicSearch} full={draft.args?.length === 16}
           change={publicSearch => change({ publicSearch })} />
-        <Field label="Result text limit per read" value={draft.resultKib ?? 16}
-          onChange={value => change({ resultKib: Number(value) })}>
-          <option value="16">16 KiB (default)</option>
-          <option value="64">64 KiB</option>
-        </Field>
-        <p>The host truncates longer results. A larger limit can increase model costs.</p>
+        <ResultLimit value={draft.resultKib} change={value => change({ resultKib: Number(value) })} />
       </>}
-      <p><label><input type="checkbox" checked={!!draft.confirmed}
-        onChange={event => change({ confirmed: event.target.checked })} />
-        I verified that this operation is read-only and these arguments limit all results to <strong>{scope.resource}</strong>.
-      </label></p>
+      <ReadOnlyCheck resource={scope.resource} confirmed={draft.confirmed} change={confirmed => change({ confirmed })} />
     </>}
   </section>;
 }

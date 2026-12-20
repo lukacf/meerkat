@@ -83,6 +83,18 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
     assert "Show service access" in browser_prompt and "Show service access" not in terminal_prompt
     assert "Missing a service?" in browser_prompt
+    assert "16 reads per member in total" in browser_prompt
+    assert "leave existing schedules unchanged" in browser_prompt
+    assert "Older deployments may lack these controls even after restart" in browser_prompt
+    for path in [
+        ("Inspect tools and add a public read", "Preview tool definition", "Review public read", "Add public read"),
+        ("Set up a package without stopping", "Install and allow launch", "Review installed read", "Add installed read"),
+    ]:
+        steps = [browser_prompt.index(f'"{label}"') for label in path]
+        assert steps == sorted(steps)
+        assert steps[-1] < browser_prompt.index("Neither addition grants access")
+        assert path[0] not in terminal_prompt
+    assert 'Under "Service access" review and confirm a separate member grant' in browser_prompt
     assert "Find a public server or package before stopping" in browser_prompt
     assert "replace any outdated schedules separately" in browser_prompt
     assert "Find a public server or package before stopping" not in terminal_prompt

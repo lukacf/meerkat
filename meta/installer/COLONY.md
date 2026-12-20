@@ -1,6 +1,7 @@
 # Run Forge and Connect from source
 
-The browser workflow targets 0.9.29. For 0.9.28, use the
+The browser workflow targets 0.9.29. Adding reads while a colony runs
+is in development for 0.9.30. For 0.9.28, use the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
@@ -129,8 +130,10 @@ inputs and the host’s values. Quote long IDs as strings to preserve them.
 Choose **Schedule daily run** to confirm. Every run uses the same inputs.
 Keep secrets out of them. Runs can overlap and incur model charges.
 
-Adding a service changes the reviewed deployment. An old schedule can no
-longer start the workflow. Under **Daily schedules**, choose **Review
+Adding a read [while the colony runs](#add-a-read-without-stopping)
+keeps existing schedules. Adding a service during restart review changes
+the team revision. A schedule for the previous revision can no longer
+start the workflow. Under **Daily schedules**, choose **Review
 removal**. When the host can match the earlier team, workflow and recipients,
 you can copy the saved JSON inputs before removing the schedule. Choose
 **Remove and prepare replacement** to remove the old schedule and fill in
@@ -513,11 +516,8 @@ Before approving a required source, verify the exact operation, resource,
 account and arguments. These choices stay with this deployment. To change
 a required binding after approval, use a separate project with a new name
 and review its setup from the beginning. The old project keeps its state.
-If you skipped an optional source, stop the current team, return to its
-saved plan and choose **Connect services or manage colony**,
-**Review team and services**,
-then **Add optional services**. Review the updated team before deploying
-again. Remove and replace any schedules for the earlier team revision.
+If you skipped an optional source, check **Optional reads awaiting setup**
+in **Manage colony**.
 
 ### When a member needs a missing service
 
@@ -526,10 +526,7 @@ and expand **Missing a service?** under that step. Check the member’s
 configured reads first. **Show access for** takes you to the selected tool
 without stopping the colony or deciding a grant. After reviewing access
 you can copy the previous inputs into a new run and decide whether to run
-it. If the read is in the plan but needs a source, choose **Review stop
-for setup** under that step. Stay in this window through restart to keep
-the reference to the earlier run. Forge never selects a service based on
-words in the reply.
+it. Forge never selects a service based on words in the reply.
 
 Open **Manage colony** and check **Optional reads awaiting setup**. These
 are reads declared in the team plan that still lack a source. A completed
@@ -537,36 +534,82 @@ workflow can also show a member’s suggestion under **View results**. Check
 the member, operation, resource and purpose. Treat any suggested search as
 untrusted text.
 
-Choose **Find a public server or package before stopping**. Enter a
-public product keyword and review it before searching. Each page sends
-that keyword to the public MCP Registry. One search returns both hosted
-servers and local packages. The running colony shares eight searches
-per 15 minutes. Keep one unverified result for the selected read through
-stop and restart review in the same window.
+To search, choose **Find a public server or package** beside the read.
+The label can name just the available source or end in **before stopping**.
+Check the public product keyword first. Each page sends it to the public
+MCP Registry. The colony shares eight searches per 15 minutes. Choose
+**Keep for setup** for a server or **Keep package for setup** for a package.
+Keeping a result does not contact the server, download software or grant
+access. Verify the publisher and address or release independently.
 
-- For a server, choose **Keep for setup** and then **Use this address**
-  in the read’s setup. Verify the publisher and endpoint independently.
-- For a package, choose **Keep package for setup**. When the stopped
-  host supports a new local installation, choose **Review kept package**
-  and **Fill archive URL and directory digest** in the package form.
-  Supply a SHA-256 you verified independently. The directory digest
-  cannot serve as independent verification.
+### Add a read without stopping
 
-Keeping a result does not contact the server, download code, install
-software or grant access.
+Look for the controls below beside a missing optional read or a new read
+in [workflow results](#when-the-original-plan-has-no-matching-read).
+The destination host decides which options are available. Restarting an
+older deployment does not enable these controls. Use the
+[stop and restart review](#stop-and-restart-for-service-setup) if the
+controls are missing or the new source needs sign-in, a choice of search
+phrases, a report or an excerpt.
 
-When the running host offers **Check available tools before stopping**,
-you can check whether a public server has the operation you need while
-the colony keeps working. Verify the publisher and address independently.
-Type the requested hostname confirmation to list tools without an account.
-Select one operation and choose **Preview tool definition** to see its
-description and inputs. Treat them as untrusted. No tool runs.
+While the colony runs, you can add **up to 16 reads per member** in total
+across public servers and installed packages. These additions survive
+restart and leave the saved Guide plan and existing schedules unchanged.
+You cannot replace a configured source, change its arguments or turn it
+into a required startup read here. Revoking access keeps the read in
+place, so it still counts toward the limit.
 
-The colony shares eight listing attempts per 15 minutes, separate from
-registry searches. Each listing allows one preview within five minutes,
-or until the registry search window resets, whichever comes first.
-Only the address carries over to setup. After stopping, list the tools
-again and check the current definition before approving a source.
+**Public server without an account**
+
+1. Keep a server from the registry. Choose **Inspect tools and add a
+   public read**. Check the address, type the requested hostname confirmation
+   and choose **List tools** for that host. This contacts the server
+   without running a tool. The colony shares eight listing attempts per
+   15 minutes, separate from registry searches.
+2. Select one operation and choose **Preview tool definition**. Treat the
+   description and inputs as untrusted. Each listing allows one preview.
+   Confirm the read within five minutes of listing and before the registry
+   window resets. If the listing expires, repeat the registry search if
+   needed, then list and inspect the tool again.
+3. Enter **Fixed public arguments**. Members and models can see these
+   values. Check the result limit of 16 or 64 KiB. Verify that the operation
+   is read-only and that its inputs restrict results to the intended
+   resource. Tick the confirmation and choose **Review public read** for
+   the member.
+4. Check the member, scope, host tool, address, operation, definition
+   digest, arguments and result limit. Choose **Add public read**.
+
+**Node MCPB package**
+
+1. Choose **Set up a package without stopping**. You can use a kept
+   package or enter the release yourself. The host checks the read before
+   any download. Refreshing or starting another setup or host review
+   closes this one.
+2. Follow the [software review](#installing-software-for-an-optional-read)
+   through **Install and allow launch**. This permits future launches of
+   unsandboxed software. Cancelling the read leaves the installation on disk.
+3. Enter the fixed public arguments. Verify that the operation is read-only
+   and limits results to the intended resource. Tick the confirmation.
+   Choose **Review installed read** for the member. Check the scope, host
+   tool, software, installation receipt, operation and inputs before
+   choosing **Add installed read**.
+   The host allows five minutes per package step. Complete the read review
+   and confirmation within five minutes of installation.
+
+**Grant access separately** under **Service access** for either source.
+If Forge cannot confirm the addition, choose **Refresh** and check the
+member’s reads before retrying. Review the member, scope and duration,
+then confirm the grant. Core checks access. Follow the host’s receipt
+if the member needs a rebuild. Adding the read and granting access do
+not repeat the workflow.
+
+### Stop and restart for service setup
+
+Before stopping, check whether another window saved a newer setup. Forge
+cannot restart an older revision once a newer one is saved. If offered,
+**Check available tools before stopping** lets you confirm a kept server’s
+hostname, list tools and preview one definition under the same limits as
+above. Only the address carries over to setup.
 
 Choose **Refresh** before reviewing a stop. Reopen **View results** for
 the same run to see a kept result again. **Hide results** discards the
@@ -585,19 +628,23 @@ work started after that refresh.
    team and services** and **Add optional services**. Look for **Selected
    read**. Closing the review discards the selection. You can still select
    a missing read manually.
-3. To use a suggested search, choose **Help me find a service**. Check for
+3. For a kept server, choose **Use this address** and list the tools again.
+   For a kept package, choose **Review kept package** when offered.
+   To use a suggested search, choose **Help me find a service**. Check for
    private details before choosing **Copy to public request**. Edit the
    text, choose a model and method, and review what will be sent before
    you confirm. A service suggestion can help you search the registry
    without sharing the task’s inputs. You can also supply a source yourself.
-4. Review and approve the additional service, deploy again and review
+4. Choose **Review additional services**. Check the source and member,
+   choose **Apply additional services**, deploy again and review
    the member’s grant separately. Replace schedules for the previous
    team revision. Check prior results before starting a new run.
 
 ### Installing software for an optional read
 
-For a stopped colony, choose **Local Node MCPB package** for a missing
-optional read. This option requires the host to allow public reads and
+For a running colony, choose **Set up a package without stopping** when
+offered. During restart review, choose **Local Node MCPB package** for
+a missing optional read. Both paths require the host to allow public reads and
 find the trusted Node executable selected at installation or available on
 its search path. Choose a self-contained
 package that needs no account, configuration or extra launch arguments.
@@ -607,9 +654,10 @@ sandbox. It can use the operating system user’s files and network.
 The read permission governs who can call the tool. It cannot restrict
 what the package code does once launched.
 
-If Finder suggests registry keywords, select the missing **Team read** and
-choose **Review package search** beside a keyword. Check the keyword
-before searching. In the results, **Help me choose a package** lets you
+During restart review, if Finder suggests registry keywords, select the
+missing **Team read** and choose **Review package search** beside a
+keyword. Check the keyword before searching. In the results,
+**Help me choose a package** lets you
 ask a team model which release to investigate. Check the public request
 and the displayed registry records before sending. Finder sees up to 16
 results and can suggest one of them. It cannot inspect package contents.
@@ -618,7 +666,9 @@ results and can suggest one of them. It cannot inspect package contents.
 in an empty form. It leaves the independent pin blank. No software is
 downloaded until you separately confirm inspection.
 
-1. Choose **Find an MCPB package** or enter a public release yourself.
+1. For a kept package, choose **Fill archive URL and directory digest**.
+   You can also enter a public release yourself or choose **Find an MCPB
+   package** during restart review.
    Check the publisher and license. Get the archive SHA-256 independently
    from a trusted source. A directory listing alone cannot establish trust.
    If you already know the operation and its exact public input schema,
@@ -639,13 +689,15 @@ downloaded until you separately confirm inspection.
    minutes type `install and allow launch` and choose **Install and allow
    launch**. This permits future execution on this computer. Discarding
    the service update leaves the installation on disk.
-5. Enter the fixed public inputs. For help after installation, choose
+5. If the colony is running, [review the installed read](#add-a-read-without-stopping)
+   and grant access separately. During restart review, enter the fixed
+   public inputs. For help after installation, choose
    **Help me draft arguments** before filling any fields. Check the request,
    operation and input schema before sending them to a team model. The
    model receives no receipt and has no tools. Check each suggested value
    and choose **Fill public arguments** to edit the draft.
-6. Review and apply
-   the service update, then restart the colony. Under **Service access**,
+6. For a stopped colony, review and apply the service update, then restart
+   the colony. Under **Service access**,
    check the member, software receipt, inputs and duration before granting
    access. Revoke access there to stop future calls by that member.
 
@@ -681,13 +733,16 @@ effects. The old run, grants and schedules stay unchanged.
 
 ### When the original plan has no matching read
 
-You can add one optional read to a deployed colony on this computer.
+You can add an optional read to a deployed colony on this computer.
 The saved Guide plan, startup access and member identities stay the same.
 
 A member who needs an unplanned service can propose a new read in a
 completed workflow. Open **View results** and check the member, operation,
-resource and purpose. Treat all suggested text as untrusted. **Review stop
-for proposed read** opens a confirmation. After a confirmed stop, stay in
+resource and purpose. Treat all suggested text as untrusted. If the member
+is quoting an earlier step, check which member needs direct access. For
+a fixed public or package read, [add the read without stopping](#add-a-read-without-stopping)
+when offered. Otherwise **Review stop for proposed read** opens a
+confirmation. After a confirmed stop, stay in
 this window, review the restart and choose **Copy to new read**. Correct
 the draft before choosing a source. If you keep the exact scope, you can
 copy the member’s suggested public search into Finder for separate review.
@@ -714,20 +769,19 @@ a workflow. Private revisions have a separate review and cannot be copied.
 If the result describes missing access without a recognized request,
 open **Missing a service?** under the step that needs it. Check configured
 and planned reads first. For a new read, enter the operation, resource
-and purpose. Once the names are valid, you can choose **Find a public
-server or package before stopping**. Review the keyword before searching.
-You can keep a result and check a public server’s tools as described above.
+and purpose. Once the names are valid, you can search the registry and
+[add a read without stopping](#add-a-read-without-stopping) when offered.
 Changing any name or closing the results clears this draft’s selection.
 
-Choose **Review stop for new read** when you are ready.
+If you need to stop, choose **Review stop for new read** when you are ready.
 Check the member and any active work before stopping. Stay in the same
 window for **Review restart** and **Copy to new read**. You can edit
 the draft before the host checks it. A kept result appears only for the
 same member, operation, resource and purpose at the same host revision.
 Review the source before deploying. Grant access separately after deployment.
 
-If the member described a need in chat or you have no suggestion to copy,
-enter the read yourself.
+If the member described a need in chat and you have no workflow step to
+use, enter the read yourself during restart review.
 
 1. In **Manage colony**, check for unfinished work and schedules. Choose
    **Stop colony**, confirm the stop, then choose **Review restart**.

@@ -183,8 +183,10 @@ async def test_package_listing_only_relays_explicit_steps_to_an_inactive_host(ap
         for field in command:
             incomplete = {key: value for key, value in command.items() if key != field}
             assert (await api.post("setup", review_id=plan_id, command=incomplete)).status_code == 422
-        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
         assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    assert (await api.post("control", instance=str(uuid4()), command=preview)).status_code == 422
+    for command in (listing, select):
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
     api.plan.setup.assert_not_called()
 
     for command in (preview, {**preview, "mirror_base64": "YWJj"}, listing, select):
@@ -444,6 +446,116 @@ async def test_public_preview_only_relays_the_selected_running_host_request(api,
         api.client.control.side_effect = [host, reply]
         assert (await control(command)).json() == reply
         api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_live_package_commands_require_separate_selection_launch_and_install(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    begin = {"action": "begin_live_package", "member": "editor:main", "read_operation": "places.read",
+             "resource": "venue", "purpose": "check-location"}
+    preview = {"action": "preview_package_listing", "selection_id": str(uuid4()), "tool": "report",
+               "publisher": "maps", "license": "MIT", "source": "https://example.org/documentation",
+               "archive_url": "https://example.org/maps.mcpb", "archive_sha256": "a" * 64,
+               "pin": "a" * 64, "confirm": "example.org"}
+    inspect = {**preview, "action": "inspect_package", "operation": "lookup", "input_schema_json": "{}"}
+    listing = {"action": "list_package_tools", "review_id": str(uuid4()), "review_sha256": "b" * 64,
+               "confirm": "launch once to list tools"}
+    select = {"action": "select_package_tool", "review_id": str(uuid4()), "review_sha256": "c" * 64,
+              "operation": "lookup"}
+    install = {"action": "install_package", "review_id": str(uuid4()), "review_sha256": "d" * 64,
+               "confirm": "install and allow launch"}
+    api.client.control.reset_mock()
+
+    async def control(command):
+        return await api.post("control", instance=instance, command=command)
+
+    for command in (begin, preview, inspect):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for command, invalid in (
+        (begin, [{"tool": "mine"}, {"selection_id": str(uuid4())}]),
+        (preview, [{"selection_id": "bad"}, {"pin": "bad"}, {"mirror_base64": ""}, {"operation": "lookup"}]),
+        (inspect, [{"selection_id": "bad"}, {"archive_sha256": "A" * 64}, {"mirror_base64": "x" * 699_053}]),
+        (listing, [{"review_id": "bad"}, {"confirm": install["confirm"]}, {"selection_id": str(uuid4())}]),
+        (select, [{"review_sha256": "bad"}, {"input_schema_json": "{}"}, {"argv": []}]),
+        (install, [{"review_id": "bad"}, {"confirm": listing["confirm"]}, {"node": "/bin/node"}]),
+    ):
+        for field in command:
+            incomplete = {key: value for key, value in command.items() if key != field}
+            assert (await control(incomplete)).status_code == 422
+            assert (await control({**command, field: True})).status_code == 422
+        for extra in [*invalid, {"grant": True}]:
+            assert (await control({**command, **extra})).status_code == 422
+    api.client.control.assert_not_called()
+
+    for command in (begin, preview, listing, select, install, {**inspect, "mirror_base64": "YWJj"}):
+        api.client.control.return_value = {**host, "instance": str(uuid4())}
+        assert (await control(command)).status_code == 409
+        api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+        api.client.control.reset_mock()
+        reply = {"message": "Host response for " + command["action"]}
+        api.client.control.side_effect = [host, reply]
+        assert (await control(command)).json() == reply
+        assert api.client.control.await_count == 2
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+        api.client.control.reset_mock(side_effect=True)
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+@pytest.mark.parametrize("action", ["add_public_read", "add_installed_read"])
+async def test_live_read_relays_only_a_bound_request_for_host_review(api, action):
+    host = await _deploy(api)
+    instance = host["instance"]
+    identifier = "12345678-abcd-4def-8123-0123456789ab"
+    command = {"action": action, "member": "editor:main", "read_operation": "places.read",
+               "resource": "venue", "purpose": "check-location",
+               "arguments_json": '{ "place": "Zürich", "id": 18446744073709551615 }'}
+    if action == "add_public_read":
+        id_field, digest_field = "inventory_id", "definition_sha256"
+        command.update(url="https://maps.example/mcp", operation="lookup", result_kib="8")
+    else:
+        id_field, digest_field = "selection_id", "receipt_sha256"
+        command.update(raw_operation="lookup")
+    command.update({id_field: identifier, digest_field: "abcd" * 16})
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in command:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await control(incomplete)).status_code == 422
+        assert (await control({**command, field: 8})).status_code == 422
+    for invalid in (identifier.upper(), identifier.replace("-", ""), identifier.replace("-4def", "-1def")):
+        assert (await control({**command, id_field: invalid})).status_code == 422
+    for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "sha256:" + "a" * 64):
+        assert (await control({**command, digest_field: digest})).status_code == 422
+    limit = '{"x":"' + "é" * 8188 + '"}'
+    assert len(limit.encode()) == 16 * 1024
+    for invalid in ({}, "", "null", "[]", "42", "{}{}", '{"x":1,"x":2}', r'{"a":[{"x":1,"\u0078":2}]}',
+                    '{"x":NaN}', '{"x":1e999}', r'{"x":"\ud800"}', limit + " "):
+        assert (await control({**command, "arguments_json": invalid})).status_code == 422
+    for extra in ({"grant": True}, {"grant_window": "1h"}, {"tool": "other"}, {"identity": "other:main"},
+                  {"public_arguments": {}}, {"review_id": str(uuid4())}, {"confirm": "apply"}):
+        assert (await control({**command, **extra})).status_code == 422
+    api.client.control.assert_not_called()
+
+    for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
+        api.client.control.return_value = status
+        assert (await control(command)).status_code == 409
+        api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+        api.client.control.reset_mock()
+
+    offer = {"review_id": str(uuid4()), "details": {"operation": action}}
+    for request, reply in ((command, offer), ({**command, "arguments_json": limit}, {"error": "Review again."})):
+        api.client.control.side_effect = [host, reply]
+        assert (await control(request)).json() == reply
+        assert api.client.control.await_count == 2
+        api.client.control.assert_awaited_with(api.selection["sha256"], request, instance)
+        api.client.control.reset_mock()
     api.plan.setup.assert_not_called()
     assert api.store.get(api.state["id"]) == api.state
 

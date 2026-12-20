@@ -2,10 +2,13 @@
 
 Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_PREVIEW=1 opts
-into a running registry lookup and a public Microsoft Learn tool listing.
-It sends no model request and calls no listed tool.
+into a running registry lookup, a public Microsoft Learn tool listing and
+an operator-reviewed read that survives restart. It sends no model request
+and calls no listed tool.
 MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
+MEERKAT_TEST_COLONY_LIVE_PUBLIC_READ=1 with that config adds a second
+workflow using the newly granted Microsoft Learn read on the running team.
 MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks three JSON handoffs for
 a configured read awaiting a grant, a skipped source and a new read.
 MEERKAT_TEST_COLONY_LIVE_REVISION=1 runs a private game build and one
@@ -13,7 +16,9 @@ revision. Only the first build is saved locally. Neither build is executed.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
 Microsoft Learn and sends three reviewed requests to the team model.
 CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
-installed-read test. Set MEERKAT_TEST_COLONY_LIVE_PACKAGE=1 with the live config to
+installed-read tests. MEERKAT_TEST_COLONY_LIVE_INSTALLED_READ=1 with the live
+config calls a newly installed read before the running team's first restart.
+Set MEERKAT_TEST_COLONY_LIVE_PACKAGE=1 with the live config to
 send one workflow to the team after its approved package survives restart.
 MEERKAT_TEST_COLONY_LIVE_PACKAGE_FINDER=1 also searches the public registry
 and asks the team model to select a result and, separately, draft arguments
@@ -408,6 +413,169 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
             await stop(instance, exited)
 
 
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_HOST") and os.environ.get("CONNECT_FIXTURE_NODE"),
+            "requires the native colony host and a trusted Node 22.2+ executable")
+async def test_running_installed_read_requires_separate_install_binding_and_grant(tmp_path):
+    home = tmp_path.resolve()
+    node = which(os.environ["CONNECT_FIXTURE_NODE"])
+    assert node, "CONNECT_FIXTURE_NODE must select an executable"
+    config = (Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
+              if os.environ.get("MEERKAT_TEST_COLONY_LIVE_INSTALLED_READ") == "1" else None)
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+           "MEERKAT_COLONY_NODE": str(Path(node).resolve(strict=True)), "PATH": os.defpath}
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config, colony_env=env)
+    team = _team(optional_member="research:main")
+    numbers = [str(100 + (uuid4().int % 900)) for _ in range(3)]
+    fixture = await asyncio.to_thread(_package_request, home, numbers)
+    scope = {"member": "research:main", "read_operation": "messages.history",
+             "resource": "launch-channel", "purpose": "collect-updates"}
+    instance = exited = None
+
+    async def command(action, **fields):
+        return await client.control(team.digest, {"action": action, **fields}, instance)
+
+    async def stop():
+        nonlocal instance
+        assert (await command("stop"))["status"] == "stopped"
+        assert await asyncio.to_thread(exited.wait, 10)
+        instance = None
+
+    startup = await client.plan(team)
+    try:
+        preview = (await startup.setup({"action": "prepare", "bindings": [
+            {"kind": "text", "text": "Calendar checked on Thursday."}, {"kind": "skip"}]}))["result"]
+        await startup.setup({"action": "authorize", "review_id": preview["review_id"],
+                             "destination_sha256": preview["destination_sha256"], "confirm": team.project})
+        saved = startup.services["saved_sources"]
+        exited = await startup.deploy(str(uuid4()))
+        original = await _running(client, team.digest, exited)
+        instance = original["instance"]
+        before = await command("controls")
+        assert before["live_installed_reads"] and not before["reads"]
+        assert before["missing_reads"] == [{"identity": scope["member"], "operation": scope["read_operation"],
+                                            "resource": scope["resource"], "purpose": scope["purpose"]}]
+        selection, installed, consumed = await _install_running_package(command, fixture, scope)
+        read = {"identity": scope["member"], "tool": selection["tool"]}
+        assert "error" in await command("review", operation="grant", **read)
+        binding = {**scope, "selection_id": selection["selection_id"], "receipt_sha256": installed["receipt_sha256"],
+                   "raw_operation": fixture["operation"], "arguments_json": '{"channel":"launch"}'}
+        for wrong in ({"selection_id": str(uuid4())}, {"member": "editor:main"}, {"purpose": "other"},
+                      {"resource": "another-channel"}, {"read_operation": "documents.read"},
+                      {"receipt_sha256": "0" * 64}, {"raw_operation": "other"}, {"arguments_json": "{}"}):
+            assert "error" in await command("add_installed_read", **{**binding, **wrong})
+        cancelled = await command("add_installed_read", **binding)
+        details = cancelled["details"]
+        assert details["deployment"] and details == {
+            **binding, "operation": "add_installed_read", "deployment": details["deployment"],
+            "tool": read["tool"], "software": installed["software"]}
+        assert "message" in await command("cancel", review_id=cancelled["review_id"])
+        assert "error" in await command("confirm", review_id=cancelled["review_id"])
+        assert "error" in await command("add_installed_read", **binding)
+        selection, installed, consumed = await _install_running_package(command, fixture, scope)
+        assert selection["tool"] == read["tool"] and selection["selection_id"] != binding["selection_id"]
+        binding.update(selection_id=selection["selection_id"], receipt_sha256=installed["receipt_sha256"])
+        review = await command("add_installed_read", **binding)
+        assert review["review_id"] != cancelled["review_id"]
+        assert review["details"] == {**details, **binding, "software": installed["software"]}
+        assert (await command("controls"))["reads"] == []
+        assert "message" in await command("confirm", review_id=review["review_id"])
+        assert "error" in await command("confirm", review_id=review["review_id"])
+        assert "error" in await command("add_installed_read", **binding)
+        for action, fields in consumed:
+            assert "error" in await command(action, **fields)
+        bound = await command("controls")
+        assert bound["missing_reads"] == [] and bound["public_read_tools"] == []
+        row, = bound["reads"]
+        assert row["gated"] and row["complete"] and row["active"] == []
+        assert row["installed_read"] == {"member": read["identity"], "tool": read["tool"],
+                                        "operation": scope["read_operation"], "resource": scope["resource"],
+                                        "purpose": scope["purpose"], "receipt_sha256": binding["receipt_sha256"],
+                                        "raw_operation": binding["raw_operation"], "public_arguments": {"channel": "launch"}}
+        verified = {**read, "receipt_sha256": binding["receipt_sha256"], "verified": True}
+        assert await command("check_installation", **read) == verified
+
+        async def use_grant():
+            await _live_installed_read(client, team.digest, instance, numbers, tool=read["tool"])
+
+        await _exercise_revocation(client, team.digest, instance, read, while_granted=use_grant if config else None)
+        assert (await client.control(team.digest, {"action": "status"}))["instance"] == original["instance"]
+        assert (await command("controls"))["reads"] == [row]
+
+        # The entire install, binding and grant cycle ran on the original host.
+        # Restart only to check the retained binding and the revoked grant.
+        await stop()
+        restored = await client.plan(team)
+        try:
+            source = {k: v for k, v in row["installed_read"].items() if k != "public_arguments"}
+            assert restored.services["ready"]
+            assert restored.services["saved_sources"] == [
+                *saved, {**source, "kind": "installed", "operator_reviewed": True}]
+            assert restored.services["destination_sha256"] == preview["destination_sha256"]
+            assert not restored.services["additions_sha256"]
+            exited = await restored.deploy(str(uuid4()))
+            running = await _running(client, team.digest, exited)
+            instance = running["instance"]
+            assert instance != original["instance"] and running["generation"] == original["generation"]
+            after = await command("controls")
+            assert after["reads"] == [row] and not after["missing_reads"]
+            assert await command("check_installation", **read) == verified
+            assert "error" in await command("add_installed_read", **binding)
+            await _exercise_revocation(client, team.digest, instance, read)
+        finally:
+            await restored.close()
+    finally:
+        if instance is not None:
+            await stop()
+        await startup.close()
+
+
+async def _install_running_package(command, fixture, scope):
+    async def begin():
+        selection = await command("begin_live_package", **scope)
+        assert selection == {**scope, "selection_id": selection["selection_id"], "tool": selection["tool"]}
+        return selection
+
+    async def listing(selection):
+        fields = {k: v for k, v in fixture.items() if k not in ("action", "operation", "input_schema_json")}
+        return await command("preview_package_listing", **{**fields, "tool": selection["tool"],
+                                                            "selection_id": selection["selection_id"]})
+
+    def challenge(offer):
+        return {key: offer[key] for key in ("review_id", "review_sha256")}
+
+    manual = await begin()
+    inspection = await command(**{**fixture, "selection_id": manual["selection_id"], "tool": manual["tool"]})
+    assert "error" in await command("install_package", **challenge(inspection), confirm="install")
+    assert "error" in await command("install_package", **challenge(inspection), confirm="install and allow launch")
+    stale = await begin()
+    refused = await listing(stale)
+    assert "error" in await command("list_package_tools", **challenge(refused), confirm="install and allow launch")
+    assert "error" in await command("list_package_tools", **challenge(refused), confirm="launch once to list tools")
+    selected = await begin()
+    assert selected["selection_id"] != stale["selection_id"]
+    assert "error" in await listing(stale)
+    preview = await listing(selected)
+    assert preview["local_mirror"] and preview["software"]["archive_sha256"] == fixture["pin"]
+    assert preview["tool"] == selected["tool"] and "input_schema_json" not in preview
+    launch = {**challenge(preview), "confirm": "launch once to list tools"}
+    inventory = await command("list_package_tools", **launch)
+    entry, = inventory["operations"]
+    assert entry["operation"] == fixture["operation"]
+    assert json.loads(entry["input_schema_json"]) == json.loads(fixture["input_schema_json"])
+    choice = {**challenge(inventory), "operation": entry["operation"]}
+    proposal = await command("select_package_tool", **choice)
+    assert proposal["input_schema_json"] == entry["input_schema_json"]
+    assert proposal["software"]["raw_operation"] == entry["operation"]
+    assert proposal["software"]["archive_sha256"] == fixture["pin"]
+    assert not (await command("controls"))["reads"]
+    approval = {**challenge(proposal), "confirm": "install and allow launch"}
+    installed = await command("install_package", **approval)
+    assert installed["software"] == proposal["software"] and installed["tool"] == selected["tool"]
+    assert len(installed["receipt_sha256"]) == 64
+    return selected, installed, (("install_package", approval), ("select_package_tool", choice),
+                                 ("list_package_tools", launch))
+
+
 @skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
 async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp_path):
     home = tmp_path.resolve()
@@ -459,7 +627,8 @@ async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp
 async def test_packaged_workflow_reaches_both_results(tmp_path):
     config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])
     assert config.is_absolute() and config.is_file()
-    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config)
+    await _exercise(tmp_path.resolve(), Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), config,
+                    preview=os.environ.get("MEERKAT_TEST_COLONY_LIVE_PUBLIC_READ") == "1")
 
 
 @skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_HANDOFF") == "1", "requires live handoff opt-in")
@@ -671,7 +840,7 @@ async def _live_build_revision(client, digest, instance, home):
     assert len((await command("controls"))["runs"]) == 2
 
 
-async def _live_briefing(client, digest, instance, params):
+async def _live_briefing(client, digest, instance, params, *, previous_run=None):
     async def command(action, **fields):
         return await client.control(digest, {"action": action, **fields}, instance)
 
@@ -680,8 +849,9 @@ async def _live_briefing(client, digest, instance, params):
     async with asyncio.timeout(180):
         while True:
             state = await command("controls")
-            if state["runs"]:
-                run, = state["runs"]
+            new = [row for row in state["runs"] if row["run_id"] != previous_run]
+            if new:
+                run, = new
                 assert receipt["message"] == f"Workflow started. Run ID {run['run_id']}"
                 if run["completed_at"] is not None:
                     assert run["status"] == "completed"
@@ -691,10 +861,10 @@ async def _live_briefing(client, digest, instance, params):
     return result["outputs"]
 
 
-async def _live_installed_read(client, digest, instance, numbers):
+async def _live_installed_read(client, digest, instance, numbers, *, tool="launch_channel"):
     # Only the local fixture knows the three numbers. No model prompt,
     # archive metadata or session history contains them before the call.
-    params = {"text": "Call launch_channel and report all three numbers in message order. Include every number."}
+    params = {"text": f"Call {tool} and report all three numbers in message order. Include every number."}
     outputs = await _live_briefing(client, digest, instance, params)
     reader, = (row for row in outputs if row["step"] == "research")
     text = reader["text"]
@@ -948,7 +1118,7 @@ async def test_live_finder_uses_only_reviewed_inventory_and_schema(tmp_path):
         await plan.close()
 
 
-async def _exercise_revocation(client, digest, instance, read, *, restart=None):
+async def _exercise_revocation(client, digest, instance, read, *, restart=None, while_granted=None):
     async def command(action, **fields):
         return await client.control(digest, {"action": action, **fields}, instance)
 
@@ -981,6 +1151,8 @@ async def _exercise_revocation(client, digest, instance, read, *, restart=None):
     assert await current() == [active]
     seconds = 24 * 3600 if restart else 600
     assert before - 1 <= active["expires_at_ms"] / 1000 - seconds <= after + 1
+    if while_granted is not None:
+        await while_granted()
     if restart is not None:
         instance = await restart(instance)
         assert await current() == [active]
@@ -1143,14 +1315,15 @@ async def _extend_stopped(client, team, plan, original, remember_child, schedule
     await stop(instance, exited)
 
 
-async def _preview_running(client, digest, instance, before):
+async def _preview_running(client, digest, instance, before, *, call_tool=False):
     async def request(action, **fields):
         return await client.control(digest, {"action": action, **fields}, instance)
 
     url = "https://learn.microsoft.com/api/mcp"
     operation = "microsoft_docs_search"
     confirm = "inspect learn.microsoft.com"
-    assert before["preview_public"] is True and before["registry_remaining"] == 8
+    assert before["preview_public"] is True and before["live_public_reads"] is True
+    assert before["registry_remaining"] == 8
     assert "error" in await request("discover", url=url, confirm=confirm)
     page = await request("registry", keyword="microsoft-learn", confirm="search")
     assert any(row["name"] == "com.microsoft/microsoft-learn-mcp" and row["endpoint"] == url
@@ -1161,13 +1334,75 @@ async def _preview_running(client, digest, instance, before):
     assert "error" in await request("inspect", url=url, operation=operation, inventory_id=str(uuid4()))
     details = await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
     assert details["url"] == url and details["operation"] == operation
+    assert details["inventory_id"] == listing["inventory_id"]
     assert details["definition_sha256"] == "3a459423980a2de9e2ab05f526450ac53d56a3516cc0747f37f4bc9a16af325a"
     assert "query" in details["input_schema"]["properties"]
-    assert "error" in await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
+    # Only the team member and its scoped logical read enter Core's grant review.
+    # The destination holds the fixed public call and the inspected tool definition.
+    addition = {"inventory_id": listing["inventory_id"], "url": url, "operation": operation,
+                "definition_sha256": details["definition_sha256"], "member": "research:main",
+                "read_operation": "documents.read", "resource": "microsoft-learn", "purpose": "check-functions",
+                "arguments_json": '{"query":"AzureFunctions"}', "result_kib": "16"}
+    for invalid in ({"definition_sha256": "0" * 64}, {"inventory_id": str(uuid4())},
+                    {"arguments_json": '{"query":"AzureFunctions","query":"other"}'}, {"result_kib": "8"}):
+        assert "error" in await request("add_public_read", **{**addition, **invalid})
+    cancelled = await request("add_public_read", **addition)
+    tool = cancelled["details"]["tool"]
+    assert tool and cancelled["summary"]
+    expected = {**addition, "operation": "add_public_read", "raw_operation": operation, "tool": tool}
+    expected["deployment"] = cancelled["details"]["deployment"]
+    assert expected["deployment"]
+    assert cancelled["details"] == expected
+    assert "message" in await request("cancel", review_id=cancelled["review_id"])
+    assert "error" in await request("confirm", review_id=cancelled["review_id"])
+    read = {"identity": addition["member"], "tool": tool}
+    assert "error" in await request("review", operation="grant", **read)
     after = await request("controls")
     assert after["registry_remaining"] == 7
     for key in ("reads", "public_read_tools", "workflows", "runs", "schedules", "workflow_activity"):
         assert after[key] == before[key]
+
+    approved = await request("add_public_read", **addition)
+    assert approved["review_id"] != cancelled["review_id"] and approved["details"] == expected
+    assert (await request("controls"))["reads"] == before["reads"]
+    assert "message" in await request("confirm", review_id=approved["review_id"])
+    assert "error" in await request("confirm", review_id=approved["review_id"])
+    assert "error" in await request("add_public_read", **addition)
+    # A different scope cannot reuse the consumed inspection either.
+    assert "error" in await request("add_public_read", **{**addition, "resource": "azure-docs"})
+    assert "error" in await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
+    state = await request("controls")
+    assert state["public_read_tools"] == [{**read, "result_kib": 16}]
+    assert [row for row in state["reads"] if row["tool"] != tool] == before["reads"]
+    row, = (row for row in state["reads"] if row["tool"] == tool)
+    assert row["identity"] == read["identity"] and row["operation"] == addition["read_operation"]
+    assert row["resource"] == addition["resource"] and row["purpose"] == addition["purpose"]
+    assert row["gated"] and row["complete"] and row["active"] == []
+    source = row["public_read"]
+    assert source["url"] == url and source["raw_operation"] == operation
+    assert source["public_definition_sha256"] == addition["definition_sha256"]
+    assert source["public_arguments"] == json.loads(addition["arguments_json"])
+    for key in ("workflows", "runs", "schedules", "workflow_activity"):
+        assert state[key] == before[key]
+
+    async def use_grant():
+        # The first briefing activated this researcher before the new tool existed.
+        # A host receipt, independent of model prose, proves the second call succeeded.
+        previous, = before["runs"]
+        assert previous["status"] == "completed"
+        assert (await request("recent_public_reads", identity=read["identity"]))["reads"] == []
+        params = {"text": f"Researcher, call {tool} with no arguments to check Microsoft Learn for Azure Functions. "
+                          "Include a documentation link from that result in the launch handoff."}
+        await _live_briefing(client, digest, instance, params, previous_run=previous["run_id"])
+        history = await request("recent_public_reads", identity=read["identity"])
+        assert any(item["tool"] == tool and 0 < item["returned_bytes"] <= 16 * 1024
+                   for item in history["reads"])
+
+    await _exercise_revocation(client, digest, instance, read, while_granted=use_grant if call_tool else None)
+    final = await request("controls")
+    assert final["schedules"] == before["schedules"] and final["reads"] == state["reads"]
+    assert len(final["runs"]) == len(before["runs"]) + int(call_tool)
+    return final
 
 
 async def _exercise(home, binary, config, *, extend=False, preview=False):
@@ -1244,8 +1479,6 @@ async def _exercise(home, binary, config, *, extend=False, preview=False):
         instance = running["instance"]
         await _expect_rejection(reopened.control(team.digest, {"action": "stop"}, str(uuid4())))
         controls = await reopened.control(team.digest, {"action": "controls"}, instance)
-        if preview:
-            await _preview_running(reopened, team.digest, instance, controls)
         # Local excerpts have no public service receipt. A member selection
         # cannot turn a transcript into a general history endpoint.
         assert controls["public_read_tools"] == []
@@ -1319,6 +1552,16 @@ async def _exercise(home, binary, config, *, extend=False, preview=False):
             assert not state["schedules"] and not state["runs"]
         if config is not None:
             selection, draft, completed = await _live_run(reopened, team.digest, instance, exited)
+        if preview:
+            before_add = await reopened.control(team.digest, {"action": "controls"}, instance)
+            retained = await _preview_running(reopened, team.digest, instance, before_add, call_tool=config is not None)
+            public, = (row for row in retained["reads"] if row.get("public_read"))
+            expected_sources.append({
+                "kind": "public", "member": public["identity"], "tool": public["tool"],
+                "operation": public["operation"], "resource": public["resource"], "purpose": public["purpose"],
+                "operator_reviewed": True, "origin": "https://learn.microsoft.com", "public_result_kib": 16,
+            })
+            assert (await reopened.control(team.digest, status))["instance"] == instance
         stopped = await reopened.control(team.digest, {"action": "stop"}, instance)
         assert stopped == {"status": "stopped", "instance": instance}
         assert await asyncio.to_thread(exited.wait, 10)
@@ -1332,20 +1575,32 @@ async def _exercise(home, binary, config, *, extend=False, preview=False):
             assert "Launch on Friday." not in json.dumps(restored.services)
             assert "Calendar reviewed on Thursday." not in json.dumps(restored.services)
             assert restored.services["destination_sha256"] == current["destination_sha256"]
-            if config is not None and not extend:
+            if preview or (config is not None and not extend):
+                assert restored.services["additions_sha256"] == []
                 with patch.object(subprocess, "Popen", remember_child):
                     restarted = await restored.deploy(str(uuid4()))
                 observed = await _running(reopened, team.digest, restarted)
                 new_instance = observed["instance"]
                 assert new_instance != instance
-                copied = await reopened.control(team.digest, {"action": "run_inputs", **selection}, new_instance)
-                assert copied == draft
+                assert observed["generation"] == running["generation"]
                 snapshot = await reopened.control(team.digest, {"action": "controls"}, new_instance)
-                assert snapshot["runs"] == [completed] and snapshot["schedules"] == []
+                if config is not None:
+                    copied = await reopened.control(team.digest, {"action": "run_inputs", **selection}, new_instance)
+                    assert copied == draft
+                    assert completed in snapshot["runs"] and snapshot["schedules"] == []
+                    assert len(snapshot["runs"]) == (2 if preview else 1)
+                if preview:
+                    for key in ("reads", "public_read_tools", "workflows", "schedules", "runs"):
+                        assert snapshot[key] == retained[key]
+                    public, = snapshot["public_read_tools"]
+                    await _exercise_revocation(reopened, team.digest, new_instance,
+                                               {"identity": public["identity"], "tool": public["tool"]})
                 assert "Summarize the launch date." not in json.dumps(snapshot)
                 await reopened.control(team.digest, {"action": "stop"}, new_instance)
                 assert await asyncio.to_thread(restarted.wait, 10)
             if extend:
+                if restored.closed:
+                    restored = await reopened.plan(team)
                 await _extend_stopped(reopened, team, restored, running, remember_child, saved, proposal["details"])
         finally:
             await restored.close()

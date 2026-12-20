@@ -1116,7 +1116,8 @@ and draft its inputs. "Reuse public request" copies earlier wording for
 that read. The person reviews the actual definition, values and scope.
 If the missing tool is distributed as software, ask whether a reviewed
 optional read is sufficient. Only for an optional read on a supporting
-host, offer "Local Node MCPB package" and "Find an MCPB package". It must
+host, offer "Local Node MCPB package" and "Find an MCPB package" during
+restart review. For a running colony see the steps below. The package must
 work without an account, settings or extra launch arguments. It cannot
 satisfy a required startup read or a write. Never silently change timing.
 "Help me choose a package" can suggest a release for inspection. Never
@@ -1228,13 +1229,44 @@ account-backed reads.
 If View results offers "Show service access", the member requested a
 configured read. Check the matching Service access entry and review any
 needed grant there while the colony runs. The link grants nothing.
-In View results, a member can propose a new optional read even when
-the plan began without services. If there is no recognized request, use
-"Missing a service?" on that step if available. For an eligible request,
+For an unconfigured optional read, check "Optional reads awaiting setup".
+In View results, a member can propose a new optional read even when the
+plan began without services. Check the actual recipient and scope. If
+there is no recognized request, use "Missing a service?" on that step if
+available. The operator can enter a new operation, resource and purpose.
+For a running colony, offer only controls the destination host shows.
+It can add up to 16 reads per member in total while running, counting
+public and installed reads together. These fixed reads survive restart,
+leave existing schedules unchanged and cannot replace or edit a configured
+read. Revoking access does not remove the read. Older deployments may
+lack these controls even after restart.
+Use "Find a public server or package" when offered. Review the public
+keyword before searching. Treat results as unverified.
+For a public server without an account, choose "Keep for setup", then
+"Inspect tools and add a public read". Verify the address before confirming
+the hostname to list tools. Select one operation, choose "Preview tool
+definition", check the fixed public arguments and result limit, and verify
+read-only scope. Choose "Review public read" for the member. Check the
+host review before "Add public read". The listing expires after five
+minutes or sooner if the registry resets.
+For a Node MCPB package, optionally choose "Keep package for setup".
+Choose "Set up a package without stopping" if available. Verify the release
+and independent pin. Review any one-time launch separately before "Install
+and allow launch". Cancelling the read leaves the installation on disk.
+The host allows five minutes from installation to confirm the read.
+Check the fixed public arguments and read-only scope. Choose "Review
+installed read" for the member and verify the software, receipt and inputs
+before "Add installed read".
+Neither addition grants access. Under "Service access" review and confirm
+a separate member grant. Core checks access. Follow the host receipt for
+any member rebuild.
+Adding or granting a read never reruns a workflow.
+For a new account service including Slack, a phrase list, an excerpt,
+a report or a missing control, use the stop and restart review if offered.
 "Find a public server or package before stopping" can keep an unverified
 lead in this window. Check for active work and a newer setup before
 stopping. An older revision may no longer restart. Review the stop, copy
-and edit the proposal, choose a source, approve the update and redeploy.
+and edit any proposal, choose a source, approve the update and redeploy.
 Check the member grant and replace any outdated schedules separately.
 Keep any known required services in the original design.
 Open in Meta Console

@@ -12,7 +12,7 @@ export function RegistryPackage({ item }) {
   </>;
 }
 
-function Software({ software }) {
+export function Software({ software }) {
   return <>
     <p><strong><bdi>{software.publisher}/{visibleJson(software.name)}</bdi> · <bdi>{visibleJson(software.version)}</bdi></strong>
       {software.raw_operation && <> · Operation <code>{software.raw_operation}</code></>}</p>
@@ -23,7 +23,7 @@ function Software({ software }) {
   </>;
 }
 
-function LaunchWarning() {
+export function LaunchWarning() {
   return <p><strong>Node runs this package without a sandbox.</strong> Its code can access the operating system
     user’s files and network. Calling the operation a read does not limit what the code can do.</p>;
 }
@@ -31,7 +31,7 @@ function LaunchWarning() {
 const launchPhrase = "launch once to list tools";
 const installPhrase = "install and allow launch";
 
-function PackageApproval({ review, run, edit, choose, list }) {
+function PackageApproval({ review, run, edit, choose, list, live }) {
   const phrase = list ? launchPhrase : installPhrase;
   const [confirm, setConfirm] = useState("");
   const heading = useRef(null);
@@ -56,7 +56,7 @@ function PackageApproval({ review, run, edit, choose, list }) {
       This approval does not install the package, allow future launches or grant member access.</p>
       : <p>Only approve software you trust. Installation allows future launches on this host. It does not launch
         the package now or grant member access. Discarding a service update leaves the installation in place.</p>}
-    <p>Approve within five minutes. Another setup request ends this review.</p>
+    {!live && <p>Approve within five minutes. Another setup request ends this review.</p>}
     <Field label={`Type ${phrase} to approve this ${list ? "launch" : "installation"}`} value={confirm} onChange={setConfirm}
       autoCapitalize="none" autoCorrect="off" />
     <Action onClick={edit}>Edit package details</Action>
@@ -69,7 +69,7 @@ function PackageApproval({ review, run, edit, choose, list }) {
   </>;
 }
 
-function PackageOperations({ preview, tools, run, setReview }) {
+function PackageOperations({ preview, tools, run, setReview, live }) {
   const [operation, setOperation] = useState("");
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
@@ -90,7 +90,7 @@ function PackageOperations({ preview, tools, run, setReview }) {
       <pre>{visibleJson(selected.input_schema_json)}</pre>
     </>}
     <p>Tool list SHA-256 <code>{review_sha256}</code></p>
-    <p>Choose within five minutes. Another setup request ends this review.</p>
+    {!live && <p>Choose within five minutes. Another setup request ends this review.</p>}
     <Action primary disabled={!selected} onClick={() => run({
       action: "select_package_tool", review_id, review_sha256, operation,
     }, result => setReview(checkSelectedPackage(result, preview, tools, operation)))}>Review installation</Action>
@@ -147,7 +147,7 @@ function Inspection({ local, listing, details, inspect }) {
   </>;
 }
 
-export function PackageRead({ draft, change, stale, services, scope, run, review, setReview, Registry, finderReview, keptPackage }) {
+export function PackageRead({ draft, change, stale, services, scope, run, review, setReview, Registry, finderReview, keptPackage, selectionId }) {
   const [details, setDetails] = useState({});
   const [local, setLocal] = useState(false);
   const [manual, setManual] = useState(false);
@@ -172,18 +172,20 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
     <Software software={draft.installed.software} />
     <p>Receipt SHA-256 <code>{draft.installed.receipt_sha256}</code></p>
     <LaunchWarning />
-    <p>Installation allows future launches. Grant member access separately after deployment.</p>
+    <p>Installation allows future launches. Grant member access separately {selectionId ? "under Service access" : "after deployment"}.</p>
     {draft.packageSchema && <details>
       <summary>Reviewed input schema</summary><pre>{visibleJson(draft.packageSchema)}</pre>
     </details>}
-    <Action onClick={() => choose(null)}>Choose another package</Action>
+    {!selectionId && <Action onClick={() => choose(null)}>Choose another package</Action>}
     {packageFinderAvailable(services) && draft.packageSchema && draft.installed.tool === tool &&
       <ColonyFinder services={services} run={run} finderReview={finderReview} draft={draft} change={change} />}
   </>;
-  if (review?.tools) return <PackageOperations preview={review.preview} tools={review.tools} run={run} setReview={setReview} />;
-  if (review?.preview) return <PackageApproval key={review.preview.review_id} review={review.preview} run={run}
+  if (review?.tools) return <PackageOperations preview={review.preview} tools={review.tools}
+    run={run} setReview={setReview} live={!!selectionId} />;
+  if (review?.preview) return <PackageApproval key={review.preview.review_id} review={review.preview} run={run} live={!!selectionId}
     edit={() => setReview(null)} list={tools => setReview({ preview: review.preview, tools })} />;
-  if (review) return <PackageApproval key={review.review_id} review={review} run={run} edit={() => setReview(null)} choose={choose} />;
+  if (review) return <PackageApproval key={review.review_id} review={review} run={run} live={!!selectionId}
+    edit={() => setReview(null)} choose={choose} />;
   const choices = Array.isArray(services.installed) ? services.installed.filter(item => validInstallation(item, tool)) : [];
   const field = (key, label, maxLength) => <Field label={label} maxLength={maxLength} value={details[key]}
     onChange={value => {
@@ -200,21 +202,21 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
     </section>)}
     {services.package_node_missing === true
       ? <p>The host couldn’t find Node.js. Only an existing installation can be selected.</p>
-      : (services.addition.pending || services.addition.retry_sha256)
+      : (services.addition?.pending || services.addition?.retry_sha256)
       ? <p>Only an existing installation can be selected during a pending service update.</p> : <>
         <h4>Inspect a Node MCPB package</h4>
         <p>Choose a self-contained package for one read without an account, extra launch arguments or settings.
           Use public details only. Verify the publisher, license and operation independently.</p>
         {keptPackage && <div>
-          <p><strong>Unverified package kept before stopping</strong></p>
+          <p><strong>{selectionId ? "Unverified package from the registry" : "Unverified package kept before stopping"}</strong></p>
           <RegistryPackage item={keptPackage} />
           {clean ? <Action onClick={() => fill(keptPackage)}>Fill archive URL and directory digest</Action>
             : (details.archive_url !== keptPackage.archive_url || details.archive_sha256 !== keptPackage.archive_sha256) &&
               <p>Clear your package details and choose the download option before copying this release.</p>}
         </div>}
-        <Registry packageSearch={{ services, tool, finderReview, clean }} run={run} registry={draft.registry}
+        {!selectionId && <Registry packageSearch={{ services, tool, finderReview, clean }} run={run} registry={draft.registry}
           remaining={services.registry_remaining} update={registry => change({ registry })}
-          select={(item, finderRequest = draft.registry?.finderRequest) => fill(item, finderRequest)} />
+          select={(item, finderRequest = draft.registry?.finderRequest) => fill(item, finderRequest)} />}
         {field("archive_url", "HTTPS release archive URL", 2048)}
         {field("archive_sha256", "Directory or release SHA-256")}
         <p>Get a second copy of the SHA-256 from a trusted, independent source. Do not copy the directory value.</p>
@@ -242,7 +244,8 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
         </Field>
         <Inspection key={JSON.stringify([local, listing, details.archive_url, details.source])}
           local={local} listing={listing} details={listing ? release : details} inspect={input => {
-            const command = { action: listing ? "preview_package_listing" : "inspect_package", tool, ...input };
+            const command = { action: listing ? "preview_package_listing" : "inspect_package", tool,
+              ...(selectionId && { selection_id: selectionId }), ...input };
             run(command, result => {
               const preview = checkPackageReview(result, command);
               setReview(listing ? { preview } : preview);

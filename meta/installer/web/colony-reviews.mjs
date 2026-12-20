@@ -1,6 +1,7 @@
 import { canonicalJson } from "./state.mjs";
+import { validInstallation } from "./colony-package.mjs";
 import { tokens } from "./colony-workbook.mjs";
-import { endpointHost, publicSearchError, suggestedRows, validServiceOrigin } from "./colony-services.mjs";
+import { endpointHost, publicSearchError, slackAddress, suggestedRows, validServiceOrigin } from "./colony-services.mjs";
 
 // Controls are a snapshot from the running destination. Core checks grants
 // and the calendar again when the operator confirms a host review.
@@ -547,8 +548,57 @@ function matchesSlackPage(details) {
     details.steps.some(step => step.member === page.member);
 }
 
+export const validInventoryId = id => typeof id === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+export const validListedOperation = name => typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(name);
+
+function matchesPublicAddition(details, command, controls) {
+  const fields = ["inventory_id", "url", "definition_sha256", "member", "read_operation", "resource",
+    "purpose", "arguments_json", "result_kib"];
+  return controls?.live_public_reads === true && controls.preview_public === true &&
+    exactFields(command, ["action", "operation", ...fields]) &&
+    exactFields(details, ["deployment", "operation", "raw_operation", "tool", ...fields]) &&
+    details.operation === command.action && validTool(details.tool) &&
+    validListedOperation(command.operation) && details.raw_operation === command.operation &&
+    fields.every(key => text(command[key]) && details[key] === command[key]) &&
+    validInventoryId(command.inventory_id) && endpointHost(command.url) && !slackAddress(command.url) &&
+    sha256(command.definition_sha256) && [command.member, command.read_operation, command.resource, command.purpose].every(readId) &&
+    ["16", "64"].includes(command.result_kib) && new TextEncoder().encode(command.arguments_json).length <= 16 * 1024;
+}
+
+const packageScope = ["member", "read_operation", "resource", "purpose"];
+
+// The host allocates the tool. No model-provided search text or previous
+// package selection belongs to this read.
+function matchesPackageScope(selected, command) {
+  return exactFields(selected, ["selection_id", "tool", ...packageScope]) &&
+    validInventoryId(selected.selection_id) && validTool(selected.tool) &&
+    packageScope.every(key => readId(command[key]) && selected[key] === command[key]);
+}
+
+export function checkedPackageSelection(value, command) {
+  if (command.action !== "begin_live_package" || !exactFields(command, ["action", ...packageScope]) ||
+      !matchesPackageScope(value, command)) throw new Error("Could not verify the host’s package selection.");
+  return value;
+}
+
+function matchesInstalledAddition(details, command, controls, selection) {
+  const fields = [...packageScope, "selection_id", "receipt_sha256", "raw_operation", "arguments_json"];
+  const { selected, installed } = selection ?? {};
+  return controls?.live_installed_reads === true && exactFields(command, ["action", ...fields]) &&
+    exactFields(details, ["deployment", "operation", "tool", "software", ...fields]) &&
+    matchesPackageScope(selected, command) && selected.selection_id === command.selection_id &&
+    details.tool === selected.tool && validInstallation(installed, selected.tool) &&
+    installed.receipt_sha256 === command.receipt_sha256 && installed.software.raw_operation === command.raw_operation &&
+    canonicalJson(installed.software) === canonicalJson(details.software) && details.operation === command.action &&
+    fields.every(key => text(command[key]) && details[key] === command[key]) &&
+    new TextEncoder().encode(command.arguments_json).length <= 16 * 1024;
+}
+
 // Never label a host offer with a different operation or selection.
-function matchesSelection(details, command, controls) {
+function matchesSelection(details, command, controls, selection) {
+  if (command.action === "add_installed_read") return matchesInstalledAddition(details, command, controls, selection);
+  if (command.action === "add_public_read") return matchesPublicAddition(details, command, controls);
   if (command.action === "review") {
     return details.operation === command.operation && readScope(details.read) &&
       matchesAccessFields(details, command, controls) &&
@@ -566,7 +616,7 @@ function matchesSelection(details, command, controls) {
   return command.action === "unschedule" && schedule(details) && details.id === command.id;
 }
 
-export function checkedReview(value, command, controls) {
+export function checkedReview(value, command, controls, selection) {
   if (command.action === "daily" && typeof value?.error === "string") {
     throw new Error("The host could not prepare this schedule. Check the time, time zone and workflow. Use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Refresh to check existing schedules. Nothing was confirmed.");
   }
@@ -574,7 +624,7 @@ export function checkedReview(value, command, controls) {
     throw new Error("The host could not prepare this run. Check the workflow and use up to 16 KiB of inputs. For JSON, enter an object with unique keys. Nothing was confirmed.");
   }
   if (!text(value?.review_id) || !text(value.summary) || !text(value.details?.deployment) ||
-      !exactFields(value, ["review_id", "summary", "details"]) || !matchesSelection(value.details, command, controls)) {
+      !exactFields(value, ["review_id", "summary", "details"]) || !matchesSelection(value.details, command, controls, selection)) {
     throw new Error("The host did not provide a complete review for this selection. Nothing was confirmed.");
   }
   return value;

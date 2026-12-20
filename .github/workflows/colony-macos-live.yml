@@ -1,0 +1,115 @@
+name: Live macOS colony
+
+# Dispatch on main with the successful main dispatch of connect-forge-downloads.
+# This exercises an existing candidate. It cannot sign, publish or replace it.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full main commit used to build the candidate
+        type: string
+        required: true
+      candidate_run:
+        description: Connect and Forge downloads workflow run ID
+        type: string
+        required: true
+      candidate_attempt:
+        description: Successful build and attestation attempt number
+        type: string
+        required: true
+      running_addition:
+        description: On 0.9.30, connect Microsoft Learn after startup through the public MCP registry
+        type: boolean
+        default: false
+      approve_live:
+        description: Pay for GPT-6.1 Sol calls and grant a ten-minute Microsoft Learn read on the disposable runner
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+concurrency:
+  group: colony-macos-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    if: github.repository == 'lukacf/meerkat' && github.ref == 'refs/heads/main' && inputs.approve_live
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RUN_ID: ${{ inputs.candidate_run }}
+      ATTEMPT: ${{ inputs.candidate_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a successful main build on the selected commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -sm)" == 'Darwin arm64' ]]
+          [[ "$GITHUB_SHA" == "$WORKFLOW_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]*$ && "$ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT" |
+            jq -e '.event == "workflow_dispatch" and .path == ".github/workflows/connect-forge-downloads.yml"
+              and .head_repository.full_name == env.GITHUB_REPOSITORY and .head_branch == "main"
+              and .head_sha == env.SOURCE_SHA and .conclusion == "success"
+              and (.id|tostring) == env.RUN_ID and (.run_attempt|tostring) == env.ATTEMPT'
+          git worktree add --detach "$RUNNER_TEMP/selected" "$SOURCE_SHA"
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/download" \
+            --name "connect-forge-macos-arm64-$SOURCE_SHA-$RUN_ID-$ATTEMPT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Authenticate all three files with the original provenance bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/selected"
+          python3 -IB meta/scripts/verify-colony-release.py candidate "$RUNNER_TEMP/download" \
+            --target macos-arm64 --sha "$SOURCE_SHA" --ref refs/heads/main --run-id "$RUN_ID" --attempt "$ATTEMPT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Prepare the verified download and isolated browser
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -IB - <<'PY'
+          import json, os, pathlib, tarfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
+          index, = (root / "download").glob("*-index.json")
+          archive = root / "download" / json.loads(index.read_bytes())["archive"]
+          with tarfile.open(archive) as bundle:
+              bundle.extractall(root / "unpacked", filter="data")
+          PY
+          npm --prefix meta/console ci --ignore-scripts
+          meta/console/node_modules/.bin/playwright install chromium
+          python3 -IB meta/scripts/colony-macos-live.py prepare
+      - name: Exercise the installed candidate with real Guide, Connect, Core and Console
+        timeout-minutes: 32
+        env:
+          COLONY_RUNNING_ADDITION: ${{ inputs.running_addition && '1' || '0' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export PYTHON_BIN="$(command -v python3)"
+          node meta/installer/tests/colony_macos_live.cjs --paid "$RUNNER_TEMP"/unpacked/*/meta-forge
+      - name: Restore the runner's HTML opener
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/colony-opener/previous" ]]; then
+            python3 -IB meta/scripts/colony-macos-live.py restore
+          fi

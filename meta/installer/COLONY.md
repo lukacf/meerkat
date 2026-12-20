@@ -90,6 +90,13 @@ home. A bookmark of the local address does not grant access to colony controls.
    Forge to confirm that the colony is running.
 5. **Open in Meta Console** to talk to the team and follow its work.
 
+If you close the tab while the Guide is working, open **Meerkat Forge**
+again. If you see the welcome screen, choose **Your setups** and select
+the conversation. Check for a reply before sending anything again.
+If Forge shows **Retry saved answer**, review the saved text first.
+Retrying can incur another model charge. Unsent drafts stay in your
+browser and may be unavailable in another profile.
+
 In Forge, use **My deployments** and **Manage colony** to review access
 or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
 A stopped host cannot run scheduled work.
@@ -926,15 +933,16 @@ Chromium executable path to use an existing browser.
 The check opens two temporary Forge homes. In the first, it saves a dummy
 setting and checks that the draft stays unsent. In the second, it uses the
 supplied native Guide binding to send a sample briefing idea. **This makes
-billable model requests.** The check expects a follow-up question. It closes
-the tab, reopens the running Forge, checks for the same question without
-another submission and quits Forge. It does not deploy a colony.
+billable model requests.** The check closes the tab while the Guide is
+working, reopens Forge and waits for a follow-up question. It then restarts
+Forge, opens **Your setups** in a fresh browser profile and checks for the
+same question and request ID without another submission. It quits Forge
+without deploying a colony.
 
 Run from the repository root. Set `BUNDLE` to the unpacked directory containing
 `meta-forge` and `GUIDE_CONFIG` to the absolute path of the native host
 configuration. Use a binding that works in an isolated home without shell
-credentials. Replace the model, provider and binding names as
-needed.
+credentials. Replace the model, provider and binding names as needed.
 
 ```sh
 node meta/installer/tests/colony_guide_live.cjs "$BUNDLE/meta-forge" \

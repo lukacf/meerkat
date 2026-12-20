@@ -80,16 +80,25 @@ async function exercise(browser, binary, host) {
     const env = desktop(home);
     const args = ['serve', '--colony', '--port', String(port), ...host];
     const start = () => spawn(binary, args, { env, cwd: home, stdio: 'ignore' });
-    context = await browser.newContext();
-    context.setDefaultTimeout(20000);
     const posts = [];
-    context.on('request', request => {
-      const path = new URL(request.url()).pathname;
-      if (request.method() === 'GET' || path.startsWith('/api/colony/session')) return;
-      posts.push({ path, draft: (request.postData() || '').includes(idea) });
-    });
-    child = start();
-    const ended = once(child, 'exit').then(([code]) => code, () => -1);
+    let ended;
+    async function launch() {
+      context = await browser.newContext();
+      context.setDefaultTimeout(20000);
+      context.on('request', request => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() === 'GET' || path.startsWith('/api/colony/session')) return;
+        posts.push({ path, draft: (request.postData() || '').includes(idea) });
+      });
+      child = start();
+      ended = once(child, 'exit').then(([code]) => code, () => -1);
+    }
+    async function shutdown() {
+      await quit(context.pages()[0]);
+      assert.equal(await Promise.race([ended, delay(30000, -1, { ref: false })]), 0);
+      await context.close();
+    }
+    await launch();
     const page = await context.newPage();
     await open(page, home, port, child);
     const draft = page.locator('#setup-message');
@@ -116,16 +125,35 @@ async function exercise(browser, binary, host) {
       await button(page, 'Continue').click();
       assert.equal(await draft.inputValue(), idea);
       assert.deepEqual(posts, []);
-      step('Send the idea once and wait for a completed Guide turn');
-      const [reply] = await Promise.all([page.waitForResponse(async response => {
-        const path = new URL(response.url()).pathname;
-        if (!response.ok() || !/^\/api\/guide\/[^/]+(?:\/respond)?$/.test(path)) return false;
-        const state = await response.json().catch(() => null);
-        return ['completed', 'failed', 'interrupted'].includes(state?.operation?.status);
-      }, { timeout: 240000 }), button(page, 'Send to guide').click()]);
+      step('Send the idea once and close the tab while the Guide works');
+      const [receipt] = await Promise.all([
+        page.waitForResponse(response => /^\/api\/guide\/[^/]+\/respond$/.test(new URL(response.url()).pathname)),
+        button(page, 'Send to guide').click(),
+      ]);
+      assert.equal(receipt.status(), 202);
+      const pending = await receipt.json();
+      assert.equal(pending.operation.status, 'running');
+      assert.ok(pending.id && pending.operation.request_id);
+      await page.close();
+
+      step('Reopen the running Forge and wait for the original Guide turn');
+      const second = await context.newPage();
+      reopen = start();
+      const [result, reply] = await Promise.all([
+        Promise.race([once(reopen, 'exit'), delay(60000, [-1], { ref: false })]),
+        second.waitForResponse(async response => {
+          if (!response.ok() || new URL(response.url()).pathname !== '/api/guide/' + pending.id) return false;
+          const state = await response.json().catch(() => null);
+          return ['completed', 'failed', 'interrupted'].includes(state?.operation?.status);
+        }, { timeout: 240000 }),
+        open(second, home, port, child),
+      ]);
+      assert.equal(result[0], 0);
       const state = await reply.json();
       assert.equal(state.operation.status, 'completed');
-      assert.ok(state.id && state.question?.title);
+      assert.equal(state.operation.request_id, pending.operation.request_id);
+      assert.equal(state.id, pending.id);
+      assert.ok(state.question?.title);
       const check = async tab => {
         const question = tab.locator('.setup-current-question');
         await question.getByRole('heading', { name: state.question.title, exact: true }).waitFor();
@@ -133,21 +161,23 @@ async function exercise(browser, binary, host) {
         assert.deepEqual(posts.filter(p => p.draft || p.path.endsWith('/respond')),
           [{ path: '/api/guide/' + state.id + '/respond', draft: true }]);
       };
-      await check(page);
-      step('Reopen the running Forge and find the same question without resending');
-      await page.close();
-      const second = await context.newPage();
-      reopen = start();
-      const [result] = await Promise.all([
-        Promise.race([once(reopen, 'exit'), delay(60000, [-1], { ref: false })]),
-        open(second, home, port, child),
-      ]);
-      assert.equal(result[0], 0);
       await check(second);
+
+      step('Restart Forge and restore the saved conversation in a fresh browser profile');
+      await shutdown();
+      await launch();
+      const fresh = await context.newPage();
+      await open(fresh, home, port, child);
+      await button(fresh, 'Your setups').click();
+      const [saved] = await Promise.all([
+        fresh.waitForResponse(response => response.ok() && new URL(response.url()).pathname === '/api/guide/' + state.id),
+        fresh.locator('.setup-history-conversation').click(),
+      ]);
+      assert.equal((await saved.json()).operation.request_id, pending.operation.request_id);
+      await check(fresh);
     }
     step('Quit Forge through the browser');
-    await quit(context.pages()[0]);
-    assert.equal(await Promise.race([ended, delay(30000, -1, { ref: false })]), 0);
+    await shutdown();
   } finally {
     try {
       const results = await Promise.allSettled([stop(reopen), stop(child), context?.close()]);

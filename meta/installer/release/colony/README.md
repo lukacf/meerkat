@@ -127,6 +127,13 @@ A bookmark of the local address does not grant access to colony controls.
    the host to confirm that the colony is running.
 5. **Open in Meta Console** to talk to the team and follow its work.
 
+If you close the tab while the Guide is working, open **Meerkat Forge**
+again. If you see the welcome screen, choose **Your setups** and select
+the conversation. Check for a reply before sending anything again.
+If Forge shows **Retry saved answer**, review the saved text first.
+Retrying can incur another model charge. Unsent drafts stay in your
+browser and may be unavailable in another profile.
+
 For a single run, open **Manage colony** in Forge. Under **Run a workflow
 once**, choose the workflow and enter a message or a JSON object. Choose
 **Review one-time run**. Every step receives your input, and dependent

@@ -2839,6 +2839,7 @@ export function GuidedSetup({
               state={state}
               snapshot={timeline}
               pendingMessage={pendingMessage}
+              savedColonyPlan={!!colonyPrimary && acceptedTeam}
               activityStatusExternal={journeyChat}
               signInNoticeExternal
               Icon={Icon}

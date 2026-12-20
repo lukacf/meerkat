@@ -50,7 +50,7 @@ async function manualExportRecovery(kind, scenario = null) {
   const browser = scenario?.startsWith('browser');
   const withoutGuide = scenario === 'browser-reopen-without-guide';
   const reopen = scenario === 'browser-reopen' || withoutGuide;
-  const guideStatus = withoutGuide ? { available: false } : { available: true, status: 'ready' };
+  const guideStatus = withoutGuide ? { available: false, status: 'unavailable', startup_retry_required: false } : { available: true, status: 'ready' };
   const unsupportedColony = scenario === 'terminal-unsupported';
   const plainColony = scenario === 'terminal-plain' || scenario === 'browser-plain' || unsupportedColony;
   const localFinder = scenario === 'terminal-finder';
@@ -279,6 +279,7 @@ async function manualExportRecovery(kind, scenario = null) {
           const base = `/api/guide/${owner.id}`;
           if (url === `${base}/implementation`) result = serviceHold || localSetup ? null : build(owner);
           else if (url.startsWith(`${base}/implementation/timeline?`)) result = { build_id: build(owner).build_id, frames: [], next_cursor: null, has_more: false };
+          else if (withoutGuide && url.startsWith(`${base}/timeline?`)) throw new Error('Guide offline');
           else if (url.startsWith(`${base}/timeline?`)) result = { available: true, frames: [], bindings: [], next_cursor: null, latest_cursor: null, exhausted: true };
           else if (url === `${base}/gcp-deployment`) result = null;
         }
@@ -344,6 +345,9 @@ async function manualExportRecovery(kind, scenario = null) {
         assert.equal(guideSettingsButton.disabled, false);
         assert.equal(guideSettingsButton.getAttribute('aria-expanded'), 'false');
         assert.ok(!document.querySelector('[aria-label="Setup guide provider"]'));
+        const notice = document.querySelector('.setup-native-chat [role="status"]');
+        assert.match(notice?.textContent ?? '', /Setup guide is unavailable.*You can still review this plan and manage an existing colony/);
+        assert.ok(!notice.querySelector('button').disabled);
       }
       if (reopen) host = { ...selection, status: 'running', instance: 'existing' };
       await click(named('Connect services or manage colony'));

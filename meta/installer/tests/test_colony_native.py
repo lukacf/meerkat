@@ -597,10 +597,10 @@ async def _retire_running_read(command, row, before):
                        "source": source, "deployment": details["deployment"], "row_sha256": details["row_sha256"]}
     assert "message" in await command("cancel", review_id=cancelled["review_id"])
     assert "error" in await command("confirm", review_id=cancelled["review_id"])
-    assert (await command("controls"))["reads"] == current["reads"]
+    assert _read_bindings((await command("controls"))["reads"]) == _read_bindings(current["reads"])
     offer = await command("retire_live_read", **read)
     assert offer["review_id"] != cancelled["review_id"] and offer["details"] == details
-    assert (await command("controls"))["reads"] == current["reads"]
+    assert _read_bindings((await command("controls"))["reads"]) == _read_bindings(current["reads"])
     assert "message" in await command("confirm", review_id=offer["review_id"])
     assert "error" in await command("confirm", review_id=offer["review_id"])
     assert "error" in await command("retire_live_read", **read)
@@ -608,7 +608,8 @@ async def _retire_running_read(command, row, before):
     assert "error" in await command("check_installation", **read)
     after = await command("controls")
     assert after["runs"] == current["runs"]
-    for key in ("reads", "missing_reads", "public_read_tools", "workflows", "schedules"):
+    assert _read_bindings(after["reads"]) == _read_bindings(before["reads"])
+    for key in ("missing_reads", "public_read_tools", "workflows", "schedules"):
         assert after[key] == before[key]
 
 

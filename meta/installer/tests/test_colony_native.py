@@ -415,6 +415,14 @@ async def test_installed_read_requires_separate_install_binding_and_grant(tmp_pa
             await stop(instance, exited)
 
 
+def _read_bindings(rows):
+    # A first turn starts a member build. Reopening the same deployment may
+    # leave it idle. Only that observation can change across this comparison.
+    for row in rows:
+        assert type(row["running_build"]) is bool
+    return [{key: value for key, value in row.items() if key != "running_build"} for row in rows]
+
+
 @skipUnless(os.environ.get("MEERKAT_TEST_COLONY_HOST") and os.environ.get("CONNECT_FIXTURE_NODE"),
             "requires the native colony host and a trusted Node 22.2+ executable")
 async def test_running_installed_read_requires_separate_install_binding_and_grant(tmp_path):
@@ -501,7 +509,7 @@ async def test_running_installed_read_requires_separate_install_binding_and_gran
 
         await _exercise_revocation(client, team.digest, instance, read, while_granted=use_grant if config else None)
         assert (await client.control(team.digest, {"action": "status"}))["instance"] == original["instance"]
-        assert (await command("controls"))["reads"] == [row]
+        assert _read_bindings((await command("controls"))["reads"]) == _read_bindings([row])
 
         # The entire install, binding and grant cycle ran on the original host.
         # Restart only to check the retained binding and the revoked grant.
@@ -519,7 +527,7 @@ async def test_running_installed_read_requires_separate_install_binding_and_gran
             instance = running["instance"]
             assert instance != original["instance"] and running["generation"] == original["generation"]
             after = await command("controls")
-            assert after["reads"] == [row] and not after["missing_reads"]
+            assert _read_bindings(after["reads"]) == _read_bindings([row]) and not after["missing_reads"]
             assert await command("check_installation", **read) == verified
             assert "error" in await command("add_installed_read", **binding)
             await _exercise_revocation(client, team.digest, instance, read)
@@ -1592,7 +1600,8 @@ async def _exercise(home, binary, config, *, extend=False, preview=False):
                     assert completed in snapshot["runs"] and snapshot["schedules"] == []
                     assert len(snapshot["runs"]) == (2 if preview else 1)
                 if preview:
-                    for key in ("reads", "public_read_tools", "workflows", "schedules", "runs"):
+                    assert _read_bindings(snapshot["reads"]) == _read_bindings(retained["reads"])
+                    for key in ("public_read_tools", "workflows", "schedules", "runs"):
                         assert snapshot[key] == retained[key]
                     public, = snapshot["public_read_tools"]
                     await _exercise_revocation(reopened, team.digest, new_instance,

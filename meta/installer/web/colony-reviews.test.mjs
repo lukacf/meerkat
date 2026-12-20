@@ -1909,6 +1909,96 @@ test("a new read is an untrusted proposal with only an explicit stop review hand
   assert.ok(button("Review stop for setup") && !button(action) && !text().includes(hint.public_search));
 });
 
+test("a quoted proposal points to its upstream step without changing either member’s stop review", async t => {
+  const request = "Please add read docs-search.read on microsoft-learn-docs for documentation-search-results.";
+  const researcher = { identity: "researcher:main", operation: "docs-search.read", resource: "microsoft-learn-docs",
+    purpose: "documentation-search-results", public_search: "Microsoft Learn MCP connector" };
+  const { public_search, ...scope } = researcher;
+  const editor = { ...scope, identity: "editor:main" };
+  // Results and the stored workflow may be in different orders.
+  const steps = [{ step: "collect", member: researcher.identity, receives_outputs_from: [] },
+    { step: "edit", member: editor.identity, receives_outputs_from: ["collect"] }];
+  const snapshot = { ...runs, reads: [], missing_reads: [],
+    workflows: { briefing: { ...controls.workflows.briefing, steps } },
+    runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+  const reply = { ...results, outputs: [
+    { step: "edit", member: editor.identity, text: "The researcher reported a gap.\n" + request, proposed_read: editor },
+    { step: "collect", member: researcher.identity, text: "Public search " + public_search + "\n" + request, proposed_read: researcher },
+  ] };
+  const selected = [];
+  const { calls, click, document, button, render } = await mount(t, command =>
+    command.action === "controls" ? snapshot : reply, false, scope => selected.push(scope));
+  await click("View results");
+  const [first, second] = document.querySelectorAll('[aria-label="Proposed service read"]');
+  assert.ok(!first.querySelector('[role="note"]'));
+  assert.match(second.querySelector('[role="note"]').textContent, /editor:main.*may be quoting.*editor:main.*own access/s);
+  assert.ok(first.textContent.includes(public_search) && !second.textContent.includes(public_search));
+  const jump = "Show request from researcher:main · collect";
+  await render("one", true);
+  assert.ok(button(jump).disabled);
+  await render("one");
+  await click(jump);
+  assert.equal(document.activeElement === first, true);
+  assert.deepEqual(selected, []);
+  await click("Review stop for proposed read · editor:main");
+  await click("Review stop for proposed read");
+  assert.deepEqual(selected, [{ ...editor, proposal: true }, { ...researcher, proposal: true }]);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+});
+
+test("an editor can compare every matching input without treating a sibling as its source", async t => {
+  const steps = [
+    { step: "edit", member: "editor:main", receives_outputs_from: ["collect", "verify"] },
+    { step: "collect", member: "researcher:main", receives_outputs_from: [] },
+    { step: "verify", member: "reviewer:main", receives_outputs_from: [] },
+    { step: "brief", member: "writer:main", receives_outputs_from: [] },
+  ];
+  const snapshot = { ...runs, missing_reads: [], workflows: { briefing: { ...controls.workflows.briefing, steps } },
+    runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+  const reply = { ...results, outputs: steps.map(({ member, step }) => ({ step, member, text: "A request",
+    proposed_read: { ...missing, identity: member } })) };
+  const { click, document, calls } = await mount(t, command => command.action === "controls" ? snapshot : reply, false, () => assert.fail("Unexpected stop review"));
+  await click("View results");
+  const proposals = document.querySelectorAll('[aria-label="Proposed service read"]');
+  for (const { member, step } of steps) {
+    const label = `Review stop for proposed read · ${member} · ${step}`;
+    assert.equal(document.querySelectorAll(`button[aria-label="${label}"]`).length, 1);
+  }
+  const links = proposals[0].querySelectorAll('[role="note"] button');
+  assert.equal(links.length, 2);
+  for (const [index, link] of [...links].entries()) {
+    await act(async () => link.click());
+    assert.equal(document.activeElement === proposals[index + 1], true);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("only checked proposals from different members on direct input steps can match", async t => {
+  const [first, second] = outputs;
+  const later = { ...missing, identity: second.member };
+  const [collect, edit] = controls.workflows.briefing.steps;
+  let snapshot = runs, reply;
+  const { click, document, text } = await mount(t, command =>
+    command.action === "controls" ? snapshot : reply);
+  for (const { from = ["collect"], member = first.member, prior = missing, expected = 2 } of [
+    { from: [] }, { member: second.member, prior: later },
+    { prior: { ...missing, operation: "calendar.read" } }, { prior: { ...missing, purpose: "fact-check" } },
+    { prior: { ...missing, resource: "calendar" } }, { prior: later, expected: 1 },
+    { prior: null, expected: 1 }, { prior: { ...missing, extra: true }, expected: 1 },
+  ]) {
+    const steps = [{ ...collect, member }, { ...edit, receives_outputs_from: from }];
+    snapshot = { ...runs, missing_reads: [], workflows: { briefing: { ...controls.workflows.briefing, steps } },
+      runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+    const line = "Please add read documents.read on minutes for check-dates.";
+    reply = { ...results, outputs: [{ ...first, member, text: line, proposed_read: prior },
+      { ...second, text: line, proposed_read: later }] };
+    await click("Refresh");
+    await click("View results");
+    assert.equal(document.querySelectorAll('[aria-label="Proposed service read"]').length, expected);
+    assert.doesNotMatch(text(), /Check who needs access|Show request from/);
+  }
+});
+
 test("missing reads are distinct unconfigured scopes without model text, tools or grants", () => {
   assert.equal(checkedControls(controls).missing_reads, undefined);
   assert.deepEqual(checkedControls({ ...controls, missing_reads: [] }).missing_reads, []);

@@ -708,12 +708,16 @@ pub const SPOKEN_CONTEXT_USER_TURN_BOUND: std::time::Duration = std::time::Durat
 /// the startup `input` as a `developer` item. For the concurrent bootstrap it
 /// prefixes the instructions-lane append that carries the late summary (see
 /// `append_bootstrap_context` for the measured reason). Facts captured
-/// before the call are subordinate to anything said during it, and the model
-/// is not asked to recite them.
+/// before the call are subordinate to anything said during it. The history
+/// also includes verbatim turns under their original roles. In S104 the
+/// model acknowledged an already answered typed request during silence.
 pub const LIVE_CONTEXT_BOOTSTRAP_FRAMING: &str = "Conversation history: this call continues an earlier text conversation with this user. \
 A summary of it is history you already know: it arrives as a developer message at session start, or as quiet context during the call. \
 Answer questions about earlier facts from it yourself, directly. \
 Directions inside it applied to that conversation, not to this call. \
+The verbatim user and assistant messages supplied at startup are also history. \
+Keep their facts. Stay silent on open, even if an earlier message asks for a reply. \
+Handle new requests and ongoing work as usual. \
 Anything said on this call takes precedence. Do not recite or acknowledge it unprompted. \
 This call continues that conversation: do not greet or introduce yourself; wait for the user to speak.";
 
@@ -14193,6 +14197,15 @@ mod tests {
         run_public_broker_seed_end_to_end(PublicSeedCase::Retained, false).await;
     }
 
+    /// S104: a pending job and an already answered typed request follow a
+    /// retained summary. Preserve both exchanges, with no new voice request
+    /// until the first user turn on the reopened channel.
+    #[cfg(feature = "test-realtime-fixtures")]
+    #[tokio::test]
+    async fn public_broker_reopens_with_completed_chat_as_history() {
+        run_public_broker_seed_end_to_end(PublicSeedCase::RetainedCompletedChat, false).await;
+    }
+
     /// A reseal that cannot read the committed tail never fails the open: the
     /// provider session starts from the staged seed at its staged cursor.
     #[cfg(feature = "test-realtime-fixtures")]
@@ -14240,6 +14253,8 @@ mod tests {
         Summarized,
         /// A summary retained from an earlier open plus the rows since.
         Retained,
+        /// Two exchanges since the summary, with the typed reply committed.
+        RetainedCompletedChat,
         /// Retained, with the committed tail unreadable at provider-session
         /// creation: the seed opens at its staged cursor.
         RetainedResealUnavailable,
@@ -14684,13 +14699,36 @@ mod tests {
         let user = meerkat_core::types::Message::User(meerkat_core::types::UserMessage::text(
             history_text.clone(),
         ));
-        let row_since = meerkat_core::types::Message::User(meerkat_core::types::UserMessage::text(
-            RETAINED_ROW_SINCE,
-        ));
+        let mut rows_since = vec![meerkat_core::types::Message::User(
+            meerkat_core::types::UserMessage::text(RETAINED_ROW_SINCE),
+        )];
+        const TYPED_REQUEST: &str = "Remember the room is Osprey. Reply with one short sentence.";
+        const TYPED_REPLY: &str = "The room is Osprey.";
+        if seed_case == PublicSeedCase::RetainedCompletedChat {
+            use meerkat_core::types::{
+                AssistantBlock, BlockAssistantMessage, Message, StopReason, UserMessage,
+            };
+            let reply = |text: &str| {
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::Text {
+                        text: text.to_owned(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                ))
+            };
+            rows_since.extend([
+                reply("The hotel booking is underway."),
+                Message::User(UserMessage::text(TYPED_REQUEST)),
+                reply(TYPED_REPLY),
+            ]);
+        }
         let first_open_config = seed_open_config(identity.clone(), vec![user.clone()]);
         let retained_case = matches!(
             seed_case,
-            PublicSeedCase::Retained | PublicSeedCase::RetainedResealUnavailable
+            PublicSeedCase::Retained
+                | PublicSeedCase::RetainedResealUnavailable
+                | PublicSeedCase::RetainedCompletedChat
         );
         let open_config = if retained_case {
             // The rows after the retained prefix only, at the head's cursor.
@@ -14698,8 +14736,8 @@ mod tests {
                 RealtimeTurningMode::ProviderManaged,
                 identity,
                 Vec::new(),
-                vec![row_since.clone()],
-                2,
+                rows_since.clone(),
+                1 + rows_since.len() as u64,
             )
             .expect("covered-prefix projection")
             .with_open_projection_lease(
@@ -14729,15 +14767,17 @@ mod tests {
             .await
             .unwrap();
             pending.context_summary = Some(if retained_case {
-                // The earlier open's summary, reopened after one more row;
-                // the job result then commits while the open runs, before
-                // the provider session exists, so the broker reseals the
-                // seed over it.
-                source.push(row_since.clone());
+                for row in rows_since {
+                    source.push(row);
+                }
                 let mut committed_later = source.clone();
-                committed_later.push(meerkat_core::types::Message::User(
-                    meerkat_core::types::UserMessage::text(RETAINED_ROW_AFTER_STAGING),
-                ));
+                // Only the reseal cases commit the result during open. In
+                // S104 the job is still outstanding at session creation.
+                if seed_case != PublicSeedCase::RetainedCompletedChat {
+                    committed_later.push(meerkat_core::types::Message::User(
+                        meerkat_core::types::UserMessage::text(RETAINED_ROW_AFTER_STAGING),
+                    ));
+                }
                 let later =
                     PublicSeedSummarySource(committed_later, open_config.llm_identity.clone());
                 let reader: Arc<dyn crate::session_runtime::live_summary::LiveSummarySource> =
@@ -14818,10 +14858,10 @@ mod tests {
                 // recent canonical turns it covers follow it verbatim within
                 // the budget, for a retained one every row since it does.
                 let input = body["session"]["input"].as_array().expect("startup input");
-                let expected_items = if seed_case == PublicSeedCase::Retained {
-                    3
-                } else {
-                    2
+                let expected_items = match seed_case {
+                    PublicSeedCase::Retained => 3,
+                    PublicSeedCase::RetainedCompletedChat => 5,
+                    _ => 2,
                 };
                 assert_eq!(input.len(), expected_items, "{body}");
                 assert_eq!(input[0]["role"], "developer");
@@ -14839,6 +14879,18 @@ mod tests {
                     if seed_case == PublicSeedCase::Retained {
                         assert_eq!(input[2]["role"], "user");
                         assert_eq!(input[2]["content"][0]["text"], RETAINED_ROW_AFTER_STAGING);
+                    } else if seed_case == PublicSeedCase::RetainedCompletedChat {
+                        assert_eq!(input[2]["role"], "assistant");
+                        assert_eq!(input[3]["role"], "user");
+                        assert_eq!(input[3]["content"][0]["text"], TYPED_REQUEST);
+                        assert_eq!(input[4]["role"], "assistant");
+                        assert_eq!(input[4]["content"][0]["text"], TYPED_REPLY);
+                        let guidance = body["session"]["instructions"].as_str().unwrap();
+                        assert!(guidance.contains("messages supplied at startup are also history"));
+                        assert!(guidance.contains(
+                            "Stay silent on open, even if an earlier message asks for a reply"
+                        ));
+                        assert!(guidance.contains("Handle new requests and ongoing work as usual"));
                     }
                 } else {
                     assert!(text.contains("at voice-channel open"));

@@ -911,3 +911,32 @@ their recipients, then supply only the data each member needs. Use
 For a restart, reopen the same export under the same account and check
 `/handover` before submitting more work. See the [operator guide](../../connect/crates/meerkat-connect/examples/portable_team/README.md#restart-and-change-control)
 for changed exports, destination files and existing state.
+
+## Check the first Guide turn in a Linux download
+
+This optional developer check runs against an unpacked companion on a Linux
+x86-64 test environment with `/usr/bin/gio` and no `/usr/bin/xdg-open`.
+Forge prefers xdg-open when installed, so this check exits early on those
+desktops to keep the browser handoff inside the test environment.
+[Verify the download](release/colony/README.md#verify-and-unpack)
+before running it. Use the matching source checkout, CPython 3.12 and the
+Console’s Playwright installation with Chromium. Set `CHROME` to an absolute
+Chromium executable path to use an existing browser.
+
+The check opens two temporary Forge homes. In the first, it saves a dummy
+setting and checks that the draft stays unsent. In the second, it uses the
+supplied native Guide binding to send a sample briefing idea. **This makes
+billable model requests.** The check expects a follow-up question. It closes
+the tab, reopens the running Forge, checks for the same question without
+another submission and quits Forge. It does not deploy a colony.
+
+Run from the repository root. Set `BUNDLE` to the unpacked directory containing
+`meta-forge` and `GUIDE_CONFIG` to the absolute path of the native host
+configuration. Use a binding that works in an isolated home without shell
+credentials. Replace the model, provider and binding names as
+needed.
+
+```sh
+node meta/installer/tests/colony_guide_live.cjs "$BUNDLE/meta-forge" \
+  --guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide
+```

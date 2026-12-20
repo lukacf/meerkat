@@ -3496,6 +3496,29 @@ It includes inherited rulings that affect the work and preserves their
 A match can be a rejection. An empty result gives no permission to act.
 Read again through the service before relying on a previous result.
 
+At run start or after compaction, a Rust host can build a short reference
+from a fresh readback for the intended reader.
+
+```rust
+let snapshot = service.readback_for_work(&work).await?;
+let digest = snapshot.decision_digest_for_action(&work, &topic)?;
+```
+
+The host decides whether that audience may see the metadata. The method
+returns a `TurnRequestContext` without adding it to a turn. Its JSON uses at
+most 2,048 UTF-8 bytes. Each reference identifies the ruling, the decider,
+the grant at that time, any parent responsibility and the proposer when
+the snapshot has an exact local link. The original speaker stays unknown.
+Source words, interpretations, statements, reasons and exception text
+stay out of the digest.
+
+The digest lists whole references in readback order. If the next one
+would exceed the limit, `omitted` counts it and every later match.
+`matched`, `rejected` and `with_exceptions` count all matching rulings,
+including omitted ones. To review all decisions, use `operative_for_action`
+on a fresh authorized readback and inspect the exceptions. The digest
+grants no permission, even when every visible verdict is an approval.
+
 ### Look up a past decision
 
 If you have a ruling ID, use `snapshot.ruling_by_id(&ruling_id)` on a fresh

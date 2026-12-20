@@ -2028,6 +2028,141 @@ impl crate::WorkInstructionSource for ActionSource {
     }
 }
 
+async fn decision_digest_for_action_keeps_the_decider_and_omits_prose(kind: StoreKind) {
+    use serde_json::json;
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    row.seated
+        .by("reviewer", 1, |id, version| {
+            WorkRegisterInput::answer(id, version, proposal.clone(), "PRIVATE ANSWER")
+                .with_interpretation(crate::WorkDecisionInterpretation {
+                    quote: WORDS.to_owned(),
+                    strength: crate::WorkDecisionStrength::Request,
+                    certainty: crate::WorkDecisionCertainty::Low,
+                    duration: crate::WorkDecisionDuration::Once,
+                    context: "PRIVATE INTERPRETATION".into(),
+                })
+        })
+        .await;
+    let ruling = row
+        .seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(
+                id,
+                version,
+                proposal,
+                WorkVerdict::Rejected,
+                "PRIVATE RULING",
+            )
+            .with_reason("PRIVATE REASON")
+            .with_exception(WorkRulingException::general("PRIVATE EXCEPTION"))
+        })
+        .await
+        .ruling_id
+        .unwrap();
+
+    row.seated.rig.reopen();
+    let work = &row.seated.plan.id;
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let mut snapshot = row.proposer().readback_for_work(work).await.unwrap();
+    let context = snapshot.decision_digest_for_action(work, &topic).unwrap();
+    assert!(!context.as_str().contains("PRIVATE"));
+    assert!(!context.as_str().contains("Keep the release"));
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "origin": "workgraph_register_snapshot",
+            "original_speaker": "unavailable",
+            "grants_permission": false,
+            "responsibility_id": row.seated.responsibility,
+            "work_id": work,
+            "topic": topic,
+            "matched": 1,
+            "rejected": 1,
+            "with_exceptions": 1,
+            "omitted": 0,
+            "operative": [{
+                "ruling_id": ruling,
+                "inherited_from": null,
+                "verdict": WorkVerdict::Rejected,
+                "exception_count": 1,
+                "decider": actor("chair", 5).record(),
+                "grant_at_commit": chair_grant(),
+                "proposed_by": row.host.record(),
+            }]
+        })
+    );
+    let other = WorkDecisionTopic::new("release").unwrap();
+    let empty = snapshot.decision_digest_for_action(work, &other).unwrap();
+    let value: serde_json::Value = serde_json::from_str(empty.as_str()).unwrap();
+    assert_eq!(value["matched"], 0);
+    assert_eq!(value["operative"], json!([]));
+    assert_eq!(value["grants_permission"], false);
+
+    // An ambiguous citation cannot name a unique decision.
+    snapshot.superseded.push(snapshot.operative[0].clone());
+    assert!(snapshot.decision_digest_for_action(work, &topic).is_err());
+}
+
+async fn decision_digest_for_action_counts_rejections_beyond_the_byte_limit(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    for _ in 0..6 {
+        let proposal = row.propose().await;
+        row.approve(&proposal).await;
+    }
+    let proposal = row.propose().await;
+    row.seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(id, version, proposal, WorkVerdict::Rejected, "No cut.")
+                .with_exception(WorkRulingException::general("Hotfixes still ship."))
+        })
+        .await;
+    let work = &row.seated.plan.id;
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let snapshot = row.proposer().readback_for_work(work).await.unwrap();
+    let context = snapshot.decision_digest_for_action(work, &topic).unwrap();
+    assert_eq!(
+        context,
+        snapshot.decision_digest_for_action(work, &topic).unwrap()
+    );
+    assert!(context.as_str().len() <= 2048);
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    let references = value["operative"].as_array().unwrap();
+    assert!(!references.is_empty() && references.len() < 7);
+    for (reference, row) in references.iter().zip(&snapshot.operative) {
+        assert_eq!(reference["ruling_id"], serde_json::json!(row.ruling.id));
+        assert_eq!(
+            reference["verdict"],
+            serde_json::json!(WorkVerdict::Approved)
+        );
+    }
+    assert_eq!(value["matched"], 7);
+    assert_eq!(value["omitted"], 7 - references.len());
+    assert_eq!(value["rejected"], 1);
+    assert_eq!(value["with_exceptions"], 1);
+
+    // Valid identifiers can double in size on the wire. Even the first
+    // reference might not fit. Keep its counts and no fragment of it.
+    let mut snapshot = snapshot;
+    let quoted = "\"".repeat(crate::register::WORK_REGISTER_REF_MAX_BYTES);
+    let first = &mut snapshot.operative[0].ruling;
+    first.scope = scope(&[&quoted]);
+    first.id = WorkRulingId::new(&quoted).unwrap();
+    first.grant = WorkDecisionGrant::new(
+        WorkGrantRef::new(&quoted).unwrap(),
+        WorkGrantSource::host_declaration(&quoted).unwrap(),
+    );
+    let escaped = WorkDecisionTopic::new(&quoted).unwrap();
+    let context = snapshot.decision_digest_for_action(work, &escaped).unwrap();
+    assert!(context.as_str().len() <= 2048);
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    assert_eq!(value["topic"], quoted);
+    assert_eq!(value["operative"], serde_json::json!([]));
+    assert_eq!(value["matched"], 1);
+    assert_eq!(value["omitted"], 1);
+}
+
 async fn operator_instruction_origin_for_action_stays_with_the_host(kind: StoreKind) {
     use WorkInstructionValidity::{Current, Until, Withdrawn};
 
@@ -4005,6 +4140,22 @@ async fn a_replacement_covers_the_scope_and_the_work_of_the_ruling_it_replaces(k
             .operative_for_action(&migration, &scope)
             .eq(child.operative.iter())
     );
+    let digest = current
+        .decision_digest_for_action(&migration, &scope)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(digest.as_str()).unwrap();
+    assert_eq!(value["matched"], 1);
+    assert_eq!(
+        value["responsibility_id"],
+        serde_json::json!(current.responsibility.id)
+    );
+    let inherited = &value["operative"][0];
+    assert_eq!(inherited["inherited_from"], serde_json::json!(id));
+    assert_eq!(
+        inherited["ruling_id"],
+        serde_json::json!(child.operative[0].ruling.id)
+    );
+    assert!(inherited["proposed_by"].is_null());
     assert!(
         current
             .operative_for_action(&WorkItemId::generated(), &cut)
@@ -7275,6 +7426,8 @@ register_rows!(
     operator_instruction_citation_requires_the_recorded_approval,
     operator_instruction_citation_rechecks_host_validity_without_changing_the_decision,
     operator_instruction_context_binds_one_action_in_the_source_session,
+    decision_digest_for_action_keeps_the_decider_and_omits_prose,
+    decision_digest_for_action_counts_rejections_beyond_the_byte_limit,
     operator_instruction_origin_for_action_stays_with_the_host,
     operator_instruction_context_for_action_requires_one_authorized_approval,
     operator_instruction_context_for_action_rechecks_uniqueness_after_open,

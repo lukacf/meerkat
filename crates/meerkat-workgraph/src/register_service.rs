@@ -657,7 +657,7 @@ pub enum WorkInstructionCitationError {
 
 // Write into a fixed slice: a long or heavily escaped identifier must
 // never allocate an unbounded prompt or result in a partial reference.
-fn instruction_reference(
+fn bounded_reference(
     value: &impl serde::Serialize,
 ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
     use WorkInstructionCitationError::{ContextTooLarge, Unavailable};
@@ -678,16 +678,114 @@ fn instruction_reference(
     TurnRequestContext::new(text).map_err(|_| Unavailable)
 }
 
+impl WorkRegisterReadback {
+    /// Summarize the operative rulings for one action in this authorized
+    /// snapshot. The host must separately authorize disclosure to the
+    /// intended reader. Refresh the snapshot at run start or after compaction.
+    /// This builds a reference only. It grants nothing and sends nothing.
+    ///
+    /// The JSON fits in 2048 UTF-8 bytes. Counts cover every matching row,
+    /// even when only a prefix of whole references fits. Read the ruling
+    /// with [Self::decision_trace_by_id] for the statement and exceptions.
+    /// Neither a decider nor a proposer identifies the original speaker.
+    /// No instruction body, deliberation or ruling prose is included.
+    pub fn decision_digest_for_action(
+        &self,
+        work: &WorkItemId,
+        topic: &crate::WorkDecisionTopic,
+    ) -> Result<TurnRequestContext, WorkGraphError> {
+        #[derive(serde::Serialize)]
+        struct Reference<'a> {
+            ruling_id: &'a WorkRulingId,
+            inherited_from: Option<&'a WorkResponsibilityId>,
+            verdict: WorkVerdict,
+            exception_count: usize,
+            decider: &'a WorkActorRecord,
+            grant_at_commit: &'a WorkDecisionGrant,
+            proposed_by: Option<&'a WorkActorRecord>,
+        }
+
+        #[derive(serde::Serialize)]
+        struct Digest<'a> {
+            origin: &'static str,
+            original_speaker: &'static str,
+            grants_permission: bool,
+            responsibility_id: &'a WorkResponsibilityId,
+            work_id: &'a WorkItemId,
+            topic: &'a crate::WorkDecisionTopic,
+            matched: usize,
+            rejected: usize,
+            with_exceptions: usize,
+            omitted: usize,
+            operative: Vec<Reference<'a>>,
+        }
+
+        let mut digest = Digest {
+            origin: "workgraph_register_snapshot",
+            original_speaker: "unavailable",
+            grants_permission: false,
+            responsibility_id: &self.responsibility.id,
+            work_id: work,
+            topic,
+            matched: 0,
+            rejected: 0,
+            with_exceptions: 0,
+            omitted: 0,
+            operative: Vec::new(),
+        };
+        for row in self.operative_for_action(work, topic) {
+            digest.matched += 1;
+            digest.rejected += usize::from(row.ruling.verdict == WorkVerdict::Rejected);
+            digest.with_exceptions += usize::from(!row.ruling.exceptions.is_empty());
+        }
+
+        // Encode the envelope too. A row can cost more after escaping.
+        // Keep the last whole result and stop at the first omitted row.
+        digest.omitted = digest.matched;
+        let mut result = bounded_reference(&digest).map_err(|_| {
+            WorkGraphError::InvalidInput(
+                "cannot encode the decision digest header within the context limit".into(),
+            )
+        })?;
+        for row in self.operative_for_action(work, topic) {
+            let trace = self.decision_trace_by_id(&row.ruling.id).ok_or_else(|| {
+                WorkGraphError::InvalidInput("ambiguous decision digest ruling ID".into())
+            })?;
+            let ruling = &trace.decision.ruling;
+            digest.operative.push(Reference {
+                ruling_id: &ruling.id,
+                inherited_from: trace.decision.inherited_from.as_ref(),
+                verdict: ruling.verdict,
+                exception_count: ruling.exceptions.len(),
+                decider: &ruling.decider,
+                grant_at_commit: &ruling.grant,
+                proposed_by: trace.proposal.map(|proposal| &proposal.proposer),
+            });
+            digest.omitted -= 1;
+            match bounded_reference(&digest) {
+                Ok(next) => result = next,
+                Err(WorkInstructionCitationError::ContextTooLarge) => break,
+                Err(_) => {
+                    return Err(WorkGraphError::InvalidInput(
+                        "cannot encode the decision digest".into(),
+                    ));
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 #[test]
 fn instruction_reference_counts_encoded_bytes_and_never_truncates() {
     // Two quotes around the string and two bytes for every escaped quote.
     let exact = "\"".repeat(1023);
     assert_eq!(
-        instruction_reference(&exact).map(|c| c.as_str().len()).ok(),
+        bounded_reference(&exact).map(|c| c.as_str().len()).ok(),
         Some(2048)
     );
     assert!(matches!(
-        instruction_reference(&format!("{exact}x")),
+        bounded_reference(&format!("{exact}x")),
         Err(WorkInstructionCitationError::ContextTooLarge)
     ));
 }
@@ -3086,7 +3184,7 @@ impl WorkRegisterService {
             expires_at: citation.expires_at(),
             grants_permission: false,
         };
-        instruction_reference(&reference)
+        bounded_reference(&reference)
     }
 
     async fn read(

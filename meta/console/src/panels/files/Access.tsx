@@ -27,9 +27,12 @@ export function MemberPicker({ api, agents, launchMob, label, onChange }: Team &
     (!agent.mob_id || agent.mob_id === launchMob));
   const current = eligible.some(agent => agent.identity === member) ? member : "";
   React.useEffect(() => {
+    // A change can arrive between commit and the first passive effect.
+    // Only clear a selection that has actually become ineligible.
+    if (!member) return;
     if (!current) {
       onChange(undefined);
-      setMember("");
+      setMember(value => value === member ? "" : value);
       return;
     }
     const request = new AbortController();
@@ -45,7 +48,7 @@ export function MemberPicker({ api, agents, launchMob, label, onChange }: Team &
         : fileMessage(error));
     });
     return () => request.abort();
-  }, [api, current, onChange]);
+  }, [api, current, member, onChange]);
 
   return <>
     <label>{label}

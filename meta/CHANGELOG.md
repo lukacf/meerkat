@@ -82,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Files keeps the recipient you select immediately after opening a share
+  or handoff form. It still clears the selection if that member becomes
+  unavailable.
 - Retrying an archive, unarchive or removal reports the current schedule
   attempt while the identity change still applies. A removal counts only
   schedules ended on that pass. Console keeps **Try again** available

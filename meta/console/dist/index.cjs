@@ -101826,9 +101826,10 @@ function MemberPicker({ api, agents, launchMob, label: label2, onChange }) {
   const eligible = agents.filter((agent) => agent.identity && agent.affordances?.can_send_message !== false && (!agent.mob_id || agent.mob_id === launchMob));
   const current = eligible.some((agent) => agent.identity === member) ? member : "";
   import_react117.default.useEffect(() => {
+    if (!member) return;
     if (!current) {
       onChange(void 0);
-      setMember("");
+      setMember((value) => value === member ? "" : value);
       return;
     }
     const request = new AbortController();
@@ -101842,7 +101843,7 @@ function MemberPicker({ api, agents, launchMob, label: label2, onChange }) {
       setError(error49 instanceof FileFailure && (error49.httpStatus === 404 || error49.httpStatus === 403) ? "Choose a current team member you can message." : fileMessage(error49));
     });
     return () => request.abort();
-  }, [api, current, onChange]);
+  }, [api, current, member, onChange]);
   return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(import_jsx_runtime143.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("label", { children: [
       label2,
@@ -124114,7 +124115,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b17a0ebf25c0".trim() : "";
+  const named = true ? "21bc4ae87278".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureAbortSignalAny } from "../lib/fixtures/two-root-gateway";
 import { purgeConsoleSendScope } from "../lib/send-attempt-storage";
 import { filesClient, type FileVersion } from "../lib/files";
+import { MemberPicker } from "./files/Access";
 import { FilesPanel } from "./FilesPanel";
 
 const scope = {
@@ -146,6 +147,28 @@ describe("Files", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("File unavailable");
     expect(calls.filter(c => c.route === "stat").at(-1)?.body).toEqual({ file: item.sources[0] });
     expect(screen.queryByText(/report.bin|statement|private content|member\/0001/)).toBeNull();
+  });
+
+  it("keeps a selection made before the first passive effect and clears a removed member", async () => {
+    const onChange = vi.fn();
+    const api = filesClient(scope);
+    function Picker({ present }: { present: boolean }) {
+      React.useLayoutEffect(() => {
+        // Deliver the first change after commit but before the picker's mount effect.
+        const select = screen.getByLabelText<HTMLSelectElement>("Recipient");
+        select.value = "team:finance";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }, []);
+      return <MemberPicker api={api} label="Recipient" onChange={onChange} agents={present ? args.agents : []} />;
+    }
+    const view = render(<Picker present />);
+    expect(screen.getByLabelText("Recipient")).toHaveValue("team:finance");
+    await waitFor(() => expect(onChange).toHaveBeenLastCalledWith({ member: "team:finance", principal: agent }));
+    view.rerender(<Picker present={false} />);
+    expect(onChange).toHaveBeenLastCalledWith(undefined);
+    view.rerender(<Picker present />);
+    expect(screen.getByLabelText("Recipient")).toHaveValue("");
+    expect(calls.filter(c => c.route === "member")).toHaveLength(1);
   });
 
   it("sends no grant and only retries an interrupted handoff with the original operation and recipient", async () => {

@@ -409,21 +409,23 @@ API. The standalone bundle already carries the checksum-bound compatible wheel.
 
 Manual configuration, live registry search, and supported package compilation work without AI
 credentials. Open **Guide settings** in the wizard to save a provider API key
-privately on this computer, then choose **Start guide**. Saving does not contact
-the provider; the next guide message checks access. When the setup team reports
-ready, the first-use screen says **Ready for your first message**. Choose
-**Back to my draft**, **Back to my starting point**, or **Return to Forge**,
-depending on what you entered; otherwise close settings. Then choose
-**Send to guide**. Starting the team keeps your idea and starting point unsent.
+privately on this computer. Choose **Continue** to return to your idea
+or starting point. Review it and choose **Send to guide**. Your first message
+starts the guide and checks provider access. Saving the key and choosing
+**Continue** leave your draft unsent. To prepare the guide separately,
+open **Guide controls** and choose **Start guide** before continuing.
 These provider steps apply to both standalone and source installations. Keys never enter the
-chat or deployment downloads, and persist across normal restart. If a guide
-message rejects a locally saved key, wait for current work to finish, open
-**Guide settings**, choose **Stop setup team** and wait for its confirmed stop.
-Enter a replacement key for the same provider, choose **Save locally**, then
-**Start guide**. Saved conversations are retained; the failed answer is not resent.
-Return to the conversation and use its offered retry deliberately. Active work
-keeps its current owner and credentials; an existing native setup retains its
-original provider.
+chat or deployment downloads, and persist across normal restart.
+
+If the provider rejects your saved key, wait for current work to finish.
+Open **Guide settings** and expand **Advanced guide controls**.
+If the guide is running, choose **Stop setup
+team** and wait for confirmation. Under **Advanced model settings**, enter a
+replacement key for the same provider and choose **Save locally**. Under
+**Advanced guide controls**, choose **Start guide**. Your conversation stays saved.
+Choose **Return to conversation** and retry the message when you’re ready.
+Active work keeps its current owner and credentials. An existing native setup
+retains its original provider.
 
 You can also supply `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`
 in the server environment. Inherited keys remain private and read-only in the

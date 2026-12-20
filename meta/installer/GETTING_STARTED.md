@@ -203,8 +203,8 @@ you have already moved to another control.
 If a model provider is needed, Forge opens its settings and keeps your idea and
 starting point. The provider screen shows them separately, both marked **Not
 sent**. Connecting, saving a key and starting the guide send neither.
-Select your provider, enter its API key, and choose
-**Save locally**, then **Start guide**, or use the existing configured provider.
+Use the configured provider or select your provider, enter its API key
+and choose **Save locally**.
 This powers the guide, builder and animation agent. Installed applications have
 their own private setup. Enter keys in these forms, not in the conversation.
 You can also open these settings through **Guide settings** at any time.
@@ -221,22 +221,25 @@ these steps. Keys are saved privately on the computer running Forge, including
 when you open Forge from a different device. They are excluded from the setup
 conversation and deployment downloads.
 
-After **Save locally**, the form keeps its confirmation and **Start guide**
-action visible. Choose **Start guide**, then wait for **Ready for your first
-message** and choose **Back to my draft**. If you selected help without typing, choose
-**Back to my starting point**; with neither, choose **Return to Forge**. Review the
-retained draft and choose **Send to guide** to send it. Saving the key
-and starting the team do not test model access; your first message does.
+Choose **Continue** to return to your idea. Review your draft or starting
+point and choose **Send to guide**. Your first message starts the guide
+and checks model access. Saving a key and choosing **Continue** leave
+your draft unsent.
 
-If a guide message reports that your locally saved API key was rejected, wait
-for current work to finish. Open **Guide settings**, choose **Stop setup team**
-and wait for it to confirm the stop. Enter a replacement key for the same
-provider, choose **Save locally**, then **Start guide**. Saved conversations are
-retained; this does not resend the failed answer. Return to the conversation and
-use its offered retry deliberately. Keys configured by the server environment
-cannot be replaced in this form.
+To prepare the guide before sending anything, open **Guide controls** and
+choose **Start guide**. When you see **Ready for your first message**,
+choose **Continue** to return to your draft.
 
-While the guide starts, its **Now** panel explains the current preparation
+If the provider rejects your saved key, wait for current work to finish.
+Open **Guide settings** and expand **Advanced guide controls**.
+If the guide is running, choose **Stop setup
+team** and wait for confirmation. Under **Advanced model settings**, enter a
+replacement key for the same provider and choose **Save locally**. Under
+**Advanced guide controls**, choose **Start guide**. Your conversation stays saved.
+Choose **Return to conversation** and retry the message when you’re ready.
+Only the server operator can replace keys supplied through the environment.
+
+If you start the guide from settings, its **Now** panel explains the current preparation
 phase. The first start may download its runtime. A confirmed failure shows
 specific guidance, including storage trouble on the computer running Forge.
 Use **Check guide status** to read the current state without repeating Start.

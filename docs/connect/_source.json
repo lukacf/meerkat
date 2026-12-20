@@ -5,7 +5,7 @@
   "destination_docs_path": "docs/connect",
   "source_repository": "lukacf/meerkat",
   "source_docs_path": "connect/docs/site",
-  "source_docs_tree": "9d917f1f3d3444453c87a09449fbe7cfb4cf8311",
+  "source_docs_tree": "2cc293672016bb4de0da7ace47c16cfa66761198",
   "connect_source_state": "monorepo_sync",
   "connect_source_version": "0.9.17",
   "existing_products_unchanged": true,
@@ -15,7 +15,7 @@
   ],
   "pages": 52,
   "fenced_blocks_preserved": 72,
-  "namespaced_links": 203,
+  "namespaced_links": 205,
   "files": [
     {
       "path": "acquisition/local-install.mdx",
@@ -34,8 +34,8 @@
     },
     {
       "path": "availability.mdx",
-      "source_sha256": "d0b74e519a699d32f526f95038e79e43638bdc3e28561ab7af5a7d16d8ddcb3f",
-      "rendered_sha256": "238f3e70b1ddc3111f8ab11b308527b55f7e7b7767c38b316f2203488f963f71"
+      "source_sha256": "66030a3a805c10b099f04015be866348b8a4e8695c6230c1abb0e48a599bd049",
+      "rendered_sha256": "1eea18d59ab74c1ab6aa0ebb02ccc4223dda1c389029a493718a76f91bbda0fd"
     },
     {
       "path": "concepts/acquisition.mdx",
@@ -139,8 +139,8 @@
     },
     {
       "path": "introduction.mdx",
-      "source_sha256": "56386ee436d8bde109926c99bfba46be667464d00ea6c26edd1508287ea0937f",
-      "rendered_sha256": "a3ddae7e3d66817e1ad966c04d14c2e304783db6df573037a8fdd51f8c9455c1"
+      "source_sha256": "ff9443e4780771793628c8b3acbeb1ff9686d30ab741002a9014068fe15a0ae9",
+      "rendered_sha256": "c0755c0cd6992f8202f5b1f4c6a98447931a2964cdeec62d98d4d0d148d6b463"
     },
     {
       "path": "library/adoption.mdx",
@@ -184,8 +184,8 @@
     },
     {
       "path": "quickstart.mdx",
-      "source_sha256": "54d3db089da75700f9178dc66fb19778cf5d2091766a706bbb3d2995141ffc4a",
-      "rendered_sha256": "10d655f64d1cddefe6db4c2faeffc06e441d23eae1f4c991ab8d77ae6c6bb8d9"
+      "source_sha256": "5585a8e576059c6fa652e1c323d82c7d2a1df6efdfd52d815ec34648929d79e0",
+      "rendered_sha256": "8a0cec5817cdb935aed0573d8c0b3d77031fecb34c0600e4c828ab7dfab504d9"
     },
     {
       "path": "reference/access-control.mdx",

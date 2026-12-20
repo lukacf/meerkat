@@ -1,8 +1,44 @@
 ---
 title: "Install and use Connect"
-description: "Set up a service in a native realm or through your application's integrated Console."
+description: "Give one running agent a tool, set up a realm or use an application’s integrated Console."
 icon: "rocket"
 ---
+
+## Give one agent a tool
+
+In the 0.9.29 companion, `meerkat-connect agent` can ask for a missing
+tool and finish the task in the same conversation. You can leave Forge
+closed. For a source build, use the [checkout guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout).
+
+1. Follow the [download and verification guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#verify-and-unpack)
+   if [Releases](https://github.com/lukacf/meerkat/releases) lists a matching
+   `colony-v` download for your platform.
+2. From the unpacked companion, follow the [spreadsheet exercise](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#give-one-agent-a-tool-during-a-conversation).
+   You need a tool-capable model, a trusted Node.js 22.2+ installation
+   and a private output directory. The example sends the figures to the
+   model provider and can incur charges. External search stays off.
+3. Ask the agent to put three shipments in Excel and total the units.
+   North shipped 42, South 37 and Central 81. Use `/setup` to select
+   the built-in writer. Review the Node executable and output directory.
+   Check the package, then choose `offer excel and continue` to let the
+   agent request it.
+   Use `/list` and `/review N` with the candidate number for
+   `excel / save_workbook`. Review access, installation and launch
+   separately. If you approve, choose `launch excel and continue` to
+   resume the task.
+4. Open `report.xlsx` after you quit. Check each region and look for
+   **160** below the three quantities. The writer puts totals only under
+   the selected numeric columns.
+
+For a public service outside the catalog, try [discovery from a running agent](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#give-one-agent-a-missing-tool)
+in a separate session. Registry and web searches send queries outside your
+computer. Leave private details out. Check the publisher and endpoint before
+inspection, then review the operation and inputs before granting access.
+
+## Standalone CLI
+
+Use the separate realm CLI if you want to set up services for a later
+`rkat` session.
 
 <Note>
 Choose a published `connect-vX.Y.Z` tag from [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v).
@@ -11,8 +47,6 @@ requiring glibc 2.39 and no macOS arm64 archive. Download the complete CLI
 archive and verify its accompanying checksum before running it.
 See [platforms and installation options](/availability) for application integration.
 </Note>
-
-## Standalone CLI
 
 For ordinary `rkat` agent work after setup, install Core at the version in the
 root `Cargo.toml` (`workspace.package.version`) at the selected Connect tag. The Connect archive supplies its own Python, Node/npm, integration

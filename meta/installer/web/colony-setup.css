@@ -58,6 +58,19 @@
   font: inherit;
 }
 .colony-setup [role="alert"] { color: #872e13; }
+.colony-setup .colony-read-attribution {
+  margin-block: 10px;
+  padding: 10px 14px;
+  border-inline-start: 3px solid #ae4819;
+  background: var(--setup-cream);
+}
+.colony-setup .colony-read-attribution strong { color: #872e13; }
+.colony-setup .colony-read-attribution button { display: block; }
+.colony-setup .colony-proposed-read { scroll-margin-top: 6rem; }
+.colony-setup .colony-proposed-read:focus {
+  outline: 2px solid var(--setup-accent-dark);
+  outline-offset: 3px;
+}
 .colony-setup .setup-action { margin-top: 6px; }
 .colony-setup .colony-decision { margin-top: 20px; border-top: 1px solid var(--setup-line); }
 .colony-setup progress { accent-color: var(--setup-accent-dark); }

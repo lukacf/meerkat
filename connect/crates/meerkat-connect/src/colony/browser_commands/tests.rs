@@ -42,6 +42,8 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         &json!({"action":"run_once","flow":"briefing"}),
         &json!({"action":"controls"}),
         &json!({"action":"registry","keyword":"docs","confirm":"search"}),
+        &json!({"action":"discover","url":"https://example.org/mcp","confirm":"inspect example.org"}),
+        &json!({"action":"inspect","url":"https://example.org/mcp","operation":"read","inventory_id":Uuid::new_v4()}),
         &json!({"action":"recent_public_reads","identity":"research:main"}),
         &json!({"action":"check_installation","identity":"research:main","tool":"minutes"}),
         &json!({"action":"public_read_fingerprints","identity":"research:main"}),
@@ -76,6 +78,11 @@ fn only_typed_selections_and_decisions_enter_the_host() {
         }
     }
     for invalid in [
+        json!({"action":"discover","url":"https://example.org/mcp"}),
+        json!({"action":"inspect","url":"https://example.org/mcp"}),
+        json!({"action":"inspect","url":"https://example.org/mcp","operation":"read"}),
+        json!({"action":"inspect","url":"https://example.org/mcp","operation":"read","inventory_id":"invalid"}),
+        json!({"action":"inspect","url":"https://example.org/mcp","operation":"read","inventory_id":Uuid::new_v4(),"input_schema":{}}),
         json!({"action":"review","operation":"grant","tool":"minutes"}),
         json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
         json!({"action":"confirm"}),
@@ -97,6 +104,19 @@ fn only_typed_selections_and_decisions_enter_the_host() {
     ] {
         assert!(serde_json::from_value::<Request>(invalid).is_err());
     }
+}
+
+#[test]
+fn only_the_running_host_requires_an_inventory_id() {
+    let mut request =
+        json!({"action":"inspect","url":"https://example.org/mcp","operation":"read"});
+    assert!(serde_json::from_value::<crate::startup_review::Action>(request.clone()).is_ok());
+    assert!(serde_json::from_value::<Request>(request.clone()).is_err());
+    let id = Uuid::new_v4();
+    request["inventory_id"] = json!(id);
+    assert!(serde_json::from_value::<crate::startup_review::Action>(request.clone()).is_err());
+    assert!(matches!(serde_json::from_value::<Request>(request),
+        Ok(Request::Inspect { inventory_id, .. }) if inventory_id == id));
 }
 
 #[test]
@@ -132,10 +152,18 @@ fn registry_requests_require_a_keyword_confirmation_and_exact_optional_digest() 
 #[test]
 fn registry_requires_host_permission_and_preserves_any_pending_review() {
     let mut commands = Commands::default();
-    assert!(commands.registry(&Review::default()).is_none());
+    let controls = |commands: &mut Commands, review: &Review| {
+        let mut view = json!({});
+        commands.registry_controls(review, &mut view);
+        view
+    };
+    assert_eq!(controls(&mut commands, &Review::default()), json!({}));
     let (mut review, _, _) = crate::release_run::tests::fixture();
     review.allow_public = true;
-    assert_eq!(commands.registry(&review).unwrap().remaining(), 8);
+    assert_eq!(
+        controls(&mut commands, &review),
+        json!({"registry_remaining":8, "preview_public":true})
+    );
     let offer = commands.offer(
         Request::RunOnce {
             flow: "prototype".into(),
@@ -143,6 +171,7 @@ fn registry_requires_host_permission_and_preserves_any_pending_review() {
         },
         run_once_plan(&review, "prototype", "{}").unwrap(),
     );
+    assert_eq!(controls(&mut commands, &review), json!({}));
     assert!(commands.registry(&review).is_none());
     let id = serde_json::from_value(offer["review_id"].clone()).unwrap();
     assert!(commands.take(id).is_ok());

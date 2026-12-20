@@ -1485,6 +1485,9 @@ test("saving privately preserves unsent feedback only for the same listed build 
   }
   await save(revisionControls);
   assert.equal(document.querySelector(revisionField).value, revisionFeedback);
+  const row = document.querySelector(revisionField).closest("li");
+  assert.doesNotMatch(row.textContent, /Save this build privately first/);
+  assert.match(row.textContent, /If you already saved this build, choose Check delivery/);
   assert.equal(button("Review revision").disabled, false);
   await render("other-deployment");
   assert.ok(button("Revise build") && !document.querySelector(revisionField));
@@ -1907,6 +1910,96 @@ test("a new read is an untrusted proposal with only an explicit stop review hand
   await click("Refresh");
   await click("View results");
   assert.ok(button("Review stop for setup") && !button(action) && !text().includes(hint.public_search));
+});
+
+test("a quoted proposal points to its upstream step without changing either member’s stop review", async t => {
+  const request = "Please add read docs-search.read on microsoft-learn-docs for documentation-search-results.";
+  const researcher = { identity: "researcher:main", operation: "docs-search.read", resource: "microsoft-learn-docs",
+    purpose: "documentation-search-results", public_search: "Microsoft Learn MCP connector" };
+  const { public_search, ...scope } = researcher;
+  const editor = { ...scope, identity: "editor:main" };
+  // Results and the stored workflow may be in different orders.
+  const steps = [{ step: "collect", member: researcher.identity, receives_outputs_from: [] },
+    { step: "edit", member: editor.identity, receives_outputs_from: ["collect"] }];
+  const snapshot = { ...runs, reads: [], missing_reads: [],
+    workflows: { briefing: { ...controls.workflows.briefing, steps } },
+    runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+  const reply = { ...results, outputs: [
+    { step: "edit", member: editor.identity, text: "The researcher reported a gap.\n" + request, proposed_read: editor },
+    { step: "collect", member: researcher.identity, text: "Public search " + public_search + "\n" + request, proposed_read: researcher },
+  ] };
+  const selected = [];
+  const { calls, click, document, button, render } = await mount(t, command =>
+    command.action === "controls" ? snapshot : reply, false, scope => selected.push(scope));
+  await click("View results");
+  const [first, second] = document.querySelectorAll('[aria-label="Proposed service read"]');
+  assert.ok(!first.querySelector('[role="note"]'));
+  assert.match(second.querySelector('[role="note"]').textContent, /editor:main.*may be quoting.*editor:main.*own access/s);
+  assert.ok(first.textContent.includes(public_search) && !second.textContent.includes(public_search));
+  const jump = "Show request from researcher:main · collect";
+  await render("one", true);
+  assert.ok(button(jump).disabled);
+  await render("one");
+  await click(jump);
+  assert.equal(document.activeElement === first, true);
+  assert.deepEqual(selected, []);
+  await click("Review stop for proposed read · editor:main");
+  await click("Review stop for proposed read");
+  assert.deepEqual(selected, [{ ...editor, proposal: true }, { ...researcher, proposal: true }]);
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "run_results", run_id: run.run_id }]);
+});
+
+test("an editor can compare every matching input without treating a sibling as its source", async t => {
+  const steps = [
+    { step: "edit", member: "editor:main", receives_outputs_from: ["collect", "verify"] },
+    { step: "collect", member: "researcher:main", receives_outputs_from: [] },
+    { step: "verify", member: "reviewer:main", receives_outputs_from: [] },
+    { step: "brief", member: "writer:main", receives_outputs_from: [] },
+  ];
+  const snapshot = { ...runs, missing_reads: [], workflows: { briefing: { ...controls.workflows.briefing, steps } },
+    runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+  const reply = { ...results, outputs: steps.map(({ member, step }) => ({ step, member, text: "A request",
+    proposed_read: { ...missing, identity: member } })) };
+  const { click, document, calls } = await mount(t, command => command.action === "controls" ? snapshot : reply, false, () => assert.fail("Unexpected stop review"));
+  await click("View results");
+  const proposals = document.querySelectorAll('[aria-label="Proposed service read"]');
+  for (const { member, step } of steps) {
+    const label = `Review stop for proposed read · ${member} · ${step}`;
+    assert.equal(document.querySelectorAll(`button[aria-label="${label}"]`).length, 1);
+  }
+  const links = proposals[0].querySelectorAll('[role="note"] button');
+  assert.equal(links.length, 2);
+  for (const [index, link] of [...links].entries()) {
+    await act(async () => link.click());
+    assert.equal(document.activeElement === proposals[index + 1], true);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("only checked proposals from different members on direct input steps can match", async t => {
+  const [first, second] = outputs;
+  const later = { ...missing, identity: second.member };
+  const [collect, edit] = controls.workflows.briefing.steps;
+  let snapshot = runs, reply;
+  const { click, document, text } = await mount(t, command =>
+    command.action === "controls" ? snapshot : reply);
+  for (const { from = ["collect"], member = first.member, prior = missing, expected = 2 } of [
+    { from: [] }, { member: second.member, prior: later },
+    { prior: { ...missing, operation: "calendar.read" } }, { prior: { ...missing, purpose: "fact-check" } },
+    { prior: { ...missing, resource: "calendar" } }, { prior: later, expected: 1 },
+    { prior: null, expected: 1 }, { prior: { ...missing, extra: true }, expected: 1 },
+  ]) {
+    const steps = [{ ...collect, member }, { ...edit, receives_outputs_from: from }];
+    snapshot = { ...runs, missing_reads: [], workflows: { briefing: { ...controls.workflows.briefing, steps } },
+      runs: [{ ...run, steps: steps.map(step => ({ ...step, status: "completed" })) }] };
+    const line = "Please add read documents.read on minutes for check-dates.";
+    reply = { ...results, outputs: [{ ...first, member, text: line, proposed_read: prior },
+      { ...second, text: line, proposed_read: later }] };
+    await click("Refresh");
+    await click("View results");
+    assert.equal(document.querySelectorAll('[aria-label="Proposed service read"]').length, expected);
+    assert.doesNotMatch(text(), /Check who needs access|Show request from/);
+  }
 });
 
 test("missing reads are distinct unconfigured scopes without model text, tools or grants", () => {
@@ -3218,4 +3311,163 @@ test("running registry handles a failed request and malformed reply without send
   await click("Refresh");
   assert.equal(document.querySelector(".colony-running-registry input").value, "");
   assert.deepEqual(calls.map(row => row.action), ["controls", "registry", "registry", "controls"]);
+});
+async function keepForPreview(t, respond, supported = true, lead = runningLead) {
+  const selections = [];
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [missing], registry_remaining: 8,
+      ...(supported && { preview_public: supported }) };
+    if (command.action === "run_results") return withHint(hint);
+    if (command.action === "registry") return { registry_remaining: 7, listings: [lead] };
+    return respond(command);
+  }, false, scope => selections.push(scope));
+  await ui.click("View results");
+  await ui.edit('[aria-label="Suggested service read"] .colony-running-registry input', "maps");
+  await ui.click("Search public registry for “maps”");
+  await ui.click("Keep for setup");
+  return { ...ui, selections };
+}
+
+const preview = '[aria-label="Preview public tools"]';
+const listMaps = "List tools at maps.example.com";
+const previewCommand = { action: "discover", url: runningLead.endpoint, confirm: "inspect maps.example.com" };
+const mapListing = { inventory_id: "f2fe0895-f6c6-4600-bfe0-b1bd133943f8", url: runningLead.endpoint, operations: ["maps.lookup", "maps.routes"] };
+const mapDetails = { url: runningLead.endpoint, operation: "maps.lookup", description: "Official <i>maps</i>",
+  definition_sha256: "a".repeat(64), input_schema: { type: "object", properties: { query: { type: "string" } } } };
+
+test("preview a kept public service while running and carry only the address through the stop review", async t => {
+  const { click, edit, button, document, text, calls, selections } = await keepForPreview(t, command =>
+    command.action === "discover" ? mapListing : mapDetails);
+  assert.ok(button(listMaps).disabled);
+  await edit(preview + " input", "inspect another.example.com");
+  assert.ok(button(listMaps).disabled);
+  assert.equal(calls.length, 3);
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.ok(button(listMaps).disabled);
+  assert.ok(button("Preview tool definition").disabled);
+  await edit(preview + " select", mapDetails.operation);
+  await click("Preview tool definition");
+  assert.ok(text().includes(mapDetails.description) && text().includes(mapDetails.definition_sha256));
+  assert.equal(document.querySelector(preview + " i") === null, true);
+  assert.equal(button("Preview tool definition") === undefined, true);
+  assert.ok(button("Hide results") && !selections.length);
+  assert.deepEqual(calls.slice(3), [previewCommand, { action: "inspect", url: runningLead.endpoint, operation: "maps.lookup", inventory_id: mapListing.inventory_id }]);
+  await click("Review stop for suggested read");
+  assert.deepEqual(selections, [{ ...hint, registryLead: runningLead }]);
+  await click("Remove address");
+  assert.ok(!text().includes(mapDetails.description) && !button(listMaps));
+});
+
+test("a preview needs the running host's explicit capability", async t => {
+  const { button, calls } = await keepForPreview(t, () => assert.fail(), "true");
+  assert.ok(!button(listMaps) && button("Remove address"));
+  assert.equal(calls.length, 3);
+});
+
+test("stale, failed or unrelated previews cannot replace a kept address or leak a response", async t => {
+  const replies = [
+    { ...mapListing, url: "https://elsewhere.example.com" },
+    { ...mapListing, inventory_id: undefined },
+    { ...mapListing, inventory_id: "stale" },
+    { ...mapListing, operations: ["maps.lookup", "maps.lookup"] },
+    { ...mapListing, operations: ["<script>"] },
+    mapListing, { ...mapDetails, operation: "maps.routes" },
+    mapListing, { ...mapDetails, definition_sha256: "unknown" },
+    mapListing, new Error("private host failure"),
+  ];
+  const { click, edit, text, button, document } = await keepForPreview(t, () => {
+    const result = replies.shift();
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  while (replies.length) {
+    await edit(preview + " input", previewCommand.confirm);
+    await click(listMaps);
+    if (document.querySelector(preview + " select")) {
+      await edit(preview + " select", mapDetails.operation);
+      await click("Preview tool definition");
+    }
+    assert.ok(text().includes("Could not verify the public preview"));
+    assert.ok(!text().includes("private host failure") && !text().includes(mapDetails.description));
+    assert.ok(button(listMaps).disabled && button("Remove address") && button("Hide results"));
+  }
+});
+
+test("running Slack leads point to account setup instead of offering a public preview", async t => {
+  const lead = { name: "com.slack/slack", version: "1.0", endpoint: "https://mcp.slack.com/mcp" };
+  const { text, button, calls } = await keepForPreview(t, () => assert.fail(), true, lead);
+  assert.ok(text().includes("Slack channel history") && !button("List tools at mcp.slack.com"));
+  assert.equal(calls.length, 3);
+});
+
+test("a public contact limit explains why searching again cannot help", async t => {
+  const { edit, click, text } = await keepForPreview(t, () => ({
+    error: "This colony has reached its limit of 8 public service contacts in 15 minutes.",
+  }));
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.match(text(), /Wait up to 15 minutes/);
+});
+
+test("listing for another read retires the previous operation selector on the same server", async t => {
+  let counter = 0;
+  const { edit, click, document } = await keepForPreview(t, () => ({
+    ...mapListing, inventory_id: mapListing.inventory_id.slice(0, -1) + (++counter),
+  }));
+  const upstream = '[aria-label="Suggested service read"] ' + preview;
+  await edit(upstream + " input", previewCommand.confirm);
+  await click(listMaps);
+  assert.ok(document.querySelector(upstream + " select"));
+  const local = '[aria-label="Optional reads awaiting setup"] ';
+  await edit(local + ".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  await edit(local + preview + " input", previewCommand.confirm);
+  await act(async () => [...document.querySelectorAll(local + "button")].find(b => b.textContent === listMaps).click());
+  assert.ok(document.querySelector(local + preview + " select"));
+  assert.equal(document.querySelector(upstream + " select") === null, true);
+});
+
+test("a manual read can check a registry result while running, bound to the exact draft", async t => {
+  const selections = [];
+  const { click, edit, document, button, text, calls } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [], registry_remaining: 8, preview_public: true };
+    if (command.action === "run_results") return results;
+    if (command.action === "registry") return { registry_remaining: 7, listings: [runningLead] };
+    if (command.action === "discover") return mapListing;
+    if (command.action === "inspect") return mapDetails;
+    assert.fail(command.action);
+  }, false, scope => selections.push(scope));
+  const stop = "Review stop for new read";
+  await click("View results");
+  const draft = button(stop).closest("details");
+  await act(async () => draft.querySelector("summary").click());
+  const field = placeholder => `details[open] input[placeholder="${placeholder}"]`;
+  await edit(field("documents.read"), "maps.read");
+  await edit(field("learn-docs"), "routes");
+  assert.ok(!draft.querySelector(".colony-running-registry"));
+  await edit(field("fact-check"), "report");
+  const search = "details[open] .colony-running-registry input";
+  assert.equal(document.querySelector(search)?.value, "");
+  await edit(search, "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  await edit(preview + " select", mapDetails.operation);
+  await click("Preview tool definition");
+  assert.ok(text().includes(mapDetails.definition_sha256));
+  assert.deepEqual(selections, []);
+  await click(stop);
+  const manual = { manual: true, identity: outputs[0].member, operation: "maps.read", resource: "routes", purpose: "report" };
+  assert.deepEqual(selections, [{ ...manual, registryLead: runningLead }]);
+  await edit(field("fact-check"), "other");
+  await edit(field("fact-check"), "report");
+  assert.equal(document.querySelector(search).value, "");
+  assert.ok(!draft.textContent.includes(runningLead.endpoint));
+  await click(stop);
+  assert.deepEqual(selections.at(-1), manual);
+  assert.deepEqual(calls.slice(2), [{ action: "registry", keyword: "maps", confirm: "search" }, previewCommand,
+    { action: "inspect", url: runningLead.endpoint, operation: mapDetails.operation, inventory_id: mapListing.inventory_id }]);
 });

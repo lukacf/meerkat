@@ -573,8 +573,13 @@ function packageReads(state, implementation, overrides = {}) {
     return { httpError: 404, detail: 'No saved activity in this isolated fixture.' };
   };
 }
-const packageOptions = downloads => ({ downloads, allowedPosts: ['/api/blueprint/validate', '/api/blueprint/package'],
-  schedule: (callback, delay, ...args) => delay === 10000 ? 0 : realSetTimeout(callback, delay, ...args) });
+function packageOptions(downloads) {
+  // Capture the test's clock before mountedGuide overrides setTimeout. Otherwise
+  // mocked clearTimeout cannot cancel real request deadlines after navigation.
+  const schedule = globalThis.setTimeout;
+  return { downloads, allowedPosts: ['/api/blueprint/validate', '/api/blueprint/package'],
+    schedule: (callback, delay, ...args) => delay === 10000 ? 0 : schedule(callback, delay, ...args) };
+}
 const teamDownload = document => document.querySelector('.setup-team-package button');
 async function waitPackage(predicate) {
   for (let attempt = 0; attempt < 60 && !predicate(); attempt++) await act(async () => { await settle(); });

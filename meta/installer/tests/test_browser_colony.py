@@ -388,6 +388,66 @@ async def test_registry_search_reaches_only_the_selected_running_instance(api):
     assert api.store.get(api.state["id"]) == api.state
 
 
+async def test_setup_inspection_uses_the_planner_inventory_without_an_id(api):
+    review = (await api.post("plan")).json()
+    inspect = {"action": "inspect", "url": "https://maps.example/mcp", "operation": "lookup"}
+    invalid = {**inspect, "inventory_id": str(uuid4())}
+    assert (await api.post("setup", review_id=review["review_id"], command=invalid)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"result": {"operation": "lookup"}}
+    response = await api.post("setup", review_id=review["review_id"], command=inspect)
+    assert response.json() == {**review, "result": {"operation": "lookup"}}
+    api.plan.setup.assert_awaited_once_with(inspect)
+
+
+@pytest.mark.parametrize("action", ["discover", "inspect"])
+async def test_public_preview_only_relays_the_selected_running_host_request(api, action):
+    host = await _deploy(api)
+    instance = host["instance"]
+    url = "https://maps.example/mcp"
+    discover = {"action": "discover", "url": url, "confirm": "inspect maps.example"}
+    inventory_id = "12345678-abcd-4def-8123-0123456789ab"
+    inspect = {"action": "inspect", "url": url, "operation": "lookup", "inventory_id": inventory_id}
+    command = discover if action == "discover" else inspect
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    for field in command:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await control(incomplete)).status_code == 422
+        assert (await control({**command, field: True})).status_code == 422
+    for extra in ({"preview_public": True}, {"account": "mine"}, {"input_schema": {}},
+                  {"public_arguments": {}}, {"grant": True}, {"after": "b" * 64}):
+        assert (await control({**command, **extra})).status_code == 422
+    if action == "inspect":
+        for invalid in ("", "invalid", inventory_id.upper(), inventory_id.replace("-", ""),
+                        "{" + inventory_id + "}", inventory_id.replace("-4def", "-1def"),
+                        inventory_id.replace("-8123", "-7123"), "00000000-0000-0000-0000-000000000000"):
+            assert (await control({**inspect, "inventory_id": invalid})).status_code == 422
+    else:
+        assert (await control({**discover, "inventory_id": inventory_id})).status_code == 422
+    assert (await control({**discover, **inspect, "action": action})).status_code == 422
+    assert (await control({**discover, "action": "lookup_account"})).status_code == 422
+    api.client.control.assert_not_called()
+
+    for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
+        api.client.control.return_value = status
+        assert (await control(command)).status_code == 409
+        api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+        api.client.control.reset_mock()
+
+    result = ({"url": url, "operations": ["lookup"], "inventory_id": inventory_id} if action == "discover"
+              else {"url": url, "operation": "lookup", "input_schema": {"type": "object"}})
+    for reply in ({"error": "Search the registry again."}, result):
+        api.client.control.side_effect = [host, reply]
+        assert (await control(command)).json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 async def test_run_inputs_only_reads_from_the_selected_running_instance(api):
     host = await _deploy(api)
     selection = {"run_id": str(uuid4()), "flow": "daily_brief-2", "definition_digest": "sha256:" + "a" * 64}

@@ -1,15 +1,43 @@
 ---
 title: "Forge quickstart"
-description: "Download and verify the Forge release, open the guide, and install a first agent team on your own computer."
+description: "Deploy a local colony in the browser or install an application from a standalone Forge ZIP."
 icon: "play"
 ---
 
-This walkthrough installs Forge from its public release, connects a model
-provider, designs a small agent team and installs it on the same computer.
+## Run a local colony
 
-Choose the ZIP for your computer. **Meta installer 0.3.1 is Linux only.**
-On Apple Silicon, use the earlier standalone Forge release. Both are
-developer previews, separate from the Core and Meta releases.
+Use the Connect and Forge companion for the 0.9.29 browser workflow.
+Check [Releases](https://github.com/lukacf/meerkat/releases) for a matching `colony-v` download for
+your platform. Follow [Verify and unpack](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#verify-and-unpack)
+and [Install the Forge shortcut](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#install-the-forge-shortcut).
+For a source build, use [the checkout guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout).
+The 0.9.28 companion uses a [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/release/colony/README.md).
+
+After installation, open **Meerkat Forge** from your desktop.
+
+1. **Describe** the job. Try “Have a researcher read a project update
+   I paste in and an editor write a short briefing.” If prompted, connect
+   the Guide model. **Save locally** and **Continue** keep the draft
+   unsent. Choose **Send to guide** when ready.
+2. **Refine** the plan. Check who gets the update and what the editor
+   receives. Choose **Use this plan** when the workflow matches your goal.
+3. **Connect services**. Set up model access for the team separately.
+   Check the sources, operations and recipients before approving them.
+4. **Deploy** to authorize the local host to start the team. Wait for
+   the running status, then choose **Open in Meta Console**.
+5. In Forge, open **My deployments** and **Manage colony**. Try one
+   run before setting a daily schedule. The host can keep running when
+   you close the browser. Scheduling does not renew access.
+
+If you lose the tab during setup, reopen **Meerkat Forge** and look in
+**Your setups** before resending a message. See the [colony guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#returning-to-your-colony)
+to reconnect to a running team.
+
+## Choose a standalone ZIP
+
+These developer previews build installable applications. **Meta installer
+0.3.1 is Linux only.** On Apple Silicon, use the earlier standalone Forge
+release. Both ZIPs ship separately from Core and Meta.
 
 | Destination | Download | Application Meta and Toolkit |
 | --- | --- | --- |
@@ -118,9 +146,9 @@ Building a custom application (rather than an agent team) has extra
   </Step>
   <Step title="Connect a model provider">
     Open the printed address. Open **Guide settings**, select your provider,
-    paste its API key and choose **Save locally**, then **Start guide**. Wait
-    for **Ready for your first message**. The first start may download the
-    guide's runtime.
+    paste its API key in the key field and choose **Save locally**, then
+    **Continue**. This takes you back to your idea without sending it. Your
+    first message starts the guide and may download its runtime.
 
     The key powers Forge's own agents: the guide, the application builder and
     the animation programmer. It is saved privately on the computer running

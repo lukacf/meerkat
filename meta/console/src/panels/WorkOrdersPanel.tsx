@@ -3,6 +3,7 @@ import React from "react";
 import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { filterWords } from "./record-pages";
 import { handoffReport, type HandoffContext } from "../lib/handoff-standing";
+import { ColonyDiagnostics, type ColonyActivity } from "./ColonyDiagnostics";
 import { HandoffDetail, HandoffFlag, HandoffStanding } from "./HandoffStanding";
 import { useNavigationFocus } from "../lib/navigation-focus";
 import { createConsoleId } from "../lib/id";
@@ -264,6 +265,7 @@ export function WorkOrdersPanel({
   teamControl,
   teamNote,
   handoffs,
+  activity,
   now,
 }: {
   api: WorkOrdersApi;
@@ -288,6 +290,7 @@ export function WorkOrdersPanel({
   teamNote?: string | null;
   /** Standing and work already scoped to the same team and caller as the orders. */
   handoffs?: HandoffContext;
+  activity?: ColonyActivity;
   /** A fixed clock (tests, snapshots); the console's own otherwise. */
   now?: () => number;
 }): React.JSX.Element {
@@ -310,6 +313,7 @@ export function WorkOrdersPanel({
     setFilter(NO_WORK_ORDER_FILTER);
     goToPage(0);
   };
+  const [view, setView] = React.useState<"orders" | "diagnostics">("orders");
   const [selected, setSelected] = React.useState<string | null>(null);
   const [said, setSaid] = React.useState<Record<string, Said>>({});
   const [busy, setBusy] = React.useState<string | null>(null);
@@ -581,7 +585,7 @@ export function WorkOrdersPanel({
   const searching = Boolean(query.trim());
   // Search all loaded orders, including titles arriving after typing.
   // Never search the unshown descriptions or the contents of a result.
-  const titleVersion = useTitleChanges(readTitles, searching);
+  const titleVersion = useTitleChanges(readTitles, searching || view === "diagnostics");
   const searchFields = React.useMemo(() => {
     if (!searching) return null;
     return new Map(orders.map(listed => {
@@ -678,6 +682,7 @@ export function WorkOrdersPanel({
   };
 
   const select = (orderId: string | null) => {
+    setView("orders");
     setSelected(orderId);
     setOpened(null);
   };
@@ -956,6 +961,7 @@ export function WorkOrdersPanel({
           figures.waitingForCaller ? { key: "waiting", text: figures.waitingForCaller, tone: "warn", testId: "work-orders-waiting-for-you" } : null,
         ]
       : [];
+  const diagnostics = Boolean(handoffs && anyPage && !firstLoad && view === "diagnostics");
   const header = (
     <PanelHeader
       title="Work orders"
@@ -964,6 +970,14 @@ export function WorkOrdersPanel({
       freshness={anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : undefined}
       refreshing={refreshing && !firstLoad}
       actions={teamControl}
+      view={handoffs && anyPage && !firstLoad ? {
+        ariaLabel: "Work orders view", value: view,
+        onChange: setView,
+        options: [
+          { id: "orders", label: "Orders", glyph: "list" },
+          { id: "diagnostics", label: "Diagnostics", glyph: "graph", disabled: !!opened || busy !== null },
+        ],
+      } : undefined}
       tools={<IconButton label="Read the work orders again" glyph="refresh" busy={refreshing} onClick={reread} data-testid="work-orders-reread" />}
       menu={{
         label: "More actions for Work orders",
@@ -983,7 +997,12 @@ export function WorkOrdersPanel({
   );
 
   let body: React.ReactNode;
-  if (firstLoad) {
+  if (diagnostics && handoffs && report) {
+    body = (
+      <ColonyDiagnostics context={handoffs} report={report} activity={activity} now={clock.current()}
+        orders={orders} titleOf={titleOf} memberTitle={memberTitle} onReview={locked ? undefined : select} />
+    );
+  } else if (firstLoad) {
     body = <LoadingState label="Loading work orders" rows={4} testId="work-orders-loading" />;
   } else if (!anyPage && noLedger) {
     body = (
@@ -1083,10 +1102,10 @@ export function WorkOrdersPanel({
       {teamNote ? <p className="work-orders__note work-orders__band" data-testid="work-orders-team-note">{teamNote}</p> : null}
       {handoffs && report && !firstLoad ? (
         <HandoffStanding context={handoffs} report={report} orders={orders} partial={partial}
-          selected={selected} onReview={locked || opened ? undefined : select} refreshing={refreshing}
+          selected={diagnostics ? null : selected} onReview={locked || opened ? undefined : select} refreshing={refreshing}
           scope={!anyPage ? "unavailable" : everyOrderListed ? "all" : "own"} />
       ) : null}
-      {anyPage && orders.length > 0 ? (
+      {!diagnostics && anyPage && orders.length > 0 ? (
         <FilterBar
           className={filtersOpen ? "work-orders__filters is-expanded" : "work-orders__filters"}
           testId="work-orders-filters"

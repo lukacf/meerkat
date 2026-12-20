@@ -48,6 +48,7 @@ import {
 } from "./generated/types.js";
 import type {
   WireWorkRegisterRefusal,
+  WorkProposal,
   WorkRegisterCitation,
   WorkRegisterCiteParams,
   WorkRegisterReadback,
@@ -359,6 +360,45 @@ export function workRulingById(
     }
   }
   return match;
+}
+
+/** The recorded decision and its proposal when visible in this snapshot. */
+export interface WorkDecisionTrace {
+  readonly decision: WorkRulingRead;
+  readonly proposal?: WorkProposal;
+}
+
+/**
+ * Trace an exact ruling without following replacements or granting authority.
+ * A missing or ambiguous ruling returns undefined. Only a unique local proposal
+ * that points back to the ruling can supply the discussion. Its answers
+ * remain separate from the decider's recorded reason.
+ */
+export function decisionTraceById(
+  snapshot: WorkRegisterReadback,
+  rulingId: string,
+): WorkDecisionTrace | undefined {
+  const decision = workRulingById(snapshot, rulingId);
+  if (!decision) return undefined;
+  const { ruling } = decision;
+  if (present(decision.inherited_from) || ruling.responsibility !== snapshot.responsibility.id) {
+    return { decision };
+  }
+
+  let proposal: WorkProposal | undefined;
+  for (const candidate of snapshot.proposals ?? []) {
+    if (candidate.id !== ruling.proposal) continue;
+    if (proposal) return { decision };
+    proposal = candidate;
+  }
+  if (
+    proposal?.state === "ruled" &&
+    proposal.responsibility === ruling.responsibility &&
+    proposal.ruling === ruling.id
+  ) {
+    return { decision, proposal };
+  }
+  return { decision };
 }
 
 /**

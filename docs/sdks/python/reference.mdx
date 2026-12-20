@@ -344,6 +344,13 @@ The optional `row.ruling.reason` belongs to that decider. A proposal answer's
 optional `interpretation` records the participant's reading of an exact
 passage. See [the structured fields](/reference/workgraph-reference#record-an-interpretation).
 
+Use `meerkat.decision_trace_by_id(snapshot, ruling_id)` to read that decision alongside its
+proposal from the same snapshot. A missing or repeated ruling ID returns
+`None`. For inherited rulings and broken or ambiguous proposal links,
+`trace.decision` still identifies the recorded ruling and `trace.proposal`
+is `None`. The lookup grants no permission and never fetches a parent
+responsibility.
+
 `cite_workgraph_instruction` rechecks an approved instruction against its
 current source. Pass the named arguments `responsibility_id`, `proposal_id`,
 `ruling_id`, `work_id`, `topic`, `namespace` and `key`. On a host with a

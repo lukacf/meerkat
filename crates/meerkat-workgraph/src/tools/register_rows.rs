@@ -277,6 +277,20 @@ async fn the_participant_interprets_and_only_the_decider_rules(kind: StoreKind) 
     .unwrap();
     assert_eq!(read["proposals"][0]["answers"][0], *reading);
     assert_eq!(read["operative"][0]["ruling"], *ruling);
+    let trace = call(
+        &reviewer,
+        "workgraph_register_read",
+        json!({"responsibility_id": seated.responsibility, "ruling_id": ruling["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        trace,
+        json!({
+            "ruling_id": ruling["id"],
+            "trace": {"decision": read["operative"][0], "proposal": read["proposals"][0]}
+        })
+    );
     assert_eq!(seated.rig.steps().await, before + 2);
 }
 
@@ -539,6 +553,68 @@ async fn a_decision_is_made_and_read_through_the_tools(kind: StoreKind) {
     );
     assert!(operative.get("reason").is_none());
     assert!(superseded.get("reason").is_none());
+
+    const READ: &str = "workgraph_register_read";
+    let lookup = json!({"work_id": plan_id, "ruling_id": first_ruling});
+    let old = call(&successor, READ, lookup.clone()).await.unwrap();
+    assert_eq!(
+        old,
+        json!({
+            "ruling_id": first_ruling,
+            "trace": {"decision": read["superseded"][0], "proposal": read["proposals"][0]}
+        })
+    );
+    let child = call(
+        &rig.as_actor("worker", 4),
+        READ,
+        json!({"work_id": migration_id, "ruling_id": first_ruling}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(child["trace"]["decision"]["inherited_from"], id);
+    assert_eq!(child["trace"]["decision"]["ruling"], *superseded);
+    assert_eq!(child["trace"].get("proposal"), Some(&Value::Null));
+    let absent = call(
+        &successor,
+        READ,
+        json!({"work_id":plan_id, "ruling_id":"ruling_unknown"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(absent, json!({"ruling_id":"ruling_unknown", "trace":null}));
+    let now = call(
+        &successor,
+        READ,
+        json!({"work_id":plan_id, "topic":"release.cut"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        now,
+        json!({"work_id":plan_id, "topic":"release.cut","operative":read["operative"]})
+    );
+    let unrelated = call(
+        &successor,
+        READ,
+        json!({"responsibility_id":id, "topic":"release"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unrelated["operative"], json!([]));
+    invalid(
+        call(
+            &successor,
+            READ,
+            json!({"work_id":plan_id,"topic":"release.cut","ruling_id":first_ruling}),
+        )
+        .await,
+    );
+    for service in [&liaison, &rig.as_actor("outsider", 2)] {
+        assert_eq!(
+            refused(call(service, READ, lookup.clone()).await),
+            WorkRegisterRefusal::ResponsibilityNotFound
+        );
+    }
 
     // The earlier seat, and a party that takes no part, read nothing.
     for (name, generation) in [("liaison", 3), ("outsider", 2)] {

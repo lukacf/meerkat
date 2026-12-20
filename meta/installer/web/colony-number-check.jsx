@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { excerptNumbers, readerNumbers, withValueTotal } from "./colony-numbers.mjs";
+import { excerptNumbers, messageNumbers, readerNumbers, withValueTotal } from "./colony-numbers.mjs";
 
 export function numberTable(report) {
   const [columns] = report.table;
@@ -30,6 +30,7 @@ function difference(actual, expected) {
 export function NumberCheck({ report, inputs = [], direct = false, disabled, children }) {
   // An earlier step cannot verify the selected extract or replace it.
   const reader = useMemo(() => direct ? null : fromReader(inputs), [direct, inputs]);
+  const [format, setFormat] = useState("lines");
   const [draft, setDraft] = useState("");
   const [checked, setChecked] = useState(null);
   const [rebuilt, setRebuilt] = useState(null);
@@ -50,18 +51,26 @@ export function NumberCheck({ report, inputs = [], direct = false, disabled, chi
       <h5>Check numbers against messages</h5>
       <p>Each match gets a row with the full message. IDs stay as text. This check uses ASCII digits,
         an optional + or - and a decimal point between digits. Commas split numbers.
-        Dates and ranges count too, so 5-10 gives 5 and -10.</p>
+        Digits in dates, mentions, links and ranges count too, so 5-10 gives 5 and -10.
+        Messages without numbers produce no rows.</p>
       {direct && <p>Forge used only this extract. Earlier steps were not checked. The reader may have omitted or changed
         messages. A Slack read can miss older messages and thread replies. Check against the originals.</p>}
       {!checked && reader?.label && <p>Comparing with {reader.label} from this run.
         That model’s extract can omit or change messages. Paste the original to check it independently.</p>}
+      <label>Original message format
+        <select disabled={disabled} value={format} onChange={event => { setFormat(event.target.value); edit(draft); }}>
+          <option value="lines">One ID and message per line</option>
+          <option value="json">JSON array for multiline messages</option>
+        </select>
+      </label>
       <label>Original messages
         <textarea value={draft} disabled={disabled} autoComplete="off" spellCheck={false} rows={3}
           onChange={event => edit(event.target.value)} />
       </label>
-      <p>Paste one ID, a tab and the message per line. The check runs in this browser.</p>
+      <p>{format === "json" ? <>Paste an array of messages like <code>{String.raw`[{"id":"007","text":"Sale -3\nNext +2"}]`}</code>.</>
+        : "Paste one ID, a tab and the message per line."} The check runs in this browser.</p>
       <button type="button" className="setup-action" disabled={disabled || !pending}
-        onClick={() => setChecked(excerptNumbers(draft))}>Check pasted messages</button>
+        onClick={() => setChecked(format === "json" ? messageNumbers(draft) : excerptNumbers(draft))}>Check pasted messages</button>
       {draft && <button type="button" className="setup-action" disabled={disabled}
         onClick={() => edit("")}>Clear messages</button>}
       {pending ? <p role="status">Check or clear the pasted messages before downloading.</p>

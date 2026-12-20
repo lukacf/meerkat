@@ -1208,23 +1208,24 @@ invent observations. In View results the operator chooses Review Excel
 download, checks the member output, then downloads the workbook. Prose
 exports as text lines. This does not grant a write to the team, update
 a cloud workbook or automatically publish files on scheduled runs.
-For a strict signed decimal per row from tab-separated message IDs and text,
-one reader is enough if these rules fit. Ask the reader to return only JSON
-like {"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}.
-Preserve ID and the whole text after the first tab. Keep signs, zeroes and
-order in the number strings. On the reader result choose Review Excel
-download then Review number table. Forge builds the rows locally from this
-extract alone. Reported gaps prevent conversion. Check the original messages.
-If a separate writer is needed, pass the extract directly to it and ask it to
-return {"headers":["ID","Original","Value"],"rows":[["007","Sale -3 and -3",-3],["007","Sale -3 and -3",-3]]}
-for this example. Repeat the complete original text for each number.
-Do not substitute the matched digits for the message. This check uses ASCII
-digits with optional adjoining + or - and optional decimal fraction. Commas
-separate numbers. Dates count too. Omit messages without numbers. Report
-gaps instead of claiming completeness. In the Excel preview, the operator
-can paste the ID-tab-message lines and choose Check pasted messages, then
-Review rebuilt table if needed. Agreement between two members alone cannot
-establish that all messages were captured.
+For numbers in Slack or other messages, one reader is enough. Ask it to
+return only JSON like {"messages":[{"id":"007","text":"Sale -3 and -3"}],"gaps":[]}.
+Copy each original ID or timestamp as a string and the entire message text
+once, in order, including line breaks. Keep duplicates. Report missing IDs,
+truncation, or requested history beyond the available page in gaps. Avoid
+claiming a complete channel export. On the reader result choose Review Excel
+download then Review number table. Forge extracts numbers locally, excluding
+IDs. Gaps prevent conversion. The older lines format still requires exact
+id, original and numbers strings in order. If a separate writer is needed,
+pass the reader’s extract directly to that step so Forge can check the rows.
+The writer may return
+{"headers":["ID","Original","Value"],"rows":[["007","Sale -3 and -3",-3],["007","Sale -3 and -3",-3]]}
+with the full text repeated for each number. ASCII digits take an adjoining
+sign and optional decimal fraction. Commas split numbers. Dates, links and
+mentions count too. In the preview compare rows with the original messages
+by pasting a JSON array of id and text objects or ID-tab-message lines.
+Choose Check pasted messages, then Review rebuilt table if needed.
+Matching number rows cannot establish that all messages were captured.
 When checking a public MCP report against line-oriented source data,
 have the reader pass the original lines to the writer. Use a Source column
 with one exact string per line, including duplicates and blanks. An optional

@@ -1,12 +1,12 @@
 {
   "format": "forge-public-meta-model-catalog-v1",
-  "version": "0.9.28",
+  "version": "0.9.29",
   "source": {
-    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.28",
-    "archive": "meta-rpc-gateway-0.9.28-x86_64-unknown-linux-gnu.tar.gz",
-    "archive_sha256": "baa4ea64edceffcb2c637ab031b4b0b4e55b6dc2b3b06500e01c7dd94894411e",
-    "sdk": "meerkat-meta==0.9.28",
-    "sdk_wheel_sha256": "76ef23b4f4763b49f1409a0829e41452ae8291b1f4648e48a21e49a02b465c7f",
+    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.29",
+    "archive": "meta-rpc-gateway-0.9.29-x86_64-unknown-linux-gnu.tar.gz",
+    "archive_sha256": "45fa583d7c215e8004d11dac8cfa80025891346b94dedb387ee2d123d81e4f14",
+    "sdk": "meerkat-meta==0.9.29",
+    "sdk_wheel_sha256": "9f4cf9b7f218dce0e8be7dc22f4f4f7b4567b4bdc01d3b1e211e1b07119f9fe1",
     "method": "runtime.mob_handle().models_catalog()"
   },
   "models": [
@@ -361,6 +361,16 @@
       "image_tool_results": false
     },
     {
+      "id": "gpt-live-1.2",
+      "display_name": "GPT Live 1.2",
+      "provider": "openai",
+      "tier": "supported",
+      "context_window": null,
+      "max_output_tokens": null,
+      "vision": false,
+      "image_tool_results": false
+    },
+    {
       "id": "gpt-realtime-2",
       "display_name": "GPT Realtime 2",
       "provider": "openai",
@@ -393,6 +403,16 @@
     {
       "id": "gemini-4-hydrogen",
       "display_name": "Gemini 4 Hydrogen",
+      "provider": "gemini",
+      "tier": "recommended",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "vision": true,
+      "image_tool_results": true
+    },
+    {
+      "id": "gemini-helium",
+      "display_name": "Gemini Helium",
       "provider": "gemini",
       "tier": "recommended",
       "context_window": 1048576,
@@ -675,6 +695,16 @@
         {
           "id": "gemini-4-hydrogen",
           "display_name": "Gemini 4 Hydrogen",
+          "provider": "gemini",
+          "tier": "recommended",
+          "context_window": 1048576,
+          "max_output_tokens": 65536,
+          "vision": false,
+          "image_tool_results": false
+        },
+        {
+          "id": "gemini-helium",
+          "display_name": "Gemini Helium",
           "provider": "gemini",
           "tier": "recommended",
           "context_window": 1048576,
@@ -971,6 +1001,16 @@
         {
           "id": "gpt-live-1",
           "display_name": "GPT Live 1",
+          "provider": "openai",
+          "tier": "supported",
+          "context_window": null,
+          "max_output_tokens": null,
+          "vision": false,
+          "image_tool_results": false
+        },
+        {
+          "id": "gpt-live-1.2",
+          "display_name": "GPT Live 1.2",
           "provider": "openai",
           "tier": "supported",
           "context_window": null,

@@ -1522,22 +1522,19 @@ rules require one that the form cannot send, the host refuses the request.
   single tools, each by its name. See
   [Tools of one agent](#tools-of-one-agent) for what a person can
   change there.
-- **Edit**, **Archive** and **Remove** are on an agent, in its roster drawer
-  and in the menu of its details. Edit changes the display name, the
-  instructions, the context, the labels, the profile, the peers and the
-  two settings above, and sends only what you changed, against the agent
-  as it was when the form
-  opened. If someone changed the agent in the meantime the change is
-  refused and the form offers **Read it again**: nothing is sent on its
-  own, and what you typed is replaced by the agent as it is now. The result
-  of an edit says when new instructions reach the agent.
-- A profile change is a change of its own under the host's rules. When you
-  pick another profile the Console asks the gateway what that change of
-  that agent would get and shows the answer at the field: allowed, a person
-  must decide it, or the refusal. Asking changes nothing; **Save changes**
-  is the change. A profile whose agents the host prepares before their
-  first use takes no agent that was not prepared for it: the field says
-  so, and a new agent is created in that profile instead.
+- Open the agent’s roster drawer or the menu in **Agent Details** to
+  **Edit**, **Archive** or **Remove** the agent. Edit the display name, instructions,
+  context, labels, profile, peers, reachability or run mode. **Edit** sends
+  only what you changed, against the record you opened. In 0.9.29, choose **Save
+  changes** directly. If someone else changed the record, copy any edits
+  you want to keep before choosing **Read it again**. This replaces the
+  draft with the current record without submitting anything.
+- When you choose another profile, the Console previews the host’s rules.
+  The change may be allowed, require a decision or be refused. A preview
+  does not apply the change. If the new profile requires preparation that
+  the agent lacks, create a new agent in that profile instead.
+- For the review step added after 0.9.29, see
+  [Review an agent edit](#review-an-agent-edit).
 - **Archive** stops the agent and keeps its name, its record, its
   conversation and its memory; **Unarchive** brings it back. An archive or a
   removal of an agent that still owns mobs it created (a mob a member
@@ -1644,6 +1641,42 @@ Every change carries a `request_id`: the same request under the same id
 answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/api/rpc#requests-operations-and-retries)).
+
+#### Review an agent edit
+
+The [edit review update](https://github.com/lukacf/meerkat/pull/4057) adds
+**Review changes** and more detail to **Check model and tools**. In 0.9.29,
+you can [check a session](#check-the-model-and-tools-of-a-session) but there
+is no separate review step.
+
+1. In **Edit**, choose **Review changes**. Check what will actually be
+   sent, including cleared instructions, replaced context, peer changes and
+   changes to tool families or individual tools. Choose **Back to edit**
+   to revise the request. If the request changes during review, the Console
+   shows it again instead of saving a different edit.
+2. Choose **Save changes** to submit the request. If it needs approval,
+   check the decision and the result before trying again. A saved revision
+   confirms the record, not what a running session uses. Saving does not
+   request a restart or resume. Check ongoing work separately, especially
+   after a profile or run mode change.
+3. In **Agent Details**, choose **Check model and tools**. If the Console
+   cannot match the saved record to this session, it shows session readings
+   only. Check again after the current run finishes.
+
+**Model.** You can choose a model for one agent only when the gateway
+provides choices for that agent. Save a profile change first: moving to a
+new profile clears the previous model choice. A turn already running keeps
+its model. Compare **Configured model** with **Effective model**. **Pending**
+means the session reports a switch to the saved model. For **Different**,
+check **Routing and overrides**.
+
+**Standing instructions.** Compare **Saved instructions** with **In effect**.
+A change may still need delivery, the next run or a new conversation. Read
+the reason before deciding whether to act.
+
+**Tools.** Compare saved choices with **Live tools**. **Recorded only**
+describes a previous build, not current access. Even a visible tool can be
+blocked by policy.
 
 #### Change settings for several agents
 

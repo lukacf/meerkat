@@ -104,12 +104,13 @@ A bookmark of the local address does not grant access to colony controls.
 
 1. **Describe** a task. For example, “Have a researcher read a project
    update and an editor check it against a calendar before drafting a
-   briefing.” When prompted, choose a provider and a Guide model
-   your account can use. Enter your API key in the key field and select
-   **Save locally**. The list comes from the installed host. Saving does
-   not check access or send your idea. **Start guide** fixes the model
-   for this setup team. A host-managed model may already be selected.
-   You’ll review the colony’s own model access separately.
+   briefing.” If you see **Connect your guide**, select it. Choose a
+   provider and a Guide model your account can use from the host’s list.
+   Enter your API key in the key field and choose **Save locally**, then
+   **Continue**. Your draft stays unsent. If the host already provides
+   a model, you can skip setup. Review your idea and choose **Send to guide**.
+   The first message checks provider access. The model is fixed when the
+   Guide starts. You’ll review the colony’s own model access separately.
 2. **Refine** the design. Check the members, instructions and workflows.
    Check which reads are required at startup. To let a team start
    without one, choose **Ask Guide to make optional** beside that read.

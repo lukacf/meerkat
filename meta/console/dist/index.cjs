@@ -94676,6 +94676,12 @@ function Values({ before, after }) {
     ] })
   ] });
 }
+function familyChoice(families, id) {
+  if (!Object.hasOwn(families, id) || families[id] === "inherit") return "Use profile";
+  if (families[id] === "enable") return "Enable";
+  if (families[id] === "disable") return "Disable";
+  return families[id];
+}
 function ToolChanges({ record: record15, tools, titleOf }) {
   if (record15.toolOverrides.state === "unreadable") return null;
   const before = record15.toolOverrides.overrides;
@@ -94685,9 +94691,8 @@ function ToolChanges({ record: record15, tools, titleOf }) {
   const removed = (before.tools ?? []).filter((id) => !tools.tools?.includes(id));
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Change, { field: "tools", label: "Tools", hint: "This agent may pick up new tools on its next run. Host permissions still apply. Check availability in Details.", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("ul", { children: [
     changed.map((id) => /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("li", { children: [
-      Object.hasOwn(tools.families, id) ? "Request" : "Use profile settings for",
-      " ",
-      toolUnitTitle({ kind: "family", id })
+      toolUnitTitle({ kind: "family", id }),
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Values, { before: familyChoice(before.families, id), after: familyChoice(tools.families, id) })
     ] }, id)),
     added.map((id) => /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("li", { children: [
       "Request ",
@@ -125182,7 +125187,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a9325b11cf36".trim() : "";
+  const named = true ? "157b195513f6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

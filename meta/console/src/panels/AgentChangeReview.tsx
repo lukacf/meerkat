@@ -40,6 +40,13 @@ function Values({ before, after }: { before: string; after: string }) {
   );
 }
 
+function familyChoice(families: ToolOverrides["families"], id: string): string {
+  if (!Object.hasOwn(families, id) || families[id] === "inherit") return "Use profile";
+  if (families[id] === "enable") return "Enable";
+  if (families[id] === "disable") return "Disable";
+  return families[id];
+}
+
 function ToolChanges({ record, tools, titleOf }: {
   record: AgentRecord; tools: ToolOverrides; titleOf: ToolTitles;
 }) {
@@ -56,7 +63,8 @@ function ToolChanges({ record, tools, titleOf }: {
       <ul>
         {changed.map((id) => (
           <li key={id}>
-            {Object.hasOwn(tools.families, id) ? "Request" : "Use profile settings for"} {toolUnitTitle({ kind: "family", id })}
+            {toolUnitTitle({ kind: "family", id })}
+            <Values before={familyChoice(before.families, id)} after={familyChoice(tools.families, id)} />
           </li>
         ))}
         {added.map((id) => <li key={`add:${id}`}>Request {titleOf(id)}</li>)}

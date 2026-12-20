@@ -6,6 +6,7 @@ import { type IdentityChangesApi, type IdentityCommand, useIdentityChanges } fro
 import { parseAgentRecord } from "../lib/identity-changes";
 import { matchesRecord } from "../lib/instruction-observation";
 import type { ConsoleAgent } from "../types";
+import { AgentChangeReview } from "./AgentChangeReview";
 import { EditAgentForm } from "./IdentityChangePanels";
 
 afterEach(cleanup);
@@ -58,6 +59,21 @@ async function openEdit({
 }
 
 describe("reviewing one agent's changes", () => {
+  it("distinguishes a saved family override from the requested choice and profile reset", async () => {
+    const family = createScriptedIdentityFamily();
+    const record = parseAgentRecord({
+      ...family.handle("meta/identity/get", { name: "warden" }).result,
+      tool_overrides: { families: { shell: "disable", schedule: "enable" } },
+    })!;
+    const tools = { families: { shell: "enable" }, rest: {} };
+    const view = render(<AgentChangeReview record={record} plan={async () => ({ kind: "unknown" })}
+      review={{ request: { set: { tool_overrides: { families: tools.families } } }, tools, titleOf: (id) => id }} />);
+    await view.findByText(/Preview unavailable/);
+    const rows = view.getByTestId("identity-review-tools").querySelectorAll("li");
+    expect(rows[0].textContent).toContain("ShellSaved Disable→Requested Enable");
+    expect(rows[1].textContent).toContain("Saved Enable→Requested Use profile");
+  });
+
   it("reviews the exact combined edit, restores the previous field and submits just once", async () => {
     const view = await openEdit();
     const model = view.getByTestId("identity-field:model") as HTMLSelectElement;
@@ -74,7 +90,7 @@ describe("reviewing one agent's changes", () => {
     expect(document.activeElement?.textContent).toBe("Review changes");
     expect(view.getByTestId("identity-review-model").textContent).toContain("team/deep");
     expect(view.getByTestId("identity-review-instructions").textContent).toContain("Check the pending work.");
-    expect(view.getByTestId("identity-review-tools").textContent).toContain("Request Shell");
+    expect(view.getByTestId("identity-review-tools").textContent).toContain("ShellSaved Use profile→Requested Enable");
     view.click("identity-back");
     expect(document.activeElement).toBe(instructions);
     expect(model.value).toBe("team/deep");

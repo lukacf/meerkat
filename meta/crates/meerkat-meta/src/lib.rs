@@ -94,6 +94,7 @@ pub mod gateway_wiring;
 pub(crate) mod gating_persistence;
 pub mod governance;
 pub(crate) mod host_blob_stores;
+mod host_human_admission;
 pub mod host_store;
 pub(crate) mod host_store_documents;
 pub(crate) mod host_tool_call;

@@ -15,6 +15,8 @@ mod batch_handling;
 mod batch_handling_cases;
 #[path = "../src/runtime/delivery/machine.rs"]
 mod calls;
+#[path = "meta_machines/console_send_cases.rs"]
+mod console_send_cases;
 #[path = "../src/identity_first/held_bootstrap/setup.rs"]
 mod held;
 #[path = "meta_machines/held_cases.rs"]

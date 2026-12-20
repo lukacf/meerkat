@@ -11787,6 +11787,64 @@ impl MobHandle {
         )
     }
 
+    /// Wait after a [`crate::MemberWakeRefusal::BuildReleasePending`] for
+    /// the edited registration to leave and MobMachine to finish its close.
+    /// A later registration can own the same session: observing Dormant is
+    /// not required. The caller bounds the wait with its admission deadline.
+    ///
+    /// This is an observation under [`crate::ControlScope::List`]. It never
+    /// wakes the member or grants admission. Submit only the original fenced
+    /// request again, so the actor checks any intervening edit or rotation.
+    #[cfg(feature = "runtime-adapter")]
+    pub async fn wait_member_build_release(
+        &self,
+        identity: &AgentIdentity,
+        expected_session: &SessionId,
+    ) -> Result<(), MobError> {
+        let expected = match self.identity_record(identity).await? {
+            Some(crate::identity::CreatedIdentityObservation::Created(row))
+                if row.build_release_owed =>
+            {
+                row.build_release_registration
+            }
+            _ => None,
+        };
+        let member = mob_dsl::AgentIdentity::from_domain(identity);
+        let mut changes = self.machine_state_watch_rx.clone();
+        loop {
+            // Subscribe before the reads. A release published during either
+            // read must wake us. Never hold a watch borrow over an await.
+            changes.mark_unchanged();
+            let still_registered = match (expected, self.runtime_adapter.as_ref()) {
+                (Some(expected), Some(adapter)) => adapter
+                    .current_session_registration_witness(expected_session)
+                    .await
+                    .is_some_and(|registration| registration.incarnation_id() == expected),
+                _ => false,
+            };
+            {
+                let state = changes.borrow();
+                let session = Self::machine_bridge_session_id_for_identity(identity, &state);
+                if session.as_ref() != Some(expected_session) {
+                    return Err(MobError::StaleDeliveryScope {
+                        agent_identity: identity.clone(),
+                        expected_session: expected_session.clone(),
+                        actual_session: session,
+                    });
+                }
+                // Unregister precedes the close commit. Even if the runtime
+                // has removed its entry, wait for the machine's close mark.
+                if !still_registered && !state.member_release_closing.contains_key(&member) {
+                    return Ok(());
+                }
+            }
+            changes
+                .changed()
+                .await
+                .map_err(|_| MobError::ActorCommandChannelClosed)?;
+        }
+    }
+
     /// Wait until MobMachine holds no lifecycle operation of `identity`'s
     /// member in flight: its spawn, a wake, its retirement, its identity
     /// entry's removal or archive, or the identity's held construction. These
@@ -20074,7 +20132,38 @@ impl MobHandle {
         delivery_identity: crate::store::MobDeliveryIdentity,
         deadline: Instant,
     ) -> Result<WorkDeliveryReceipt, MobError> {
-        let cmd = self.host_human_input_command(
+        self.submit_host_human_input_with_session_bounded(
+            runtime_id,
+            fence_token,
+            None,
+            spec,
+            handling_mode,
+            options,
+            delivery_identity,
+            deadline,
+        )
+        .await
+    }
+
+    /// [`Self::submit_host_human_input_with_options_bounded`] with an optional
+    /// session pin. For a host holding a session lease, pass that exact
+    /// session on every attempt. Generated SubmitWork authority refuses a
+    /// moved binding as [`MobError::StaleDeliveryScope`] before admission,
+    /// even if the runtime id and fence still match.
+    #[cfg(feature = "runtime-adapter")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_host_human_input_with_session_bounded(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        expected_session: Option<SessionId>,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        options: MemberTurnOptions,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+    ) -> Result<WorkDeliveryReceipt, MobError> {
+        let mut cmd = self.host_human_input_command(
             runtime_id,
             fence_token,
             spec,
@@ -20082,6 +20171,7 @@ impl MobHandle {
             options,
             delivery_identity,
         )?;
+        cmd.expected_session_id = expected_session;
         self.submit_work_command_bounded(cmd, deadline).await
     }
 
@@ -20127,10 +20217,41 @@ impl MobHandle {
         delivery_identity: crate::store::MobDeliveryIdentity,
         deadline: Instant,
     ) -> Result<WorkTurnHandle, MobError> {
-        let session_id = {
+        self.start_host_human_input_with_session_bounded(
+            runtime_id,
+            fence_token,
+            None,
+            spec,
+            handling_mode,
+            options,
+            delivery_identity,
+            deadline,
+        )
+        .await
+    }
+
+    /// [`Self::start_host_human_input_with_options_bounded`] with an optional
+    /// session pin. For a host holding a session lease, pass that exact
+    /// session on every attempt. Generated SubmitWork authority refuses a
+    /// moved binding as [`MobError::StaleDeliveryScope`] before admission,
+    /// even if the runtime id and fence still match.
+    #[cfg(feature = "runtime-adapter")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_host_human_input_with_session_bounded(
+        &self,
+        runtime_id: AgentRuntimeId,
+        fence_token: FenceToken,
+        expected_session: Option<SessionId>,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        options: MemberTurnOptions,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        deadline: Instant,
+    ) -> Result<WorkTurnHandle, MobError> {
+        let session_id = expected_session.clone().or_else(|| {
             let state = self.machine_state_watch_rx.borrow();
             Self::machine_bridge_session_id_for_identity(&runtime_id.identity, &state)
-        };
+        });
         let mut cmd = self.host_human_input_command(
             runtime_id,
             fence_token,
@@ -20139,6 +20260,7 @@ impl MobHandle {
             options,
             delivery_identity,
         )?;
+        cmd.expected_session_id = expected_session;
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
         cmd.completion_tx = Some(completion_tx);
         let receipt = self.submit_work_command_bounded(cmd, deadline).await?;

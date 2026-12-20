@@ -2659,11 +2659,13 @@ async fn busy_build_delivery_waits_for_the_edited_registration_to_drain() {
         crate::MobDeliveryIdentity::new("already-queued", "019fdcda-836e-70b4-9d89-78e629a77c30")
             .unwrap();
     let enqueue = || {
-        mob.handle.start_host_human_input_bounded(
+        mob.handle.start_host_human_input_with_session_bounded(
             scope.runtime_id().clone(),
             scope.fence_token(),
+            Some(session.clone()),
             WorkSpec::new("Before the edit", WorkOrigin::Internal),
             HandlingMode::Queue,
+            crate::MemberTurnOptions::default(),
             queued_key.clone(),
             Instant::now() + STEP,
         )
@@ -2683,16 +2685,23 @@ async fn busy_build_delivery_waits_for_the_edited_registration_to_drain() {
         "019fdcda-836e-70b4-9d89-78e629a77c31",
     )
     .unwrap();
-    let submit = |fence| {
-        mob.handle.submit_host_human_input_bounded(
+    let submit_to = |fence, expected| {
+        mob.handle.submit_host_human_input_with_session_bounded(
             scope.runtime_id().clone(),
             fence,
+            Some(expected),
             WorkSpec::new("After the edit", WorkOrigin::Internal),
             HandlingMode::Queue,
+            crate::MemberTurnOptions::default(),
             delivery.clone(),
             Instant::now() + STEP,
         )
     };
+    let submit = |fence| submit_to(fence, session.clone());
+    assert!(matches!(
+        submit_to(scope.fence_token(), SessionId::new()).await,
+        Err(MobError::StaleDeliveryScope { .. })
+    ));
     mob.update(
         "change-model",
         before.clone().with_model_override("gpt-5.4-mini"),
@@ -2744,20 +2753,29 @@ async fn busy_build_delivery_waits_for_the_edited_registration_to_drain() {
         Err(meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. })
     ));
     assert_eq!(adapter.current_run(&session).await, Some(run));
-    let mut changes = mob.handle.machine_state_changes();
+    let release = mob.handle.wait_member_build_release(&desk, &session);
+    tokio::pin!(release);
+    // Neither the typed refusal nor a still-running registration is a
+    // release. The observer must remain parked without admitting input.
+    assert!(futures::poll!(&mut release).is_pending());
+    assert!(matches!(
+        mob.handle
+            .wait_member_build_release(&desk, &SessionId::new())
+            .await,
+        Err(MobError::StaleDeliveryScope { .. })
+    ));
     work_ended(&mob, &session).await;
     let completed = tokio::time::timeout(STEP, queued.wait())
         .await
         .expect("previously accepted work can drain")
         .expect("the queued turn completes");
-    tokio::time::timeout(STEP, async {
-        while !mob.handle.member_unmaterialized(&desk) {
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("the running turn drains and the old registration is released");
+    tokio::time::timeout(STEP, release)
+        .await
+        .expect("the running turn drains and the old registration is released")
+        .unwrap();
+    assert!(mob.handle.member_unmaterialized(&desk));
     let receipt = submit(fence).await.unwrap();
+    assert_eq!(receipt.session_id.as_ref(), Some(&session));
     let replay = submit(fence).await.unwrap();
     assert_eq!(replay.work_ref, receipt.work_ref);
     assert!(

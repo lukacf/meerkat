@@ -17,6 +17,10 @@ pub mod transport;
 pub mod webrtc;
 pub mod wire_input;
 
+/// Canonical JSON-RPC method for a browser WebRTC offer. Surfaces can
+/// recognize the method even when this build has no WebRTC transport.
+pub const LIVE_WEBRTC_ANSWER_METHOD: &str = "live/webrtc/answer";
+
 pub use host::{
     DEFAULT_LIVE_TOOL_TIMEOUT, DeltaIdentity, LiveAdapterHost, LiveAdapterHostError,
     LiveAssistantOutputAddress, LiveChannelCloseCommitAuthority, LiveChannelCloseCommitTarget,
@@ -50,9 +54,9 @@ pub use transport::{
 };
 #[cfg(feature = "webrtc")]
 pub use webrtc::{
-    LIVE_WEBRTC_ANSWER_METHOD, LIVE_WEBRTC_ANSWER_PATH, LiveWebrtcAdmittedOffer,
-    LiveWebrtcAnswerAccepted, LiveWebrtcAnswerTransport, LiveWebrtcBindingRequest, LiveWebrtcError,
-    LiveWebrtcState, WebrtcAudioBridge, live_webrtc_router, serve_live_ws_and_webrtc_listener,
+    LIVE_WEBRTC_ANSWER_PATH, LiveWebrtcAdmittedOffer, LiveWebrtcAnswerAccepted,
+    LiveWebrtcAnswerTransport, LiveWebrtcBindingRequest, LiveWebrtcError, LiveWebrtcState,
+    WebrtcAudioBridge, live_webrtc_router, serve_live_ws_and_webrtc_listener,
 };
 pub use wire_input::{
     LiveInputChunkDecodeError, live_input_chunk_decode_rejection, live_input_chunk_from_wire,
@@ -146,6 +150,16 @@ mod e26_dependency_direction {
                 "E26 regression: meerkat-live must not depend on meerkat-runtime"
             );
         }
+    }
+
+    #[test]
+    fn answer_method_name_is_available_in_every_feature_set() {
+        assert_eq!(crate::LIVE_WEBRTC_ANSWER_METHOD, "live/webrtc/answer");
+        #[cfg(feature = "webrtc")]
+        assert_eq!(
+            crate::webrtc::LIVE_WEBRTC_ANSWER_METHOD,
+            crate::LIVE_WEBRTC_ANSWER_METHOD
+        );
     }
 
     #[test]

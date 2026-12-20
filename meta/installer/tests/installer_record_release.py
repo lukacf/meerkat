@@ -20,14 +20,14 @@ Every download is checked first, and nothing downloaded is run before all of
 them have passed:
 
 - the release's four manifest files; index.json names the tag and the version
-  and lists both archives;
-- the rpc gateway and the console gateway archive of the target, each against
+  and lists all three archives;
+- the Linux rpc and console gateways and the Apple silicon rpc gateway, each against
   the one row of checksums.sha256 that names it, each holding exactly one
-  regular member of the expected name;
+  regular member of the expected name. The Mac member is hashed without
+  writing an executable. Only the Linux binaries run;
 - the two gateways' archives of the four targets a package installs for: each
   of the eight is named by exactly one row of the release's two checksum
-  manifests. Only the two of the recorded target are downloaded; of the others
-  the release's rows are recorded;
+  manifests. For the other five archives only the release's rows are recorded;
 - the meerkat-meta wheel, from the index's record of the release, against the
   digest the tree at this ref pins (SDK_WHEEL_SHA256);
 - the release commit: Meta's and Core's tag of the version name one commit.
@@ -52,6 +52,7 @@ release, with no network and no release binary.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -72,12 +73,13 @@ REPOSITORY = "https://github.com/lukacf/meerkat"
 INDEX = "https://pypi.org/pypi/meerkat-meta/{version}/json"
 WHEEL_HOST = "https://files.pythonhosted.org/packages/"
 TARGET = "x86_64-unknown-linux-gnu"
-FORGE_TARGET = "linux-x86_64"
+MAC_TARGET = "aarch64-apple-darwin"
+GUIDE_TARGETS = {TARGET: "linux-x86_64", MAC_TARGET: "macos-arm64"}
 BINARIES = {"rpc_gateway": "meta-rpc-gateway", "meta_gateway": "meta-gateway"}
 MANIFESTS = ("checksums.sha256", "checksums-trailing.sha256", "index.json", "index-trailing.json")
 CHECKSUM_MANIFESTS = ("checksums.sha256", "checksums-trailing.sha256")
 # The targets a package's install_gateway.py can ask a gateway for.
-GATEWAY_TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", TARGET)
+GATEWAY_TARGETS = (MAC_TARGET, "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", TARGET)
 GATEWAY_ARCHIVES_FORMAT = "forge-public-meta-gateway-archives-v1"
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_INDEX_BYTES = 4 * 1024 * 1024
@@ -198,8 +200,7 @@ def gateway_archives(version, manifests):
     """The gateway archives a package can install, each by the digest of the one checksum row that names it.
 
     `manifests` holds the bytes of the release's two checksum manifests by name. Two gateways for four
-    targets make eight archives; a row's name is read as a package's installer reads it. No archive of
-    another target is downloaded: the rows are the release's own statement of their bytes.
+    targets make eight archives. A row's name is read as a package's installer reads it.
     """
     rows = {}
     for manifest in CHECKSUM_MANIFESTS:
@@ -223,7 +224,7 @@ def gateway_archives(version, manifests):
 
 
 def extract_member(archive, name, destination, limit):
-    """Take the one regular member a release archive holds; return its size and SHA-256."""
+    """Check the sole member and return its size and SHA-256. With no destination, only hash it."""
     refusal = Refused(f"{Path(archive).name} does not hold exactly one regular file named {name}." + NOTHING_RUN)
     digest, size = hashlib.sha256(), 0
     try:
@@ -235,20 +236,20 @@ def extract_member(archive, name, destination, limit):
             source = bundle.extractfile(member)
             if source is None:
                 raise refusal
-            with Path(destination).open("xb") as target:
+            with (Path(destination).open("xb") if destination is not None else nullcontext()) as target:
                 while chunk := source.read(1024 * 1024):
                     size += len(chunk)
                     digest.update(chunk)
-                    target.write(chunk)
+                    if target is not None:
+                        target.write(chunk)
             if size != member.size or bundle.next() is not None:
                 raise refusal
-    except (tarfile.TarError, EOFError, OSError):
-        Path(destination).unlink(missing_ok=True)
+    except (Refused, tarfile.TarError, EOFError, OSError):
+        if destination is not None:
+            Path(destination).unlink(missing_ok=True)
         raise refusal from None
-    except Refused:
-        Path(destination).unlink(missing_ok=True)
-        raise
-    os.chmod(destination, 0o700)
+    if destination is not None:
+        os.chmod(destination, 0o700)
     return size, digest.hexdigest()
 
 
@@ -307,9 +308,9 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         raise Refused("The release's index.json does not name this tag and version." + NOTHING_RUN)
     listed = index.get("artifacts")
     checksums = (downloads / "checksums.sha256").read_bytes()
-    binaries = {}
-    for binary, prefix in BINARIES.items():
-        archive = f"{prefix}-{version}-{TARGET}.tar.gz"
+
+    def verify_gateway(binary, target):
+        archive = f"{BINARIES[binary]}-{version}-{target}.tar.gz"
         # The index carries no digests: it says what the release holds, the checksum manifest says which bytes.
         if not isinstance(listed, list) or listed.count(archive) != 1:
             raise Refused(f"The release's index.json must list {archive} exactly once." + NOTHING_RUN)
@@ -317,11 +318,14 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         size, digest = download(base + archive, downloads / archive, MAX_ARCHIVE_BYTES, open_url)
         if digest != expected:
             raise Refused(f"{archive} is not the archive the release's checksums.sha256 lists." + NOTHING_RUN)
-        member_size, member_digest = extract_member(downloads / archive, binary, binaries_folder / binary,
-                                                    MAX_BINARY_BYTES)
-        binaries[binary] = {"archive": archive, "url": base + archive, "archive_size": size,
-                            "archive_sha256": digest, "size": member_size, "sha256": member_digest,
-                            "archive_path": downloads / archive, "path": binaries_folder / binary}
+        destination = binaries_folder / binary if target == TARGET else None
+        member_size, member_digest = extract_member(downloads / archive, binary, destination, MAX_BINARY_BYTES)
+        return {"archive": archive, "url": base + archive, "archive_size": size,
+                "archive_sha256": digest, "size": member_size, "sha256": member_digest,
+                "archive_path": downloads / archive, "path": destination}
+
+    binaries = {binary: verify_gateway(binary, TARGET) for binary in BINARIES}
+    guide_gateways = {TARGET: binaries["rpc_gateway"], MAC_TARGET: verify_gateway("rpc_gateway", MAC_TARGET)}
     gateways = gateway_archives(version, {name: (downloads / name).read_bytes() for name in CHECKSUM_MANIFESTS})
     download(INDEX.format(version=version), downloads / "index-record.json", MAX_INDEX_BYTES, open_url)
     wheel = index_wheel((downloads / "index-record.json").read_bytes(), version)
@@ -338,7 +342,7 @@ def verify_release(tag, work, *, pins, open_url, resolve_tags):
         raise Refused(f"Meta's and Core's tag of {version} do not name one release commit." + NOTHING_RUN)
     return {"tag": tag, "version": version, "target": TARGET, "release": f"{REPOSITORY}/releases/tag/{tag}",
             "commit": commits["meta"], "assets": assets, "manifests": {name: downloads / name for name in MANIFESTS},
-            "binaries": binaries, "gateway_archives": gateways, "wheel": wheel}
+            "binaries": binaries, "guide_gateways": guide_gateways, "gateway_archives": gateways, "wheel": wheel}
 
 
 def clean_environment(environ=None):
@@ -474,18 +478,22 @@ def storage_reports(inputs, snapshot, work, run_tool):
     }
 
 
-def guide_rows(inputs):
-    """The Guide rows of Forge's release inputs, in the form the three input files hold them."""
-    version, rpc, wheel = inputs["version"], inputs["binaries"]["rpc_gateway"], inputs["wheel"]
+def guide_gateway_row(rpc):
+    """The Guide gateway pin, without any runner paths."""
+    return {"url": rpc["url"], "archive_size": rpc["archive_size"], "archive_sha256": rpc["archive_sha256"],
+            "member": "rpc_gateway", "size": rpc["size"], "sha256": rpc["sha256"]}
+
+
+def guide_rows(inputs, target):
+    """The Guide rows of Forge's release inputs for one target."""
+    version, rpc, wheel = inputs["version"], inputs["guide_gateways"][target], inputs["wheel"]
     client = f"guide/{wheel['filename']}"
     return {
-        "target": FORGE_TARGET,
+        "target": GUIDE_TARGETS[target],
         "guide": {"version": version, "core_version": version, "meta_source": inputs["commit"],
                   "core_source": inputs["commit"]},
         "files": {
-            "guide/rpc_gateway": {"url": rpc["url"], "archive_size": rpc["archive_size"],
-                                  "archive_sha256": rpc["archive_sha256"], "member": "rpc_gateway",
-                                  "size": rpc["size"], "sha256": rpc["sha256"]},
+            "guide/rpc_gateway": guide_gateway_row(rpc),
             client: {"url": wheel["url"], "size": wheel["size"], "sha256": wheel["sha256"]}},
         "gateway": "guide/rpc_gateway", "guide_sdk": client}
 
@@ -495,7 +503,9 @@ def fixture_source(inputs, reports):
     version = inputs["version"]
     return {
         "assets": inputs["assets"],
-        "binaries": {TARGET: {binary: entry["size"] for binary, entry in inputs["binaries"].items()}},
+        "binaries": {TARGET: {binary: entry["size"] for binary, entry in inputs["binaries"].items()},
+                     MAC_TARGET: {"rpc_gateway": inputs["guide_gateways"][MAC_TARGET]["size"]}},
+        "guide_gateways": {target: guide_gateway_row(rpc) for target, rpc in inputs["guide_gateways"].items()},
         "release": inputs["release"],
         "storage_reports": {
             "cases": {case: text.format(version=version) for case, text in CASES.items()},
@@ -553,7 +563,9 @@ def record(tag, output, *, environ=None, installer=INSTALLER, pins=None, open_ur
             (staged / fixture_place / "storage-reports" / f"{case}.json").write_text(text)
         (staged / fixture_place / "SOURCE.json").write_text(
             json.dumps(fixture_source(inputs, reports), indent=2, sort_keys=True) + "\n")
-        (staged / "guide-pins.json").write_text(json.dumps(guide_rows(inputs), indent=2) + "\n")
+        for target, label in GUIDE_TARGETS.items():
+            name = "guide-pins.json" if target == TARGET else f"guide-pins-{label}.json"
+            (staged / name).write_text(json.dumps(guide_rows(inputs, target), indent=2) + "\n")
         files = {}
         for path in sorted(item for item in staged.rglob("*") if item.is_file()):
             place = path.relative_to(staged).as_posix()

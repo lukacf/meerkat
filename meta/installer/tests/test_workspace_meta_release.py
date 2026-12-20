@@ -65,9 +65,11 @@ def test_compiled_agent_teams_install_the_release_the_packaged_guide_carries():
 
 
 # The Guide's gateway and client are named in three files: the release inputs, their
-# skeleton, and the stable inputs of one target. The recorded release of the pinned
-# runtime, which is the Guide's release, says what two of their values are.
-GUIDE_INPUTS = (*RELEASE_INPUTS, "release/inputs/linux-x86_64-stable-inputs.json")
+# skeleton, and the stable inputs of one target. Older recordings hold only the
+# archive digest and binary size. New recordings also hold both complete gateway rows.
+CONFIGURED_TARGETS = json.loads((INSTALLER / RELEASE_INPUTS[0]).read_text())["targets"]
+STABLE_INPUTS = {target: f"release/inputs/{target}-stable-inputs.json" for target in CONFIGURED_TARGETS}
+GUIDE_INPUTS = (*RELEASE_INPUTS, *STABLE_INPUTS.values())
 RECORDED_RELEASE = INSTALLER / f"tests/fixtures/meta_release_{public_meta_runtime.VERSION.replace('.', '_')}"
 
 
@@ -86,17 +88,42 @@ def recorded_archive_digests(archive):
     return [digest for digest, name in rows if name.lstrip("*") == archive]
 
 
+def check_recorded_gateway(source, target, gateway):
+    triple = TRIPLES[target]
+    assert gateway["size"] == source["binaries"][triple][gateway["member"]]
+    if "guide_gateways" not in source:
+        assert set(source["binaries"]) == {TRIPLES["linux-x86_64"]}, "only older Linux recordings omit gateway pins"
+        return
+    assert set(source["guide_gateways"]) == set(TRIPLES.values())
+    assert gateway == source["guide_gateways"][triple]
+
+
 @pytest.mark.parametrize("name", GUIDE_INPUTS)
 def test_the_guide_gateway_row_is_the_recorded_release_s_archive_and_binary(name):
-    binaries = json.loads((RECORDED_RELEASE / "SOURCE.json").read_text())["binaries"]
+    source = json.loads((RECORDED_RELEASE / "SOURCE.json").read_text())
     rows = guide_rows(name)
     assert rows
     for target, (gateway, _) in rows.items():
         archive = gateway["url"].rsplit("/", 1)[1]
         # The archive's digest is the one the release's own checksum manifest gives for it.
         assert recorded_archive_digests(archive) == [gateway["archive_sha256"]], (name, target)
-        # The binary's size is the size recorded when the release's archive was unpacked.
-        assert gateway["size"] == binaries[TRIPLES[target]][gateway["member"]], (name, target)
+        check_recorded_gateway(source, target, gateway)
+
+
+@pytest.mark.parametrize("target", TRIPLES)
+def test_a_new_recording_catches_gateway_pin_drift(target):
+    rows = {triple: {"member": "rpc_gateway", "size": 10, "sha256": hashlib.sha256(triple.encode()).hexdigest(),
+                     "archive_size": 20} for triple in TRIPLES.values()}
+    source = {"binaries": {triple: {"rpc_gateway": 10} for triple in TRIPLES.values()},
+              "guide_gateways": rows}
+    row = rows[TRIPLES[target]]
+    check_recorded_gateway(source, target, row)
+    for field, value in (("sha256", "b" * 64), ("size", 12), ("archive_size", 22)):
+        with pytest.raises(AssertionError):
+            check_recorded_gateway(source, target, {**row, field: value})
+    del source["guide_gateways"]
+    with pytest.raises(AssertionError):
+        check_recorded_gateway(source, target, row)
 
 
 @pytest.mark.parametrize("name", GUIDE_INPUTS)
@@ -107,18 +134,12 @@ def test_the_guide_client_row_is_the_wheel_compiled_agent_teams_pin(name):
         assert client["sha256"] == public_meta_runtime.SDK_WHEEL_SHA256, (name, target)
 
 
-def test_the_three_input_files_hold_one_guide_gateway_row_and_one_client_row():
-    # No second record in the tree holds the archive's size, the binary's digest or the wheel's
-    # size, so a value changed in one file shows only against the other two.
-    rows = {name: guide_rows(name) for name in GUIDE_INPUTS}
-    first = rows[GUIDE_INPUTS[0]]
-    shared = set(first)
-    for name in GUIDE_INPUTS[1:]:
-        assert set(rows[name]) <= set(first), name
-        shared &= set(rows[name])
-        for target, pair in rows[name].items():
-            assert pair == first[target], (name, target)
-    assert shared, "no target is in all three files"
+def test_each_configured_target_has_the_same_guide_gateway_and_client_in_all_three_inputs():
+    # This also compares the wheel size and any pins absent from older recordings.
+    release, skeleton = map(guide_rows, RELEASE_INPUTS)
+    assert release and release == skeleton
+    for target, name in STABLE_INPUTS.items():
+        assert guide_rows(name) == {target: release[target]}, name
 
 
 @pytest.fixture

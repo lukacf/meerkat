@@ -22,6 +22,8 @@ import installer_record_release as recorder
 VERSION = "9.9.9"
 TAG = f"meta-v{VERSION}"
 TARGET = "x86_64-unknown-linux-gnu"
+MAC_TARGET = "aarch64-apple-darwin"
+MAC_ARCHIVE = f"meta-rpc-gateway-{VERSION}-{MAC_TARGET}.tar.gz"
 COMMIT = "c" * 40
 HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_SHA": "d" * 40,
           "GITHUB_REF": "refs/heads/refresh"}
@@ -34,7 +36,7 @@ WORKFLOW = REPOSITORY / ".github/workflows/meta-installer-record.yml"
 TOOLS = ("meta-gateway", "meta-repair", "meta-rpc-gateway")
 # What a release lists: three tools for three targets in checksums.sha256, and the Intel macOS and
 # the Windows builds in checksums-trailing.sha256. A package installs the two gateways for four targets.
-CORE_TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", TARGET)
+CORE_TARGETS = (MAC_TARGET, "aarch64-unknown-linux-gnu", TARGET)
 GATEWAY_ARCHIVES = sorted(f"{tool}-{VERSION}-{target}.tar.gz" for tool in ("meta-gateway", "meta-rpc-gateway")
                           for target in (*CORE_TARGETS, "x86_64-apple-darwin"))
 
@@ -75,6 +77,8 @@ class Release:
                          "meta_gateway": b"inert stub of meta_gateway, never executed\n" * 3}
         self.archives = {f"{prefix}-{VERSION}-{TARGET}.tar.gz": tar_gz([(binary, "file", self.binaries[binary])])
                          for binary, prefix in (("rpc_gateway", "meta-rpc-gateway"), ("meta_gateway", "meta-gateway"))}
+        self.mac_rpc = b"inert Mac rpc_gateway, only hashed\n"
+        self.archives[MAC_ARCHIVE] = tar_gz([("rpc_gateway", "file", self.mac_rpc)])
         self.wheel = b"PK inert stub of the client wheel\n"
         self.pins = {"version": VERSION, "wheel_sha256": sha256(self.wheel)}
         self.commits = {"meta": COMMIT, "core": COMMIT}
@@ -219,7 +223,7 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
     release = Release()
     output = record(tmp_path, release)
     assert files_of(output) == sorted([
-        "RECORD.json", "guide-pins.json", CATALOG, GATEWAYS, f"{FIXTURE}/SOURCE.json",
+        "RECORD.json", "guide-pins.json", "guide-pins-macos-arm64.json", CATALOG, GATEWAYS, f"{FIXTURE}/SOURCE.json",
         *(f"{FIXTURE}/{name}" for name in ("checksums.sha256", "checksums-trailing.sha256", "index.json",
                                            "index-trailing.json")),
         *(f"{FIXTURE}/storage-reports/{case}.json" for case in CASES)])
@@ -227,11 +231,12 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
     for name in ("checksums.sha256", "checksums-trailing.sha256", "index.json", "index-trailing.json"):
         assert (output / FIXTURE / name).read_bytes() == release.files[RELEASE + name]
     source = json.loads((output / FIXTURE / "SOURCE.json").read_text())
-    assert sorted(source) == ["assets", "binaries", "release", "storage_reports"]
+    assert sorted(source) == ["assets", "binaries", "guide_gateways", "release", "storage_reports"]
     assert source["assets"]["checksums.sha256"] == {
         "bytes": len(release.files[RELEASE + "checksums.sha256"]),
         "sha256": sha256(release.files[RELEASE + "checksums.sha256"])}
-    assert source["binaries"] == {TARGET: {name: len(content) for name, content in release.binaries.items()}}
+    assert source["binaries"] == {TARGET: {name: len(content) for name, content in release.binaries.items()},
+                                  MAC_TARGET: {"rpc_gateway": len(release.mac_rpc)}}
     assert source["release"] == f"https://github.com/lukacf/meerkat/releases/tag/{TAG}"
     reports = source["storage_reports"]
     assert sorted(reports["recorded"]) == sorted(CASES) == sorted(reports["cases"])
@@ -253,7 +258,8 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
     assert predecessor["errors"][0].count("{state_dir}") == 3
     # The Guide rows of Forge's release inputs, in the form the input files hold them.
     rpc = release.archives[release.archive("rpc_gateway")]
-    assert json.loads((output / "guide-pins.json").read_text()) == {
+    linux = json.loads((output / "guide-pins.json").read_text())
+    assert linux == {
         "target": "linux-x86_64",
         "guide": {"version": VERSION, "core_version": VERSION, "meta_source": COMMIT, "core_source": COMMIT},
         "files": {
@@ -263,6 +269,12 @@ def test_a_recording_writes_the_catalog_the_fixture_and_the_guide_rows(tmp_path)
                                   "sha256": sha256(release.binaries["rpc_gateway"])},
             f"guide/{WHEEL}": {"url": WHEEL_URL, "size": len(release.wheel), "sha256": sha256(release.wheel)}},
         "gateway": "guide/rpc_gateway", "guide_sdk": f"guide/{WHEEL}"}
+    mac = json.loads((output / "guide-pins-macos-arm64.json").read_text())
+    archive = release.archives[MAC_ARCHIVE]
+    mac_rpc = {"url": RELEASE + MAC_ARCHIVE, "archive_size": len(archive), "archive_sha256": sha256(archive),
+               "member": "rpc_gateway", "size": len(release.mac_rpc), "sha256": sha256(release.mac_rpc)}
+    assert mac == {**linux, "target": "macos-arm64", "files": {**linux["files"], "guide/rpc_gateway": mac_rpc}}
+    assert source["guide_gateways"] == {TARGET: linux["files"]["guide/rpc_gateway"], MAC_TARGET: mac_rpc}
     summary = json.loads((output / "RECORD.json").read_text())
     assert (summary["tag"], summary["version"], summary["target"], summary["release_commit"]) == (
         TAG, VERSION, TARGET, COMMIT)
@@ -291,13 +303,12 @@ def test_a_recording_writes_the_gateway_archives_of_every_target_a_package_insta
         "archives": release.gateway_archives()}
     # The place the runtime module names for the release's assets.
     assert value["source"]["release"] == public_meta_runtime.release_url(VERSION)
-    # The two archives of the recorded target were downloaded and checked; the other six are the
-    # release's own rows, and no archive of another target was asked for.
+    # Both Linux gateways and only the Mac rpc_gateway were downloaded. The other five are listed only.
     for binary in ("rpc_gateway", "meta_gateway"):
         assert value["archives"][release.archive(binary)] == sha256(release.archives[release.archive(binary)])
     opened = [event[1] for event in release.events if event[0] == "open"]
     assert [url for url in opened if url.endswith((".tar.gz", ".zip"))] == [
-        RELEASE + release.archive("rpc_gateway"), RELEASE + release.archive("meta_gateway")]
+        RELEASE + release.archive("rpc_gateway"), RELEASE + release.archive("meta_gateway"), RELEASE + MAC_ARCHIVE]
     # Neither a Windows build nor another tool is recorded: no package installs them.
     assert not any("windows" in name or "meta-repair" in name for name in value["archives"])
     assert json.loads((output / "RECORD.json").read_text())["files"][GATEWAYS]["tree"] == "absent"
@@ -318,7 +329,7 @@ def test_a_checksum_row_in_binary_mode_names_its_archive(tmp_path):
     "digest-one-digit-short", "the-recorded-target-also-in-the-trailing-manifest"])
 def test_a_gateway_archive_without_exactly_one_row_refuses_the_recording_before_anything_runs(tmp_path, case):
     release = Release()
-    name = f"meta-rpc-gateway-{VERSION}-aarch64-apple-darwin.tar.gz"
+    name = f"meta-rpc-gateway-{VERSION}-aarch64-unknown-linux-gnu.tar.gz"
     if case == "not-listed":
         del release.core_rows[name]
     elif case == "listed-in-both-manifests":
@@ -370,6 +381,43 @@ def refused(tmp_path, release, **changes):
     output = tmp_path / "record"
     assert not output.exists() or files_of(output) == [], "a refused recording wrote no record"
     return str(error.value)
+
+
+def test_only_the_checked_linux_binaries_are_extracted_for_execution(tmp_path):
+    release = Release()
+    inputs = recorder.verify_release(TAG, tmp_path, pins=release.pins, open_url=release.open_url,
+                                     resolve_tags=release.resolve_tags)
+    assert inputs["guide_gateways"][MAC_TARGET]["path"] is None
+    assert {name: entry["path"].read_bytes() for name, entry in inputs["binaries"].items()} == release.binaries
+    executables = [path.name for path in tmp_path.rglob("*") if path.is_file() and path.stat().st_mode & 0o111]
+    assert sorted(executables) == sorted(release.binaries)
+
+
+@pytest.mark.parametrize("case", ["index-missing", "index-duplicate", "checksum-missing", "checksum-duplicate",
+                                  "duplicate-across-manifests", "wrong-digest", "extra-member", "link", "empty"])
+def test_mac_rpc_must_pass_the_release_checks_before_linux_runs(tmp_path, case):
+    release = Release()
+    if case == "index-missing":
+        release.list_artifacts([name for name in release.archives if name != MAC_ARCHIVE])
+    elif case == "index-duplicate":
+        release.list_artifacts([*release.archives, MAC_ARCHIVE])
+    elif case == "checksum-missing":
+        del release.archives[MAC_ARCHIVE]
+    elif case == "checksum-duplicate":
+        release.files[RELEASE + "checksums.sha256"] += (
+            f"{sha256(release.archives[MAC_ARCHIVE])}  {MAC_ARCHIVE}\n".encode())
+    elif case == "duplicate-across-manifests":
+        release.trailing_rows[MAC_ARCHIVE] = sha256(release.archives[MAC_ARCHIVE])
+    elif case == "wrong-digest":
+        release.files[RELEASE + MAC_ARCHIVE] = release.archives[release.archive("rpc_gateway")]
+    else:
+        members = {"extra-member": [("rpc_gateway", "file", release.mac_rpc), ("extra", "file", b"two")],
+                   "link": [("rpc_gateway", "symlink", "other")], "empty": [("rpc_gateway", "file", b"")]}
+        release.archives[MAC_ARCHIVE] = release.files[RELEASE + MAC_ARCHIVE] = tar_gz(members[case])
+    if case != "checksum-duplicate":
+        release.publish_checksums()
+    message = refused(tmp_path, release)
+    assert MAC_ARCHIVE in message and "Nothing was run" in message
 
 
 @pytest.mark.parametrize("case", [

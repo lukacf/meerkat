@@ -39,7 +39,8 @@ What it does
      builds always run with --redact and --ignore-gitleaks-allow, from an empty working directory,
      with the payload one level below the scan root: no comment, ignore file or rules file inside
      a payload can switch a finding off.
-  3. Compiled files (ELF) are covered by their printable runs (8 or more printable ASCII bytes).
+  3. Compiled files (ELF and Mach-O) are covered by their printable runs (8 or more printable ASCII bytes).
+     A universal Mach-O is scanned as one file, including its headers, padding and every slice.
      Every run a finding touches is scanned again as a unit of its own, and only those findings
      count, so no rule can join the end of one run to the start of the next. Such a finding is
      reported at PATH#strings with the byte offset of the run as its line. The file of the
@@ -107,7 +108,7 @@ Pending list (--pending, optional), schema release-payload-credential-scan/pendi
 
 Unread rule, per build: a file may be unread by a detector build only when it is byte-equal to a
 pinned upstream member; anything else unread REFUSES. A file that starts with a binary signature
-and is not an opened archive or an ELF file, a file that a build's remaining path allowlist
+and is not an opened archive or a recognized compiled file, a file that a build's remaining path allowlist
 skips (both builds, or one build while the other reads it), a file for which a build gives no
 proof of read (below), an archive that could not be opened,
 and an archive member that was not written out (an encrypted, unreadable or unsafe-path member)
@@ -162,6 +163,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,11 +180,17 @@ SCHEMA_REPORT = "release-payload-credential-scan/report/1"
 SCHEMA_UNACCEPTED = "release-payload-credential-scan/unaccepted/1"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 LEAK_EXIT = 42
+# Mach-O magic identifies the byte order and the size of a header or universal archive entry.
+MACHO_THIN = {b"\xce\xfa\xed\xfe": ("<", 28), b"\xfe\xed\xfa\xce": (">", 28),
+              b"\xcf\xfa\xed\xfe": ("<", 32), b"\xfe\xed\xfa\xcf": (">", 32)}
+MACHO_FAT = {b"\xca\xfe\xba\xbe": (">", 20), b"\xbe\xba\xfe\xca": ("<", 20),
+             b"\xca\xfe\xba\xbf": (">", 32), b"\xbf\xba\xfe\xca": ("<", 32)}
 # A file that starts with one of these is not text; the builds do not read it.
 BIN_MAGICS = [(0, b"\x7fELF"), (0, b"%PDF"), (0, b"SQLite format 3\x00"), (0, b"\x00asm"), (0, b"MZ"),
-              (0, b"\xca\xfe\xba\xbe"), (0, b"\xcf\xfa\xed\xfe"), (0, b"wOFF"), (0, b"wOF2"),
+              (0, b"wOFF"), (0, b"wOF2"),
               (0, b"PK\x03\x04"), (0, b"\x1f\x8b"), (0, b"BZh"), (0, b"\xfd7zXZ\x00"), (0, b"\x28\xb5\x2f\xfd"),
               (257, b"ustar"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"Rar!"), (0, b"!<arch>\n")]
+BIN_MAGICS.extend((0, magic) for magic in (*MACHO_THIN, *MACHO_FAT))
 # What the scan writes first in a file of runs that would start like one of them (see signature_led).
 PLAIN_LINE = b"printable runs of a file, one run on a line\n"
 # The scan's proof-of-read line: a made-up name and value that the default rules of both builds report.
@@ -217,6 +225,48 @@ class Usage(Exception):
 
 class Failure(Exception):
     pass
+
+
+def macho_file(stream, head):
+    """Recognize Mach-O headers. Java class files share the universal magic, so require
+    a bounded architecture table and a matching thin header in every slice. Unrecognized
+    binary members retain the unread-file rule. No header controls which bytes we scan."""
+    def thin(data, size, cpu=None):
+        if data[:4] not in MACHO_THIN:
+            return False
+        order, width = MACHO_THIN[data[:4]]
+        if min(size, len(data)) < width:
+            return False
+        arch, _, kind, commands, length = struct.unpack_from(order + "5I", data, 4)
+        return (arch != 0 and (cpu is None or cpu == arch) and kind != 0
+                and (commands != 0 or length == 0) and commands * 8 <= length <= size - width)
+
+    magic = head[:4]
+    if magic not in MACHO_THIN and magic not in MACHO_FAT:
+        return False
+    size = os.fstat(stream.fileno()).st_size
+    if magic in MACHO_THIN:
+        return thin(head, size)
+    if len(head) < 8:
+        return False
+    order, width = MACHO_FAT[magic]
+    count, = struct.unpack_from(order + "I", head, 4)
+    table_end = 8 + count * width
+    if not 1 <= count <= 64 or table_end > size:
+        return False
+    stream.seek(8)
+    table = stream.read(count * width)
+    ranges = []
+    for start in range(0, count * width, width):
+        cpu, _, offset, length = struct.unpack_from(order + ("4I" if width == 20 else "2I2Q"), table, start)
+        if offset < table_end or offset + length > size:
+            return False
+        stream.seek(offset)
+        if not thin(stream.read(32), length, cpu):
+            return False
+        ranges.append((offset, offset + length))
+    ranges.sort()
+    return all(end <= following for (_, end), (following, _) in zip(ranges, ranges[1:]))
 
 
 def signature_led(head):
@@ -679,6 +729,7 @@ class Scan:
         self.artifacts = []
         self.unread_reasons = collections.Counter()
         self.elf_files = 0
+        self.macho_files = 0
         self.sha_cache = {}
         # Proof of read: the size of each file that carries the proof-of-read line while the builds run,
         # the rule ids each build reports for that line alone, and the counts per build.
@@ -970,7 +1021,8 @@ class Scan:
         # What no build reads, and the printable runs of the compiled files.
         sroot = os.path.join(pdir, "strings")
         os.makedirs(os.path.join(sroot, "t"), mode=0o700)
-        elf_by_sha, elf_by_idx = {}, {}
+        runs_by_sha, runs_by_idx = {}, {}
+        macho_files = 0
         files = 0
         # The files of an archive's bytes outside its members: no member, so no acceptance speaks for
         # them. Those the builds read (apart) and those read by their printable runs (binary).
@@ -991,15 +1043,16 @@ class Scan:
                     continue
                 with open(p, "rb") as f:
                     head = f.read(600)
+                    macho = macho_file(f, head)
                 outside = os.path.basename(dirpath) == D.OUTSIDE
-                if head[:4] == b"\x7fELF" or (outside and signature_led(head)):
+                if head[:4] == b"\x7fELF" or macho or (outside and signature_led(head)):
                     # A compiled file, and bytes outside members that start with a binary signature: the
                     # builds do not read them, so their printable runs are read.
                     esha = self.fsha(p)
-                    if esha not in elf_by_sha:
+                    if esha not in runs_by_sha:
                         with open(p, "rb") as f:
                             body = f.read()
-                        offs, idx = [], len(elf_by_sha)
+                        offs, idx = [], len(runs_by_sha)
                         fd = os.open(self.own_file(os.path.join(sroot, "t", "%05d.txt" % idx)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         with os.fdopen(fd, "wb") as f:
                             # The file is the runs, one on a line, from its first byte: a rule that reports
@@ -1021,10 +1074,11 @@ class Scan:
                                 f.write(run.group(0) + b"\n")
                         del body
                         runs_files.append(os.path.join(sroot, "t", "%05d.txt" % idx))
-                        elf_by_sha[esha] = {"idx": idx, "offs": offs, "paths": []}
-                        elf_by_idx[idx] = esha
-                    elf_by_sha[esha]["paths"].append(rel)
+                        runs_by_sha[esha] = {"idx": idx, "offs": offs, "paths": []}
+                        runs_by_idx[idx] = esha
+                    runs_by_sha[esha]["paths"].append(rel)
                     self.elf_files += head[:4] == b"\x7fELF"
+                    macho_files += macho
                     if outside:
                         binary.append(rel)
                     continue
@@ -1045,6 +1099,9 @@ class Scan:
                 cpath, ancestors = canon(rel)
                 self.unread.append((i, cpath, reason, self.fsha(p), ancestors, tree))
 
+        self.macho_files += macho_files
+        # Preserve existing ELF-only report keys. Mixed payloads use one shared set of dumps.
+        run_label = " compiled strings" if macho_files else " ELF strings"
         # While the builds run, the bytes outside members are not in the scan tree, where a build's path
         # allowlist can skip them for the path of their archive: those the builds read lie under
         # numbered names in a directory of their own, the binary ones wait aside. Each is put back at
@@ -1077,12 +1134,12 @@ class Scan:
             more = self.reading(b, oroot, rdir, "-outside") if apart else []
             if apart:
                 self.default_rules_proved(b, oroot, rdir, "-outside")
-            # The printable runs of the ELF files. Pass 1 reads the dumps, one run per line (fast). A rule can
+            # The printable runs of compiled files. Pass 1 reads the dumps, one run per line (fast). A rule can
             # join two neighbouring runs across the line break, so pass 2 reads EVERY run a pass-1 finding
             # touches as a file of its own, and only pass-2 findings count. A pass-1 finding that no single
             # run reproduces is recorded as a method artifact.
             sdata = self.reading(b, sroot, rdir, "-strings")
-            if elf_by_sha:
+            if runs_by_sha:
                 self.default_rules_proved(b, sroot, rdir, "-strings")
             first[b.role] = (data, more, sdata)
         # The second reading: every file that is handed to a build ends with the proof-of-read line.
@@ -1092,7 +1149,7 @@ class Scan:
 
         def of_runs(path):
             """The compiled files whose runs a numbered file of the scan holds."""
-            return elf_by_sha[elf_by_idx[int(os.path.basename(path)[:5])]]["paths"]
+            return runs_by_sha[runs_by_idx[int(os.path.basename(path)[:5])]]["paths"]
 
         for b in builds:
             data, more, sdata = first.pop(b.role)
@@ -1129,15 +1186,15 @@ class Scan:
                 for path in lacking:
                     for erel in of_runs(path):
                         unproven[erel].add(b.label)
-            raw[b.label + " ELF strings (runs joined by line)"] = len(sdata)
+            raw[b.label + run_label + " (runs joined by line)"] = len(sdata)
             touched = collections.defaultdict(set)
             joined = []
             for it in sdata:
                 mfile = re.search(r"/(\d{5})\.txt$", str(it.get("File", "")))
-                if not mfile or int(mfile.group(1)) not in elf_by_idx:
+                if not mfile or int(mfile.group(1)) not in runs_by_idx:
                     raise Failure("a strings finding lies outside the dump directory")
                 idx = int(mfile.group(1))
-                nruns = len(elf_by_sha[elf_by_idx[idx]]["offs"])
+                nruns = len(runs_by_sha[runs_by_idx[idx]]["offs"])
                 sl = number(it, "StartLine")
                 el = max(sl, number(it, "EndLine"))
                 if sl < 1 or sl > nruns:
@@ -1172,15 +1229,15 @@ class Scan:
                 for path in lacking:
                     for erel in of_runs(path):
                         unproven[erel].add(b.label)
-            raw[b.label + " ELF strings (each run alone)"] = len(idata)
+            raw[b.label + run_label + " (each run alone)"] = len(idata)
             iso_hits = set()
             for it in idata:
                 mfile = re.search(r"/(\d{5})-(\d{8})\.txt$", str(it.get("File", "")))
-                if not mfile or int(mfile.group(1)) not in elf_by_idx:
+                if not mfile or int(mfile.group(1)) not in runs_by_idx:
                     raise Failure("an isolated strings finding lies outside the dump directory")
                 idx, ln = int(mfile.group(1)), int(mfile.group(2))
                 rule = str(it.get("RuleID", "?"))
-                ent = elf_by_sha[elf_by_idx[idx]]
+                ent = runs_by_sha[runs_by_idx[idx]]
                 if ln < 1 or ln > len(ent["offs"]):
                     raise Failure("an isolated strings finding has no run")
                 iso_hits.add((idx, rule, ln))
@@ -1193,7 +1250,7 @@ class Scan:
             del idata
             for idx, rule, sl, lo, hi in joined:
                 if not any((idx, rule, ln) in iso_hits for ln in range(lo, hi + 1)):
-                    ent = elf_by_sha[elf_by_idx[idx]]
+                    ent = runs_by_sha[runs_by_idx[idx]]
                     for erel in ent["paths"]:
                         self.artifacts.append((i, b.label, canon(erel)[0], rule, ent["offs"][sl - 1]))
         self.unsealed()
@@ -1382,6 +1439,8 @@ def decide(a, scan, accepted, acc_sha, pend, pend_sha, started, commit, classes,
         out.append("| resolved by class (no rule named) | %d | 0 | 0 | 0 | 0 |" % counts["resolved by class"])
     out.append("")
     out.append("ELF files covered by their printable runs (8 or more printable ASCII bytes, each run a unit of its own): %d" % scan.elf_files)
+    if scan.macho_files:
+        out.append("Mach-O files covered by the same printable-run checks: %d" % scan.macho_files)
     out.append("Proof of read, per build (files handed, read as they are, read behind the line of plain words, unread; "
                "readings of directories as they are, with the proof-of-read line): %s" % "; ".join(
                    "%s: %d, %d, %d, %d; %d, %d" % (label, *proof.values()) for label, proof in scan.read_proof.items()))
@@ -1398,7 +1457,7 @@ def decide(a, scan, accepted, acc_sha, pend, pend_sha, started, commit, classes,
                "no single run reproduces them; not counted, not refused)" % len(scan.artifacts))
     if scan.artifacts:
         out.append("")
-        out.append("| payload | build | ELF path | rule | offset of the run |")
+        out.append("| payload | build | %s path | rule | offset of the run |" % ("compiled" if scan.macho_files else "ELF"))
         out.append("|---|---|---|---|---|")
         for i, blabel, cpath, rule, offset in sorted(scan.artifacts):
             out.append("| p%d | %s | %s | %s | %d |" % (i, blabel, receipt_path(cpath), rule, offset))
@@ -1433,6 +1492,8 @@ def decide(a, scan, accepted, acc_sha, pend, pend_sha, started, commit, classes,
         "elf_files": scan.elf_files, "method_artifacts": len(scan.artifacts),
         "read_proof": scan.read_proof,
     }
+    if scan.macho_files:
+        report["macho_files"] = scan.macho_files
     if classes:
         # A finding resolved by class stays in the numbers: findings.total is the sum of the accepted, the
         # refused and this one count.

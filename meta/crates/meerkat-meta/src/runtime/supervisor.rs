@@ -144,7 +144,7 @@ impl MetaRuntimeHandle {
         modules: Vec<String>,
         timeout: Duration,
     ) -> Result<usize, RuntimeMutationError> {
-        self.module_edits()?.reconcile(modules, timeout)
+        self.module_edits(None)?.reconcile(modules, timeout)
     }
 
     pub fn spawn_member(
@@ -152,17 +152,21 @@ impl MetaRuntimeHandle {
         module_id: &str,
         timeout: Duration,
     ) -> Result<(), RuntimeMutationError> {
-        self.module_edits()?.spawn(module_id, timeout)
+        self.module_edits(None)?.spawn(module_id, timeout)
     }
 
     // Only the runtime can admit a new installation. The exclusive borrow
     // spans discovery edits, every attempt and publication. Shutdown cannot
     // interleave, and a waiter arriving after shutdown cannot reopen intake.
-    fn module_edits(&mut self) -> Result<ModuleEdits<'_>, RuntimeMutationError> {
+    pub(crate) fn module_edits(
+        &mut self,
+        report_reap: Option<fn(ModuleCleanupReapedProcess)>,
+    ) -> Result<ModuleEdits<'_>, RuntimeMutationError> {
         if !self.running {
             return Err(RuntimeMutationError::Stopped);
         }
         Ok(ModuleEdits {
+            report_reap,
             config: &mut self.config,
             options: &self.runtime_options,
             events: &mut self.merged_events,
@@ -178,7 +182,10 @@ impl MetaRuntimeHandle {
 
 /// A borrow from a running host. Bootstrap constructs its initial slots
 /// before there is a runtime handle to borrow.
-struct ModuleEdits<'a> {
+pub(crate) struct ModuleEdits<'a> {
+    // The unified host owns cleanup on behalf of its callers. Direct handle
+    // users collect their own receipts with progress_module_cleanup().
+    report_reap: Option<fn(ModuleCleanupReapedProcess)>,
     config: &'a mut MetaConfig,
     options: &'a RuntimeOptions,
     events: &'a mut Vec<EventEnvelope<UnifiedEvent>>,
@@ -186,7 +193,7 @@ struct ModuleEdits<'a> {
 }
 
 impl ModuleEdits<'_> {
-    fn reconcile(
+    pub(crate) fn reconcile(
         &mut self,
         modules: Vec<String>,
         timeout: Duration,
@@ -216,7 +223,11 @@ impl ModuleEdits<'_> {
         Ok(added)
     }
 
-    fn spawn(&mut self, module_id: &str, timeout: Duration) -> Result<(), RuntimeMutationError> {
+    pub(crate) fn spawn(
+        &mut self,
+        module_id: &str,
+        timeout: Duration,
+    ) -> Result<(), RuntimeMutationError> {
         let module = self
             .config
             .modules
@@ -233,6 +244,14 @@ impl ModuleEdits<'_> {
             .pre_spawn
             .iter()
             .find(|data| data.module_id == module_id);
+
+        // Only progress an existing owner before an explicit start. The
+        // supervisor still decides whether a fresh attempt is admissible.
+        if let Some(report) = self.report_reap {
+            for receipt in self.slots.retained.progress_matching(Some(module_id)) {
+                report(receipt);
+            }
+        }
 
         let start = self
             .slots

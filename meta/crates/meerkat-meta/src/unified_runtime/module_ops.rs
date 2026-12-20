@@ -36,6 +36,14 @@ where
     })
 }
 
+fn report_module_reap(receipt: crate::ModuleCleanupReapedProcess) {
+    tracing::debug!(
+        module_id = %receipt.module_id,
+        process_id = receipt.process_id,
+        "confirmed module cleanup before restart"
+    );
+}
+
 impl UnifiedRuntime {
     pub async fn module_is_running(&self) -> bool {
         self.module_runtime.lock().await.is_running()
@@ -45,14 +53,17 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.loaded_modules()
     }
 
-    /// Reconcile modules — runs blocking subprocess I/O via `block_in_place`.
+    /// Reconcile modules on a dedicated blocking thread.
     pub async fn reconcile_modules(
         &self,
         modules: Vec<String>,
         timeout: Duration,
     ) -> Result<usize, RuntimeMutationError> {
         let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.reconcile_modules(modules, timeout))
+        run_blocking(|| {
+            rt.module_edits(Some(report_module_reap))?
+                .reconcile(modules, timeout)
+        })
     }
 
     /// Resolve routing — runs blocking MCP boundary call via `block_in_place`.
@@ -589,7 +600,10 @@ impl UnifiedRuntime {
         timeout: Duration,
     ) -> Result<(), RuntimeMutationError> {
         let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.spawn_member(module_id, timeout))
+        run_blocking(|| {
+            rt.module_edits(Some(report_module_reap))?
+                .spawn(module_id, timeout)
+        })
     }
 
     /// Route a module call — runs blocking MCP boundary call via `block_in_place`.

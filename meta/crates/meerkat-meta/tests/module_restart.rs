@@ -834,3 +834,112 @@ fn new_starts_cannot_outrun_the_same_modules_cleanup() {
     assert_eq!(runtime.loaded_modules(), vec!["independent", "retry"]);
     assert_eq!(runtime.shutdown().orphan_processes, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_rpc_retries_reap_only_the_requested_module_before_relaunch() {
+    use meerkat_meta::{UnifiedRuntime, handle_unified_rpc_json};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    async fn cleanup(host: &UnifiedRuntime) -> meerkat_meta::ModuleCleanupObservation {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(observation) = host.try_module_cleanup_observation() {
+                    return observation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("module runtime remained busy")
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let module = |id: &str| {
+        // A zombie still answers kill -0. Check from the replacement itself
+        // so a reap after publication cannot make a premature launch pass.
+        let script = r#"starts='__STARTS__'
+            if [ ! -f "$starts" ]; then
+                echo $$ > "$starts"
+                printf '%s\n' 'invalid'
+            else
+                read -r previous < "$starts"
+                echo $$ >> "$starts"
+                if kill -0 "$previous" 2>/dev/null; then exit 1; fi
+                printf '%s\n' '{"event_id":"ready-__ID__","source":"module","timestamp_ms":1,"event":{"kind":"module","module":"__ID__","event_type":"ready","payload":{}}}'
+            fi
+            exec sleep 30"#
+            .replace("__STARTS__", &dir.path().join(id).display().to_string())
+            .replace("__ID__", id);
+        shell_module(id, &script, RestartPolicy::Never)
+    };
+    let config = MetaConfig {
+        modules: vec![module("first"), module("second")],
+        discovery: DiscoverySpec {
+            namespace: "rpc-retry".into(),
+            modules: vec![],
+        },
+        pre_spawn: vec![],
+    };
+    let definition = meerkat_mob::MobDefinition::from_toml(
+        r#"[mob]
+id = "module-retry"
+[profiles.default]
+model = "gpt-5.5"
+external_addressable = true
+"#,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(2);
+    let host = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(definition)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .module_config(config)
+            .runtime_options(RuntimeOptions {
+                supervisor_test_force_terminate_failure: true,
+                ..RuntimeOptions::default()
+            })
+            .timeout(timeout)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    for id in ["first", "second"] {
+        assert!(host.spawn_member(id, timeout).await.is_err());
+    }
+    let retained = cleanup(&host).await.outstanding;
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().all(|child| !child.kill_sent));
+
+    for (id, method, params) in [
+        ("first", "meta/spawn_member", json!({"module_id": "first"})),
+        ("second", "meta/reconcile", json!({"modules": ["second"]})),
+    ] {
+        let request =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = handle_unified_rpc_json(&host, &request, timeout, None, None).await;
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            if reply["result"]["accepted"] == true {
+                break;
+            }
+            assert!(raw.contains("CleanupUnconfirmed"), "{raw}");
+            assert!(Instant::now() < deadline, "cleanup did not advance: {raw}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let starts = std::fs::read_to_string(dir.path().join(id)).unwrap();
+        assert_eq!(starts.lines().count(), 2);
+        assert!(host.loaded_modules().await.contains(&id.to_string()));
+        if id == "first" {
+            let pending = cleanup(&host).await.outstanding;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].module_id, "second");
+            assert!(!pending[0].kill_sent);
+        }
+    }
+    assert_eq!(cleanup(&host).await.phase, ModuleCleanupPhase::Settled);
+    assert_eq!(host.shutdown().await.module_shutdown.orphan_processes, 0);
+}

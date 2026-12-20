@@ -291,7 +291,7 @@ impl RetainedModuleCleanup {
     }
 
     /// Direct observation of cleanup custody. Only a confirmed reap
-    /// releases the process. A start must leave that receipt for progress().
+    /// releases the process. Observation never consumes the receipt.
     pub(super) fn unconfirmed_child(&self, module_id: &str) -> Option<u32> {
         self.processes
             .iter()
@@ -325,8 +325,19 @@ impl RetainedModuleCleanup {
     /// One non-blocking step for every retained process; confirmed reaps
     /// leave the retained set and are reported once.
     pub(super) fn progress(&mut self) -> ModuleCleanupObservation {
+        let reaped = self.progress_matching(None);
+        self.observation(reaped)
+    }
+
+    pub(super) fn progress_matching(
+        &mut self,
+        module_id: Option<&str>,
+    ) -> Vec<ModuleCleanupReapedProcess> {
         let mut reaped = Vec::new();
         self.processes.retain_mut(|process| {
+            if module_id.is_some_and(|id| id != process.module_id) {
+                return true;
+            }
             if process.progress_cleanup() {
                 reaped.push(process.reaped());
                 false
@@ -334,7 +345,7 @@ impl RetainedModuleCleanup {
                 true
             }
         });
-        self.observation(reaped)
+        reaped
     }
 }
 

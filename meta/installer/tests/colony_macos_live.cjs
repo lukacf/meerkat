@@ -1,5 +1,5 @@
 // Run only on an ephemeral host with an authenticated, unpacked candidate.
-// The Actions workflow verifies the exact build and registers the macOS opener.
+// The Actions workflow verifies the exact build and prepares the macOS test viewer.
 // Linux rehearsal uses a private GIO desktop, as in colony_guide_live.cjs.
 // On Linux, COLONY_LIVE_CONFIG can select an existing Anthropic team config.
 // COLONY_GUIDE_CONFIG defaults to the same file and COLONY_GUIDE_BINDING to
@@ -396,7 +396,15 @@ async function exercise(browser, binary, root) {
     args.push('--guide-host', guideFile, provider, model, process.env.COLONY_GUIDE_BINDING || 'global:live',
       '--colony-config', config);
   }
-  const launch = () => spawn(binary, args, { env, cwd: root, stdio: 'ignore' });
+  const launch = () => {
+    if (!mac) return spawn(binary, args, { env, cwd: root, stdio: 'ignore' });
+    const viewer = resolve(__dirname, '../../scripts/colony-macos-live.py');
+    return spawn(env.PYTHON_BIN, ['-I', '-B', '-S', viewer, 'launch', binary, ...args], {
+      env: { ...env, RUNNER_ENVIRONMENT: process.env.RUNNER_ENVIRONMENT,
+        GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY, RUNNER_TEMP: process.env.RUNNER_TEMP },
+      cwd: root, stdio: 'ignore',
+    });
+  };
   let child, exited, page;
   async function start() {
     child = launch();

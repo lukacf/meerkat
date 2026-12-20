@@ -1,9 +1,11 @@
-"""Direct Launch Services HTML opens to an isolated GitHub runner's test browser.
+"""Exercise a verified Forge download with a designated test viewer on macOS.
 
-Run before and after the live step, without credentials. The packaged launcher
-uses /usr/bin/open with a single-use private HTML file. Hand its path to the
-browser without reading the file, intercepting HTTP or modifying the download.
+The hosted runner disallows changing the default HTML handler. Probe normal
+desktop launch with an inert file. For the operator exercise, supply only the
+viewer choice to open. The package still creates and owns its browser session.
 """
+import asyncio
+import importlib.util
 import os
 from pathlib import Path
 import plistlib
@@ -13,57 +15,10 @@ import time
 import uuid
 
 
-# Query the effective application for a real HTML file. A fresh runner can
-# resolve a viewer without having an explicit public.html role preference.
-def compile_helper(folder):
-    subprocess.run(["/usr/bin/clang", "-framework", "AppKit", "-framework", "CoreServices",
-                    "-fobjc-arc", "-x", "objective-c", "-", "-o", folder / "viewer"], input=r"""
-#import <AppKit/AppKit.h>
-#import <CoreServices/CoreServices.h>
-
-int main(int argc, const char *argv[]) {
-    @autoreleasepool {
-        if (argc != 3) return 2;
-        NSString *value = [NSString stringWithUTF8String:argv[2]];
-        NSURL *url = [NSURL fileURLWithPath:value];
-        if (!strcmp(argv[1], "register"))
-            return LSRegisterURL((__bridge CFURLRef)url, true) != noErr;
-        if (!strcmp(argv[1], "set"))
-            return LSSetDefaultRoleHandlerForContentType(CFSTR("public.html"), kLSRolesViewer,
-                (__bridge CFStringRef)value) != noErr;
-        if (strcmp(argv[1], "get")) return 2;
-        NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:url];
-        NSString *identifier = app ? [NSBundle bundleWithURL:app].bundleIdentifier : nil;
-        if (!identifier.length) return 1;
-        puts(identifier.UTF8String);
-        return 0;
-    }
-}
-""", text=True, check=True)
-
-
-def viewer(folder, action, value):
-    return subprocess.run([folder / "viewer", action, value], text=True,
-                          stdout=subprocess.PIPE, check=True, timeout=20).stdout.strip()
-
-
-def set_handler(folder, identifier):
-    viewer(folder, "set", identifier)
-    for _ in range(50):
-        if viewer(folder, "get", folder / "check.html").casefold() == identifier.casefold():
-            return
-        time.sleep(0.1)
-    raise RuntimeError("Launch Services did not select the requested HTML viewer")
-
-
 def prepare(folder):
     folder.mkdir(mode=0o700)
-    compile_helper(folder)
     probe = folder / "check.html"
     probe.write_text("<title>Browser check</title>")
-    previous = viewer(folder, "get", probe)
-    if not previous or not all(c.isalnum() or c in ".-_" for c in previous):
-        raise RuntimeError("Cannot identify the existing HTML viewer")
     app = folder / "ColonyViewer.app"
     # An open-document event can be sent to an already running app. Publish
     # only complete paths and let the driver validate their owner and location.
@@ -83,17 +38,15 @@ def prepare(folder):
         {"CFBundleTypeName": "HTML", "CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.html"]}])
     info.write_bytes(plistlib.dumps(data))
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
-    viewer(folder, "register", app)
-    (folder / "previous").write_text(previous)
-    set_handler(folder, identifier)
-
-    # Check the exact file URI launch before providing any model access.
+    # Exercise the system default with no model or session data, then
+    # verify delivery via the explicit viewer used for browser automation.
     home = folder / "test-home"
     home.mkdir(mode=0o700)
-    subprocess.run(["/usr/bin/open", probe.as_uri()], check=True, timeout=15,
-                   env={"HOME": str(home), "USER": os.environ["USER"],
-                        "LANG": "en_US.UTF-8", "PATH": os.defpath},
-                   stdin=subprocess.DEVNULL, start_new_session=True)
+    for options in ([], ["-a", str(app)]):
+        subprocess.run(["/usr/bin/open", *options, probe.as_uri()], check=True, timeout=15,
+                       env={"HOME": str(home), "USER": os.environ["USER"],
+                            "LANG": "en_US.UTF-8", "PATH": os.defpath},
+                       stdin=subprocess.DEVNULL, start_new_session=True)
     opened = folder / "open"
     for _ in range(150):
         if opened.is_file() and Path(opened.read_text()).resolve() == probe:
@@ -103,6 +56,35 @@ def prepare(folder):
     raise RuntimeError("The HTML viewer did not receive the test document")
 
 
+def launch(folder, entry):
+    # Run the installed Python entry point in the same isolated mode as
+    # meta-forge. Authenticate files before importing anything from the bundle.
+    if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+        sys.exit("Expected isolated Python")
+    bundle = entry.parent
+    if bundle.parent != folder.parent / "unpacked" or entry.name != "meta-forge":
+        sys.exit("Expected the runner's verified download")
+    spec = importlib.util.spec_from_file_location("colony_entry", bundle / "launch.py")
+    package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+    package.verify_bundle(bundle)
+    sys.path.extend([str(bundle), str(bundle / "python")])
+    from launchkit import colony_browser_session as session
+
+    async def open_in_viewer(path):
+        env = {k: os.environ[k] for k in ("HOME", "LANG", "USER") if k in os.environ}
+        env["PATH"] = os.defpath
+        null = asyncio.subprocess.DEVNULL
+        process = await asyncio.create_subprocess_exec(
+            "/usr/bin/open", "-a", str(folder / "ColonyViewer.app"), path.as_uri(),
+            env=env, stdin=null, stdout=null, stderr=null, start_new_session=True)
+        return await asyncio.wait_for(process.wait(), 15) == 0
+
+    session._open_file = open_in_viewer
+    sys.argv = [str(bundle / "launch.py"), *sys.argv[3:]]
+    package.main()
+
+
 if __name__ == "__main__":
     if not (sys.platform == "darwin" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "lukacf/meerkat"):
@@ -110,7 +92,7 @@ if __name__ == "__main__":
     root = Path(os.environ["RUNNER_TEMP"]).resolve() / "colony-opener"
     if sys.argv[1:] == ["prepare"]:
         prepare(root)
-    elif sys.argv[1:] == ["restore"]:
-        set_handler(root, (root / "previous").read_text())
+    elif sys.argv[1:2] == ["launch"]:
+        launch(root, Path(sys.argv[2]).resolve(strict=True))
     else:
-        sys.exit("Expected prepare or restore")
+        sys.exit("Expected prepare or launch")

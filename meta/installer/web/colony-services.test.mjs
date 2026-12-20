@@ -4064,3 +4064,25 @@ test("same-epoch installation changes retire an open Finder review, suggestion a
   assert.ok(document.body.textContent.includes(replacement.receipt_sha256));
   assert.equal(document.querySelector('[type="checkbox"]').checked, false);
 });
+
+test("a kept manual listing reaches only its copied read at the same host revision", async t => {
+  const { render, click, button, edit, calls } = await mount(t);
+  const draft = { manual: true, identity: localRead.member, operation: localRead.operation,
+    resource: localRead.resource, purpose: localRead.purpose };
+  for (const [listing, label] of [[registryLead, "Use this address"], [bundle, "Review kept package"]]) {
+    const hint = { ...draft, registryLead: listing };
+    for (const change of ["purpose", "epoch", "listing", "none"]) {
+      await render({ ...noSlots, allow_packages: true }, hint);
+      await click(copyRead);
+      if (change === "purpose") await edit("Purpose", "other");
+      await click("Choose a source", {});
+      assert.deepEqual(calls.at(-1), { action: "extend_read", ...localRead,
+        ...(change === "purpose" && { purpose: "other" }) });
+      const addition = { ...extending.addition, ...(change === "epoch" && { epoch: "10" }),
+        extension: { ...extension, ...(change === "purpose" && { purpose: "other" }) } };
+      await render({ ...packageServices, addition }, change === "listing"
+        ? { ...hint, registryLead: { ...listing, version: "99" } } : hint);
+      assert.equal(!!button(label), change === "none", label + " " + change);
+    }
+  }
+});

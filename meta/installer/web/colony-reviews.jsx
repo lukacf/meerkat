@@ -227,11 +227,25 @@ function registryCount(n) {
   return Number.isInteger(n) && n >= 0 && n <= 8;
 }
 
+function RunningSource({ scope, disabled, lookup, lead, keep }) {
+  const [search, setSearch] = useState({});
+  return <fieldset disabled={disabled} className="colony-running-registry">
+    {lead?.archive_url ? <>
+      <p>Kept for setup · Unverified MCPB package</p>
+      <RegistryPackage item={lead} />
+      <button type="button" className="setup-action" onClick={() => keep(null)}>Remove package</button>
+    </> : lead ? <>
+      <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
+      {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} run={lookup.run} />}
+      <button type="button" className="setup-action" onClick={() => keep(null)}>Remove address</button>
+    </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
+      update={registry => setSearch({ scope, registry })} select={keep}
+      run={lookup.run} remaining={lookup.remaining} />}
+  </fieldset>;
+}
+
 function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, repeated = false }) {
   const lookup = React.useContext(RunningRegistry);
-  const [search, setSearch] = useState({});
-  const supported = !!lookup;
-  useEffect(() => { if (!supported) setSearch({}); }, [supported]);
   const { identity, operation, resource, purpose, public_search } = scope;
   const key = JSON.stringify([kind, origin, identity, operation, resource, purpose, public_search]);
   const lead = lookup?.kept.get(key)?.item;
@@ -246,19 +260,8 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, rep
       <p>Check for private details before sharing. Nothing has been sent to Finder.</p>
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
-    {onPrepareRead && lookup && <fieldset disabled={disabled} className="colony-running-registry">
-      {lead?.archive_url ? <>
-        <p>Kept for setup · Unverified MCPB package</p>
-        <RegistryPackage item={lead} />
-        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove package</button>
-      </> : lead ? <>
-        <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
-        {lookup.preview && <PublicPreview key={JSON.stringify([key, lead.endpoint])} url={lead.endpoint} run={lookup.run} />}
-        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove address</button>
-      </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
-        update={registry => setSearch({ scope, registry })} select={item => lookup.keep(key, item, origin?.[0])}
-        run={lookup.run} remaining={lookup.remaining} />}
-    </fieldset>}
+    {onPrepareRead && lookup && <RunningSource key={key} scope={scope} disabled={disabled} lookup={lookup}
+      lead={lead} keep={item => lookup.keep(key, item, origin?.[0])} />}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
       aria-label={proposed ? `Review stop for proposed read · ${identity} · ${origin[1]}` : undefined}
       onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && { registryLead: lead }) })}>
@@ -454,17 +457,28 @@ function MemberServices({ identity, origin, controls, disabled, onPrepareRead, s
 
 function ManualRead({ identity, controls, disabled, onPrepareRead }) {
   const [names, setNames] = useState({ operation: "", resource: "", purpose: "" });
+  const lookup = React.useContext(RunningRegistry);
+  const [lead, keep] = useState(null);
   const draft = { manual: true, identity, ...names };
   const conflict = readConflict(draft, controls.reads, controls.missing_reads);
+  const valid = !conflict && validManualRead(draft);
+  // The operator can edit this scope. Discard the selection even if they
+  // later restore the old names. The draft itself lasts only while open.
+  function change(next) {
+    keep(null);
+    setNames(next);
+  }
   return <>
     <p>Add a new optional read for <strong><bdi>{identity}</bdi></strong> on this computer.
       The host must check the scope after stopping.</p>
     <fieldset disabled={disabled}>
-      <ReadNames names={names} change={setNames} />
+      <ReadNames names={names} change={change} />
       {conflict && <p role="alert">{conflict}</p>}
+      {valid && lookup && <RunningSource key={JSON.stringify(names)} scope={names} disabled={disabled}
+        lookup={lookup} lead={lead} keep={keep} />}
       <SetupNotice canPrepare />
-      <button type="button" className="setup-action" disabled={disabled || !!conflict || !validManualRead(draft)}
-        onClick={() => onPrepareRead(draft)}>Review stop for new read</button>
+      <button type="button" className="setup-action" disabled={disabled || !valid}
+        onClick={() => onPrepareRead(lookup && lead ? { ...draft, registryLead: lead } : draft)}>Review stop for new read</button>
     </fieldset>
   </>;
 }

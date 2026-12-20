@@ -3428,3 +3428,46 @@ test("listing for another read retires the previous operation selector on the sa
   assert.ok(document.querySelector(local + preview + " select"));
   assert.equal(document.querySelector(upstream + " select") === null, true);
 });
+
+test("a manual read can check a registry result while running, bound to the exact draft", async t => {
+  const selections = [];
+  const { click, edit, document, button, text, calls } = await mount(t, command => {
+    if (command.action === "controls") return { ...runs, missing_reads: [], registry_remaining: 8, preview_public: true };
+    if (command.action === "run_results") return results;
+    if (command.action === "registry") return { registry_remaining: 7, listings: [runningLead] };
+    if (command.action === "discover") return mapListing;
+    if (command.action === "inspect") return mapDetails;
+    assert.fail(command.action);
+  }, false, scope => selections.push(scope));
+  const stop = "Review stop for new read";
+  await click("View results");
+  const draft = button(stop).closest("details");
+  await act(async () => draft.querySelector("summary").click());
+  const field = placeholder => `details[open] input[placeholder="${placeholder}"]`;
+  await edit(field("documents.read"), "maps.read");
+  await edit(field("learn-docs"), "routes");
+  assert.ok(!draft.querySelector(".colony-running-registry"));
+  await edit(field("fact-check"), "report");
+  const search = "details[open] .colony-running-registry input";
+  assert.equal(document.querySelector(search)?.value, "");
+  await edit(search, "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  await edit(preview + " select", mapDetails.operation);
+  await click("Preview tool definition");
+  assert.ok(text().includes(mapDetails.definition_sha256));
+  assert.deepEqual(selections, []);
+  await click(stop);
+  const manual = { manual: true, identity: outputs[0].member, operation: "maps.read", resource: "routes", purpose: "report" };
+  assert.deepEqual(selections, [{ ...manual, registryLead: runningLead }]);
+  await edit(field("fact-check"), "other");
+  await edit(field("fact-check"), "report");
+  assert.equal(document.querySelector(search).value, "");
+  assert.ok(!draft.textContent.includes(runningLead.endpoint));
+  await click(stop);
+  assert.deepEqual(selections.at(-1), manual);
+  assert.deepEqual(calls.slice(2), [{ action: "registry", keyword: "maps", confirm: "search" }, previewCommand,
+    { action: "inspect", url: runningLead.endpoint, operation: mapDetails.operation, inventory_id: mapListing.inventory_id }]);
+});

@@ -714,11 +714,17 @@ a workflow. Private revisions have a separate review and cannot be copied.
 If the result describes missing access without a recognized request,
 open **Missing a service?** under the step that needs it. Check configured
 and planned reads first. For a new read, enter the operation, resource
-and purpose. Choose **Review stop for new read**.
+and purpose. Once the names are valid, you can choose **Find a public
+server or package before stopping**. Review the keyword before searching.
+You can keep a result and check a public server’s tools as described above.
+Changing any name or closing the results clears this draft’s selection.
+
+Choose **Review stop for new read** when you are ready.
 Check the member and any active work before stopping. Stay in the same
 window for **Review restart** and **Copy to new read**. You can edit
-the draft before the host checks it. Grant access separately after
-deployment.
+the draft before the host checks it. A kept result appears only for the
+same member, operation, resource and purpose at the same host revision.
+Review the source before deploying. Grant access separately after deployment.
 
 If the member described a need in chat or you have no suggestion to copy,
 enter the read yourself.

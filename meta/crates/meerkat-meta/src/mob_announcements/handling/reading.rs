@@ -74,9 +74,12 @@ impl InputReading {
             .and_then(|v| serde_json::from_value(v).ok());
         let terminal = match fields.remove("terminal_outcome") {
             None | Some(Value::Null) => Ok(None),
-            Some(value) => serde_json::from_value::<End>(value)
+            // The peer contract requires a tagged object. Serde also
+            // accepts positional arrays for internally tagged variants.
+            Some(value @ Value::Object(_)) => serde_json::from_value::<End>(value)
                 .map(Some)
                 .map_err(|_| ()),
+            Some(_) => Err(()),
         };
         let receipt = match fields.remove("completion") {
             // The peer contract pairs a terminal with an explicit null
@@ -391,6 +394,23 @@ mod reading_tests {
                 classify(&InputReading::from_peer(frame)),
                 Probe::Record(HandlingRead::Unknown),
             );
+        }
+    }
+
+    #[test]
+    fn a_peer_terminal_outcome_requires_a_tagged_object() {
+        for completion in [json!("completed"), Value::Null] {
+            for terminal in [json!(["consumed"]), json!("consumed"), json!(true)] {
+                let frame = json!({
+                    "phase": "consumed",
+                    "terminal_outcome": terminal,
+                    "completion": completion,
+                });
+                assert_eq!(
+                    classify(&InputReading::from_peer(frame)),
+                    Probe::Record(HandlingRead::Unknown),
+                );
+            }
         }
     }
 

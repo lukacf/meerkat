@@ -74,7 +74,7 @@ pub(crate) struct Select {
 }
 
 impl Discover {
-    pub(in super::super) async fn preview(mut self, node: &Path) -> Result<(Step, Value)> {
+    pub(crate) async fn preview(mut self, node: &Path) -> Result<(Step, Value)> {
         validate_input(
             &self.archive_url,
             &self.confirm,

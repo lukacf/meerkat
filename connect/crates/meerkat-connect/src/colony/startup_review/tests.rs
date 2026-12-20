@@ -712,6 +712,182 @@ async fn public_discovery_obeys_the_destination_host_before_touching_any_service
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let project = "stopped-live-reads";
+    let mut source: Value =
+        serde_json::from_str(&std::str::from_utf8(TEAM)?.replace(PROJECT, project))?;
+    source["requirements"]["needs"] = json!([]);
+    let optional = source["requirements"]["may_request"]
+        .as_array_mut()
+        .unwrap();
+    let mut second = optional[0].clone();
+    second["resource"] = json!("meeting-notes");
+    optional.push(second);
+    let bytes = serde_json::to_vec(&source)?;
+    let team = PortableTeam::parse(project, &bytes)?;
+    let config = Config::default();
+    let mut initial = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    Box::pin(initial.act(&team, &bytes, &config, root, Action::Skip {})).await?;
+    let files = initial.files(root)?;
+    let host = initial
+        .deployment(project, &bytes, &config, &files, None)?
+        .with_live_reads();
+    let local = Box::pin(host.open_reviewed(root, None, |_| panic!("unexpected account"))).await?;
+    let runtime = Box::pin(local.prepared.builder.build()).await?;
+    drop(local.live_reads);
+    assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    drop(runtime);
+
+    let mut stale = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let prior = Box::pin(stale.checked_live_revision(project, &bytes, &config, root)).await?;
+    assert_eq!(prior, 0);
+    let mut stale_file = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let bindings = stale_file.view(&team, &config)?["addition"]["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|read| {
+            if read["resource"] == "meeting-notes" {
+                Binding::Text {
+                    text: "unrelated file".into(),
+                }
+            } else {
+                Binding::Skip {}
+            }
+        })
+        .collect();
+    let pending =
+        Box::pin(stale_file.act(&team, &bytes, &config, root, Action::Prepare { bindings }))
+            .await?;
+    let host = stale.deployment(project, &bytes, &config, &files, None)?;
+    let resumed =
+        Box::pin(host.resume_selected(root, &local.selection, |_| panic!("unexpected account")))
+            .await?;
+    let runtime = Box::pin(resumed.prepared.builder.build()).await?;
+    let live = resumed.live_reads.unwrap();
+    for resource in ["project-documents", "new-live-scope"] {
+        let binding = live.preview(
+            "researcher:main",
+            "documents.read",
+            resource,
+            "decision-context",
+            json!({
+                "url":"https://docs.example.org/private-path", "raw_operation":"search_docs",
+                "public_arguments":{"query":"private-query"}, "public_result_kib":16,
+                "public_definition_sha256":ContentDigest::of_bytes(b"reviewed"),
+            }),
+        )?;
+        live.commit(binding).await?;
+    }
+    drop(live);
+    assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    drop(runtime);
+
+    let mut stopped = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let view = stopped.view(&team, &config)?;
+    assert_eq!(
+        view["addition"]["epoch"],
+        stale.view(&team, &config)?["addition"]["epoch"]
+    );
+    // The live inventory changed without altering the generation, epoch
+    // or pinned files. Reject a stale planner and an already issued receipt.
+    stale.verify_selection(Some(&local.selection), &[])?;
+    assert!(
+        Box::pin(stale.checked_live_revision(project, &bytes, &config, root))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        Box::pin(stopped.checked_live_revision(project, &bytes, &config, root)).await?,
+        2
+    );
+    let launch = stale
+        .deployment(project, &bytes, &config, &files, None)?
+        .expect_live_revision(prior);
+    let result = Box::pin(launch.open_reviewed(root, Some(&local.selection), |_| {
+        panic!("unexpected account")
+    }))
+    .await;
+    assert!(matches!(
+        result
+            .err()
+            .unwrap()
+            .downcast_ref::<meerkat_connect::portable::selection::SelectionError>(),
+        Some(meerkat_connect::portable::selection::SelectionError::Conflict)
+    ));
+    // Even an unrelated stopped-file approval must be based on the
+    // inventory shown to its operator. No new file or pin is saved.
+    let authorize_file = Action::Authorize {
+        review_id: serde_json::from_value(pending["review_id"].clone())?,
+        destination_sha256: serde_json::from_value(pending["destination_sha256"].clone())?,
+        confirm: format!("apply {}", pending["epoch"].as_str().unwrap()),
+    };
+    let error = Box::pin(stale_file.act(&team, &bytes, &config, root, authorize_file))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The live reads changed. Review the deployment again."
+    );
+    assert!(!root.join("reads").exists());
+    assert_eq!(view["addition"]["missing"].as_array().unwrap().len(), 1);
+    assert_eq!(view["addition"]["missing"][0]["resource"], "meeting-notes");
+    let saved = view["saved_sources"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0]["resource"], "project-documents");
+    assert_eq!(saved[1]["resource"], "new-live-scope");
+    assert_eq!(saved[0]["origin"], "https://docs.example.org");
+    for private in ["private-path", "private-query", "public_arguments"] {
+        assert!(!view["saved_sources"].to_string().contains(private));
+    }
+
+    // A prior package review must expire even though no file or epoch changed.
+    let install = Action::InstallPackage {
+        review_id: Uuid::new_v4(),
+        review_sha256: ContentDigest::of_bytes(b"old review"),
+        confirm: String::new(),
+    };
+    let error = Box::pin(stale.act(&team, &bytes, &config, root, install))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Review the current stopped team again.");
+    let duplicate = Action::ExtendRead {
+        member: Id::new("researcher:main")?,
+        operation: Id::new("documents.read")?,
+        resource: Id::new("new-live-scope")?,
+        purpose: Id::new("different-purpose")?,
+    };
+    assert!(
+        Box::pin(stopped.act(&team, &bytes, &config, root, duplicate))
+            .await
+            .is_err()
+    );
+    let choice = Action::Prepare {
+        bindings: vec![Binding::Text {
+            text: "local evidence".into(),
+        }],
+    };
+    let preview = Box::pin(stopped.act(&team, &bytes, &config, root, choice)).await?;
+    assert_eq!(
+        preview["review"]["snapshots"][0]["resource"],
+        "meeting-notes"
+    );
+    let confirm = Action::Authorize {
+        review_id: serde_json::from_value(preview["review_id"].clone())?,
+        destination_sha256: serde_json::from_value(preview["destination_sha256"].clone())?,
+        confirm: format!("apply {}", preview["epoch"].as_str().unwrap()),
+    };
+    Box::pin(stopped.act(&team, &bytes, &config, root, confirm)).await?;
+    let reopened = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let view = reopened.view(&team, &config)?;
+    assert!(view["addition"].is_null());
+    assert_eq!(view["saved_sources"].as_array().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 from .blueprint import ID, parse_blueprint_json
 from .colony_client import ColonyClient, ColonyError, ColonyPlan, LaunchExit
 from .local_team import SelectedTeam, selected_team
+from .meta_host_startup import _json
 from .projects import DraftConflict
 
 
@@ -45,6 +46,7 @@ _PUBLIC_DISCOVERY = {
     "registry": {"keyword", "confirm"},
     "discover": {"url", "confirm"},
 }
+_LIVE_READ_SCOPE = {"member", "read_operation", "resource", "purpose"}
 _BUILD_SELECTION = {"run_id", "step", "resource", "member", "purpose"}
 _COMMANDS = {
     "setup": {
@@ -70,6 +72,13 @@ _COMMANDS = {
         "controls": set(),
         **_PUBLIC_DISCOVERY,
         "inspect": {"url", "operation", "inventory_id"},
+        "add_public_read": _LIVE_READ_SCOPE | {"inventory_id", "url", "operation", "definition_sha256",
+                                               "arguments_json", "result_kib"},
+        "begin_live_package": _LIVE_READ_SCOPE,
+        **{name: fields | {"selection_id"} for name, fields in _PACKAGE_PREVIEWS.items()},
+        **_PACKAGE_REVIEWS,
+        "add_installed_read": _LIVE_READ_SCOPE | {"selection_id", "receipt_sha256", "raw_operation",
+                                                  "arguments_json"},
         "check_installation": {"identity", "tool"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
@@ -125,15 +134,17 @@ def _command(action, command, origin):
     for key in fields:
         if not isinstance(command[key], list if key in ("bindings", "package_ids") else str):
             raise ValueError
-    if "inventory_id" in fields:
-        inventory = UUID(command["inventory_id"])
-        if inventory.version != 4 or str(inventory) != command["inventory_id"]:
-            raise ValueError
+        if key in ("inventory_id", "selection_id"):
+            identifier = UUID(command[key])
+            if identifier.version != 4 or str(identifier) != command[key]:
+                raise ValueError
     if name in _PACKAGE_PREVIEWS and not all(
         re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")
     ):
         raise ValueError
     if name == "list_package_tools" and command["confirm"] != "launch once to list tools":
+        raise ValueError
+    if action == "control" and name == "install_package" and command["confirm"] != "install and allow launch":
         raise ValueError
     if name in _PACKAGE_REVIEWS and (
         not _uuid(command["review_id"]) or not re.fullmatch("[0-9a-f]{64}", command["review_sha256"])
@@ -145,9 +156,18 @@ def _command(action, command, origin):
                 or not all(isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item) for item in ids)
                 or len(set(ids)) != len(ids)):
             raise ValueError
-    if name == "finder_draft" and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
+    if "definition_sha256" in fields and not re.fullmatch("[0-9a-f]{64}", command["definition_sha256"]):
         raise ValueError
-    if name == "finder_installed_draft" and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):
+    if "arguments_json" in fields:
+        raw = command["arguments_json"]
+        if len(raw.encode()) > 16 * 1024:
+            raise ValueError
+        arguments = _json(raw)
+        if not isinstance(arguments, dict):
+            raise ValueError
+        # Check nested Unicode and finite numbers, then relay the original text unchanged.
+        json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode()
+    if "receipt_sha256" in fields and not re.fullmatch("[0-9a-f]{64}", command["receipt_sha256"]):
         raise ValueError
     if name in ("run_status", "run_inputs", "revise_build") and not _uuid(command["run_id"]):
         raise ValueError

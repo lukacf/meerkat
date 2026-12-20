@@ -45,6 +45,7 @@ struct Receipt {
     launch: Uuid,
     team: ContentDigest,
     destination: Option<ContentDigest>,
+    live_revision: usize,
     inputs: ContentDigest,
 }
 
@@ -201,6 +202,7 @@ impl Target {
         &self,
         options: &mut Options,
         base: Option<&ContentDigest>,
+        live_revision: usize,
     ) -> Result<(ContentDigest, Option<super::TeamSelection>)> {
         if let Some(pin) = base {
             let path = self.state_dir.join("startup.json");
@@ -224,6 +226,7 @@ impl Target {
             base,
             &selection,
             &options.add_reads_sha256,
+            live_revision,
         ))?;
         Ok((ContentDigest::of_bytes(&inputs), selection))
     }
@@ -277,12 +280,22 @@ impl Target {
                         continue;
                     }
                     let destination = review.destination_sha256().cloned();
-                    let (inputs, selection) = self.bind(&mut options, destination.as_ref()).await?;
+                    let live_revision = Box::pin(review.checked_live_revision(
+                        &self.project,
+                        &bytes,
+                        &config,
+                        &self.state_dir,
+                    ))
+                    .await?;
+                    let (inputs, selection) = self
+                        .bind(&mut options, destination.as_ref(), live_revision)
+                        .await?;
                     review.verify_selection(selection.as_ref(), &options.add_reads_sha256)?;
                     let receipt = Receipt {
                         launch,
                         team: ContentDigest::of_bytes(&bytes),
                         destination,
+                        live_revision,
                         inputs,
                     };
                     send(json!({"receipt":receipt}))?;
@@ -306,7 +319,11 @@ impl Target {
             return Err(LaunchFailure::Changed.into());
         }
         let (inputs, selection) = self
-            .bind(&mut options, receipt.destination.as_ref())
+            .bind(
+                &mut options,
+                receipt.destination.as_ref(),
+                receipt.live_revision,
+            )
             .await
             .map_err(|_| LaunchFailure::Destination)?;
         if receipt.inputs != inputs {
@@ -316,7 +333,10 @@ impl Target {
             &options,
             &config,
             selection.as_ref(),
-            Mode::Browser(receipt.launch),
+            Mode::Browser {
+                launch: receipt.launch,
+                live_revision: receipt.live_revision,
+            },
         ))
         .await?
         .is_some()
@@ -384,6 +404,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn launch_inputs_bind_the_reviewed_live_revision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bytes = include_bytes!("../../tests/fixtures/portable/team.json");
+        let target = Target {
+            project: "launch-brief".into(),
+            team: root.path().join("team.json"),
+            approved_sha256: ContentDigest::of_bytes(bytes).to_string(),
+            state_dir: root.path().join("state"),
+            meerkat_config: None,
+        };
+        fs::write(&target.team, bytes)?;
+        let (mut options, _, _, _) = target.load()?;
+        let (before, _) = target.bind(&mut options, None, 0).await?;
+        let (after, _) = target.bind(&mut options, None, 1).await?;
+        assert_ne!(before, after);
+        assert!(!target.state_dir.exists());
+        Ok(())
+    }
+
     #[test]
     fn browser_deploy_only_selects_a_launch() {
         let id = Uuid::new_v4();
@@ -394,6 +434,7 @@ mod tests {
             r#""team":"other""#,
             r#""action":"deploy""#,
             r#""config":"other""#,
+            r#""live_revision":1"#,
         ] {
             let invalid = format!("{},{}{}", &input[..input.len() - 1], extra, "}");
             assert!(decode::<Request>(&invalid).is_err());

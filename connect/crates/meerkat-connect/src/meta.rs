@@ -46,6 +46,8 @@ pub struct ReadPlanHook {
     plan: ReadPlan,
     http: BTreeMap<String, MemberHttp>,
     discovery: BTreeMap<String, Arc<RecipeTools>>,
+    #[cfg(feature = "colony-host")]
+    live: BTreeMap<String, crate::embedded::LiveCatalog>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
@@ -65,6 +67,8 @@ impl ReadPlanHook {
             resolver,
             BTreeMap::new(),
             BTreeMap::new(),
+            #[cfg(feature = "colony-host")]
+            BTreeMap::new(),
         )
     }
 
@@ -75,6 +79,7 @@ impl ReadPlanHook {
         resolver: Arc<dyn ReadResolver + Send + Sync>,
         http: BTreeMap<String, MemberHttp>,
         discovery: BTreeMap<String, Arc<RecipeTools>>,
+        #[cfg(feature = "colony-host")] live: BTreeMap<String, crate::embedded::LiveCatalog>,
     ) -> Result<Self, ReadPlanHookError> {
         plan.validate_reads()?;
         let realm = mob_realm_id(mob_id.as_str()).map_err(|_| ReadPlanHookError::InvalidMob)?;
@@ -86,12 +91,13 @@ impl ReadPlanHook {
             return Err(ReadPlanHookError::DuplicateIdentity);
         }
         let mut members = BTreeMap::new();
-        for identity in plan
+        let identities = plan
             .members()
             .chain(http.keys().map(String::as_str))
-            .chain(discovery.keys().map(String::as_str))
-            .collect::<std::collections::BTreeSet<_>>()
-        {
+            .chain(discovery.keys().map(String::as_str));
+        #[cfg(feature = "colony-host")]
+        let identities = identities.chain(live.keys().map(String::as_str));
+        for identity in identities.collect::<std::collections::BTreeSet<_>>() {
             let spec = by_identity
                 .get(identity)
                 .ok_or(ReadPlanHookError::UnknownMember)?;
@@ -108,6 +114,8 @@ impl ReadPlanHook {
             plan,
             http,
             discovery,
+            #[cfg(feature = "colony-host")]
+            live,
             resolver,
         })
     }
@@ -202,18 +210,31 @@ impl SessionHook for ReadPlanHook {
         if let Some(source) = http {
             source.install(build)?;
         }
-        match self
+        let mut installed = http.is_some() || discovery.is_some();
+        if let Some(dispatcher) = self
             .plan
-            .for_member(session, identity.as_str(), self.resolver.as_ref())
+            .for_member(session.clone(), identity.as_str(), self.resolver.as_ref())
             .map_err(|err| SessionError::Unsupported(err.to_string()))?
         {
-            Some(dispatcher) => dispatcher
+            dispatcher
                 .install(build)
-                .map_err(|err| SessionError::Unsupported(err.to_string())),
-            None if http.is_some() || discovery.is_some() => Ok(()),
-            None => Err(SessionError::Unsupported(
-                "missing member read requirements".into(),
-            )),
+                .map_err(|err| SessionError::Unsupported(err.to_string()))?;
+            installed = true;
         }
+        // Install last so the ordinary catalog collision checks also see
+        // the destination's fixed reads, including required local adapters.
+        #[cfg(feature = "colony-host")]
+        if let Some(catalog) = self.live.get(identity.as_str()) {
+            catalog
+                .install(session, build)
+                .map_err(|err| SessionError::Unsupported(err.to_string()))?;
+            installed = true;
+        }
+        if !installed {
+            return Err(SessionError::Unsupported(
+                "missing member read requirements".into(),
+            ));
+        }
+        Ok(())
     }
 }

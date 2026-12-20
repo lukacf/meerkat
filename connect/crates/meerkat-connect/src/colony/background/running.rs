@@ -27,14 +27,14 @@ async fn dispatch(
             .admit(&origin)
             .map_err(|_| "Could not open Meta Console. Check this colony and try again.")
     } else {
-        Err("Unknown colony command or invalid fields.")
+        Box::pin(commands.execute_package(command, host)).await
     };
     result.unwrap_or_else(|message| json!({"error":message}))
 }
 
 pub(crate) async fn run_browser(
     runtime: &Arc<UnifiedRuntime>,
-    review: Arc<operator::Review>,
+    mut review: Arc<operator::Review>,
     inputs: &reload::Inputs<'_>,
     accounts: Option<&http::Accounts<'_>>,
     scheduler: Option<&daily::Daily>,
@@ -45,14 +45,9 @@ pub(crate) async fn run_browser(
     let mut terminate = signal(SignalKind::terminate())?;
     let actor = runtime.mob_handle().actor_task_watch();
     let console = console::Server::start(runtime).await?;
-    let host = browser_commands::Host {
-        runtime,
-        review: &review,
-        inputs,
-        accounts,
-        scheduler,
-        context,
-    };
+    // Scheduler and workflow identity stay fixed. The browser projects new
+    // durable bindings on its next serialized request, including after restart.
+    let mut visible = 0;
     let health = async {
         loop {
             if actor.has_ended()
@@ -75,6 +70,10 @@ pub(crate) async fn run_browser(
         biased;
         lost = health => lost,
         result = control.serve_browser(shutdown, async |command| {
+            if let Err(message) = browser_commands::refresh_reads(&mut review, &mut visible) {
+                return json!({"error":message});
+            }
+            let host = browser_commands::Host {runtime,review:&review,inputs,accounts,scheduler,context};
             dispatch(command, &mut commands, &host, &console).await
         }) => result,
     };

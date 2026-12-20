@@ -9,9 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Roster(BTreeMap<String, Member>);
 
+#[derive(Clone)]
 struct Member {
     profile: String,
     required: Vec<String>,

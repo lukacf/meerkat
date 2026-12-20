@@ -258,7 +258,9 @@ fn outputs(
             } else if let Some(scope) = operator::proposed_read(review, &step.member, &request) {
                 output["proposed_read"] = scope;
             } else if let Some(index) =
-                operator::access_hint(&review.available, &step.member, &request)
+                operator::access_hint(&review.available, &step.member, &request).or_else(|| {
+                    operator::bound_setup_hint(&review.available, &step.member, &request)
+                })
             {
                 let row = &review.available[index];
                 // The browser selects by member and tool, not by scope. Only
@@ -556,6 +558,8 @@ mod tests {
         };
         review.available.push(row());
         let line = review.available[0].review_line();
+        let find = "Please find documents.read on minutes for check-dates (tester:main).";
+        let add = "Please add read documents.read on minutes for check-dates.";
         let report = json!({"missing_sources":[{"source":"minutes","needed_read":line}]});
         let mut results = |review: &Review, text: &str| {
             // Both members returned the same text. The producer cannot
@@ -581,6 +585,10 @@ mod tests {
             format!("I need the meeting date.\r\n{line}\r\n"),
             report.to_string(),
             format!("```json\n{report}\n```"),
+            find.to_owned(),
+            add.to_owned(),
+            format!("Public search Calendar MCP\n\n{find}"),
+            json!({"missing_sources":[{"source":"minutes","needed_read":format!("Public search Calendar MCP\n{add}")}]}).to_string(),
         ] {
             assert_eq!(
                 results(&review, &text),
@@ -591,6 +599,16 @@ mod tests {
             format!("{line} "),
             format!("{line}\n{line}"),
             line.replace("minutes", "notes"),
+            find.replace("tester:main", "producer:main"),
+            find.replace("check-dates", "other-purpose"),
+            add.replace("check-dates", "other-purpose"),
+            add.replace("documents.read", "calendar.read"),
+            add.replace("minutes", "notes"),
+            format!("{find}\n{add}"),
+            format!("{line}\n{find}"),
+            format!("{line}\n{add}"),
+            format!("{add} "),
+            format!("Public search A\u{202e}B\n{find}"),
             json!({"missing_sources":[{"source":line,"needed_read":""}]}).to_string(),
             json!({"missing_sources":[{"source":"minutes","needed_read":line,"tool":"read_minutes"}]}).to_string(),
         ] {
@@ -601,11 +619,15 @@ mod tests {
             ..row()
         });
         assert_eq!(results(&review, &line), None);
+        assert_eq!(results(&review, find), None);
+        assert_eq!(results(&review, add), None);
         review.available[1] = operator::Read {
             resource: crate::Id::new("notes").unwrap(),
             ..row()
         };
         assert_eq!(results(&review, &line), None);
+        assert_eq!(results(&review, find), None);
+        assert_eq!(results(&review, add), None);
         review.available.clear();
         assert_eq!(results(&review, &line), None);
     }
@@ -752,6 +774,27 @@ mod tests {
             view["outputs"][1]["proposed_read"]
         );
         assert_eq!(actual["outputs"][1]["text"], handoff);
+        // The same verified result now points to access for the bound scope,
+        // even if the original proposal would still pass the importer's checks.
+        review.available.push(operator::Read {
+            identity: crate::Id::new("tester:main").unwrap(),
+            operation: crate::Id::new("issues.read").unwrap(),
+            resource: crate::Id::new("studio-ideas").unwrap(),
+            purpose: crate::Id::new("fact-check").unwrap(),
+            name: "read_issues".into(),
+            mcp_server: None,
+            public_arguments: Default::default(),
+        });
+        let bound = outputs(&review, &id, &record, &statuses).unwrap();
+        let output = &bound["outputs"][1];
+        assert_eq!(
+            output["access_request"],
+            json!({"identity":"tester:main","tool":"read_issues"})
+        );
+        assert!(output.get("proposed_read").is_none());
+        assert!(output.get("missing_read").is_none());
+        assert!(bound["outputs"][0].get("access_request").is_none());
+        review.available.clear();
         assert!(operator::proposed_read(&review, "other:main", end).is_none());
         assert!(
             operator::proposed_read(&review, "tester:main", end)

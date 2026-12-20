@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
-import { accessOperations, checkedBuildReview, checkedControls, checkedInstallation, checkedPublicReads, checkedReview,
+import { accessOperations, checkedBuildReview, checkedControls, checkedInstallation, checkedPackageSelection, checkedPublicReads, checkedReview,
   checkedRevisionReview, checkedRunResults, checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity,
   validProposedRead } from "./colony-reviews.mjs";
 
@@ -218,7 +218,7 @@ async function mount(t, respond, busy = false, onPrepareRead, priorRun) {
     }
   }
   async function edit(selector, value) {
-    const field = document.querySelector(selector);
+    const field = typeof selector === "string" ? document.querySelector(selector) : selector;
     assert.ok(field, selector);
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
     await act(async () => field.dispatchEvent(new window.Event(field.tagName === "SELECT" ? "change" : "input",
@@ -3470,4 +3470,482 @@ test("a manual read can check a registry result while running, bound to the exac
   assert.deepEqual(selections.at(-1), manual);
   assert.deepEqual(calls.slice(2), [{ action: "registry", keyword: "maps", confirm: "search" }, previewCommand,
     { action: "inspect", url: runningLead.endpoint, operation: mapDetails.operation, inventory_id: mapListing.inventory_id }]);
+});
+
+const liveSnapshot = { ...runs, missing_reads: [missing], registry_remaining: 8, preview_public: true,
+  live_public_reads: true, schedules: [{ id: "daily-map", flow: "briefing", current: true, phase: "active" }] };
+const inspected = { ...mapDetails, inventory_id: mapListing.inventory_id };
+const liveCommand = { action: "add_public_read", inventory_id: mapListing.inventory_id, url: mapDetails.url,
+  operation: mapDetails.operation, definition_sha256: mapDetails.definition_sha256,
+  member: missing.identity, read_operation: missing.operation, resource: missing.resource, purpose: missing.purpose,
+  arguments_json: "{}", result_kib: "16" };
+const liveButton = "Review public read for " + missing.identity;
+
+function liveOffer({ action, operation, ...fields }) {
+  return { review_id: "review-public", summary: "Review a new public read", details: {
+    deployment: "digest", operation: action, raw_operation: operation, tool: "map_read", ...fields,
+  } };
+}
+
+async function liveControls(t, { snapshot = liveSnapshot, output = results, inspection = inspected,
+  offer = liveOffer, canStop = true } = {}) {
+  let current = snapshot;
+  return mount(t, command => {
+    switch (command.action) {
+      case "controls": return current;
+      case "run_results": return output;
+      case "registry": return { registry_remaining: 7, listings: [runningLead], packages: [runningPackage] };
+      case "discover": return mapListing;
+      case "inspect": return inspection;
+      case "add_public_read": return offer(command);
+      case "cancel": return { message: "Review canceled." };
+      case "confirm":
+        current = { ...current, missing_reads: [], reads: [{ ...read, ...missing, tool: "map_read",
+          target: { kind: "tool", name: "map_read" }, public_read: { url: mapDetails.url, public_result_kib: 64 } }] };
+        return { message: "Saved the optional read." };
+      default: assert.fail(command.action);
+    }
+  }, false, canStop ? () => assert.fail("Unexpected stop review") : undefined);
+}
+
+async function inspectLive({ edit, click }, section = '[aria-label="Optional reads awaiting setup"]') {
+  await edit(section + " .colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  await edit(preview + " select", mapDetails.operation);
+  await click("Preview tool definition");
+}
+
+const verifyRead = ui => act(async () => ui.document.querySelector(preview + " input[type=checkbox]").click());
+
+test("a declared read uses exact fixed arguments and the host's separate live review, then reloads access", async t => {
+  const ui = await liveControls(t, { inspection: { ...inspected,
+    input_schema: { ...inspected.input_schema, required: ["query"] },
+    fields: [{ name: "query", type: "string", required: true }] } });
+  const { click, edit, button, document, calls } = ui;
+  await inspectLive(ui);
+  assert.ok(button(liveButton).disabled && button("Review stop for setup"));
+  await verifyRead(ui);
+  assert.ok(button(liveButton).disabled);
+  await click("Fill required fields");
+  const value = preview + " .portable-daily-fields label:nth-of-type(3) input";
+  assert.equal(document.querySelector(value).value, "");
+  await edit(value, "route");
+  await verifyRead(ui);
+  await edit(preview + " > label select", "64");
+  assert.ok(button(liveButton).disabled);
+  await verifyRead(ui);
+  await edit(value, "private input");
+  await verifyRead(ui);
+  assert.ok(button(liveButton).disabled);
+  await edit(value, "routes");
+  assert.ok(button(liveButton).disabled);
+  assert.deepEqual(calls.map(c => c.action), ["controls", "registry", "discover", "inspect"]);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), { ...liveCommand, arguments_json: '{"query":"routes"}', result_kib: "64" });
+  const review = document.querySelector('[aria-label="Host review"]');
+  assert.ok(review.textContent.includes("map_read") && review.textContent.includes("maps.lookup"));
+  assert.ok(review.textContent.includes("existing schedules stay unchanged") && review.textContent.includes("grants no access"));
+  assert.match(review.textContent, /five minutes after the host received the tool list, or sooner if the registry resets/);
+  assert.doesNotMatch(review.textContent, /This review expires after five minutes/);
+  assert.equal(review.querySelector("pre").textContent, '{"query":"routes"}');
+  await click("Add public read");
+  assert.deepEqual(calls.slice(5), [{ action: "confirm", review_id: "review-public" }, { action: "controls" }]);
+  assert.ok(document.querySelector('[aria-label="Service access for analyst:main · map_read"]').textContent.includes("No active direct grant"));
+  assert.ok(button("Review 10-minute grant") && ui.text().includes("daily-map"));
+  assert.ok(!button("Add public read") && !button("Review stop for setup"));
+});
+
+test("a proposed read keeps its exact member and scope, excludes model search text and can be canceled", async t => {
+  const ui = await liveControls(t, { output: withProposal({ ...hint, resource: "routes" }) });
+  await ui.click("View results");
+  await inspectLive(ui, '[aria-label="Proposed service read"]');
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.deepEqual(ui.calls.at(-1), { ...liveCommand, resource: "routes" });
+  await ui.click("Cancel");
+  assert.deepEqual(ui.calls.slice(-2), [{ action: "cancel", review_id: "review-public" }, { action: "controls" }]);
+  assert.ok(ui.button("Review stop for setup") && !ui.button("Add public read") && !ui.button(liveButton));
+});
+
+test("manual live reads stay bound to the edited names and the inspected definition", async t => {
+  const ui = await liveControls(t, { snapshot: { ...liveSnapshot, missing_reads: [] } });
+  const { click, edit, calls, button } = ui;
+  await click("View results");
+  const draft = button("Review stop for new read").closest("details");
+  await act(async () => draft.querySelector("summary").click());
+  const section = "details[open]";
+  await edit(section + ' input[placeholder="documents.read"]', "maps.read");
+  await edit(section + ' input[placeholder="learn-docs"]', "routes");
+  await edit(section + ' input[placeholder="fact-check"]', "planning");
+  await inspectLive(ui, section);
+  await verifyRead(ui);
+  await edit(section + ' input[placeholder="fact-check"]', "report");
+  assert.ok(!button(liveButton));
+  await inspectLive(ui, section);
+  assert.ok(button(liveButton).disabled);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), { ...liveCommand, read_operation: "maps.read", resource: "routes", purpose: "report" });
+});
+
+test("an unavailable stop leaves declared and proposed public reads on the running host", async t => {
+  const ui = await liveControls(t, { canStop: false, output: withProposal({ ...hint, resource: "routes" }) });
+  const { button, click, calls, edit, text } = ui;
+  assert.ok(!button("Review stop for setup") && !text().includes("Setup requires stopping"));
+  await edit(".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  assert.ok(!button("Keep package for setup") && button("Keep for setup"));
+  await click("View results");
+  assert.ok(!button("Review stop for proposed read"));
+  await inspectLive(ui, '[aria-label="Proposed service read"]');
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), { ...liveCommand, resource: "routes" });
+  await click("Cancel");
+  await inspectLive(ui);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), liveCommand);
+  await click("Add public read");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "review-public" }, { action: "controls" }]);
+});
+
+test("no stop callback on an older host offers neither live reads nor stop setup", async t => {
+  const ui = await liveControls(t, { canStop: false, snapshot: { ...liveSnapshot, live_public_reads: false } });
+  await ui.click("View results");
+  assert.ok(!ui.text().includes("Review stop") && !ui.text().includes("Missing a service?"));
+  assert.equal(ui.document.querySelector(".colony-running-registry") === null, true);
+  assert.deepEqual(ui.calls.map(row => row.action), ["controls", "run_results"]);
+});
+
+test("a rejected manual review keeps the run, draft, inspection and arguments without a stop callback", async t => {
+  const ui = await liveControls(t, { canStop: false, snapshot: { ...liveSnapshot, missing_reads: [] },
+    offer: command => command.arguments_json === '{"query":"road"}' ? liveOffer(command) :
+      { error: "The fixed arguments do not match the inspected input schema." } });
+  const { click, edit, calls, button, document } = ui;
+  await click("View results");
+  assert.ok(!button("Review stop for new read"));
+  const draft = document.querySelector('input[placeholder="documents.read"]').closest("details");
+  await act(async () => draft.querySelector("summary").click());
+  const section = "details[open]";
+  await edit(section + ' input[placeholder="documents.read"]', "maps.read");
+  await edit(section + ' input[placeholder="learn-docs"]', "routes");
+  await edit(section + ' input[placeholder="fact-check"]', "report");
+  await inspectLive(ui, section);
+  await click("Add argument");
+  const fields = preview + " .portable-daily-fields ";
+  const value = fields + "label:nth-of-type(3) input";
+  await edit(fields + "input", "query");
+  await edit(value, "roads");
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.ok(!button("Add public read") && button(liveButton).disabled);
+  assert.ok(draft.open && button("Hide results") && button("Remove address"));
+  assert.equal(document.querySelector(value).value, "roads");
+  await verifyRead(ui);
+  await edit(value, "road");
+  assert.ok(button(liveButton).disabled);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.ok(button("Add public read"));
+  assert.deepEqual(calls.at(-1), { ...liveCommand, read_operation: "maps.read", resource: "routes",
+    purpose: "report", arguments_json: '{"query":"road"}' });
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results", "registry", "discover", "inspect",
+    "add_public_read", "add_public_read"]);
+});
+
+test("a live review requires exact host capabilities, echoed command fields and a host tool", () => {
+  const offer = liveOffer(liveCommand);
+  assert.equal(checkedReview(offer, liveCommand, liveSnapshot), offer);
+  for (const change of [{ live_public_reads: "true" }, { live_public_reads: false }, { preview_public: false }]) {
+    assert.throws(() => checkedReview(offer, liveCommand, { ...liveSnapshot, ...change }));
+  }
+  for (const field of Object.keys(offer.details).filter(name => !["deployment", "tool"].includes(name))) {
+    const details = { ...offer.details, [field]: offer.details[field] + "x" };
+    assert.throws(() => checkedReview({ ...offer, details }, liveCommand, liveSnapshot), field);
+  }
+  for (const change of [{ tool: "" }, { tool: 1 }, { result_kib: 16 }, { grant: true }]) {
+    assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...change } }, liveCommand, liveSnapshot));
+  }
+});
+
+for (const [reason, live_public_reads, inspection] of [
+  ["a non-boolean capability", "true", inspected],
+  ["a missing listing ID", true, mapDetails],
+  ["an unrelated listing", true, { ...inspected, inventory_id: mapListing.inventory_id.slice(0, -1) + "9" }],
+]) {
+  test(`a preview cannot authorize a live read with ${reason}`, async t => {
+    const ui = await liveControls(t, { snapshot: { ...liveSnapshot, live_public_reads }, inspection });
+    await inspectLive(ui);
+    assert.ok(!ui.button(liveButton) && ui.button("Review stop for setup"));
+    assert.ok(ui.text().includes(live_public_reads === true ? "Could not verify" : "Only the address carries over"));
+  });
+}
+
+test("refresh retires a live inspection and a substituted review exposes no confirmation", async t => {
+  const ui = await liveControls(t, { offer: command => liveOffer({ ...command, member: "other:main" }) });
+  await inspectLive(ui);
+  await verifyRead(ui);
+  await ui.click("Refresh");
+  assert.ok(!ui.button(liveButton));
+  await ui.click("Remove address");
+  await inspectLive(ui);
+  await verifyRead(ui);
+  await ui.click(liveButton);
+  assert.ok(ui.text().includes("Nothing was confirmed") && !ui.button("Add public read"));
+  assert.deepEqual(ui.calls.at(-1), liveCommand);
+});
+
+const packageSnapshot = { ...liveSnapshot, live_installed_reads: true, reads: [] };
+const packageScope = { member: missing.identity, read_operation: missing.operation, resource: missing.resource, purpose: missing.purpose };
+const selectedPackage = { ...packageScope, selection_id: "d018eb31-c95d-4233-b47e-f068b5685488", tool: "live_minutes" };
+const launch = { review_id: "8c0115e0-423a-4d23-a9b8-3ea6a5432f1b", review_sha256: "1".repeat(64),
+  tool: selectedPackage.tool, local_mirror: false, license: "MIT", description: "Look up a route", files: ["manifest.json", "maps.js"],
+  software: { publisher: "example", name: "maps", version: "1.0", source: "https://maps.example.org/releases",
+    archive_url: runningPackage.archive_url, archive_sha256: runningPackage.archive_sha256,
+    entrypoint: "maps.js", node_sha256: "a".repeat(64), node_version: "v22.2.0" } };
+const packageTool = { operation: "get_map", input_schema_json: '{"type":"object","required":["area"],"properties":{"area":{"type":"string"}}}' };
+const listed = { review_id: "85ea26b9-5a14-47a2-b31f-e9c33c809629", review_sha256: "2".repeat(64),
+  tool: selectedPackage.tool, operations: [packageTool] };
+const install = { ...launch, review_id: "129042af-535a-40d6-8966-b7ed1ea4fa23", review_sha256: "5".repeat(64),
+  input_schema_json: packageTool.input_schema_json, fields: [{ name: "area", type: "string", required: true }],
+  software: { ...launch.software, raw_operation: packageTool.operation, schema_sha256: "b".repeat(64) } };
+const receipt = { tool: selectedPackage.tool, receipt_sha256: "6".repeat(64), software: install.software };
+const bind = { action: "add_installed_read", selection_id: selectedPackage.selection_id, ...packageScope,
+  receipt_sha256: receipt.receipt_sha256, raw_operation: packageTool.operation, arguments_json: '{"area":"south"}' };
+const beginPackage = "Set up a package without stopping";
+const reviewPackage = "Review installed read for " + missing.identity;
+const packageSection = '[aria-label="Running package setup"]';
+
+function bindingReview({ action, ...command }) {
+  return { review_id: "bind-installed", summary: "Review installed read",
+    details: { deployment: "digest", operation: action, tool: receipt.tool, software: receipt.software, ...command } };
+}
+
+async function runningPackages(t, overrides = {}, snapshot = packageSnapshot) {
+  let current = snapshot;
+  const ui = await mount(t, command => {
+    if (overrides[command.action]) return overrides[command.action](command);
+    switch (command.action) {
+      case "controls": return current;
+      case "registry": return { registry_remaining: 7, listings: [runningLead], packages: [runningPackage] };
+      case "begin_live_package": return selectedPackage;
+      case "preview_package_listing": return launch;
+      case "list_package_tools": return listed;
+      case "inspect_package":
+      case "select_package_tool": return install;
+      case "install_package": return receipt;
+      case "add_installed_read": return bindingReview(command);
+      case "confirm":
+        current = { ...current, missing_reads: [], reads: [{ ...read, ...missing, tool: receipt.tool,
+          target: { kind: "tool", name: receipt.tool }, installed_read: { ...installed, tool: receipt.tool,
+            operation: missing.operation, resource: missing.resource, purpose: missing.purpose, raw_operation: bind.raw_operation,
+            receipt_sha256: bind.receipt_sha256, public_arguments: JSON.parse(bind.arguments_json) } }] };
+        return { message: "Saved a fixed installed read." };
+      case "review": return { ...review, details: { ...review.details, read: current.reads[0] } };
+      case "cancel": return { message: "Review canceled." };
+      default: assert.fail(command.action);
+    }
+  });
+  const field = label => [...ui.document.querySelectorAll(packageSection + " label")]
+    .find(node => node.firstElementChild.textContent === label)?.querySelector("input, select, textarea");
+  return { ...ui, field, enter: (label, value) => ui.edit(field(label), value),
+    verify: () => act(async () => ui.document.querySelector(packageSection + " input[type=checkbox]").click()) };
+}
+
+async function inspectRelease({ enter, click, button }, { manual = false, kept = false } = {}) {
+  await click(beginPackage);
+  if (kept) await click("Fill archive URL and directory digest");
+  else {
+    await enter("HTTPS release archive URL", runningPackage.archive_url);
+    await enter("Directory or release SHA-256", runningPackage.archive_sha256);
+  }
+  await enter("Publisher ID", launch.software.publisher);
+  await enter("License", launch.license);
+  await enter("HTTPS publisher citation", launch.software.source);
+  if (manual) {
+    await enter("Operation setup", "manual");
+    await enter("Raw read operation", packageTool.operation);
+    await enter("Public input schema JSON", packageTool.input_schema_json);
+  }
+  await enter("Type releases.example.org to confirm the download host", "releases.example.org");
+  assert.ok(button("Download and inspect package").disabled);
+  await enter("Independent SHA-256 pin", runningPackage.archive_sha256);
+  await click("Download and inspect package");
+}
+
+async function installRelease({ enter, click, button }) {
+  assert.ok(button("Install and allow launch").disabled);
+  await enter("Type install and allow launch to approve this installation", "install and allow launch");
+  await click("Install and allow launch");
+}
+
+test("a running registry package requires distinct launch, installation, binding and member grant decisions", async t => {
+  const ui = await runningPackages(t);
+  const { calls, edit, enter, click, document, button, verify, text } = ui;
+  await edit(".colony-running-registry input", "maps");
+  await click("Search public registry for “maps”");
+  assert.ok(button("Keep for setup") && !button("Review stop for setup"));
+  await click("Keep package for setup");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "registry"]);
+  await inspectRelease(ui, { kept: true });
+  assert.deepEqual(calls.slice(2), [{ action: "begin_live_package", ...packageScope },
+    { action: "preview_package_listing", selection_id: selectedPackage.selection_id, tool: selectedPackage.tool,
+      publisher: launch.software.publisher, license: launch.license, source: launch.software.source,
+      archive_url: runningPackage.archive_url, archive_sha256: runningPackage.archive_sha256,
+      pin: runningPackage.archive_sha256, confirm: "releases.example.org" }]);
+  assert.ok(button("Launch once to list tools").disabled && !button("Install and allow launch"));
+  await enter("Type launch once to list tools to approve this launch", "launch once to list tools");
+  await click("Launch once to list tools");
+  assert.deepEqual(calls.at(-1), { action: "list_package_tools", review_id: launch.review_id,
+    review_sha256: launch.review_sha256, confirm: "launch once to list tools" });
+  assert.ok(button("Review installation").disabled);
+  await enter("Operation reported by the package", packageTool.operation);
+  await click("Review installation");
+  assert.deepEqual(calls.at(-1), { action: "select_package_tool", review_id: listed.review_id,
+    review_sha256: listed.review_sha256, operation: packageTool.operation });
+  await installRelease(ui);
+  assert.deepEqual(calls.at(-1), { action: "install_package", review_id: install.review_id,
+    review_sha256: install.review_sha256, confirm: "install and allow launch" });
+  assert.ok(!text().includes("after deployment") && !button("Add installed read") && !button("Grant access"));
+  assert.ok(!ui.field("Result text limit per read"));
+  await verify();
+  assert.ok(button(reviewPackage).disabled);
+  await click("Fill required fields");
+  await enter("Value", "south");
+  assert.ok(button(reviewPackage).disabled);
+  await verify();
+  await click(reviewPackage);
+  assert.deepEqual(calls.at(-1), bind);
+  const decision = document.querySelector('[aria-label="Host review"]');
+  assert.equal(decision.querySelector("pre").textContent, bind.arguments_json);
+  for (const detail of [receipt.tool, install.software.node_sha256, receipt.receipt_sha256, "without a sandbox",
+    "grants no access", missing.identity, "existing schedules stay unchanged"]) assert.ok(decision.textContent.includes(detail), detail);
+  await click("Add installed read");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "bind-installed" }, { action: "controls" }]);
+  assert.match(text(), /No active direct grant/);
+  assert.ok(button("Check installation") && button("Review 10-minute grant") && !button(reviewPackage));
+  await click("Review 10-minute grant");
+  assert.deepEqual(calls.at(-1), { action: "review", operation: "grant", identity: missing.identity, tool: receipt.tool });
+  assert.ok(button("Grant access"));
+});
+
+test("manual package schema avoids a launch and lets a rejected binding be corrected, then canceled", async t => {
+  const ui = await runningPackages(t, { add_installed_read: command => command.arguments_json === bind.arguments_json
+    ? bindingReview(command) : { error: "unverified-canary" } },
+  { ...packageSnapshot, live_public_reads: false, registry_remaining: 0 });
+  await inspectRelease(ui, { manual: true });
+  assert.equal(ui.calls.at(-1).action, "inspect_package");
+  assert.equal(ui.calls.at(-1).selection_id, selectedPackage.selection_id);
+  assert.equal(ui.calls.at(-1).input_schema_json, packageTool.input_schema_json);
+  await installRelease(ui);
+  await ui.click("Fill required fields");
+  await ui.enter("Value", "north");
+  await ui.verify();
+  await ui.click(reviewPackage);
+  assert.ok(!ui.button("Add installed read") && ui.button(reviewPackage).disabled);
+  assert.ok(!ui.text().includes("unverified-canary"));
+  assert.equal(ui.field("Value").value, "north");
+  await ui.enter("Value", "south");
+  await ui.verify();
+  await ui.click(reviewPackage);
+  await ui.click("Cancel");
+  assert.deepEqual(ui.calls.map(row => row.action), ["controls", "begin_live_package", "inspect_package",
+    "install_package", "add_installed_read", "add_installed_read", "cancel", "controls"]);
+  assert.ok(ui.button(beginPackage) && !ui.button(reviewPackage));
+});
+
+test("running package selection and binding must match every scope field, receipt, software pin and fixed argument", () => {
+  const command = { action: "begin_live_package", ...packageScope };
+  const offer = bindingReview(bind);
+  const selection = { selected: selectedPackage, installed: receipt };
+  assert.equal(checkedPackageSelection(selectedPackage, command), selectedPackage);
+  assert.equal(checkedReview(offer, bind, packageSnapshot, selection), offer);
+  for (const key of Object.keys(selectedPackage)) {
+    const changed = { ...selectedPackage, [key]: key === "tool" ? "bad name" : selectedPackage[key] + "x" };
+    assert.throws(() => checkedPackageSelection(changed, command), key);
+    assert.throws(() => checkedReview(offer, bind, packageSnapshot, { ...selection, selected: changed }), key);
+  }
+  assert.throws(() => checkedReview(offer, bind, { ...packageSnapshot, live_installed_reads: "true" }, selection));
+  assert.throws(() => checkedReview(offer, bind, packageSnapshot));
+  for (const patch of [{ software: { ...receipt.software, node_sha256: "a".repeat(63) + "b" } },
+    { grant: true }, { tool: "other" }, { member: "other" }, { arguments_json: "{}" },
+    { receipt_sha256: "a".repeat(64) }, { raw_operation: "other" }, { selection_id: listed.review_id }])
+    assert.throws(() => checkedReview({ ...offer, details: { ...offer.details, ...patch } }, bind, packageSnapshot, selection));
+});
+
+test("a stale launch approval cannot cross another package selection, refresh or an unverified listing", async t => {
+  const ui = await runningPackages(t, { list_package_tools: () => ({ ...listed, tool: "unverified-canary" }) },
+    { ...packageSnapshot, missing_reads: [missing, { ...missing, resource: "other" }] });
+  await inspectRelease(ui);
+  await ui.enter("Type launch once to list tools to approve this launch", "launch once to list tools");
+  await ui.click(beginPackage);
+  assert.ok(!ui.button("Launch once to list tools") && !ui.button("Download and inspect package"));
+  await inspectRelease(ui);
+  await ui.click("Refresh");
+  assert.ok(!ui.button("Launch once to list tools"));
+  await inspectRelease(ui);
+  await ui.enter("Type launch once to list tools to approve this launch", "launch once to list tools");
+  await ui.click("Launch once to list tools");
+  assert.ok(!ui.button("Review installation") && !ui.button("Launch once to list tools"));
+  assert.ok(ui.text().includes("may have run") && !ui.text().includes("unverified-canary"));
+});
+
+test("only an explicit running package capability opens setup, even if the registry or stop path is unavailable", async t => {
+  let snapshot = { ...packageSnapshot, live_installed_reads: "true" };
+  const ui = await runningPackages(t, { controls: () => snapshot });
+  assert.ok(!ui.button(beginPackage));
+  snapshot = { ...snapshot, live_installed_reads: true, registry_remaining: undefined };
+  await ui.click("Refresh");
+  assert.ok(ui.button(beginPackage) && !ui.button("Search public registry"));
+  await ui.click(beginPackage);
+  assert.deepEqual(ui.calls.at(-1), { action: "begin_live_package", ...packageScope });
+  await ui.click("Close package setup");
+  assert.ok(ui.button(beginPackage) && !ui.button("Download and inspect package"));
+});
+
+test("a proposed live package keeps the member and scope but cannot transfer model text or an unverified receipt", async t => {
+  const ui = await runningPackages(t, {
+    run_results: () => withProposal({ ...hint, resource: "routes" }),
+    begin_live_package: () => ({ ...selectedPackage, resource: "routes" }),
+    install_package: () => ({ ...receipt, software: { ...receipt.software, name: "private-canary" } }),
+  }, { ...packageSnapshot, missing_reads: [] });
+  await ui.click("View results");
+  await inspectRelease(ui, { manual: true });
+  assert.deepEqual(ui.calls[2], { action: "begin_live_package", ...packageScope, resource: "routes" });
+  assert.equal(ui.calls[3].input_schema_json, packageTool.input_schema_json);
+  await installRelease(ui);
+  assert.ok(ui.text().includes("may have been installed") && !ui.text().includes("private-canary"));
+  assert.ok(!ui.button(reviewPackage) && !ui.button("Install and allow launch") && ui.button("Hide results"));
+  assert.ok(!JSON.stringify(ui.calls).includes(hint.public_search));
+});
+
+test("a local release sends only the chosen bytes and provenance for this running selection", async t => {
+  const ui = await runningPackages(t, { preview_package_listing: () => ({ ...launch, local_mirror: true }) });
+  const { click, enter, field, document, calls, button } = ui;
+  await click(beginPackage);
+  await enter("HTTPS release archive URL", runningPackage.archive_url);
+  await enter("Directory or release SHA-256", runningPackage.archive_sha256);
+  await enter("Independent SHA-256 pin", runningPackage.archive_sha256);
+  await enter("Publisher ID", launch.software.publisher);
+  await enter("License", launch.license);
+  await enter("HTTPS publisher citation", launch.software.source);
+  await enter("Archive source", "local");
+  const input = field("Local MCPB archive");
+  const window = document.defaultView;
+  Object.defineProperty(input, "files", { value: [new window.File([new Uint8Array([0, 255])], "private-name.mcpb")] });
+  await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+  await act(async () => new Promise(resolve => setImmediate(() => setImmediate(resolve))));
+  assert.ok(button("Inspect local copy").disabled && !button("Download and inspect package"));
+  await enter("Type releases.example.org to confirm the provenance host", "releases.example.org");
+  await click("Inspect local copy");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "begin_live_package", "preview_package_listing"]);
+  assert.equal(calls.at(-1).mirror_base64, "AP8=");
+  assert.equal(calls.at(-1).selection_id, selectedPackage.selection_id);
+  assert.ok(!JSON.stringify(calls).includes("private-name") && ui.text().includes("Local archive copy"));
+  assert.ok(button("Launch once to list tools").disabled);
 });

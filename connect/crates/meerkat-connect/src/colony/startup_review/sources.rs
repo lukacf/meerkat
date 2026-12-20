@@ -2,6 +2,7 @@
 //! receiving the private destination or fetching any of the underlying data.
 use super::{Id, PortableTeam, Result, Serialize};
 use crate::DestinationReads;
+use serde_json::Value;
 
 #[derive(Serialize)]
 pub(super) struct SavedSource {
@@ -42,6 +43,69 @@ fn origin(url: &str) -> Result<String> {
     Ok(url::Url::parse(url)?.origin().ascii_serialization())
 }
 
+fn installed_source(read: &Value) -> Result<Source> {
+    Ok(Source::Installed {
+        raw_operation: serde_json::from_value(read["raw_operation"].clone())?,
+        receipt_sha256: serde_json::from_value(read["receipt_sha256"].clone())?,
+    })
+}
+
+fn public_source(public: &Value) -> Result<Source> {
+    Ok(Source::Public {
+        public_search_count: public
+            .get("public_search")
+            .map(|search| {
+                search["phrases"]
+                    .as_array()
+                    .map(Vec::len)
+                    .ok_or("Missing approved search phrases.")
+            })
+            .transpose()?,
+        public_result_kib: public
+            .get("public_result_kib")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
+        origin: origin(
+            public["url"]
+                .as_str()
+                .ok_or("Missing public service URL.")?,
+        )?,
+    })
+}
+
+impl SavedSource {
+    /// The live replay has validated the binding. Retain only the same
+    /// operator-visible fields as an approved file-backed read.
+    pub(super) fn live(row: &Value) -> Result<Self> {
+        let binding = &row["source"];
+        let source = if binding.get("receipt_sha256").is_some() {
+            if binding.as_object().is_none_or(|fields| fields.len() != 3)
+                || !binding["public_arguments"].is_object()
+            {
+                return Err("Expected a fixed installed read.".into());
+            }
+            installed_source(binding)?
+        } else {
+            public_source(binding)?
+        };
+        Ok(Self {
+            member: serde_json::from_value(row["member"].clone())?,
+            operation: serde_json::from_value(row["operation"].clone())?,
+            resource: serde_json::from_value(row["resource"].clone())?,
+            purpose: serde_json::from_value(row["purpose"].clone())?,
+            operator_reviewed: true,
+            tool: serde_json::from_value(row["tool"].clone())?,
+            source,
+        })
+    }
+
+    // A different purpose cannot bind a second source to the same access.
+    pub(super) fn binds(&self, member: &Id, operation: &Id, resource: &Id) -> bool {
+        &self.member == member && &self.operation == operation && &self.resource == resource
+    }
+}
+
 pub(super) fn inventory(
     team: &PortableTeam,
     records: &DestinationReads,
@@ -58,32 +122,9 @@ pub(super) fn inventory(
             let source = if let Some(max_age_seconds) = records.report_max_age(name) {
                 Source::Report { max_age_seconds }
             } else if let Some(read) = records.installed_read(name) {
-                Source::Installed {
-                    raw_operation: serde_json::from_value(read["raw_operation"].clone())?,
-                    receipt_sha256: serde_json::from_value(read["receipt_sha256"].clone())?,
-                }
+                installed_source(&read)?
             } else if let Some(public) = records.public_read(name) {
-                Source::Public {
-                    public_search_count: public
-                        .get("public_search")
-                        .map(|search| {
-                            search["phrases"]
-                                .as_array()
-                                .map(Vec::len)
-                                .ok_or("Missing approved search phrases.")
-                        })
-                        .transpose()?,
-                    public_result_kib: public
-                        .get("public_result_kib")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()?,
-                    origin: origin(
-                        public["url"]
-                            .as_str()
-                            .ok_or("Missing public service URL.")?,
-                    )?,
-                }
+                public_source(&public)?
             } else {
                 Source::Excerpt
             };
@@ -104,4 +145,37 @@ pub(super) fn inventory(
         });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+#[test]
+fn live_installation_shows_the_receipt_and_operation_without_call_arguments() -> Result<()> {
+    use serde_json::json;
+
+    let receipt = super::ContentDigest::of_bytes(b"installed service");
+    let mut row = json!({
+        "member":"researcher:main", "operation":"documents.read",
+        "resource":"meeting-notes", "purpose":"research", "tool":"read_notes",
+        "source":{"receipt_sha256":receipt, "raw_operation":"get_notes",
+                  "public_arguments":{"topic":"private-topic"}}
+    });
+    let saved = serde_json::to_value(SavedSource::live(&row)?)?;
+    assert_eq!(
+        saved,
+        json!({
+            "member":"researcher:main", "operation":"documents.read",
+            "resource":"meeting-notes", "purpose":"research", "tool":"read_notes",
+            "operator_reviewed":true, "kind":"installed", "raw_operation":"get_notes",
+            "receipt_sha256":receipt,
+        })
+    );
+    row["source"]["url"] = json!("https://docs.example.org/mcp");
+    assert!(SavedSource::live(&row).is_err());
+    row["source"].as_object_mut().unwrap().remove("url");
+    row["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("public_arguments");
+    assert!(SavedSource::live(&row).is_err());
+    Ok(())
 }

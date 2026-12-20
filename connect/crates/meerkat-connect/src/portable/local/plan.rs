@@ -49,6 +49,7 @@ pub fn local_read_preview<'a>(
 /// A read-only snapshot for filtering unsolicited member suggestions.
 /// Contains only the effective declarations and original team, never local
 /// bindings, excerpts or accounts. Do not use this as deployment approval.
+#[derive(Clone)]
 pub struct LocalReadProposals {
     project: String,
     team: Vec<u8>,

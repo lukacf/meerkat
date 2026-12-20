@@ -97,22 +97,100 @@ fn desired_definition(supplied: &MobDefinition) -> MobDefinition {
     desired
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    Fixed,
+    #[cfg(feature = "colony-host")]
+    Live,
+}
+
+impl ReadMode {
+    // Never infer a mode from a tool name or the launcher. Compare the
+    // complete declaration, including Meta's normal resume overrides.
+    fn matching(
+        stored: &MobDefinition,
+        supplied: &MobDefinition,
+        _team: &super::PortableTeam,
+    ) -> Option<Self> {
+        if stored == &desired_definition(supplied) {
+            return Some(Self::Fixed);
+        }
+        #[cfg(feature = "colony-host")]
+        {
+            let mut reserved = supplied.clone();
+            super::super::host::reserve_live(&mut reserved, &_team.roster).ok()?;
+            if stored == &desired_definition(&reserved) {
+                return Some(Self::Live);
+            }
+        }
+        None
+    }
+}
+
 /// Read-only assessment of the selected generation. A pinned addition that
 /// did not reach Meta must be reviewed again before any later change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdditionReview {
     pub epoch: NonZeroU64,
     pub retry_last: bool,
+    /// A live addition changes the available scopes without changing Meta's
+    /// definition epoch. Compare both before staging reviewed software.
+    #[cfg(feature = "colony-host")]
+    pub live_revision: usize,
 }
 
 /// Keeps Meta's generation claim alive for a reviewed local operation.
 /// Drop this guard before opening or declaring a deployment.
 pub struct ClaimedAdditionReview {
     pub revision: AdditionReview,
+    /// Validated bindings as of this claim. Keep private call arguments on
+    /// the destination. Stopped review never exposes a writable catalog.
+    #[cfg(feature = "colony-host")]
+    pub live_reads: Vec<serde_json::Value>,
     _claim: Box<meerkat_mobkit::UnifiedRuntimeBuilder>,
 }
 
 impl super::LocalDeployment<'_> {
+    // An interrupted declaration can leave a pin one file ahead of Meta.
+    // In that case only its predecessor can establish the generation's mode.
+    fn committed_mode(
+        &self,
+        stored: &MobDefinition,
+        team: &super::PortableTeam,
+        current: &MobDefinition,
+        preview: Option<std::sync::Arc<dyn meerkat_mcp::McpAuthResolver>>,
+    ) -> Result<(ReadMode, bool)> {
+        if let Some(mode) = ReadMode::matching(stored, current, team) {
+            return Ok((mode, false));
+        }
+        let prefix = self.additions.len().checked_sub(1).ok_or(CONFLICT)?;
+        let prior = self.prefix_definition(prefix, preview, ReadMode::Fixed)?;
+        let mode = ReadMode::matching(stored, &prior, team).ok_or(CONFLICT)?;
+        Ok((mode, true))
+    }
+
+    pub(super) async fn read_mode(
+        &self,
+        state: &Path,
+        team: &super::PortableTeam,
+        current: &MobDefinition,
+        preview: Option<std::sync::Arc<dyn meerkat_mcp::McpAuthResolver>>,
+        resume: bool,
+        requires_commit: bool,
+    ) -> Result<ReadMode> {
+        let Some(snapshot) = snapshot(&state.join(EVENT_LOG_DB_FILE_NAME)).await? else {
+            if resume || requires_commit {
+                return Err("no existing team definition at this destination".into());
+            }
+            return Ok(self.initial_mode);
+        };
+        let (mode, pending) = self.committed_mode(snapshot.definition(), team, current, preview)?;
+        if pending && resume {
+            return Err("selection lacks a matching committed team definition".into());
+        }
+        Ok(mode)
+    }
+
     /// Observe a stopped team's stored definition under Meta's exclusive
     /// generation claim. No definition yet means the initial build is pending.
     /// This does not approve a change. Recheck the same selection and epoch
@@ -176,15 +254,18 @@ impl super::LocalDeployment<'_> {
         let preview = (!self.records.http_reads().is_empty())
             .then(preview)
             .transpose()?;
-        let count = pins.len();
-        let current = self.prefix_definition(count, preview.clone())?;
-        let retry_last = snapshot.definition() != &desired_definition(&current);
-        if retry_last {
-            let prior = self.prefix_definition(count.checked_sub(1).ok_or(CONFLICT)?, preview)?;
-            if snapshot.definition() != &desired_definition(&prior) {
-                return Err(CONFLICT.into());
-            }
-        }
+        let team = self.prefix(pins.len())?.0;
+        let current = self.prefix_definition(pins.len(), preview.clone(), ReadMode::Fixed)?;
+        let (_mode, retry_last) =
+            self.committed_mode(snapshot.definition(), &team, &current, preview)?;
+        #[cfg(feature = "colony-host")]
+        let live_reads = match _mode {
+            ReadMode::Fixed => Vec::new(),
+            ReadMode::Live => self
+                .open_live(&store, expected.generation, &team)
+                .await?
+                .rows(),
+        };
         if selector.current().await?.as_ref() != Some(expected) {
             return Err(CONFLICT.into());
         }
@@ -192,7 +273,12 @@ impl super::LocalDeployment<'_> {
             revision: AdditionReview {
                 epoch: NonZeroU64::new(snapshot.epoch()).ok_or(CONFLICT)?,
                 retry_last,
+                // The append-only live store verifies one row per revision.
+                #[cfg(feature = "colony-host")]
+                live_revision: live_reads.len(),
             },
+            #[cfg(feature = "colony-host")]
+            live_reads,
             _claim: Box::new(_claim),
         }))
     }
@@ -206,15 +292,6 @@ pub(super) async fn verify_resume(state: &Path, supplied: &MobDefinition) -> Res
         Some(stored) if stored.definition() == &desired_definition(supplied) => Ok(()),
         _ => Err("selection lacks a matching committed team definition".into()),
     }
-}
-
-// An extension always needs a previously committed definition, including
-// on Start::Open. Refuse before opening accounts and again at declaration.
-pub(super) async fn require_deployed(state: &Path) -> Result<()> {
-    snapshot(&state.join(EVENT_LOG_DB_FILE_NAME))
-        .await?
-        .ok_or("no existing team definition at this destination")?;
-    Ok(())
 }
 
 pub(super) enum Change {
@@ -415,10 +492,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn addition_observation_separates_first_launch_from_an_interrupted_declaration()
     -> Result<()> {
+        interrupted_declaration(ReadMode::Fixed).await
+    }
+
+    #[cfg(feature = "colony-host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_retry_preserves_live_gates_without_a_browser_flag() -> Result<()> {
+        interrupted_declaration(ReadMode::Live).await
+    }
+
+    async fn interrupted_declaration(mode: ReadMode) -> Result<()> {
         use super::super::{LocalDeployment, ReviewedFile, Start};
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let project = "observe-interrupted-service";
+        // The supervisor name is process-wide. Concurrent profiles must
+        // not share the same project even with independent stores.
+        let project = if mode == ReadMode::Fixed {
+            "observe-interrupted-service"
+        } else {
+            "observe-interrupted-live"
+        };
         let data = [
             include_str!("../../../tests/fixtures/portable/team.json"),
             include_str!("../../../examples/portable_team/launch-brief.history.json"),
@@ -428,12 +521,13 @@ mod tests {
         let [design, base, addition] = data.each_ref().map(String::as_bytes);
         let [team, history, extra] = [design, base, addition].map(ContentDigest::of_bytes);
         let deployment = |append: bool| {
-            LocalDeployment::new(
+            LocalDeployment::with_public_reads(
                 project,
                 ReviewedFile::new(design, &team).unwrap(),
                 Some(ReviewedFile::new(base, &history).unwrap()),
                 append.then(|| ReviewedFile::new(addition, &extra).unwrap()),
                 |_, _| true,
+                None,
             )
         };
         let local =
@@ -448,10 +542,23 @@ mod tests {
             .await?,
             None
         );
-        let initial = Box::pin(
-            deployment(false)?.open_reviewed(root, Some(&selected), |_| panic!("snapshot only")),
-        )
-        .await?;
+        let first = match mode {
+            ReadMode::Fixed => deployment(false)?,
+            #[cfg(feature = "colony-host")]
+            ReadMode::Live => LocalDeployment::new(
+                project,
+                ReviewedFile::new(design, &team)?,
+                Some(ReviewedFile::new(base, &history)?),
+                [],
+                |_, _| true,
+            )?
+            .with_live_reads(),
+        };
+        let initial =
+            Box::pin(first.open_reviewed(root, Some(&selected), |_| panic!("snapshot only")))
+                .await?;
+        #[cfg(feature = "colony-host")]
+        assert!(initial.live_reads.is_none());
         let runtime = Box::pin(initial.prepared.builder.build()).await?;
         assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
         drop(runtime);
@@ -491,6 +598,8 @@ mod tests {
         let applied =
             Box::pin(deployment(true)?.prepare(root, retry, |_| panic!("snapshot only"))).await?;
         assert!(applied.update.is_some());
+        #[cfg(feature = "colony-host")]
+        assert_eq!(applied.live_reads.is_some(), mode == ReadMode::Live);
         drop(applied);
         let current = Box::pin(
             deployment(true)?.addition_review(root, &selected, || panic!("snapshot only")),
@@ -499,6 +608,13 @@ mod tests {
         .unwrap();
         assert!(!current.retry_last);
         assert!(current.epoch > observed.epoch);
+        let resumed = Box::pin(
+            deployment(true)?.resume_selected(root, &selected, |_| panic!("snapshot only")),
+        )
+        .await?;
+        #[cfg(feature = "colony-host")]
+        assert_eq!(resumed.live_reads.is_some(), mode == ReadMode::Live);
+        assert!(resumed.update.is_none());
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! never a destination document, state path, adapter name or grant.
 mod additions;
 mod finder;
-mod package;
+pub(crate) mod package;
 mod sources;
 use additions::Addition;
 
@@ -387,7 +387,7 @@ fn line(text: &str) -> Result<()> {
 
 // Resolve only a host-selected path or absolute search directories. No browser or
 // directory metadata can supply the executable, its path or its arguments.
-fn node() -> Option<std::path::PathBuf> {
+pub(crate) fn node() -> Option<std::path::PathBuf> {
     select_node(
         std::env::var_os("MEERKAT_COLONY_NODE").as_deref(),
         std::env::var_os("PATH").as_deref(),
@@ -522,6 +522,38 @@ impl Review {
         Ok(())
     }
 
+    fn live_revision(&self) -> usize {
+        self.addition
+            .as_ref()
+            .map_or(0, |a| a.revision.live_revision)
+    }
+
+    // A live addition advances neither the selection nor the file pins.
+    // Reject a stale planner here and keep the reviewed revision for a
+    // second check under the launch or declaration's own generation claim.
+    pub(super) async fn checked_live_revision(
+        &self,
+        project: &str,
+        bytes: &[u8],
+        config: &Config,
+        root: &Path,
+    ) -> Result<usize> {
+        let Some((selection, _)) = &self.observed else {
+            return Ok(0);
+        };
+        let files = self.files(root)?;
+        let deployment = self.deployment(project, bytes, config, &files, None)?;
+        let observed = Box::pin(deployment.addition_review(root, selection, || {
+            Ok(http::Accounts::open(project, None, config)?.0)
+        }))
+        .await?;
+        let expected = self.live_revision();
+        if observed.map_or(0, |r| r.live_revision) != expected {
+            return Err("The live reads changed. Review the deployment again.".into());
+        }
+        Ok(expected)
+    }
+
     pub(super) fn view(&self, team: &PortableTeam, config: &Config) -> Result<Value> {
         let team = self.effective(team);
         let (mut required, mut optional) = (Vec::new(), Vec::new());
@@ -591,10 +623,15 @@ impl Review {
             .filter(|a| a.has_choices())
             .map(Addition::view)
             .transpose()?;
+        let saved_sources = self
+            .saved_sources
+            .iter()
+            .chain(self.addition.iter().flat_map(|a| &a.live_reads))
+            .collect::<Vec<_>>();
         let mut view = json!({
             "finder_models":providers.keys().collect::<Vec<_>>(), "finder_providers":providers,
             "addition":addition,"additions_sha256":pins,
-            "saved_sources":self.saved_sources,
+            "saved_sources":saved_sources,
             "registry_remaining":self.registry.remaining(),
             "ready":self.ready(), "authorized":!matches!(self.state, State::Choosing(_)),
             "destination_sha256":self.destination_sha256(), "required":required, "optional":optional, "servers":servers,
@@ -738,7 +775,8 @@ impl Review {
                 }
                 Action::PreviewPackageListing(_) | Action::InspectPackage(_) => {
                     // Release before a network request. Any execution or
-                    // installation must take a fresh claim for the same epoch.
+                    // installation must take a fresh claim for the same
+                    // definition epoch and live inventory revision.
                     drop(claim);
                     let tool = match &action {
                         Action::PreviewPackageListing(request) => &request.tool,
@@ -1241,7 +1279,9 @@ impl Review {
             .ok_or("Review startup reads first.")?
             .clone();
         let files = self.files(root)?;
-        let local = self.deployment(project, bytes, config, &files, None)?;
+        let local = self
+            .deployment(project, bytes, config, &files, None)?
+            .expect_live_revision(self.live_revision());
         if let Some((server, _)) = &action
             && !local.startup_servers().contains(server)
         {

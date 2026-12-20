@@ -29,9 +29,9 @@ const MAX_REVIEW: usize = 256 * 1024;
 const MAX_MIRROR: usize = 512 * 1024;
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
 
-pub(super) mod listing;
+pub(crate) mod listing;
 
-pub(super) enum Step {
+pub(crate) enum Step {
     Launch(Box<listing::Launch>),
     Select(Box<listing::Select>),
     Install(Box<Pending>),
@@ -273,13 +273,13 @@ pub(crate) struct Pending {
 // The service summary stays compact. Retain the precise schema text only for
 // a fresh review in this planner. A retry can recover an installation for
 // binding, but never the operator's choice to share a schema with a model.
-pub(super) struct Installed {
-    pub(super) view: Value,
+pub(crate) struct Installed {
+    pub(crate) view: Value,
     pub(super) input_schema_json: Option<String>,
 }
 
 impl Pending {
-    pub(super) async fn install(
+    pub(crate) async fn install(
         self,
         root: &Path,
         review_id: Uuid,

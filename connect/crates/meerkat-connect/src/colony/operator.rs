@@ -166,7 +166,7 @@ struct Client<F>(F);
 
 // Only the approved definition supplies names. Compare Core's exact run
 // configuration both when opening the operator and when reading a receipt.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Workflows {
     pub(super) binding: String,
     // Only for recovering inputs as a draft. Never accept a prior binding for execution.
@@ -613,8 +613,9 @@ Workflows   /flows   /run FLOW_ID [JSON_OBJECT]   /status RUN_ID [STEP_ID]
 Missing reads   /prepare-read NEW_FILE   /add-read SHA256 FILE
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Review {
+    pub live_reads: Option<meerkat_connect::portable::live::LiveReads>,
     pub roster: Roster,
     #[cfg(unix)]
     pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,
@@ -770,6 +771,7 @@ fn hint_lines(text: &str) -> Option<(&str, Option<&str>)> {
         line.starts_with("Public search")
             || line.starts_with("Please find")
             || line.starts_with("Please add read")
+            || line.starts_with("Please review ")
     }) || public_search.is_some_and(|phrase| {
         phrase.is_empty()
             || phrase.len() > 256
@@ -783,6 +785,34 @@ fn hint_lines(text: &str) -> Option<(&str, Option<&str>)> {
     Some((last, public_search))
 }
 
+// An existing session can still have its original setup instructions after
+// the operator binds a read. Match only the exact scope on this member and
+// discard any search phrase. The browser still needs a separate grant review.
+#[cfg(unix)]
+pub(super) fn bound_setup_hint(reads: &[Read], member: &str, text: &str) -> Option<usize> {
+    let (last, _) = hint_lines(text)?;
+    let mut matches = reads.iter().enumerate().filter(|(_, row)| {
+        if row.identity.as_str() != member {
+            return false;
+        }
+        if last.starts_with("Please find ") {
+            return meerkat_connect::portable::host::find_line(&UnconfiguredRead {
+                identity: row.identity.clone(),
+                operation: row.operation.clone(),
+                resource: row.resource.clone(),
+                purpose: row.purpose.clone(),
+            }) == last;
+        }
+        row.operation.as_str().ends_with(".read")
+            && format!(
+                "Please add read {} on {} for {}.",
+                row.operation, row.resource, row.purpose
+            ) == last
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 // This is an editable suggestion, never an input to the service plan. The
 // destination validates the operator's selection again via local_read_preview.
 #[cfg(unix)]
@@ -790,6 +820,13 @@ pub(super) fn proposed_read(review: &Review, member: &str, text: &str) -> Option
     let (last, public_search) = hint_lines(text)?;
     let (operation, rest) = last.strip_prefix("Please add read ")?.split_once(" on ")?;
     let (resource, purpose) = rest.strip_suffix('.')?.split_once(" for ")?;
+    if review.available.iter().any(|r| {
+        r.identity.as_str() == member
+            && r.operation.as_str() == operation
+            && r.resource.as_str() == resource
+    }) {
+        return None;
+    }
     if !operation.ends_with(".read") || !review.read_proposals.as_ref()?.accepts(
         &json!({"member":member, "operation":operation, "resource":resource, "purpose":purpose})
     ) {

@@ -1,8 +1,9 @@
 //! Explicit operator searches on the fixed public registry. Startup keeps one
 //! registry for its review. The running host renews its own across clients.
 use super::{ContentDigest, Id, http};
+use meerkat_connect::fixed_http_read::PublicReadArguments;
 use meerkat_connect::provisioning::{
-    http::{PublicInspection, PublicInventory},
+    http::{PublicInspection, PublicInventory, PublicResultLimit},
     lead::citation,
     research::registry::{Listing, Registry, RegistryPageWithPackages, registry_after},
 };
@@ -148,16 +149,40 @@ impl<T> Preview<T> {
         }
     }
 
+    fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.received) >= INVENTORY_TTL
+    }
+
     fn take(
         slot: &mut Option<Self>,
         id: Uuid,
         url: &str,
         endpoint: impl Fn(&T) -> &str,
-    ) -> Result<T> {
+    ) -> Result<Self> {
         slot.take_if(|preview| preview.id == id && endpoint(&preview.inventory) == url)
-            .map(|preview| preview.inventory)
             .ok_or(MISSING_INVENTORY)
     }
+}
+
+const MISSING_INSPECTION: &str = "Inspect this exact public read again before reviewing access.";
+
+fn live_inputs(
+    arguments_json: &str,
+    result_kib: &str,
+) -> Result<(PublicReadArguments, PublicResultLimit)> {
+    // Decode the original text directly. PublicReadArguments rejects duplicate
+    // keys (including escaped aliases), nested values and unsafe selectors.
+    if arguments_json.len() > 16 * 1024 {
+        return Err("Public arguments must fit within 16 KiB.");
+    }
+    let arguments = serde_json::from_str::<PublicReadArguments>(arguments_json)
+        .map_err(|_| "Expected an object of distinct, fixed public arguments.")?;
+    let limit = result_kib
+        .parse::<u8>()
+        .ok()
+        .filter(|n| n.to_string() == result_kib)
+        .ok_or("Choose 16 or 64 KiB for the public result limit.")?;
+    Ok((arguments, PublicResultLimit::try_from(limit)?))
 }
 
 #[derive(Default)]
@@ -165,6 +190,7 @@ pub(super) struct Window {
     registry: Registry,
     started: Option<Instant>,
     inventory: Option<Preview<PublicInventory>>,
+    inspected: Option<Preview<(Id, PublicInspection)>>,
     // Rolling and independent of the fixed registry search window.
     contacts: VecDeque<Instant>,
 }
@@ -179,13 +205,13 @@ impl Window {
             self.registry = Registry::default();
             self.started = None;
             self.inventory = None;
+            self.clear_live();
         }
-        if self
-            .inventory
-            .as_ref()
-            .is_some_and(|preview| now.duration_since(preview.received) >= INVENTORY_TTL)
-        {
+        if self.inventory.as_ref().is_some_and(|p| p.expired(now)) {
             self.inventory = None;
+        }
+        if self.inspected.as_ref().is_some_and(|p| p.expired(now)) {
+            self.clear_live();
         }
         while self
             .contacts
@@ -222,6 +248,7 @@ impl Window {
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         self.inventory = None;
+        self.clear_live();
         let now = Instant::now();
         self.refresh(now);
         let endpoint = self.admit_contact(now, url, confirm, &self.registry.listings()?)?;
@@ -244,15 +271,62 @@ impl Window {
         inventory_id: Uuid,
     ) -> Result<Value> {
         self.refresh(Instant::now());
-        let inventory = Preview::take(
+        let preview = Preview::take(
             &mut self.inventory,
             inventory_id,
             url,
             PublicInventory::endpoint,
         )?;
+        self.clear_live();
         listed(&self.registry.listings()?, url)?;
-        // A running preview can never supply an inspection to startup approval.
-        inspect(inventory, operation).map(|(_, result)| result)
+        let (inspection, mut result) = inspect(preview.inventory, operation)?;
+        // Keep the original listing deadline across selection and both checks.
+        result["inventory_id"] = json!(preview.id);
+        self.inspected = Some(Preview {
+            id: preview.id,
+            received: preview.received,
+            inventory: (operation.clone(), inspection),
+        });
+        Ok(result)
+    }
+
+    /// Repeat at review and confirmation. The caller owns comparing the
+    /// reviewed route and applying it under the current host's authority.
+    pub(super) fn validate_live(
+        &mut self,
+        inventory_id: Uuid,
+        url: &str,
+        operation: &Id,
+        definition_sha256: &str,
+        arguments_json: &str,
+        result_kib: &str,
+    ) -> Result<Value> {
+        self.refresh(Instant::now());
+        let preview = self.inspected.as_ref().ok_or(MISSING_INSPECTION)?;
+        let (selected, inspection) = &preview.inventory;
+        if preview.id != inventory_id
+            || inspection.endpoint() != url
+            || selected != operation
+            || inspection.definition_digest().as_str() != definition_sha256
+        {
+            return Err(MISSING_INSPECTION);
+        }
+        listed(&self.registry.listings()?, inspection.endpoint())?;
+        let (arguments, limit) = live_inputs(arguments_json, result_kib)?;
+        inspection
+            .check_arguments(&arguments)
+            .map_err(|_| "The fixed arguments do not match the inspected input schema.")?;
+        Ok(json!({
+            "url": inspection.endpoint(),
+            "raw_operation": selected,
+            "public_arguments": arguments,
+            "public_definition_sha256": inspection.definition_digest(),
+            "public_result_kib": limit,
+        }))
+    }
+
+    pub(super) fn clear_live(&mut self) {
+        self.inspected = None;
     }
 
     pub(super) fn remaining(&mut self) -> usize {
@@ -329,19 +403,78 @@ mod tests {
         let mut slot = Some(current);
         for (requested, url) in [(old.id, URL), (id, "https://example.org/other")] {
             assert_eq!(
-                Preview::take(&mut slot, requested, url, String::as_str),
-                Err(MISSING_INVENTORY)
+                Preview::take(&mut slot, requested, url, String::as_str).err(),
+                Some(MISSING_INVENTORY)
             );
             assert_eq!(slot.as_ref().unwrap().id, id);
         }
         assert_eq!(
-            Preview::take(&mut slot, id, URL, String::as_str).unwrap(),
+            Preview::take(&mut slot, id, URL, String::as_str)
+                .unwrap()
+                .inventory,
             URL
         );
         assert_eq!(
-            Preview::take(&mut slot, id, URL, String::as_str),
-            Err(MISSING_INVENTORY)
+            Preview::take(&mut slot, id, URL, String::as_str).err(),
+            Some(MISSING_INVENTORY)
         );
+    }
+
+    #[test]
+    fn selection_preserves_the_listing_id_and_deadline() {
+        let received = Instant::now();
+        let mut slot = Some(Preview::new(received, URL.to_owned()));
+        let id = slot.as_ref().unwrap().id;
+        let preview = Preview::take(&mut slot, id, URL, String::as_str).unwrap();
+        assert_eq!(preview.id, id);
+        assert!(!preview.expired(received + INVENTORY_TTL - Duration::from_millis(1)));
+        assert!(preview.expired(received + INVENTORY_TTL));
+    }
+
+    #[test]
+    fn live_validation_never_makes_a_binding_from_browser_fields_alone() {
+        let mut window = Window::default();
+        let operation = Id::new("read").unwrap();
+        let digest = ContentDigest::of_bytes(b"definition");
+        assert_eq!(
+            window.validate_live(Uuid::new_v4(), URL, &operation, digest.as_str(), "{}", "16"),
+            Err(MISSING_INSPECTION)
+        );
+        window.clear_live();
+        assert!(window.contacts.is_empty());
+        assert_eq!(window.remaining(), 8);
+    }
+
+    #[test]
+    fn live_inputs_use_exact_public_arguments_and_canonical_limits() {
+        let raw = r#"{"repo":"docs","page":3,"summary":true}"#;
+        for kib in [16_u8, 64] {
+            let (arguments, limit) = live_inputs(raw, &kib.to_string()).unwrap();
+            assert_eq!(
+                json!(arguments),
+                json!({"repo":"docs","page":3,"summary":true})
+            );
+            assert_eq!(json!(limit), json!(kib));
+        }
+        for invalid in [
+            "[]",
+            "null",
+            "{}{}",
+            r#"{"page":1,"page":2}"#,
+            r#"{"page":1,"\u0070age":1}"#,
+            r#"{"page":{"extra":1}}"#,
+            r#"{"page":9007199254740992}"#,
+        ] {
+            assert!(live_inputs(invalid, "16").is_err(), "{invalid}");
+        }
+        let at_limit = format!("{}{}", " ".repeat(16 * 1024 - 2), "{}");
+        assert!(live_inputs(&at_limit, "16").is_ok());
+        assert!(live_inputs(&format!("{at_limit} "), "16").is_err());
+        for invalid in [
+            "", "0", "32", "128", "016", "+16", " 64", "64 ", "16.0", "16KiB",
+        ] {
+            assert!(live_inputs("{}", invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

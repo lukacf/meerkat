@@ -7,6 +7,7 @@ pub(super) struct Addition {
     pub(super) revision: AdditionReview,
     committed: Box<PortableTeam>,
     pub(super) local_reads: Vec<Value>,
+    pub(super) live_reads: Vec<sources::SavedSource>,
     pub(super) extension: Option<Extension>,
     retry: Option<ContentDigest>,
     slots: BTreeMap<usize, (String, String)>,
@@ -61,7 +62,16 @@ impl Addition {
             tool,
             server,
         };
-        extension.read()?;
+        let (scope, _, _) = extension.read()?;
+        if self.live_reads.iter().any(|read| {
+            read.binds(
+                scope.member,
+                &scope.access.operation,
+                &scope.access.resource,
+            )
+        }) {
+            return Err("This member already has a live source for that read.".into());
+        }
         self.extension = Some(extension);
         Ok(())
     }
@@ -264,13 +274,20 @@ impl Review {
         let project = team.definition.id.as_str();
         let mut files = self.files(root)?;
         let deployment = self.deployment(project, bytes, config, &files, None)?;
-        let Some(revision) = Box::pin(deployment.addition_review(root, selection, || {
+        let Some(claim) = Box::pin(deployment.claim_addition_review(root, selection, || {
             Ok(http::Accounts::open(project, None, config)?.0)
         }))
         .await?
         else {
             return Ok(());
         };
+        let revision = claim.revision;
+        let live_reads = claim
+            .live_reads
+            .iter()
+            .map(sources::SavedSource::live)
+            .collect::<Result<Vec<_>>>()?;
+        drop(claim);
         let mut interrupted = None;
         let retry = if revision.retry_last {
             let last = files.additions.pop().ok_or("Missing pinned read.")?;
@@ -317,7 +334,16 @@ impl Review {
         let mut names = files.reserve()?;
         let mut slots = BTreeMap::new();
         for (i, (scope, _, _)) in requirements(team)?.enumerate() {
-            if scope.operator_reviewed && !prior.contains(&scope) {
+            if scope.operator_reviewed
+                && !prior.contains(&scope)
+                && !live_reads.iter().any(|read| {
+                    read.binds(
+                        scope.member,
+                        &scope.access.operation,
+                        &scope.access.resource,
+                    )
+                })
+            {
                 slots.insert(i, names.allocate(scope.access.resource.as_str(), i + 1));
             }
         }
@@ -327,6 +353,7 @@ impl Review {
             slots,
             committed: Box::new(committed),
             local_reads,
+            live_reads,
             extension: None,
             proposal: None,
             refresh: false,
@@ -369,9 +396,19 @@ impl Review {
         let (candidate, sources) = files.catalog(team.definition.id.as_str(), bytes, config)?;
         let (reads, _) = http::Accounts::attach(&sources, None, config)?;
         let prepared = candidate.prepare_meta(Some(reads))?;
-        if prepared.unconfigured_reads.len()
-            >= addition.slots.len() + usize::from(addition.extension.is_some())
-        {
+        // This offline candidate only includes file-backed sources. Count
+        // the same unresolved scopes that were offered during review.
+        let missing = prepared
+            .unconfigured_reads
+            .iter()
+            .filter(|scope| {
+                !addition
+                    .live_reads
+                    .iter()
+                    .any(|read| read.binds(&scope.identity, &scope.operation, &scope.resource))
+            })
+            .count();
+        if missing >= addition.slots.len() + usize::from(addition.extension.is_some()) {
             return Err("Choose at least one unconfigured read.".into());
         }
         let review_id = Uuid::new_v4();
@@ -434,17 +471,21 @@ impl Review {
         {
             return Err("Selection changed. Review the deployment again.".into());
         }
+        let live_revision =
+            Box::pin(self.checked_live_revision(project, bytes, config, root)).await?;
         let files = self.files(root)?;
         if !retry {
             managed::save(root, &proposal.bytes, &proposal.digest)?;
         }
-        let deployment = self.deployment(
-            project,
-            bytes,
-            config,
-            &files,
-            (!retry).then_some(&proposal),
-        )?;
+        let deployment = self
+            .deployment(
+                project,
+                bytes,
+                config,
+                &files,
+                (!retry).then_some(&proposal),
+            )?
+            .expect_live_revision(live_revision);
         let start = Start::Append {
             epoch,
             expected: Some(selected),

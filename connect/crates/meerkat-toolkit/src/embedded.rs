@@ -4,6 +4,8 @@
 //! owns discovery, publication, grants, review and call admission. Connect
 //! never saves an approval or restores access from a catalog observation.
 
+mod live;
+pub use live::LiveCatalog;
 mod grants;
 pub use grants::{McpRead, McpReadRequests};
 mod snapshots;
@@ -18,7 +20,7 @@ pub use requirements::{
 use async_trait::async_trait;
 use meerkat_core::tool_catalog::{TOOL_CATALOG_LOAD_NAME, TOOL_CATALOG_SEARCH_NAME};
 use meerkat_core::{
-    AgentToolDispatcher, DynamicToolComposite, SessionId, ToolCallView, ToolDef,
+    AgentToolDispatcher, DynamicToolComposite, SessionId, ToolCallView, ToolCatalogEntry, ToolDef,
     ToolDispatchContext, ToolDispatchOutcome, ToolError, ToolMutationClass, ToolResult,
     approval::review::ReviewEntrySupport,
     service::SessionBuildOptions,
@@ -27,7 +29,7 @@ use meerkat_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 pub use toolkit_package::Id;
 
@@ -101,14 +103,63 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(owner: Arc<dyn PreparedRead>) -> Result<Self, RegistrationError> {
+        let revision = owner
+            .current_revision()
+            .ok_or(RegistrationError::UnavailableRead)?;
+        let definition = Arc::new(owner.definition());
+        if !definition.audience.allows_model() || !valid_tool_name(definition.name.as_str()) {
+            return Err(RegistrationError::InvalidCatalog);
+        }
+        Ok(Self {
+            owner,
+            definition,
+            revision,
+        })
+    }
+
     fn live(&self) -> bool {
         self.owner.current_revision() == Some(self.revision)
     }
 }
 
+// A reservation owns its name even while unavailable. This lets Core
+// reject collisions before a live binding is published or after withdrawal.
+enum Slot {
+    Fixed(Entry),
+    Reserved {
+        pending: Arc<ToolDef>,
+        entry: OnceLock<Entry>,
+    },
+}
+
+impl Slot {
+    fn get(&self) -> Option<&Entry> {
+        match self {
+            Self::Fixed(entry) => Some(entry),
+            Self::Reserved { entry, .. } => entry.get(),
+        }
+    }
+
+    fn catalog_entry(&self) -> Option<ToolCatalogEntry> {
+        let (tool, callable) = match self {
+            Self::Fixed(entry) => {
+                return entry
+                    .live()
+                    .then(|| ToolCatalogEntry::session_inline(entry.definition.clone(), true));
+            }
+            Self::Reserved { pending, entry } => match entry.get() {
+                Some(entry) => (entry.definition.clone(), entry.live()),
+                None => (pending.clone(), false),
+            },
+        };
+        Some(ToolCatalogEntry::session_inline(tool, callable))
+    }
+}
+
 struct Reads {
     session: SessionId,
-    entries: BTreeMap<String, Entry>,
+    entries: BTreeMap<String, Slot>,
 }
 
 /// Install a host catalog together with its native gate. The raw dispatcher
@@ -116,7 +167,7 @@ struct Reads {
 /// Never reuse a gated tool name for another resource, account or purpose
 /// while a grant or decision for that subject can survive.
 pub struct EmbeddedConnect {
-    reads: Reads,
+    reads: Arc<Reads>,
     gated: GrantGatedTools,
 }
 
@@ -164,40 +215,26 @@ impl EmbeddedConnect {
         let mut scopes = BTreeSet::new();
         let mut gated = GrantGatedTools::default();
         for (access, owner, admission) in operations {
-            let revision = owner
-                .current_revision()
-                .ok_or(RegistrationError::UnavailableRead)?;
-            let definition = Arc::new(owner.definition());
-            let name = definition.name.as_str();
-            if !definition.audience.allows_model()
-                || !valid_tool_name(name)
-                || entries.contains_key(name)
-                || !scopes.insert(access)
-            {
+            let entry = Entry::new(owner)?;
+            let name = entry.definition.name.as_str();
+            if entries.contains_key(name) || !scopes.insert(access) {
                 return Err(RegistrationError::InvalidCatalog);
             }
             if let Admission::Optional { reviewed_name } = admission {
                 // Compare the same definition we publish. Gate membership alone
                 // cannot distinguish a permutation of two optional resources.
-                if reviewed_name.is_some_and(|expected| expected != definition.name) {
+                if reviewed_name.is_some_and(|expected| expected != entry.definition.name) {
                     return Err(RegistrationError::ReviewedNameMismatch);
                 }
                 gated = gated.with_tool(name);
             }
-            entries.insert(
-                name.to_owned(),
-                Entry {
-                    owner,
-                    definition,
-                    revision,
-                },
-            );
+            entries.insert(name.to_owned(), Slot::Fixed(entry));
         }
         if entries.is_empty() {
             return Err(RegistrationError::InvalidCatalog);
         }
         Ok(Self {
-            reads: Reads { session, entries },
+            reads: Arc::new(Reads { session, entries }),
             gated,
         })
     }
@@ -249,7 +286,7 @@ impl EmbeddedConnect {
                 .get_or_insert_default()
                 .extend(&self.gated);
         }
-        let reads = Arc::new(self.reads);
+        let reads = self.reads;
         build.host_tools = Some(match build.host_tools.take() {
             Some(existing) => Arc::new(DynamicToolComposite::new(vec![existing, reads])),
             None => reads,
@@ -268,9 +305,20 @@ impl AgentToolDispatcher for Reads {
         }
     }
 
+    // Reserved names already belong to this exact catalog. Announcing
+    // an unresolved source would hide errors in unrelated gate names.
+    fn tool_catalog(&self) -> Arc<[ToolCatalogEntry]> {
+        self.entries
+            .values()
+            .filter_map(Slot::catalog_entry)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         self.entries
             .values()
+            .filter_map(Slot::get)
             .filter(|e| e.live())
             .map(|e| e.definition.clone())
             .collect::<Vec<_>>()
@@ -296,6 +344,7 @@ impl AgentToolDispatcher for Reads {
     fn execution_binding_epoch(&self, name: &str) -> u64 {
         self.entries
             .get(name)
+            .and_then(Slot::get)
             .filter(|e| e.live())
             .map_or(0, |e| e.revision)
     }
@@ -313,7 +362,11 @@ impl AgentToolDispatcher for Reads {
         if context.origin_session_id() != Some(&self.session) {
             return Err(denied());
         }
-        let entry = self.entries.get(call.name).ok_or_else(denied)?;
+        let entry = self
+            .entries
+            .get(call.name)
+            .and_then(Slot::get)
+            .ok_or_else(denied)?;
         let entered = context.enter_reviewed_effect(call, None)?;
         let caller = entered.as_ref().unwrap_or(context);
         if !entry.owner.permits(caller) || !entry.live() {

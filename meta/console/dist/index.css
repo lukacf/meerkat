@@ -32695,6 +32695,68 @@ button.workgraph-drawer__link-title:focus-visible {
 .work-orders__field select {
   max-width: 100%;
 }
+.colony-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  align-content: start;
+  align-items: start;
+  overflow: auto;
+  min-height: 0;
+  padding: var(--_cc-panel-pad-x);
+  gap: 14px;
+  font-size: var(--_cc-panel-fs-body);
+  color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
+}
+.colony-diagnostics > section {
+  min-width: 0;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  padding: 0 12px 10px;
+}
+.colony-diagnostics h3 {
+  font-size: inherit;
+  font-weight: 600;
+  margin: 12px 0 8px;
+}
+.colony-diagnostics p {
+  margin: 4px 0 0;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-meta);
+  line-height: 1.45;
+}
+.colony-diagnostics__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.colony-diagnostics__row:first-of-type {
+  margin-top: 8px;
+}
+.colony-diagnostics__row > div:first-child {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.colony-diagnostics__cost {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: auto;
+}
+.colony-diagnostics__states {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.colony-diagnostics__states [aria-pressed=true] {
+  background: var(--_cc-member-accent-soft);
+  color: var(--_cc-accent-ink);
+  border-color: var(--_cc-member-accent);
+}
 
 /* console/src/styles/health.css */
 .health__body {

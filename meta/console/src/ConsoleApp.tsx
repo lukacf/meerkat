@@ -9055,6 +9055,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
                     key={team.key}
                     launchTeam={team.mobId === null && team.runtimeKey === null}
                     handoffs={handoffs}
+                    activity={loaded && mobId && rosterIsWhole && visibleControls.includes("timeline")
+                      ? { agents, coordination: coordinationForAgent } : undefined}
                     api={consoleWorkOrdersApi({
                       door,
                       run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,

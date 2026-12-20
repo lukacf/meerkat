@@ -9,7 +9,7 @@ use additions::Addition;
 use super::{
     ContentDigest, Id, LocalDeployment, PortableTeam, Result, ReviewedFile, TeamSelection,
     allow_public,
-    browser_registry::Search,
+    browser_registry::{self, Endpoint, Search},
     draft::{self, Names, StartupDraft},
     http, managed, report,
 };
@@ -1018,47 +1018,16 @@ impl Review {
             }
             Action::Discover { url, confirm } => {
                 self.inventory = None;
-                if url.len() > 2048 || !citation(&url) {
-                    return Err(
-                        "Expected a canonical public HTTPS URL without credentials or query."
-                            .into(),
-                    );
-                }
-                if meerkat_connect::provisioning::slack::requires_registration(&url) {
-                    return Err(
-                        "Choose the registered Slack channel source for this service.".into(),
-                    );
-                }
-                let parsed = url::Url::parse(&url)?;
-                let domain = parsed.domain().ok_or("Expected a public domain.")?;
-                if confirm != format!("inspect {domain}") {
-                    return Err("Confirm the exact domain before contacting this service.".into());
-                }
-                let inventory =
-                    Box::pin(PublicInventory::discover(Id::new("public-read")?, url)).await?;
-                let result =
-                    json!({"url":inventory.endpoint(), "operations":inventory.operations()});
+                let endpoint = Endpoint::confirmed(url, &confirm)?;
+                let (inventory, result) = Box::pin(endpoint.discover()).await?;
                 self.inventory = Some(inventory);
                 Ok(result)
             }
             Action::Inspect { url, operation } => {
-                let inventory = self
-                    .inventory
-                    .take()
-                    .filter(|i| i.endpoint() == url)
-                    .ok_or("List operations at this endpoint before inspecting a read.")?;
-                // Selection validates any matching built-in profile pin.
+                let inventory = browser_registry::inventory_at(self.inventory.take(), &url)?;
                 let key = (url, operation);
                 self.inspected.remove(&key);
-                let inspection = inventory.select(key.1.clone())?;
-                let mut result = json!({
-                    "url":inspection.endpoint(), "operation":key.1,
-                    "description":inspection.provider_description(), "input_schema":inspection.input_schema(),
-                    "audience":inspection.audience(), "definition_sha256":inspection.definition_digest(),
-                });
-                if let Some(fields) = http::input_fields(inspection.input_schema()) {
-                    result["fields"] = Value::Array(fields);
-                }
+                let (inspection, result) = browser_registry::inspect(inventory, &key.1)?;
                 self.inspected.insert(key, inspection);
                 Ok(result)
             }

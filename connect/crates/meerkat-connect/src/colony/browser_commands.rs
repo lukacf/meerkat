@@ -40,6 +40,15 @@ const UNCONFIRMED: &str =
 pub(super) enum Request {
     Controls {},
     Registry(Search),
+    Discover {
+        url: String,
+        confirm: String,
+    },
+    Inspect {
+        url: String,
+        operation: super::Id,
+        inventory_id: Uuid,
+    },
     CheckInstallation {
         identity: String,
         tool: String,
@@ -214,6 +223,13 @@ impl Commands {
         .then_some(&mut self.registry)
     }
 
+    fn registry_controls(&mut self, review: &Review, controls: &mut Value) {
+        if let Some(registry) = self.registry(review) {
+            controls["registry_remaining"] = json!(registry.remaining());
+            controls["preview_public"] = json!(true);
+        }
+    }
+
     fn offer(&mut self, request: Request, plan: Plan<'_>) -> Value {
         let id = Uuid::new_v4();
         let reply = json!({"review_id":id, "summary":plan.summary, "details":plan.details});
@@ -301,10 +317,24 @@ impl Commands {
             Request::Controls {} => {
                 host.check()?;
                 let mut controls = host.controls().await?;
-                if let Some(registry) = self.registry(host.review) {
-                    controls["registry_remaining"] = json!(registry.remaining());
-                }
+                self.registry_controls(host.review, &mut controls);
                 Ok(controls)
+            }
+            Request::Discover { url, confirm } => {
+                host.check()?;
+                let registry = self.registry(host.review).ok_or(STALE)?;
+                Box::pin(registry.discover(url, &confirm, || host.check())).await
+            }
+            Request::Inspect {
+                url,
+                operation,
+                inventory_id,
+            } => {
+                host.check()?;
+                let registry = self.registry(host.review).ok_or(STALE)?;
+                let result = registry.inspect(&url, &operation, inventory_id);
+                host.check()?;
+                result
             }
             Request::Registry(search) => {
                 host.check()?;

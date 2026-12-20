@@ -100,7 +100,7 @@ test("Console ticket preparation and shared stdio are independent host options",
   assert.equal("openai_live" in options, false);
   assert.equal("live" in options, false);
   assert.deepEqual(runtimeOptions(builder.consoleVoice({ ...registration, instantConnect: false })), defaults);
-  for (const instantConnect of [null, "true", "false", 0, 1]) {
+  for (const instantConnect of [null, "true", "false", 0, 1, "auto", "Automatic", "automatic "]) {
     assert.throws(() => runtimeOptions(builder.consoleVoice({
       ...registration, instantConnect,
     } as never)), /instantConnect/);
@@ -115,6 +115,23 @@ test("Console ticket preparation and shared stdio are independent host options",
       ...registration, ...extra,
     })), /unknown field/);
   }
+});
+
+test("automatic Instant Connect is explicit, Console-only and independent of camera", () => {
+  const defaults = runtimeOptions(Meta.builder().consoleVoice(registration));
+  assert.ok("console_voice" in defaults && defaults.console_voice && typeof defaults.console_voice === "object");
+  const automatic = { ...registration, instantConnect: "automatic" } as const;
+  const builder = Meta.builder().consoleVoice(automatic);
+  const expected = { ...defaults.console_voice, instant_connect: "automatic" };
+  const options = runtimeOptions(builder);
+  assert.ok("console_voice" in options);
+  assert.deepEqual(options.console_voice, expected);
+  assert.equal("openai_live" in options, false);
+  const camera = runtimeOptions(builder.consoleVoice({ ...automatic, webrtcCamera: true }));
+  assert.ok("console_voice" in camera);
+  assert.deepEqual(camera.console_voice, { ...expected, webrtc_camera: true });
+  assert.deepEqual(runtimeOptions(builder.consoleVoice(registration)), defaults);
+  assert.throws(() => runtimeOptions(Meta.builder().openaiLive(automatic)), /unknown field instantConnect/);
 });
 
 for (const route of ["openaiLive", "consoleVoice"] as const) {

@@ -12,11 +12,17 @@ test("voice handoff publishes the canonical nested TranscriptMessageIdentity car
     waitForFunction: async () => {},
     evaluate: async () => {},
     locator: () => ({
+      filter() { return this; },
       waitFor: async () => {},
       count: async () => 0,
       locator: () => ({ textContent: async () => "The first provisional fragment" }),
     }),
-    getByTestId: () => ({ fill: async () => {}, evaluate: async () => {} }),
+    getByTestId: () => ({
+      filter() { return this; },
+      waitFor: async () => {},
+      fill: async () => {},
+      evaluate: async () => {},
+    }),
   };
   await assert.rejects(verifyVoiceTranscriptHandoff(page, {
     channels: new Map([["active-channel", { identity: "identity:alpha", closed: false }]]),

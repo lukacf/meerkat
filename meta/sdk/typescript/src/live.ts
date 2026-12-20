@@ -105,8 +105,10 @@ export interface OpenAiLiveStdioConfig extends OpenAiLiveGatewayConfig {
 
 /** Console-only opt-ins, both omitted by default. */
 export interface ConsoleVoiceGatewayConfig extends OpenAiLiveGatewayConfig {
-  /** Prepare WebRTC before Start on hosts with a configured Live webhook. */
-  readonly instantConnect?: boolean;
+  /** Prepare WebRTC before Start without opening the microphone or camera.
+   * `true` uses a signed Live webhook. `"automatic"` requires no webhook.
+   * Omit or set to `false` to leave Instant Connect off. */
+  readonly instantConnect?: boolean | "automatic";
   /** Enable strict external stdio calls with their own trusted guidance.
    * They share Console's principal, binding, voice and unmeasured playback.
    * Ordinary WebSocket access remains a separate opt-in. */
@@ -150,9 +152,13 @@ export function openAiLiveGatewayConfigToWire(
     result.webrtc_camera = true;
   }
   if (route === "console_voice") {
-    if ("instantConnect" in config && config.instantConnect !== undefined &&
-        requireBoolean(config.instantConnect, "console voice instantConnect")) {
-      result.instant_connect = true;
+    if ("instantConnect" in config) {
+      const mode = config.instantConnect;
+      if (mode === true || mode === "automatic") {
+        result.instant_connect = mode;
+      } else if (mode !== false && mode !== undefined) {
+        throw new TypeError('console voice instantConnect must be a boolean or "automatic"');
+      }
     }
     if ("externalLiveSessionInstructions" in config && config.externalLiveSessionInstructions !== undefined) {
       result.external_live = {

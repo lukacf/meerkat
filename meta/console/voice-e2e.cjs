@@ -82,7 +82,7 @@ async function startServer() {
   };
 }
 
-async function installConsoleFixture(page, { available = true, camera = false, instant = false, publishTimeline = () => {} } = {}) {
+async function installConsoleFixture(page, { available = true, camera = false, instant = false, automatic = false, publishTimeline = () => {} } = {}) {
   const requests = [];
   const prepared = new Map();
   let timeline = [];
@@ -207,6 +207,14 @@ async function installConsoleFixture(page, { available = true, camera = false, i
       const ticket = prepared.get(params.preparation_id);
       assert.ok(ticket && ticket.identity === params.identity && ticket.offer === params.offer_sdp,
         "a single-use preparation belongs to its exact peer and identity");
+      assert.ok(params.prepared_session_id === (automatic ? "live_" + params.preparation_id : undefined),
+        "only automatic startup carries a hint from the original peer");
+      if (automatic) {
+        assert.ok(await page.evaluate(() => {
+          const tracks = window.appliedPeer.getSenders().map(sender => sender.track).filter(Boolean);
+          return tracks.length === 1 && tracks[0].kind === "audio" && !tracks[0].enabled;
+        }), "only a disabled microphone can be attached before activation");
+      }
       prepared.delete(params.preparation_id);
       await page.evaluate(async ({ preparationId, channelId }) => {
         const providers = window.voiceFixture.providers;
@@ -221,7 +229,7 @@ async function installConsoleFixture(page, { available = true, camera = false, i
       const preflight = method === "meta/console/voice/prepare";
       assert.ok(!preflight || instant);
       const channelId = preflight ? crypto.randomUUID() : params.channel_id;
-      const answerSdp = await page.evaluate(async ({ offer, channelId, preflight }) => {
+      const answerSdp = await page.evaluate(async ({ offer, channelId, preflight, automatic }) => {
         const peer = new RTCPeerConnection();
         const context = new AudioContext();
         if (!preflight) await context.resume();
@@ -235,6 +243,13 @@ async function installConsoleFixture(page, { available = true, camera = false, i
         for (const track of output.stream.getTracks()) peer.addTrack(track, output.stream);
         peer.addEventListener("datachannel", (event) => {
           window.voiceFixture.channels.push(event.channel);
+          if (preflight && automatic) {
+            const announce = () => event.channel.send(JSON.stringify({
+              type: "session.started", session: { id: "live_" + channelId },
+            }));
+            if (event.channel.readyState === "open") announce();
+            else event.channel.addEventListener("open", announce, { once: true });
+          }
         });
         window.voiceFixture.providers.set(channelId, { peer, context, oscillator });
         await peer.setRemoteDescription({ type: "offer", sdp: offer });
@@ -251,10 +266,13 @@ async function installConsoleFixture(page, { available = true, camera = false, i
           });
         }
         return peer.localDescription.sdp;
-      }, { offer: params.offer_sdp, channelId, preflight });
+      }, { offer: params.offer_sdp, channelId, preflight, automatic });
       if (preflight) {
         prepared.set(channelId, { identity: params.identity, offer: params.offer_sdp, answerSdp });
-        return respond({ preparation_id: channelId, answer_sdp: answerSdp, expires_at: Math.floor(Date.now() / 1000) + 60 });
+        return respond({
+          preparation_id: channelId, answer_sdp: answerSdp, expires_at: Math.floor(Date.now() / 1000) + 60,
+          ...(automatic ? { startup: "automatic" } : {}),
+        });
       }
       for (const [requestId, replacement] of replacements) {
         if (replacement.replacement.channel_id === params.channel_id) replacements.delete(requestId);
@@ -431,6 +449,13 @@ async function verifyVoiceTranscriptHandoff(page, fixture) {
     const channel = window.voiceFixture.channels.at(-1);
     for (const event of events) channel.send(JSON.stringify(event));
   }, events);
+  // Timed input with no item ID is display-only, outside the transcript.
+  await speak([
+    { type: "session.input_transcript.delta", event_id: "e1", start_ms: 0, end_ms: 51.5, delta: "Transient " },
+    { type: "session.input_transcript.delta", event_id: "e2", start_ms: 51.5, end_ms: 125, delta: "speech." },
+  ]);
+  await page.getByTestId("voice-input-caption").filter({ hasText: "Transient speech." }).waitFor();
+  assert.equal(await page.locator(".msg--live-user, [data-quote-source]").filter({ hasText: "Transient speech." }).count(), 0);
   // User speech comes from item-keyed input transcripts on the data channel;
   // assistant speech only from the gateway's provisional captions, keyed by
   // the segment item id the committed row later lists.
@@ -650,16 +675,19 @@ async function verifyCamera(browser, url) {
   }
 }
 
-async function verifyInstantConnect(browser, url) {
+async function verifyInstantConnect(browser, url, automatic) {
   const context = await browser.newContext({ permissions: ["microphone", "camera"] });
   try {
     const page = await context.newPage();
-    const fixture = await installConsoleFixture(page, { camera: true, instant: true });
+    const fixture = await installConsoleFixture(page, { camera: true, instant: true, automatic });
     await page.addInitScript(() => {
       const apply = RTCPeerConnection.prototype.setRemoteDescription;
       window.appliedAnswers = 0;
       RTCPeerConnection.prototype.setRemoteDescription = function (description) {
-        if (description.type === "answer") window.appliedAnswers++;
+        if (description.type === "answer") {
+          window.appliedAnswers++;
+          window.appliedPeer = this;
+        }
         return apply.call(this, description);
       };
     });
@@ -700,7 +728,7 @@ async function verifyInstantConnect(browser, url) {
     await page.getByRole("button", { name: "End voice conversation" }).click();
     await page.waitForFunction(() => [...window.voiceFixture.microphoneTracks,
       ...window.voiceFixture.cameraTracks].every(track => track.readyState === "ended"));
-    console.log(`Instant Connect E2E passed with one prepared peer, gated capture, audio${capable ? ", H.264" : ""} and hangup`);
+    console.log(`Instant Connect (${automatic ? "automatic" : "signed"}) E2E passed with one prepared peer, gated capture, audio${capable ? ", H.264" : ""} and hangup`);
   } finally {
     await context.close();
   }
@@ -716,7 +744,8 @@ async function main() {
       args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
     });
     await verifyCamera(browser, url);
-    await verifyInstantConnect(browser, url);
+    await verifyInstantConnect(browser, url, false);
+    await verifyInstantConnect(browser, url, true);
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, permissions: ["microphone"] });
     const page = await context.newPage();
     if (process.env.VOICE_DEBUG) {

@@ -573,6 +573,14 @@ export const VoiceBar = React.memo(function VoiceBar(props: VoiceBarProps): Reac
           )}
         </div>
       </div>
+      {audioReady && state.inputCaption && (
+        <div className="voice-bar__input-caption">
+          <span>You · Live caption</span>
+          <div className="voice-preview__tail">
+            <span dir="auto" data-testid="voice-input-caption">{state.inputCaption}</span>
+          </div>
+        </div>
+      )}
       {interactive && state.audioDeviceError && <p className="voice-bar__message voice-bar__message--error" role="alert">{state.audioDeviceError}</p>}
       {state.error && <p className="voice-bar__message voice-bar__message--error" role="alert">{state.error}</p>}
       {contextMessage && <p className="voice-bar__message voice-bar__message--error" role="alert">{contextMessage}</p>}

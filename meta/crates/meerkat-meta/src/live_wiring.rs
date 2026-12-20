@@ -803,6 +803,14 @@ struct GatewayLiveWebrtcAnswerParams {
     offer_sdp: String,
 }
 
+/// Validate the ordinary wire shape before a prepared Console transport
+/// consumes its one-use reservation. The actual answer still goes through
+/// the strict channel and playback-owner receipt checks below.
+#[cfg(feature = "openai-live")]
+pub(crate) fn valid_webrtc_answer_shape(params: &Value) -> bool {
+    GatewayLiveWebrtcAnswerParams::deserialize(params).is_ok()
+}
+
 #[cfg(feature = "openai-live")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

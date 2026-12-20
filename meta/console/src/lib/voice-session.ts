@@ -71,6 +71,8 @@ export interface VoiceTarget {
 
 /** Upper bound on provisional live-speech rows kept per call. */
 export const LIVE_SPEECH_MAX_ITEMS = 400;
+const INPUT_CAPTION_MAX_CHARS = 256;
+const INPUT_CAPTION_DISPLAY_MS = 6_000;
 
 type Facing = "user" | "environment";
 type VideoSelection =
@@ -124,6 +126,8 @@ export interface VoiceSessionSnapshot extends VideoSnapshot, AudioDeviceSnapshot
    * clears any remaining provisional rows.
    */
   readonly liveSpeech: readonly LiveSpeechItem[];
+  /** Short-lived display text without an item identity. Never part of the transcript. */
+  readonly inputCaption?: string;
   /** Channel id of the active call, when one is active. */
   readonly activeChannelId?: string | null;
 }
@@ -525,6 +529,7 @@ interface Attempt {
   activityFailure?: FailureWindow;
   contextObservation?: { abort: AbortController; timer?: ReturnType<typeof setTimeout> };
   captionObservation?: { abort: AbortController; timer?: ReturnType<typeof setTimeout> };
+  inputCaptionTimer?: ReturnType<typeof setTimeout>;
   /** Wakes the activation transport wait on peer or data channel state changes. */
   onTransportChange?: () => void;
   lastActivity: number;
@@ -584,7 +589,7 @@ export function createVoiceSession(
   const publish = (patch: Partial<VoiceSessionSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
     if (patch.phase && patch.phase !== "active") {
-      snapshot = { ...snapshot, ...NO_VIDEO, ...NO_AUDIO_DEVICES };
+      snapshot = { ...snapshot, ...NO_VIDEO, ...NO_AUDIO_DEVICES, inputCaption: undefined };
     }
     for (const listener of listeners) listener();
   };
@@ -1225,7 +1230,7 @@ export function createVoiceSession(
     void read();
   }
 
-  function consumeMessage(attempt: Attempt, data: unknown) {
+  function consumeMessage(attempt: Attempt, data: unknown, onStarted?: (session: unknown) => void) {
     if (!owns(attempt) || typeof data !== "string") return;
     let event: Record<string, unknown>;
     try {
@@ -1233,6 +1238,10 @@ export function createVoiceSession(
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
       event = parsed as Record<string, unknown>;
     } catch {
+      return;
+    }
+    if (event.type === "session.started") {
+      onStarted?.(event.session);
       return;
     }
     if (event.type === "error") {
@@ -1255,12 +1264,33 @@ export function createVoiceSession(
       const delta = typeof event.delta === "string" ? event.delta
         : typeof event.text === "string" ? event.text : null;
       if (itemId && delta !== null) accumulateLiveSpeech(itemId, "user", delta);
+      else if (event.item_id === undefined && !snapshot.microphoneMuted) {
+        displayInputCaption(attempt, event);
+      }
       return;
     }
     if (type === "session.input_transcript.done") {
       const itemId = typeof event.item_id === "string" ? event.item_id : null;
       if (itemId) finalizeLiveSpeech(itemId, "user", typeof event.text === "string" ? event.text : null);
     }
+  }
+
+  // GPT Live can stream timed input deltas without item IDs or a done
+  // event. Show a rolling tail only. Neither timing nor speaker changes
+  // identify a turn, and an event ID cannot reconcile a transcript row.
+  function displayInputCaption(attempt: Attempt, event: Record<string, unknown>) {
+    const { event_id, delta, start_ms, end_ms } = event;
+    if (typeof event_id !== "string" || !event_id || typeof delta !== "string" || !delta ||
+      typeof start_ms !== "number" || !Number.isFinite(start_ms) ||
+      typeof end_ms !== "number" || !Number.isFinite(end_ms) || end_ms < start_ms) return;
+    const tail = (snapshot.inputCaption ?? "") + delta.slice(-2 * INPUT_CAPTION_MAX_CHARS);
+    const inputCaption = Array.from(tail).slice(-INPUT_CAPTION_MAX_CHARS).join("");
+    if (attempt.inputCaptionTimer !== undefined) env.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = env.setTimeout(() => {
+      attempt.inputCaptionTimer = undefined;
+      if (owns(attempt)) publish({ inputCaption: undefined });
+    }, INPUT_CAPTION_DISPLAY_MS);
+    publish({ inputCaption });
   }
 
   /**
@@ -1348,6 +1378,8 @@ export function createVoiceSession(
   }
 
   function stopCaptionObservation(attempt: Attempt) {
+    if (attempt.inputCaptionTimer !== undefined) env.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = undefined;
     const observation = attempt.captionObservation;
     attempt.captionObservation = undefined;
     observation?.abort.abort();
@@ -1406,7 +1438,10 @@ export function createVoiceSession(
     void read();
   }
 
-  type ApplyingPeer = PreparedVoicePeer & { readonly applied: Promise<void> };
+  type ApplyingPeer = PreparedVoicePeer & (
+    | { readonly applied: Promise<void> }
+    | { readonly started: Promise<string> }
+  );
 
   function preparePeer(attempt: Attempt, prepared?: PreparedVoicePeer) {
     const context = attempt.context!;
@@ -1480,8 +1515,26 @@ export function createVoiceSession(
     peer.oniceconnectionstatechange = connectionChanged;
     const channel = prepared?.channel ?? peer.createDataChannel("oai-events");
     attempt.channel = channel;
+    // Arm on click before applying the answer. The data channel may beat
+    // the authenticated open. Its first start is only a hint
+    // for gateway sideband verification, never an activation receipt.
+    let onStarted: ((session: unknown) => void) | undefined;
+    const started = prepared?.startup === "automatic" ? new Promise<string>(resolve => {
+      onStarted = session => {
+        onStarted = undefined;
+        const id = session && typeof session === "object" && !Array.isArray(session)
+          ? (session as Record<string, unknown>).id : undefined;
+        if (typeof id !== "string" || !/^live_[A-Za-z0-9_-]{1,128}$/.test(id)) {
+          fail(attempt, "The prepared voice connection returned an invalid start event. Start voice again.");
+          return;
+        }
+        resolve(id);
+      };
+    }) : undefined;
     channel.onmessage = (event) => {
-      if (attempt.peer === peer) consumeMessage(attempt, event.data);
+      if (attempt.peer === peer && attempt.channel === channel) {
+        consumeMessage(attempt, event.data, event.isTrusted ? onStarted : undefined);
+      }
     };
     channel.onopen = () => {
       if (attempt.peer === peer) attempt.onTransportChange?.();
@@ -1492,6 +1545,7 @@ export function createVoiceSession(
     channel.onerror = () => {
       transportLost(attempt, peer, "The voice data connection failed. Start voice again.");
     };
+    return started;
   }
 
   function wireMicrophone(attempt: Attempt, sender?: RTCRtpSender): Promise<void> | undefined {
@@ -1517,12 +1571,27 @@ export function createVoiceSession(
     }
   }
 
+  function attachPreparedMicrophone(attempt: Attempt, sender: RTCRtpSender) {
+    const attached = wireMicrophone(attempt, sender);
+    if (!attached) throw new VoiceError("The microphone is unavailable. Start voice again.");
+    return connecting(attempt, attached);
+  }
+
+  // Automatic startup needs audio RTP to make progress before the gateway
+  // can acknowledge. Attach a disabled track (silence) before connecting.
+  // Only gates() after activation can enable microphone content.
+  async function applyAutomaticAnswer(attempt: Attempt, prepared: PreparedVoicePeer) {
+    await attachPreparedMicrophone(attempt, prepared.sender);
+    assertOwns(attempt);
+    await prepared.peer.setRemoteDescription({ type: "answer", sdp: prepared.answerSdp });
+  }
+
   // Initial open and owner-issued replacement share receipt activation, not open admission.
   // This helper never opens a channel or changes the target, mute preferences, or silence clock.
   async function activatePending(
     attempt: Attempt,
     pending: ConsolePending,
-    prepared?: PreparedVoicePeer,
+    prepared?: ApplyingPeer,
   ): Promise<ActiveLiveChannelHandle> {
     assertOwns(attempt);
     attempt.pending = pending;
@@ -1541,10 +1610,10 @@ export function createVoiceSession(
       if (prepared.peer !== attempt.peer || prepared.webrtcCamera !== pending.webrtcCamera) {
         throw new VoiceError("Live settings changed. Start voice again.");
       }
-      const attached = wireMicrophone(attempt, prepared.sender);
-      if (!attached) throw new VoiceError("The microphone is unavailable. Start voice again.");
-      await connecting(attempt, attached);
-      assertOwns(attempt);
+      if ("applied" in prepared) {
+        await attachPreparedMicrophone(attempt, prepared.sender);
+        assertOwns(attempt);
+      }
       sdp = prepared.offerSdp;
     } else {
       preparePeer(attempt);
@@ -1584,6 +1653,16 @@ export function createVoiceSession(
     assertOwns(attempt);
     if (readiness.channelId !== pending.channelId) throw new VoiceError("Voice playback authority did not match the session.");
     attempt.readiness = readiness;
+    let sessionHint: string | undefined;
+    if (prepared && "started" in prepared) {
+      // The provider replays startup for only a short interval. Finish
+      // admission and playback registration before starting that clock so
+      // a slow background-agent open cannot consume the verification window.
+      await connecting(attempt, applyAutomaticAnswer(attempt, prepared));
+      assertOwns(attempt);
+      sessionHint = await connecting(attempt, prepared.started);
+      assertOwns(attempt);
+    }
     const answer = await connecting(attempt, env.rpc("live/webrtc/answer", {
       identity: pending.targetIdentity,
       channel_id: pending.channelId,
@@ -1592,6 +1671,7 @@ export function createVoiceSession(
       token: pending.transport.token,
       offer_sdp: sdp,
       ...(prepared ? { preparation_id: prepared.preparationId } : {}),
+      ...(sessionHint ? { prepared_session_id: sessionHint } : {}),
     }, VOICE_CONNECT_TIMEOUT_MS));
     assertOwns(attempt);
     if (!answer || typeof answer !== "object" ||
@@ -1835,10 +1915,10 @@ export function createVoiceSession(
       const opening = env.rpc("meta/console/voice/open", {
         identity: attempt.target.identity, request_id: attempt.requestId,
       }, VOICE_CONNECT_TIMEOUT_MS);
-      // Remote application can overlap open, but claiming the offer and
-      // acknowledging its answer require both to have succeeded.
-      const raw = await connecting(attempt, prepared
-        ? Promise.all([opening, prepared.applied]).then(([raw]) => raw)
+      // Only webhook startup waits for a server command after connecting.
+      const applying = prepared && "applied" in prepared && prepared.applied;
+      const raw = await connecting(attempt, applying
+        ? Promise.all([opening, applying]).then(([raw]) => raw)
         : opening);
       assertOwns(attempt);
       attempt.active = await activatePending(attempt, parseConsolePending(raw), prepared);
@@ -1969,15 +2049,19 @@ export function createVoiceSession(
           return stream;
         });
         void media.catch(() => {});
-        // Apply the saved answer only on this explicit click, concurrently
-        // with microphone permission and a fresh authenticated readiness check.
-        // No audio flows until the regular pending/ready/active handshake.
+        // Signed startup applies the answer during permission and readiness.
+        // Automatic startup arms the event observer now and applies the
+        // answer after admission, with a silent microphone attached.
         const ticket = instant.take(attempt.target.identity);
         if (ticket) {
-          preparePeer(attempt, ticket);
-          const applied = ticket.peer.setRemoteDescription({ type: "answer", sdp: ticket.answerSdp });
-          void applied.catch(() => fail(attempt, "The prepared connection failed. Start voice again."));
-          prepared = { ...ticket, applied };
+          const started = preparePeer(attempt, ticket);
+          if (started) {
+            prepared = { ...ticket, started };
+          } else {
+            const applied = ticket.peer.setRemoteDescription({ type: "answer", sdp: ticket.answerSdp });
+            void applied.catch(() => fail(attempt, "The prepared connection failed. Start voice again."));
+            prepared = { ...ticket, applied };
+          }
         }
         removePagehide ??= env.onPagehide(() => {
           pageHidden = true;
@@ -2053,7 +2137,7 @@ export function createVoiceSession(
     },
     toggleMicrophone() {
       if (!current || !owns(current)) return;
-      publish({ microphoneMuted: !snapshot.microphoneMuted });
+      publish({ microphoneMuted: !snapshot.microphoneMuted, inputCaption: undefined });
       gates(current);
       // Mute toggles are user gestures, which is what a suspended AudioContext needs.
       resumeAudio(current);

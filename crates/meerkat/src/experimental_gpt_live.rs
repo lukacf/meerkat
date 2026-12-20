@@ -50,6 +50,9 @@ pub use meerkat_openai::parse_connected_webhook;
 use meerkat_openai::public_live::{
     PublicLiveBrokerFactory, PublicLiveBrokerSession, PublicLiveOpenConfig,
 };
+/// Validate the syntax of a peer-supplied session locator. The sideband
+/// must still establish the connection's identity.
+pub use meerkat_openai::valid_automatic_session_id;
 use meerkat_runtime::live_execution::{
     LiveContextAppendAuthority, LiveContextBootstrapAppendAuthority,
     LiveDelegationNarrationAuthority, LiveDelegationResultDeliveryAuthority,
@@ -982,9 +985,19 @@ impl PublicGptLivePreparedConnection {
     }
 }
 
+/// Only the host selects the startup path. The provider seals that choice
+/// in its opaque ticket so the answer request cannot change it.
+#[derive(Clone, Copy)]
+enum InstantConnectStart {
+    Webhook,
+    Automatic,
+}
+
 struct ConnectedInstantOffer {
     ticket: meerkat_openai::PublicLivePreparedConnection,
-    verified_session_id: String,
+    // An automatic peer supplies only a locator. The broker must verify the
+    // original session.started before it may issue any provider commands.
+    session_locator: String,
 }
 
 /// Concrete Meerkat-owned implementation of the strict experimental open
@@ -1381,9 +1394,44 @@ impl ExperimentalGptLiveOpenAuthority {
         offer_sdp: &str,
         webhook_ref: &str,
     ) -> Result<PublicGptLivePreparedConnection, ExperimentalLiveOpenAuthorityError> {
+        self.prepare_public_connection(
+            canonical_session_id,
+            offer_sdp,
+            webhook_ref,
+            InstantConnectStart::Webhook,
+        )
+        .await
+    }
+
+    /// Prepare a peer that starts automatically when the caller applies its
+    /// answer. Give each attempt a fresh opaque host-generated reference.
+    /// Only the configured voice and public transport settings are admitted
+    /// here. The private seed stays with the ordinary answer-delivery owner.
+    pub async fn prepare_automatic_instant_connect(
+        &self,
+        canonical_session_id: &meerkat_core::SessionId,
+        offer_sdp: &str,
+        reference: &str,
+    ) -> Result<PublicGptLivePreparedConnection, ExperimentalLiveOpenAuthorityError> {
+        self.prepare_public_connection(
+            canonical_session_id,
+            offer_sdp,
+            reference,
+            InstantConnectStart::Automatic,
+        )
+        .await
+    }
+
+    async fn prepare_public_connection(
+        &self,
+        canonical_session_id: &meerkat_core::SessionId,
+        offer_sdp: &str,
+        reference: &str,
+        start: InstantConnectStart,
+    ) -> Result<PublicGptLivePreparedConnection, ExperimentalLiveOpenAuthorityError> {
         if !matches!(&self.admission, GptLiveOpenAdmission::Public { .. })
             || offer_sdp.trim().is_empty()
-            || webhook_ref.trim().is_empty()
+            || reference.trim().is_empty()
         {
             return Err(ExperimentalLiveOpenAuthorityError::AdmissionFailed);
         }
@@ -1405,11 +1453,16 @@ impl ExperimentalGptLiveOpenAuthority {
         };
         #[cfg(not(feature = "test-realtime-fixtures"))]
         let factory = PublicLiveBrokerFactory::try_from_target(target);
-        let ticket = factory
-            .map_err(|_| ExperimentalLiveOpenAuthorityError::AdmissionFailed)?
-            .prepare_connection(offer_sdp, webhook_ref)
-            .await
-            .map_err(|_| ExperimentalLiveOpenAuthorityError::AdmissionFailed)?;
+        let factory = factory.map_err(|_| ExperimentalLiveOpenAuthorityError::AdmissionFailed)?;
+        let ticket = match start {
+            InstantConnectStart::Webhook => factory.prepare_connection(offer_sdp, reference).await,
+            InstantConnectStart::Automatic => {
+                factory
+                    .prepare_automatic_connection(offer_sdp, reference, &self.voice)
+                    .await
+            }
+        }
+        .map_err(|_| ExperimentalLiveOpenAuthorityError::AdmissionFailed)?;
         Ok(PublicGptLivePreparedConnection {
             owner: Arc::clone(&self.instant_owner),
             session_id: canonical_session_id.clone(),
@@ -1417,22 +1470,23 @@ impl ExperimentalGptLiveOpenAuthority {
         })
     }
 
-    /// Bind a verified provider connection to the exact pending channel.
-    /// The host must authenticate and correlate the webhook and verify its
-    /// caller's pending receipt before consuming the ticket here. Never use
-    /// a browser-supplied session ID. The ordinary machine-admitted offer
-    /// still owns answer construction, delivery and activation.
+    /// Bind a prepared connection to the exact pending channel. The host must
+    /// authenticate the caller and verify the pending receipt. For webhook
+    /// tickets only the correlated, signature-verified event can supply the
+    /// session ID. Automatic tickets accept an untrusted peer locator and
+    /// require a provider-side proof of the original ticket at attach.
+    /// Machine admission, answer delivery and activation remain mandatory.
     pub async fn bind_instant_connect(
         &self,
         channel_id: &meerkat_live::LiveChannelId,
         canonical_session_id: &meerkat_core::SessionId,
         prepared: PublicGptLivePreparedConnection,
-        verified_session_id: String,
+        session_locator: String,
     ) -> Result<(), ExperimentalLiveOpenAuthorityError> {
         let rejected = ExperimentalLiveOpenAuthorityError::ChannelBindingFailed;
         if !Arc::ptr_eq(&self.instant_owner, &prepared.owner)
             || &prepared.session_id != canonical_session_id
-            || verified_session_id.trim().is_empty()
+            || session_locator.trim().is_empty()
         {
             return Err(rejected);
         }
@@ -1461,7 +1515,7 @@ impl ExperimentalGptLiveOpenAuthority {
         }
         seed.instant_connect = Some(Box::new(ConnectedInstantOffer {
             ticket: prepared.ticket,
-            verified_session_id,
+            session_locator,
         }));
         Ok(())
     }
@@ -2955,7 +3009,9 @@ enum GptLiveSeedContext {
     SeededSummary(crate::session_runtime::live_summary::LiveContextSummary),
     #[cfg(any(feature = "experimental-gpt-live", test))]
     Commentary(Option<String>),
-    SeededAtCreation,
+    /// The broker owns the projection. Its readiness receipt is still
+    /// required before publishing canonical coverage.
+    BrokerOwned,
 }
 
 impl GptLiveSeedContext {
@@ -2969,7 +3025,7 @@ impl GptLiveSeedContext {
             Self::SeededSummary(_) => "seeded_summary",
             #[cfg(any(feature = "experimental-gpt-live", test))]
             Self::Commentary(_) => "commentary",
-            Self::SeededAtCreation => "seeded_at_creation",
+            Self::BrokerOwned => "broker_owned",
         }
     }
 
@@ -2984,7 +3040,7 @@ impl GptLiveSeedContext {
 
     async fn into_commentary(self) -> Result<Option<String>, GptLiveBrokerError> {
         match self {
-            Self::SeededAtCreation => Ok(None),
+            Self::BrokerOwned => Ok(None),
             Self::SeededSummary(summary) => {
                 summary.validate_provider_source().await.map_err(|_| {
                     GptLiveBrokerError::Transport {
@@ -3377,13 +3433,13 @@ impl GptLiveBrokerOpen for PublicLiveBrokerFactory {
             return Err(GptLiveBrokerError::InvalidResponsesProfile);
         }
         let config = PublicLiveOpenConfig::new(offer_sdp, voice)?;
-        // A retained seed is sealed at provider-session creation: the rows
+        // Seal a retained seed at answer construction. For prepared peers
+        // the broker holds this projection until answer delivery. The rows
         // committed since the open staged it (a job result that committed
         // while the open ran) join its verbatim rows, when the seed still
         // fits the recent-turns window and the startup limits, and the
-        // channel binds at that cursor. Every row committed before this
-        // session exists is then in its startup input, so the model answers
-        // about it natively; a row committed later reaches the channel
+        // channel binds at that cursor. The broker delivers the covered
+        // rows as the initial context. Later rows reach the channel
         // through the live-context owner, held while a user turn is open,
         // and a question about it may be answered through the executor.
         // The reseal is an optimization: when it cannot apply, the seed opens
@@ -3425,12 +3481,10 @@ impl GptLiveBrokerOpen for PublicLiveBrokerFactory {
                 );
             }
         }
-        // History is startup data. A ready summary rides the startup
-        // `input` as a developer item together with the most recent canonical
-        // turns, and the continuing-conversation clause goes once into the
-        // startup instructions. A concurrent open whose summary is not ready
-        // carries the same clause (the summary arrives after the user's first
-        // turn) and sends nothing on any append lane at open.
+        // Select one history projection for every path. The provider sends
+        // it as startup input or, on an already-started automatic peer, as
+        // acknowledged sideband context after answer delivery. A concurrent
+        // open keeps its pending summary separate from these recent turns.
         let (mut config, frames_history) = match &seed.context {
             GptLiveSeedContext::Concurrent { recent } if recent.is_empty() => {
                 (config.with_pending_context(), true)
@@ -3470,19 +3524,18 @@ impl GptLiveBrokerOpen for PublicLiveBrokerFactory {
         // connection must never produce a second, ordinary session.
         let opened = match seed.instant_connect.take() {
             Some(connected) => {
-                self.open_prepared(config, connected.ticket, &connected.verified_session_id)
+                self.open_prepared(config, connected.ticket, &connected.session_locator)
                     .await?
             }
             None => PublicLiveBrokerFactory::open(self, config).await?,
         };
         let (answer_sdp, session) = opened.into_parts();
-        seed.context =
-            match std::mem::replace(&mut seed.context, GptLiveSeedContext::SeededAtCreation) {
-                GptLiveSeedContext::Summary { summary, .. } => {
-                    GptLiveSeedContext::SeededSummary(summary)
-                }
-                _ => GptLiveSeedContext::SeededAtCreation,
-            };
+        seed.context = match std::mem::replace(&mut seed.context, GptLiveSeedContext::BrokerOwned) {
+            GptLiveSeedContext::Summary { summary, .. } => {
+                GptLiveSeedContext::SeededSummary(summary)
+            }
+            _ => GptLiveSeedContext::BrokerOwned,
+        };
         Ok((answer_sdp, Arc::new(session)))
     }
 }
@@ -13603,6 +13656,7 @@ mod tests {
             /// result.
             pub(super) finished_notice: bool,
             pub(super) prepare_body: Option<Value>,
+            pub(super) auto_session: Option<Value>,
             pub(super) create_body: Option<Value>,
             pub(super) create_authorization: Option<String>,
             pub(super) attach_authorization: Option<String>,
@@ -13661,6 +13715,54 @@ mod tests {
                 })),
             )
                 .into_response()
+        }
+
+        async fn attach_automatic(
+            State(capture): State<SharedCapture>,
+            upgrade: WebSocketUpgrade,
+        ) -> Response {
+            upgrade.on_upgrade(move |mut socket| async move {
+                let mut session = capture
+                    .lock()
+                    .expect("capture")
+                    .auto_session
+                    .clone()
+                    .expect("automatic ticket");
+                session["id"] = json!("live_auto");
+                session["status"] = json!("active");
+                session["expires_at"] = json!(4102444800_u64);
+                send_json(
+                    &mut socket,
+                    json!({
+                        "type":"session.started", "event_id":"s", "session":session
+                    }),
+                )
+                .await;
+                while let Some(Ok(message)) = socket.recv().await {
+                    let AxumMessage::Text(text) = message else {
+                        continue;
+                    };
+                    let command: Value = serde_json::from_str(&text).expect("client command");
+                    let sequence = {
+                        let mut captured = capture.lock().expect("capture");
+                        captured.client_events.push(command.clone());
+                        captured.client_events.len()
+                    };
+                    let kind = match command["type"].as_str() {
+                        Some("session.instructions.append") => "session.instructions.appended",
+                        Some("session.thinking.append") => "session.thinking.appended",
+                        _ => break,
+                    };
+                    send_json(
+                        &mut socket,
+                        json!({
+                            "type":kind, "event_id":format!("ack_{sequence}"),
+                            "client_event_id":command["event_id"], "start_ms":0.0, "end_ms":1.0
+                        }),
+                    )
+                    .await;
+                }
+            })
         }
 
         async fn attach_prepared(
@@ -13895,6 +13997,7 @@ mod tests {
             let capture = Arc::new(std::sync::Mutex::new(capture));
             let app = Router::new()
                 .route("/v1/live/connections", post(prepare_connection))
+                .route("/v1/live/sessions/live_auto/attach", get(attach_automatic))
                 .route(
                     "/v1/live/sessions/live_instant/attach",
                     get(attach_prepared),
@@ -13916,6 +14019,17 @@ mod tests {
     #[cfg(feature = "test-realtime-fixtures")]
     #[tokio::test]
     async fn instant_connect_binds_once_to_the_admitted_offer_and_seals_history_on_delivery() {
+        exercise_instant_connect(InstantConnectStart::Webhook).await;
+    }
+
+    #[cfg(feature = "test-realtime-fixtures")]
+    #[tokio::test]
+    async fn automatic_instant_connect_sends_private_history_only_after_proof_and_delivery() {
+        exercise_instant_connect(InstantConnectStart::Automatic).await;
+    }
+
+    #[cfg(feature = "test-realtime-fixtures")]
+    async fn exercise_instant_connect(start: InstantConnectStart) {
         const OFFER: &str = "v=0\r\nINSTANT_OFFER";
         let (base_url, capture, server) = public_wire::local_server().await;
         let realm = meerkat_core::RealmId::parse("voice").expect("realm");
@@ -13936,7 +14050,7 @@ mod tests {
             attempts: AtomicUsize::new(0),
         });
         let compose = || {
-            ExperimentalGptLiveOpenAuthority::new_public(public_live_authority_config(
+            let mut config = public_live_authority_config(
                 &realm,
                 "marin",
                 identity.clone(),
@@ -13946,12 +14060,31 @@ mod tests {
                 }),
                 permission.clone(),
                 Arc::clone(&transport),
-            ))
-            .expect("public authority")
-            .with_test_base_url(base_url.clone())
+            );
+            config.session_instructions = Some("Private guidance.".to_owned());
+            ExperimentalGptLiveOpenAuthority::new_public(config)
+                .expect("public authority")
+                .with_test_base_url(base_url.clone())
         };
         let authority = compose();
-        let prepare = |reference| authority.prepare_instant_connect(&session, OFFER, reference);
+        let automatic = matches!(start, InstantConnectStart::Automatic);
+        let locator = if automatic {
+            "live_auto"
+        } else {
+            "live_instant"
+        };
+        let prepare = async |reference: &str| match start {
+            InstantConnectStart::Webhook => {
+                authority
+                    .prepare_instant_connect(&session, OFFER, reference)
+                    .await
+            }
+            InstantConnectStart::Automatic => {
+                authority
+                    .prepare_automatic_instant_connect(&session, OFFER, reference)
+                    .await
+            }
+        };
         let ticket = prepare("attempt-1").await.expect("ticket");
         assert!(ticket.matches_offer(OFFER));
         assert!(!ticket.matches_offer("other"));
@@ -13961,9 +14094,15 @@ mod tests {
         {
             let captured = capture.lock().expect("capture");
             let body = captured.prepare_body.as_ref().expect("prepared");
-            assert_eq!(body["app"]["ref"], "attempt-1");
             assert_eq!(body["transport"]["sdp"], OFFER);
-            assert!(body.get("session").is_none());
+            if automatic {
+                assert_eq!(body["session"]["audio"]["output"]["voice"], "marin");
+                assert!(body["session"].get("input").is_none());
+                assert!(!body.to_string().contains("Private guidance."));
+            } else {
+                assert_eq!(body["app"]["ref"], "attempt-1");
+                assert!(body.get("session").is_none());
+            }
             assert!(captured.create_body.is_none());
             assert!(captured.client_events.is_empty());
         }
@@ -13981,10 +14120,25 @@ mod tests {
         ));
         permission.allowed.store(true, Ordering::Release);
 
-        for (channel, prepared) in [
-            ("mismatch", ticket),
-            ("exact", prepare("attempt-2").await.expect("fresh ticket")),
-        ] {
+        let mut cases = vec![("mismatch", ticket)];
+        if automatic {
+            cases.push((
+                "wrong-session",
+                prepare("stale-peer").await.expect("stale ticket"),
+            ));
+        }
+        cases.push(("exact", prepare("attempt-2").await.expect("fresh ticket")));
+        if automatic {
+            // The peer may name another connection's session. The provider
+            // must prove the exact ticket before any private command.
+            let mut captured = capture.lock().expect("capture");
+            captured.auto_session = captured
+                .prepare_body
+                .as_ref()
+                .and_then(|body| body.get("session"))
+                .cloned();
+        }
+        for (channel, prepared) in cases {
             let id = meerkat_live::LiveChannelId::new(channel);
             let pending = authority
                 .prepare_open(&session, &public_profile_override())
@@ -14014,12 +14168,12 @@ mod tests {
                 })
                 .await
                 .expect("channel");
-            let bind = |ticket| {
-                authority.bind_instant_connect(&id, &session, ticket, "live_instant".to_owned())
-            };
+            let bind =
+                |ticket| authority.bind_instant_connect(&id, &session, ticket, locator.to_owned());
             if channel == "mismatch" {
-                let foreign = compose()
-                    .prepare_instant_connect(&session, OFFER, "foreign")
+                let other = compose();
+                let foreign = other
+                    .prepare_public_connection(&session, OFFER, "foreign", start)
                     .await
                     .expect("foreign");
                 assert!(bind(foreign).await.is_err());
@@ -14029,7 +14183,7 @@ mod tests {
                             &id,
                             &meerkat_core::SessionId::new(),
                             prepare("other").await.expect("ticket"),
-                            "live_instant".to_owned()
+                            locator.to_owned()
                         )
                         .await
                         .is_err()
@@ -14037,9 +14191,13 @@ mod tests {
             }
             bind(prepared).await.expect("consume exactly once");
             assert!(
-                bind(prepare("duplicate").await.expect("duplicate"))
-                    .await
-                    .is_err()
+                bind(
+                    prepare(&format!("duplicate-{channel}"))
+                        .await
+                        .expect("duplicate")
+                )
+                .await
+                .is_err()
             );
             let offer = |sdp: &str| {
                 LiveWebrtcAdmittedOffer::from_machine_admission(
@@ -14071,6 +14229,12 @@ mod tests {
                 assert!(broker.answer(offer("v=0\r\nOTHER")).await.is_err());
                 assert!(broker.answer(offer(OFFER)).await.is_err());
                 assert!(bind(prepare("late").await.expect("late")).await.is_err());
+            } else if channel == "wrong-session" {
+                // The peer reported the same valid locator as the next call.
+                // The sideband echoes the next ticket's proof, not this one.
+                assert!(broker.answer(offer(OFFER)).await.is_err());
+                assert!(capture.lock().expect("capture").client_events.is_empty());
+                assert!(broker.answer(offer(OFFER)).await.is_err());
             } else {
                 let (answer, _sideband, receipt) = broker
                     .answer(offer(OFFER))
@@ -14084,12 +14248,23 @@ mod tests {
                     .await
                     .expect("started");
                 let captured = capture.lock().expect("capture");
-                assert_eq!(captured.client_events.len(), 1);
-                assert!(
-                    captured.client_events[0]["session"]["input"]
-                        .to_string()
-                        .contains("Private seed.")
-                );
+                if automatic {
+                    let [guidance, history] = captured.client_events.as_slice() else {
+                        panic!("expected one guidance append and one history append");
+                    };
+                    assert_eq!(guidance["type"], "session.instructions.append");
+                    assert!(guidance.to_string().contains("Private guidance."));
+                    assert!(!guidance.to_string().contains("Private seed."));
+                    assert_eq!(history["type"], "session.thinking.append");
+                    assert!(history.to_string().contains("Private seed."));
+                } else {
+                    assert_eq!(captured.client_events.len(), 1);
+                    assert!(
+                        captured.client_events[0]["session"]["input"]
+                            .to_string()
+                            .contains("Private seed.")
+                    );
+                }
             }
             authority.unbind_channel(&id, &session).await;
         }

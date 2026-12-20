@@ -133,11 +133,11 @@ class Context {
 
 class Channel {
   readyState = "connecting";
-  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onmessage: ((event: { data: unknown; isTrusted?: boolean }) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   close() { this.readyState = "closed"; }
-  emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
+  emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value), isTrusted: true }); }
 }
 
 class Peer extends EventTarget {
@@ -1139,11 +1139,47 @@ test("data-channel output transcripts never create assistant captions; item-keye
   assert.deepEqual(h.controller.getSnapshot().liveSpeech.map((item) => [item.speaker, item.text, item.final]), [
     ["user", "What is the vault phrase?", true],
   ]);
-  // Deltas without an item id or a string payload are ignored, never crash.
+  // Untimed or malformed deltas cannot create a provisional row.
   channel.emit({ type: "session.input_transcript.delta", delta: "orphan" });
   channel.emit({ type: "session.input_transcript.delta", item_id: "u2", delta: 42 });
   assert.equal(h.controller.getSnapshot().liveSpeech.length, 1);
   await h.controller.close();
+});
+
+test("timed input without item IDs is an ephemeral bounded caption, never a provisional turn", async () => {
+  const h = harness();
+  await h.controller.start(target);
+  const channel = h.peers[0].channel;
+  const caption = () => h.controller.getSnapshot().inputCaption;
+  const delta = {
+    type: "session.input_transcript.delta", event_id: "event-a", delta: "Please ",
+    start_ms: 33.2, end_ms: 185.5,
+  };
+  channel.emit({ ...delta, end_ms: 20 });
+  channel.emit({ ...delta, event_id: "" });
+  channel.emit({ ...delta, start_ms: undefined });
+  channel.emit({ ...delta, type: "session.output_transcript.delta" });
+  assert.equal(caption(), undefined);
+  channel.emit(delta);
+  assert.equal(caption(), "Please ");
+  await h.clock.advance(5_500);
+  channel.emit({ ...delta, event_id: "event-b", start_ms: 185.5, end_ms: 420, delta: "continue." });
+  await h.clock.advance(500);
+  assert.equal(caption(), "Please continue.");
+  assert.deepEqual(h.controller.getSnapshot().liveSpeech, []);
+  await h.clock.advance(5_500);
+  assert.equal(caption(), undefined);
+  channel.emit({ ...delta, event_id: "event-c", delta: "🚀".repeat(1_000) });
+  assert.equal(caption(), "🚀".repeat(256));
+  h.controller.toggleMicrophone();
+  channel.emit(delta);
+  assert.equal(caption(), undefined);
+  h.controller.toggleMicrophone();
+  channel.emit({ ...delta, event_id: "event-d" });
+  assert.equal(caption(), "Please ");
+  await h.controller.close();
+  assert.equal(caption(), undefined);
+  assert.equal(h.clock.timers.size, 0);
 });
 
 test("a user item and an assistant caption with the same item id stay separate", async () => {
@@ -3384,6 +3420,7 @@ test("Instant Connect prepares one silent H264 peer and applies its answer only 
   assert.doesNotMatch(JSON.stringify(h.controller.getSnapshot()), /opaque-attempt|answer-sdp/);
   const opening = h.controller.start(target);
   assert.deepEqual(peer.applied, ["answer-sdp"]);
+  peer.channel.emit({ type: "session.started", session: { id: "live_unsolicited" } });
   h.controller.discardPreparation(); // focus effect cleanup cannot cancel the taken peer
   await flush();
   assert.equal(h.calls.length, 1, "a prepared ticket never substitutes for fresh readiness");
@@ -3396,6 +3433,7 @@ test("Instant Connect prepares one silent H264 peer and applies its answer only 
     "meta/console/voice/answer_received", "meta/live/status",
   ]);
   assert.equal(h.calls[3].params.preparation_id, ticket.preparation_id);
+  assert.equal("prepared_session_id" in h.calls[3].params, false);
   assert.equal(h.calls[3].params.offer_sdp, "offer-sdp");
   assert.equal(peer.tracks[0], h.streams[0].tracks[0]);
   assert.equal(peer.tracks[0].enabled, false);
@@ -3421,14 +3459,122 @@ test("Instant Connect prepares one silent H264 peer and applies its answer only 
   assert.equal(h.tracks[0].readyState, "ended");
 });
 
+const automaticTicket = { ...ticket, startup: "automatic" };
+const startEvent = { type: "session.started", session: { id: "live_ABC-123_X" } };
+
+test("automatic Instant Connect sends only silence until activation and forwards one early or late start hint", async () => {
+  for (const early of [true, false]) {
+    const h = cameraHarness();
+    const opened = deferred<unknown>();
+    const activation = deferred<unknown>();
+    h.setRpc(method => {
+      if (method === "meta/console/voice/prepare") return Promise.resolve(automaticTicket);
+      if (method === "meta/console/voice/open") return opened.promise;
+      if (method === "meta/live/status") return activation.promise;
+    });
+    await h.controller.prepare(target.identity, { webrtcCamera: true });
+    const peer = h.peers[0];
+    assert.equal(h.streams.length, 0);
+    assert.equal(peer.applied.length, 0);
+    const apply = peer.setRemoteDescription.bind(peer);
+    peer.setRemoteDescription = answer => {
+      assert.equal(h.calls.at(-1)?.method, "meta/live/playback_owner/register");
+      assert.equal(peer.tracks.length, 1);
+      assert.equal(peer.tracks[0].enabled, false);
+      const applied = apply(answer);
+      if (early) peer.channel.emit(startEvent);
+      return applied;
+    };
+    const opening = h.controller.start(target);
+    await flush();
+    assert.equal(h.calls.at(-1)?.method, "meta/console/voice/open");
+    await h.clock.advance(4500);
+    assert.deepEqual(peer.applied, []);
+    opened.resolve({ ...pending(), webrtc_camera: true });
+    await flush();
+    assert.deepEqual(peer.applied, [ticket.answer_sdp]);
+    if (!early) {
+      peer.channel.emit({ type: "session.created", session: startEvent.session });
+      peer.channel.onmessage?.({ data: JSON.stringify(startEvent), isTrusted: false });
+      await flush();
+      assert.equal(h.calls.at(-1)?.method, "meta/live/playback_owner/register");
+      peer.channel.emit(startEvent);
+    }
+    peer.channel.emit({ type: "session.started", session: { id: "live_another" } });
+    await flush();
+    const answers = h.calls.filter(call => call.method === "live/webrtc/answer");
+    assert.equal(answers.length, 1);
+    assert.equal(answers[0].params.prepared_session_id, startEvent.session.id);
+    assert.equal(answers[0].params.preparation_id, ticket.preparation_id);
+    assert.equal(h.calls.at(-1)?.method, "meta/live/status");
+    assert.equal(h.controller.getSnapshot().phase, "connecting");
+    assert.equal(peer.tracks[0].enabled, false);
+    assert.equal(masterGain(h.contexts[0], 0).gain.value, 0);
+    await h.share();
+    assert.equal(h.tracks.length, 0);
+    assert.equal(peer.videoSenders[0].attached.length, 0);
+    activation.resolve({
+      phase: "active",
+      handle: {
+        channel_id: "channel-a", target_identity: target.identity,
+        execution_mode: "client_context", activation_receipt: "activated",
+      },
+    });
+    await opening;
+    assert.equal(h.controller.getSnapshot().phase, "active");
+    assert.doesNotMatch(JSON.stringify(h.controller.getSnapshot()), /live_ABC|opaque-attempt/);
+    assert.equal(peer.tracks[0].enabled, true);
+    assert.equal(peer.tracks.length, 1);
+    await h.share();
+    assert.equal(peer.videoSenders[0].attached[0], h.tracks[0]);
+    await h.controller.close();
+    assert.equal(peer.connectionState, "closed");
+  }
+});
+
+test("automatic Instant Connect bounds the event wait, rejects malformed starts and respects gateway refusal", async () => {
+  for (const reason of ["timeout", "cancel", "invalid", "missing", "refusal"]) {
+    const h = harness();
+    h.setRpc(method => {
+      if (method === "meta/console/voice/prepare") return Promise.resolve(automaticTicket);
+      if (method === "live/webrtc/answer") return Promise.reject(new Error("refused " + startEvent.session.id));
+    });
+    await h.controller.prepare(target.identity, { webrtcCamera: false });
+    const opening = h.controller.start(target);
+    await flush();
+    const peer = h.peers[0];
+    const late = peer.channel.onmessage!;
+    assert.equal(h.calls.at(-1)?.method, "meta/live/playback_owner/register");
+    if (reason === "timeout") await h.clock.advance(VOICE_CONNECT_TIMEOUT_MS);
+    if (reason === "cancel") await h.controller.close();
+    if (reason === "invalid") peer.channel.emit({ type: "session.started", session: { id: "live_invalid/path" } });
+    if (reason === "missing") peer.channel.emit({ type: "session.started", id: startEvent.session.id });
+    if (reason === "refusal") peer.channel.emit(startEvent);
+    await opening;
+    await flush();
+    late({ data: JSON.stringify(startEvent), isTrusted: true });
+    await flush();
+    assert.equal(h.calls.some(call => call.method === "live/webrtc/answer"), reason === "refusal");
+    assert.equal(h.calls.some(call => call.method === "meta/console/voice/answer_received"), false);
+    assert.equal(h.calls.filter(call => call.method === "meta/console/voice/close").length, 1);
+    assert.equal(peer.tracks[0].enabled, false);
+    assert.equal(peer.tracks[0].stopped, true);
+    assert.equal(peer.connectionState, "closed");
+    assert.equal(h.controller.getSnapshot().phase, reason === "cancel" ? "idle" : "error");
+    assert.doesNotMatch(JSON.stringify(h.controller.getSnapshot()), /live_ABC|opaque-attempt/);
+  }
+});
+
 test("Instant Connect discards stale, expired, invalid, refused or superseded offers and starts normally", async () => {
-  for (const reason of ["stale", "expired", "invalid", "refused", "other-target", "failed-peer", "timeout"]) {
+  for (const reason of ["stale", "expired", "invalid", "unknown-startup", "pre-click", "refused", "other-target", "failed-peer", "timeout"]) {
     const h = harness();
     const wait = deferred<unknown>();
     h.setRpc(method => {
       if (method !== "meta/console/voice/prepare") return;
       if (reason === "refused") return Promise.reject(new Error("not available"));
       if (reason === "invalid") return Promise.resolve({ ...ticket, preparation_id: "" });
+      if (reason === "unknown-startup") return Promise.resolve({ ...ticket, startup: "future" });
+      if (reason === "pre-click") return Promise.resolve(automaticTicket);
       if (reason === "stale" || reason === "timeout") return wait.promise;
       return Promise.resolve(ticket);
     });
@@ -3437,6 +3583,7 @@ test("Instant Connect discards stale, expired, invalid, refused or superseded of
     if (reason === "expired") await h.clock.advance(60_000);
     if (reason === "timeout") await h.clock.advance(15_000);
     if (reason === "failed-peer") h.peers[0].fail();
+    if (reason === "pre-click") h.peers[0].channel.emit(startEvent);
     if (reason !== "other-target" && reason !== "stale") assert.equal(h.peers[0].connectionState, "closed");
     await h.controller.start(target);
     wait.resolve(ticket);

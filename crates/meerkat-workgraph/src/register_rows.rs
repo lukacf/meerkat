@@ -1599,6 +1599,175 @@ async fn operator_instruction_origin_binds_one_message_to_the_proposal(kind: Sto
     assert_eq!(steps, row.seated.rig.steps().await);
 }
 
+/// A snapshot predates a supersession. Restoring it makes the old ruling
+/// operative in the restored register, but cannot roll back the source
+/// owner's independent withdrawal or the archive's disclosure policy.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restoring_an_older_approval_preserves_its_audit_without_reviving_the_source() {
+    struct Archive<'a> {
+        reader: &'a WorkOwnerKey,
+        responsibility: &'a WorkResponsibilityId,
+        proposal: &'a WorkProposalId,
+        message: &'a WorkInstructionOrigin,
+        allow_read: bool,
+    }
+    impl crate::WorkInstructionHistory for Archive<'_> {
+        fn original_for_history(
+            &self,
+            principal: &WorkOwnerKey,
+            realm: &str,
+            ns: &WorkNamespace,
+            responsibility: &WorkResponsibilityId,
+            proposal: &WorkProposalId,
+        ) -> Option<WorkInstructionOrigin> {
+            assert_eq!(principal, self.reader);
+            assert_eq!(realm, REALM);
+            assert_eq!(ns, &namespace());
+            assert_eq!(responsibility, self.responsibility);
+            assert_eq!(proposal, self.proposal);
+            self.allow_read.then(|| self.message.clone())
+        }
+    }
+
+    let mut row = OperatorRow::on(StoreKind::Sqlite).await;
+    let message = row.message();
+    let WorkRegisterOutcome::Committed { receipt } = row
+        .propose_message(&row.seated.rig.key(), &message)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new proposal");
+    };
+    row.seated.version = receipt.responsibility_version;
+    let proposal = receipt.proposal_id.unwrap();
+    let ruling = row.approve(&proposal).await.ruling_id.unwrap();
+    let owner = row.seated.responsibility.clone();
+    let principal = row.host.owner_key().unwrap().clone();
+    let source = MessageSource {
+        row: &row,
+        principal: &principal,
+        proposal: Some(&proposal),
+        message: Some(&message),
+        validity: Some(WorkInstructionValidity::Current),
+    };
+    let (approved, origin) = row
+        .proposer()
+        .cite_operator_instruction_with_origin(&source, &row.slot, &owner, &proposal)
+        .await
+        .unwrap();
+    assert_eq!(origin.as_ref(), Some(&message));
+    assert_eq!(approved.approval().id, ruling);
+    let events = row
+        .seated
+        .rig
+        .register
+        .register_events(REALM, &namespace())
+        .await
+        .unwrap();
+    let session = row.session.to_persisted_bytes().unwrap();
+
+    // Take a consistent copy including any committed WAL pages. Leave
+    // the original file in place for the later rejection.
+    let backup = tempfile::tempdir().unwrap();
+    let path = backup.path().join("workgraph.sqlite3");
+    rusqlite::Connection::open_with_flags(
+        row.seated.rig.sqlite_path().unwrap(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+    .unwrap();
+
+    let replacement = row.propose().await;
+    row.seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(id, version, replacement, WorkVerdict::Rejected, "Hold.")
+                .superseding(ruling.clone())
+        })
+        .await;
+    assert_eq!(
+        row.proposer().readback(&owner).await.unwrap().superseded[0]
+            .ruling
+            .id,
+        ruling
+    );
+
+    row.session
+        .set_session_instruction(SessionInstructionWrite {
+            slot: row.slot.clone(),
+            revision: InstructionRevision::new(4).unwrap(),
+            change: SessionInstructionChange::Revoke,
+        })
+        .unwrap();
+    apply_words(&mut row.session);
+
+    // Restore the earlier graph and session. The host still knows about
+    // the withdrawal even though both restored records predate it.
+    let (graph, register) = sqlite_stores(&backup);
+    let reader = WorkRegisterService::new(
+        WorkGraphService::with_scope(graph, REALM, namespace()),
+        register.clone(),
+    )
+    .with_host_facts(Rig::on(StoreKind::Memory).host)
+    .bound_to(row.host.clone());
+    row.session = Session::from_persisted_bytes(&session).unwrap();
+    let restored = reader.readback(&owner).await.unwrap();
+    let trace = restored.decision_trace_by_id(&ruling).unwrap();
+    assert_eq!(&trace.decision.ruling, approved.approval());
+    assert_eq!(trace.proposal.unwrap().id, proposal);
+
+    let mut archive = Archive {
+        reader: &principal,
+        responsibility: &owner,
+        proposal: &proposal,
+        message: &message,
+        allow_read: true,
+    };
+    assert_eq!(
+        reader
+            .historical_instruction_origin(&archive, &owner, &proposal)
+            .await
+            .unwrap(),
+        message
+    );
+    // The original is still in the archive, but this reader has lost access.
+    archive.allow_read = false;
+    assert!(matches!(
+        reader
+            .historical_instruction_origin(&archive, &owner, &proposal)
+            .await,
+        Err(CitationError::Unavailable)
+    ));
+    let mut current_source = MessageSource {
+        row: &row,
+        principal: &principal,
+        proposal: Some(&proposal),
+        message: Some(&message),
+        validity: Some(WorkInstructionValidity::Withdrawn),
+    };
+    assert!(matches!(
+        reader
+            .cite_operator_instruction_with_origin(&current_source, &row.slot, &owner, &proposal)
+            .await,
+        Err(CitationError::Withdrawn)
+    ));
+    // A second host answer supplies an already elapsed exclusive deadline.
+    current_source.validity = Some(WorkInstructionValidity::Until(
+        register.register_time_utc().await.unwrap() - chrono::Duration::days(1),
+    ));
+    assert!(matches!(
+        reader
+            .cite_operator_instruction_with_origin(&current_source, &row.slot, &owner, &proposal)
+            .await,
+        Err(CitationError::Expired)
+    ));
+    assert_eq!(
+        register.register_events(REALM, &namespace()).await.unwrap(),
+        events
+    );
+}
+
 async fn operator_instruction_citation_requires_the_recorded_approval(kind: StoreKind) {
     const READING: &str = "I interpret this as approval to publish.";
     let mut row = OperatorRow::on(kind).await;

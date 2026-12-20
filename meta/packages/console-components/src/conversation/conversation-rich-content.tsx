@@ -25,6 +25,7 @@ import { useConversationImageSource } from "./blob-image";
 import { ChangeStatPair } from "./change-stat-pair";
 import { ScrollablePre, TableWrap } from "./scrollable-content";
 import { CopyButton } from "../copy-button";
+import { DecisionRecord } from "./decision-record";
 import type { IconRenderer } from "../shared";
 
 type ConversationRichContentProps = {
@@ -533,6 +534,7 @@ function ToolCallBlock({
       <ToolCallImages images={block.images} />
       {expanded && (
         <div className="cc-tool-call__body">
+          <DecisionRecord block={block} />
           {argsPreview && (
             <div className="cc-tool-call__section">
               <div className="cc-tool-call__section-label">Input</div>
@@ -636,6 +638,7 @@ function ToolCallGroup({ blocks }: { blocks: ConversationRichToolCallBlock[] }) 
                     {showCompletionLabel ? completionLabel : <span aria-hidden="true">{block.status === "success" ? "✓" : block.status === "error" ? "✗" : "⋯"}</span>}
                   </span>
                 </div>
+                <DecisionRecord block={block} />
                 {args && (
                   <div className="cc-tool-call__section">
                     <div className="cc-tool-call__section-label">Input</div>

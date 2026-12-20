@@ -27,7 +27,7 @@ use crate::types::WorkItemRef;
 use crate::types::WorkOwnerKey;
 use crate::types::{
     AttentionListRequest, AttentionPruneRequest, ClaimWorkItemRequest, ObserveReadinessRequest,
-    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkEdge,
+    WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkEdge, WorkEdgeKind,
     WorkExecutionBinding, WorkExecutionBindingFilter, WorkExecutionBindingId, WorkGraphEvent,
     WorkGraphEventKind, WorkGraphFact, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace,
 };
@@ -6393,8 +6393,8 @@ pub(crate) fn enrich_item_transition_facts<'a>(
 ///
 /// `joined_items` and `joined_edges` hold at least: every edge that ends at
 /// the written item and the item each starts from (its blockers and its
-/// children); and, for a write that closes the item, every parent edge that
-/// starts from it, each such parent, every edge that ends at such a parent
+/// children); and, for a close, every parent or blocks edge that starts
+/// from it, each such target, every edge that ends at such a target
 /// and the item each of those starts from. More than that changes nothing:
 /// the readiness and the child join of an item are read from the edges that
 /// end at it and the items they start from, and from nothing else. Each
@@ -6424,7 +6424,7 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     let current_terminal = WorkGraphMachine::classify_terminality(current)?;
     // ItemReady describes live work. Once the owner has witnessed this
     // item's end, its own readiness cannot contribute a fact. Do not
-    // demand a child-join verdict just to discard it on close. A parent
+    // demand a child-join verdict just to discard it on close. Dependents
     // that may become ready and the namespace still need their own facts.
     if !current_terminal {
         let current_ready = item_ready_with_graph(current, event.at, &items, scoped_edges)?;
@@ -6455,28 +6455,35 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
             );
         }
     }
-    // Only a live parent can become ready. Reuse the parent verdicts
-    // when looking for open work among the joined items below.
-    let mut open_parent = false;
-    let mut terminal_parents = BTreeSet::new();
+    // The closing item was an active child or an unsatisfied blocker.
+    // Its close can make each direct target ready, regardless of whether
+    // that target was written. Judge it once even if both edges link it.
+    let mut open_target = false;
+    let mut terminal_targets = BTreeSet::new();
     if previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed) {
-        for edge in scoped_edges.iter().filter(|edge| {
-            edge.kind == crate::types::WorkEdgeKind::Parent && edge.from_id == current.id
-        }) {
-            let Some(parent) = items.iter().find(|item| item.id == edge.to_id) else {
+        let targets = scoped_edges
+            .iter()
+            .filter(|edge| {
+                edge.from_id == current.id
+                    && matches!(edge.kind, WorkEdgeKind::Parent | WorkEdgeKind::Blocks)
+            })
+            .map(|edge| &edge.to_id)
+            .collect::<BTreeSet<_>>();
+        for id in targets {
+            let Some(target) = items.iter().find(|item| &item.id == id) else {
                 continue;
             };
-            if WorkGraphMachine::classify_terminality(parent)? {
-                terminal_parents.insert(&parent.id);
+            if WorkGraphMachine::classify_terminality(target)? {
+                terminal_targets.insert(&target.id);
                 continue;
             }
-            open_parent = true;
-            if item_ready_with_graph(parent, event.at, &items, scoped_edges)? {
+            open_target = true;
+            if item_ready_with_graph(target, event.at, &items, scoped_edges)? {
                 push_fact_once(
                     event,
                     WorkGraphFact::ItemReady {
-                        item_id: parent.id.clone(),
-                        item_revision: parent.revision,
+                        item_id: target.id.clone(),
+                        item_revision: target.revision,
                     },
                 );
             }
@@ -6526,8 +6533,8 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     // those the write is joined to already says that it is not, and the
     // rest of the namespace is then not asked.
     if newly_terminal
-        && !open_parent
-        && !joined_to_an_open_item(&current.id, joined_items, &terminal_parents)
+        && !open_target
+        && !joined_to_an_open_item(&current.id, joined_items, &terminal_targets)
         && every_other_item_is_terminal()?
     {
         push_fact_once(
@@ -6547,11 +6554,11 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
 fn joined_to_an_open_item(
     written: &WorkItemId,
     joined_items: &[WorkItem],
-    terminal_parents: &BTreeSet<&WorkItemId>,
+    terminal_targets: &BTreeSet<&WorkItemId>,
 ) -> bool {
     joined_items.iter().any(|item| {
         item.id != *written
-            && !terminal_parents.contains(&item.id)
+            && !terminal_targets.contains(&item.id)
             && matches!(WorkGraphMachine::classify_terminality(item), Ok(false))
     })
 }
@@ -6566,14 +6573,14 @@ pub(crate) struct JoinedToAWrite {
 }
 
 /// Read what a write of `item_id` is joined to. `closes` says that the write
-/// closes the item, which then also judges each parent it is a child of.
+/// closes the item, which also judges its parents and the items it blocks.
 ///
 /// The edges that end at an item are found by one pass over the keys of the
 /// namespace's edges: the edge table's key leads with the edge's kind and
 /// start, so an end is not sought. Only the edges that match are decoded.
-/// The parent edges that start from the item are sought by that key. Each
-/// joined item is read by its own key. No other item of the namespace is
-/// read, and no other edge is decoded.
+/// For a close, the same pass includes edges ending at parents and
+/// dependents found by key. Each joined item is read by its own key.
+/// No other item or edge is decoded.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sqlite_joined_to_a_write(
     conn: &Connection,
@@ -6582,32 +6589,7 @@ pub(crate) fn sqlite_joined_to_a_write(
     item_id: &WorkItemId,
     closes: bool,
 ) -> Result<JoinedToAWrite, WorkGraphError> {
-    let mut edges = sqlite_edges_ending_at(conn, realm_id, namespace, item_id)?;
-    if closes {
-        let to_parents = sqlite_parent_edges_starting_from(conn, realm_id, namespace, item_id)?;
-        for to_parent in &to_parents {
-            edges.extend(sqlite_edges_ending_at(
-                conn,
-                realm_id,
-                namespace,
-                &to_parent.to_id,
-            )?);
-        }
-        edges.extend(to_parents);
-    }
-    // The order of the namespace's edge list, and each edge once: the edge
-    // from the item to a parent is found both as one that starts from the
-    // item and as one that ends at that parent.
-    edges.sort_by(|left, right| {
-        (edge_kind_key(left.kind), &left.from_id, &left.to_id).cmp(&(
-            edge_kind_key(right.kind),
-            &right.from_id,
-            &right.to_id,
-        ))
-    });
-    edges.dedup_by(|left, right| {
-        left.kind == right.kind && left.from_id == right.from_id && left.to_id == right.to_id
-    });
+    let edges = sqlite_edges_for_write(conn, realm_id, namespace, item_id, closes)?;
     let joined_ids = edges
         .iter()
         .flat_map(|edge| [&edge.from_id, &edge.to_id])
@@ -6622,50 +6604,27 @@ pub(crate) fn sqlite_joined_to_a_write(
     Ok(JoinedToAWrite { items, edges })
 }
 
-/// The edges of the namespace that end at `item_id`, of every kind, in the
-/// order of the namespace's edge list.
+/// All incoming edges of the written item and, on close, of the items
+/// whose readiness can change. Set membership covers both a parent and
+/// a blocks edge to the same target without repeating any incoming edge.
 #[cfg(not(target_arch = "wasm32"))]
-fn sqlite_edges_ending_at(
+fn sqlite_edges_for_write(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
     item_id: &WorkItemId,
+    closes: bool,
 ) -> Result<Vec<WorkEdge>, WorkGraphError> {
     let mut stmt = conn
         .prepare(
             "SELECT edge_json FROM workgraph_edges
-             WHERE realm_id = ?1 AND namespace = ?2 AND to_id = ?3
-             ORDER BY edge_kind ASC, from_id ASC",
-        )
-        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    let rows = stmt
-        .query_map(
-            params![realm_id, namespace.as_str(), item_id.as_str()],
-            |row| row_json::<WorkEdge>(row, 0),
-        )
-        .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    let mut edges = Vec::new();
-    for row in rows {
-        edges.push(row.map_err(|err| WorkGraphError::Store(err.to_string()))?);
-    }
-    Ok(edges)
-}
-
-/// The parent edges of the namespace that start from `item_id`: one for
-/// each parent the item is a child of, in the order of the namespace's edge
-/// list.
-#[cfg(not(target_arch = "wasm32"))]
-fn sqlite_parent_edges_starting_from(
-    conn: &Connection,
-    realm_id: &str,
-    namespace: &WorkNamespace,
-    item_id: &WorkItemId,
-) -> Result<Vec<WorkEdge>, WorkGraphError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT edge_json FROM workgraph_edges
-             WHERE realm_id = ?1 AND namespace = ?2 AND edge_kind = ?3 AND from_id = ?4
-             ORDER BY to_id ASC",
+             WHERE realm_id = ?1 AND namespace = ?2
+               AND (to_id = ?3 OR (?4 AND to_id IN (
+                   SELECT to_id FROM workgraph_edges
+                   WHERE realm_id = ?1 AND namespace = ?2
+                     AND edge_kind IN (?5, ?6) AND from_id = ?3
+               )))
+             ORDER BY edge_kind ASC, from_id ASC, to_id ASC",
         )
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let rows = stmt
@@ -6673,8 +6632,10 @@ fn sqlite_parent_edges_starting_from(
             params![
                 realm_id,
                 namespace.as_str(),
-                edge_kind_key(crate::types::WorkEdgeKind::Parent),
-                item_id.as_str()
+                item_id.as_str(),
+                closes,
+                edge_kind_key(WorkEdgeKind::Parent),
+                edge_kind_key(WorkEdgeKind::Blocks),
             ],
             |row| row_json::<WorkEdge>(row, 0),
         )
@@ -8136,8 +8097,8 @@ impl WorkGraphStore for OnThisThread<'_> {
                 return Ok(Some(previous));
             }
             // What the parent is joined to, as its close reads it: its own
-            // children and blockers, and each parent it is a child of with
-            // the children and blockers of that parent.
+            // children and blockers, and the children and blockers of
+            // each parent or dependent.
             let joined = sqlite_joined_to_a_write(&tx, realm_id, namespace, &previous.id, true)?;
             let status =
                 match child_join_disposition_with_graph(&previous, &joined.items, &joined.edges)? {

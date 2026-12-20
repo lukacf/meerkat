@@ -94,26 +94,32 @@ build computer:
    index records for its wheel (`https://pypi.org/pypi/meerkat-meta/<version>/json`),
    and push the branch.
 2. `gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-v<version>`.
-   The run downloads the release's manifests, the two gateway archives for
-   `x86_64-unknown-linux-gnu` and the wheel, and checks each one before it
-   runs anything: `index.json` names the tag and the version and lists both
-   archives, each archive is the one row of the release's `checksums.sha256`
-   that names it (the index carries no digests), and the wheel has the pinned
-   digest. It then reads the catalog through the
-   release's `rpc_gateway`, compiles, installs and starts the starter agent
-   team once, and has the release's `meta_gateway` write the five storage
+   The run downloads the release's manifests, both gateway archives for
+   `x86_64-unknown-linux-gnu`, the `rpc_gateway` archive for
+   `aarch64-apple-darwin` and the wheel. Before running release code, it checks
+   the tag, version and three archives against `index.json`, each archive
+   against its unique row in `checksums.sha256`, and the wheel against the
+   pinned digest. It measures and hashes the single regular file in each
+   archive. The Mac binary is never written to disk or run. On Linux, the
+   run reads the catalog through `rpc_gateway`, compiles, installs and starts
+   the starter agent team once, and has `meta_gateway` write the five storage
    reports. It holds no secret and pushes nothing.
 3. The run's artifact `meta-release-record-<attempt>` holds the catalog, the
    gateway archives (`launchkit/meta_gateway_archives_<X_Y_Z>.json`: the
    digests the release's two checksum manifests give for the two gateways'
    archives of the four targets a package installs for) and the fixture
-   folder at their places under `installer/`, `guide-pins.json`
-   with the Guide rows (`guide`, `files/guide/rpc_gateway`, the client wheel's
-   file entry and `guide_sdk`) for `forge-release-inputs.json`, its skeleton
-   and the stable copy, and `RECORD.json`, which says for each recorded file
-   whether the branch already held the same bytes. Commit the catalog, the
-   gateway archives and the fixture folder in place of the earlier release's,
-   and put the Guide rows into the three input files.
+   folder at their places under `installer/`. New fixtures include both
+   Guide gateways' archive and binary sizes and SHA-256 values in
+   `SOURCE.json` under `guide_gateways`. Older Linux recordings remain valid.
+   `RECORD.json` says for each recorded file whether the branch already held
+   the same bytes. Commit the catalog, the gateway archives and the fixture
+   folder in place of the earlier release's.
+4. Use `guide-pins.json` for `linux-x86_64` and `guide-pins-macos-arm64.json`
+   for `macos-arm64`. Copy the shared `guide` entry and each configured
+   target's `gateway`, `guide_sdk` and corresponding `files` rows into
+   `forge-release-inputs.json`, its skeleton and the matching stable inputs.
+   The Mac pins establish the gateway's identity only. The recorder neither
+   supplies the product owner's target inputs nor tests the gateway on macOS.
 
 `installer/tests/test_installer_record_release.py` runs the recorder against a
 stubbed release, with no network and no release binary.

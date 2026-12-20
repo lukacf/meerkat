@@ -773,7 +773,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     await second.findByTestId("identity-notice");
     expect(made.decide(made.decisionStatuses()[0].decision_id)).toBe(true);
     await act(async () => { await pageChanges!.refreshPending(); });
-    await waitFor(() => expect(second.getByTestId("identity-notice").querySelector("[data-outcome='settled']")).not.toBeNull());
+    await waitFor(() => expect(second.getByTestId("identity-notice").querySelector("[data-outcome='done']")?.textContent).toContain("is updated"));
     expect(second.getByTestId("identity-notice").textContent).not.toContain("refused");
     expect(recordOf(made).tool_overrides).toEqual({ families: { shell: "enable" } });
   });
@@ -1666,7 +1666,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect("open_operations" in recordOf(of)).toBe(false);
     // The page reads its waiting requests again: the notice stops saying that the request waits.
     await act(async () => { await pageChanges!.refreshPending(); });
-    await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='settled']")).not.toBeNull());
+    await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='done']")?.textContent).toContain("is updated"));
   });
 
   it("mock: says a label taken off as saved under a host that allows what no rule names, with a reset of the tool choices and alone", async () => {

@@ -1,10 +1,10 @@
 //! Account-free HTTPS reads keep the reviewed invocation on the host.
-//! The member receives a scoped zero-argument tool, never the MCP server.
+//! The member receives a scoped tool with no input or one approved choice, never the MCP server.
 use super::{
     ContentDigest, DestinationError, DestinationReads, Id, PublicReadArguments, Route,
     ServiceAccess, SnapshotCatalog, SnapshotScope, ToolDispatchContext,
 };
-use crate::provisioning::http::{PublicInspection, endpoint};
+use crate::provisioning::http::{PublicInspection, PublicResultLimit, PublicSearch, endpoint};
 use serde::Serialize;
 use serde_json::Value;
 use std::{num::NonZeroU64, sync::Arc};
@@ -16,6 +16,10 @@ pub(super) struct PublicRead {
     raw_operation: Id,
     public_arguments: PublicReadArguments,
     public_definition_sha256: ContentDigest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_result_kib: Option<PublicResultLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_search: Option<PublicSearch>,
     #[serde(skip)]
     required: bool,
 }
@@ -39,6 +43,8 @@ impl PublicRead {
             url,
             raw_operation: Id::new(row.raw_operation).map_err(|_| DestinationError::Document)?,
             public_arguments: row.public_arguments,
+            public_result_kib: row.public_result_kib,
+            public_search: row.public_search,
             public_definition_sha256: row
                 .public_definition_sha256
                 .ok_or(DestinationError::Document)?,
@@ -59,28 +65,54 @@ impl PublicRead {
             operator_reviewed: !required,
         };
         let bound = read.clone();
-        local.insert_live(
-            scope.clone(),
-            &row.tool,
-            &description,
-            NonZeroU64::MIN,
-            move || {
-                let read = bound.clone();
-                async move {
-                    PublicInspection::read_pinned(
-                        read.server.clone(),
-                        read.url.clone(),
-                        read.raw_operation.clone(),
-                        &read.public_definition_sha256,
-                        &read.public_arguments,
-                    )
-                    .await
-                    .ok()
-                }
-            },
-            move |context| permits(&scope, context),
-        )?;
+        let permit = {
+            let scope = scope.clone();
+            move |context: &ToolDispatchContext| permits(&scope, context)
+        };
+        if let Some(search) = &read.public_search {
+            let description = format!(
+                "{description} Select one approved search phrase per call. Use additional approved phrases when needed."
+            );
+            local.insert_live_choices(
+                scope,
+                &row.tool,
+                &description,
+                NonZeroU64::MIN,
+                (search.phrases().to_vec(), move |choice| {
+                    bound.clone().load(Some(choice))
+                }),
+                permit,
+            )?;
+        } else {
+            local.insert_live(
+                scope,
+                &row.tool,
+                &description,
+                NonZeroU64::MIN,
+                move || bound.clone().load(None),
+                permit,
+            )?;
+        }
         Ok(read)
+    }
+
+    async fn load(self: Arc<Self>, choice: Option<String>) -> Option<Value> {
+        let selection = match (&self.public_search, choice.as_deref()) {
+            (None, None) => None,
+            (Some(search), Some(phrase)) => Some((search, phrase)),
+            _ => return None,
+        };
+        PublicInspection::read_pinned(
+            self.server.clone(),
+            self.url.clone(),
+            self.raw_operation.clone(),
+            &self.public_definition_sha256,
+            &self.public_arguments,
+            selection,
+            self.public_result_kib.unwrap_or_default(),
+        )
+        .await
+        .ok()
     }
 }
 
@@ -96,7 +128,7 @@ impl DestinationReads {
     }
 
     /// Enumerate required public operations without calling them. Check each
-    /// definition and the fixed arguments on startup and after restart. A
+    /// definition and all approved arguments on startup and after restart. A
     /// permitted read repeats these checks on its own connection.
     pub async fn verify_startup_public(&self) -> Result<(), DestinationError> {
         for read in self.public.values().filter(|read| read.required) {
@@ -112,7 +144,7 @@ impl DestinationReads {
                 return Err(unavailable());
             }
             inspection
-                .check_arguments(&read.public_arguments)
+                .check_search(&read.public_arguments, read.public_search.as_ref())
                 .map_err(|_| unavailable())?;
         }
         Ok(())

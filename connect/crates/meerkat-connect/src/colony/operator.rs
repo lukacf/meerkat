@@ -31,6 +31,9 @@ pub(super) fn report(row: &Read) -> Value {
 
 pub(super) fn report_with_destination(row: &Read, destination: &super::DestinationReads) -> Value {
     let mut value = report(row);
+    if let Some(installed) = destination.installed_read(row.name.as_str()) {
+        value["installed_read"] = installed;
+    }
     if let Some(public) = destination.public_read(row.name.as_str()) {
         value["public_read"] = public;
     }
@@ -53,13 +56,18 @@ fn show(row: &Read, number: usize) {
 impl Review {
     fn show_read(&self, row: &Read, number: usize) {
         show(row, number);
+        if let Some(installed) = self.installed_reads.get(row.name.as_str()) {
+            println!(
+                "  Installed software runs as this OS user with the reviewed arguments   {installed}"
+            );
+        }
         if let Some(public) = self.public_reads.get(row.name.as_str()) {
             println!("  Public read without an account   {public}");
         }
     }
 }
 
-fn gated(row: &Read, gate: &Value) -> bool {
+pub(super) fn gated(row: &Read, gate: &Value) -> bool {
     // Require the explicit gate we installed for this destination.
     let (field, expected) = match &row.mcp_server {
         Some(server) => ("mcp_servers", server.as_str()),
@@ -73,21 +81,74 @@ fn gated(row: &Read, gate: &Value) -> bool {
     includes(&gate["next_build"]) && (gate["running"].is_null() || includes(&gate["running"]))
 }
 
-fn matches_grant(row: &Read, grant: &Value) -> bool {
+pub(super) fn matches_grant(row: &Read, grant: &Value) -> bool {
     grant["subject"]["kind"] == "identity"
         && grant["subject"]["identity"] == row.identity.as_str()
         && grant["target"] == target(row)
 }
 
-fn complete_listing(list: &Value) -> bool {
+pub(super) fn complete_listing(list: &Value) -> bool {
     list["grants"].is_array()
         && list
             .get("unreadable")
             .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty))
 }
 
-fn active_grant(row: &Read, grant: &Value) -> bool {
+pub(super) fn active_grant(row: &Read, grant: &Value) -> bool {
     matches_grant(row, grant) && grant["status"] == "active"
+}
+
+// The browser can select a bounded request. Meta and Core still decide
+// whether to issue it and report its actual expiry. No schedule can renew it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) enum GrantWindow {
+    #[default]
+    #[serde(skip)]
+    TenMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "8h")]
+    EightHours,
+    #[serde(rename = "24h")]
+    TwentyFourHours,
+}
+
+impl GrantWindow {
+    pub(super) const EXTENDED: [Self; 3] = [Self::OneHour, Self::EightHours, Self::TwentyFourHours];
+
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::TenMinutes
+    }
+
+    pub(super) fn millis(self) -> u64 {
+        let minutes = match self {
+            Self::TenMinutes => 10,
+            Self::OneHour => 60,
+            Self::EightHours => 8 * 60,
+            Self::TwentyFourHours => 24 * 60,
+        };
+        minutes * 60_000
+    }
+}
+
+pub(super) fn grant_request(row: &Read) -> Value {
+    grant_request_for(row, GrantWindow::TenMinutes)
+}
+
+pub(super) fn grant_request_for(row: &Read, window: GrantWindow) -> Value {
+    json!({
+        "identity":row.identity, "target":target(row), "duration_ms":window.millis(),
+        "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
+    })
+}
+
+pub(super) fn idle_session(status: &Value) -> Option<&str> {
+    status["current_session_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && status["status"] == "active"
+            && status["progress"]["run_state"] == "idle"
+            && status["progress"]["in_flight_work"] == 0
+    })
 }
 
 // An unfinished line may be only a prefix sent by a disconnected writer.
@@ -108,6 +169,8 @@ struct Client<F>(F);
 #[derive(Default)]
 pub(super) struct Workflows {
     pub(super) binding: String,
+    // Only for recovering inputs as a draft. Never accept a prior binding for execution.
+    pub(super) earlier_bindings: Vec<String>,
     pub(super) project: String,
     pub(super) reviewed: BTreeMap<String, ReviewedWorkflow>,
 }
@@ -116,6 +179,7 @@ impl Workflows {
     pub(super) fn from_team(team: &PortableTeam) -> super::Result<Self> {
         Ok(Self {
             binding: String::new(),
+            earlier_bindings: Vec::new(),
             project: team.definition.id.as_str().to_owned(),
             reviewed: team.workflows()?,
         })
@@ -144,11 +208,22 @@ impl Workflows {
 
     pub(super) fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
         let (name, input) = args.split_once(char::is_whitespace).unwrap_or((args, "{}"));
+        Some((name, self.activation(name, input)?))
+    }
+
+    pub(super) fn activation(&self, name: &str, input: &str) -> Option<Value> {
         let flow = self.reviewed.get(name)?;
         if input.len() > 16 * 1024 {
             return None;
         }
-        Some((name, flow.request_from_json(input).ok()?))
+        let request = flow.request_from_json(input).ok()?;
+        // Only a host-verified private build may supply a revision. This
+        // also covers copied run inputs and schedule replacement drafts.
+        (!Self::reserved_inputs(&request["params"])).then_some(request)
+    }
+
+    pub(super) fn reserved_inputs(params: &Value) -> bool {
+        params.get("private_revision").is_some()
     }
 
     fn admitted(&self, name: &str, reply: &Value) -> Option<RunId> {
@@ -207,13 +282,29 @@ impl Workflows {
     }
 }
 
-// Presentation only. Match the complete line against the current host view,
-// never decode destinations or commands from the model's text.
 fn suggested_row(reads: &[Read], member: &str, turn: &Value) -> Option<usize> {
     if turn["output_truncated"] != false {
         return None;
     }
-    let last = turn["output"].as_str()?.lines().next_back()?;
+    access_hint(reads, member, turn["output"].as_str()?)
+}
+
+// Presentation only. Match the complete line against the current host view,
+// never decode destinations or commands from the model's text.
+pub(super) fn access_hint(reads: &[Read], member: &str, text: &str) -> Option<usize> {
+    let mut lines = text.lines();
+    let last = lines.next_back()?;
+    if !last.starts_with("Please review ")
+        || lines.any(|line| {
+            let line = line.trim_start();
+            line.starts_with("Please review ")
+                || line.starts_with("Please find ")
+                || line.starts_with("Please add read ")
+                || line.starts_with("Public search ")
+        })
+    {
+        return None;
+    }
     let mut matches = reads
         .iter()
         .enumerate()
@@ -402,11 +493,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             return Ok(());
         }
         let status = self.call("meta/member_status", json!({"member_id": row.identity}))?;
-        if status["status"] != "active"
-            || status["progress"]["run_state"] != "idle"
-            || status["progress"]["in_flight_work"] != 0
-            || !status["current_session_id"].is_string()
-        {
+        if idle_session(&status).is_none() {
             println!("Meta did not confirm an idle member session. No rebuild requested.");
             return Ok(());
         }
@@ -472,13 +559,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                 println!("Cancelled.");
                 return Ok(());
             }
-            let result = self.call(
-                "meta/tool_grants/grant",
-                json!({
-                    "identity":row.identity, "target":target(row), "duration_ms":600000,
-                    "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
-                }),
-            )?;
+            let result = self.call("meta/tool_grants/grant", grant_request(row))?;
             if !active_grant(row, &result["grant"]) {
                 return Err(io::Error::other(
                     "Unexpected grant receipt. Check Meta before retrying.",
@@ -535,11 +616,14 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Default)]
 pub(super) struct Review {
     pub roster: Roster,
+    #[cfg(unix)]
+    pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,
     pub flows: Workflows,
     pub finder: Option<super::finder::Settings>,
     pub managed: bool,
     pub allow_public: bool,
     pub public_reads: BTreeMap<String, Value>,
+    pub installed_reads: BTreeMap<String, Value>,
     pub names: super::draft::Names,
     pub daily_draft: super::daily::Draft,
     pub playtest_runner: Option<super::runner::Runner>,
@@ -638,29 +722,85 @@ pub(super) enum Local {
     Daily(super::daily::Action),
 }
 
-// Only complete, current member replies can offer a phrase to the
-// operator. Do not parse an endpoint, command or access decision here.
-fn find_hint(missing: &[UnconfiguredRead], member: &str, text: &str) -> Option<(usize, String)> {
-    // A blank Markdown paragraph between the two lines changes neither
-    // the offered phrase nor the member's exact required scope.
-    let mut lines = text.lines().rev().filter(|line| !line.is_empty());
-    let last = lines.next()?;
-    let phrase = lines.next()?.strip_prefix("Public search ")?;
-    if lines.any(|line| line.starts_with("Public search ") || line.starts_with("Please find "))
-        || phrase.trim() != phrase
-        || phrase.is_empty()
-        || phrase.len() > 256
-        || phrase.chars().any(char::is_control)
-    {
-        return None;
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FindHint<'a> {
+    pub index: usize,
+    pub public_search: Option<&'a str>,
+}
+
+// Call only with verified member output. Resolve the scope against the host's
+// current list. The optional phrase is for display, never a request to search.
+pub(super) fn find_hint<'a>(
+    missing: &[UnconfiguredRead],
+    member: &str,
+    text: &'a str,
+) -> Option<FindHint<'a>> {
+    let (last, public_search) = hint_lines(text)?;
     let mut rows = missing.iter().enumerate().filter(|(_, row)| {
         row.identity.as_str() == member && meerkat_connect::portable::host::find_line(row) == last
     });
     let (index, _) = rows.next()?;
-    rows.next()
-        .is_none()
-        .then(|| (index + 1, phrase.to_owned()))
+    rows.next().is_none().then_some(FindHint {
+        index,
+        public_search,
+    })
+}
+
+// Neither format can fall back to the other when the output contains
+// multiple requests. Only the verified step supplies the member identity.
+fn hint_lines(text: &str) -> Option<(&str, Option<&str>)> {
+    // A blank Markdown paragraph between the two lines changes neither
+    // the offered phrase nor the member's exact required scope.
+    let mut lines = text
+        .lines()
+        .rev()
+        .filter(|line| !line.is_empty())
+        .peekable();
+    let last = lines.next()?;
+    if !last.starts_with("Please find ") && !last.starts_with("Please add read ") {
+        return None;
+    }
+    let public_search = lines
+        .next_if(|line| line.starts_with("Public search "))
+        .and_then(|line| line.strip_prefix("Public search "));
+    // A malformed, displaced or second suggestion must not fall back to a
+    // plain request. As in the finder, exclude invisible and bidi controls.
+    if lines.any(|line| {
+        let line = line.trim_start();
+        line.starts_with("Public search")
+            || line.starts_with("Please find")
+            || line.starts_with("Please add read")
+    }) || public_search.is_some_and(|phrase| {
+        phrase.is_empty()
+            || phrase.len() > 256
+            || phrase.trim() != phrase
+            || phrase
+                .chars()
+                .any(|c| !matches!(c, '\'' | '"' | '\\') && c.escape_debug().count() != 1)
+    }) {
+        return None;
+    }
+    Some((last, public_search))
+}
+
+// This is an editable suggestion, never an input to the service plan. The
+// destination validates the operator's selection again via local_read_preview.
+#[cfg(unix)]
+pub(super) fn proposed_read(review: &Review, member: &str, text: &str) -> Option<Value> {
+    let (last, public_search) = hint_lines(text)?;
+    let (operation, rest) = last.strip_prefix("Please add read ")?.split_once(" on ")?;
+    let (resource, purpose) = rest.strip_suffix('.')?.split_once(" for ")?;
+    if !operation.ends_with(".read") || !review.read_proposals.as_ref()?.accepts(
+        &json!({"member":member, "operation":operation, "resource":resource, "purpose":purpose})
+    ) {
+        return None;
+    }
+    let mut hint =
+        json!({"identity":member,"operation":operation,"resource":resource,"purpose":purpose});
+    if let Some(phrase) = public_search {
+        hint["public_search"] = json!(phrase);
+    }
+    Some(hint)
 }
 
 pub(super) fn run_local<B: BufRead>(
@@ -684,12 +824,16 @@ pub(super) fn run_local<B: BufRead>(
         *hint = None;
         let (ticket, text) = turn?;
         if review.finder.is_some()
-            && let Some((number, phrase)) = find_hint(missing, member, &text)
+            && let Some(FindHint {
+                index,
+                public_search: Some(phrase),
+            }) = find_hint(missing, member, &text)
         {
+            let number = index + 1;
             println!(
                 "Member suggested a public lookup. Use /connect {number} to review it. Nothing has been sent."
             );
-            *hint = Some((number, phrase));
+            *hint = Some((number, phrase.to_owned()));
         }
         let index = review
             .publications
@@ -1543,7 +1687,10 @@ revise B
         let rows = std::slice::from_ref(&row);
         assert_eq!(
             find_hint(rows, MEMBER, &suggestion),
-            Some((1, "Calendar MCP".to_owned()))
+            Some(FindHint {
+                index: 0,
+                public_search: Some("Calendar MCP")
+            })
         );
         assert_eq!(
             find_hint(
@@ -1551,14 +1698,41 @@ revise B
                 MEMBER,
                 &format!("Public search Calendar MCP\n\n{end}\n\n")
             ),
-            Some((1, "Calendar MCP".to_owned()))
+            Some(FindHint {
+                index: 0,
+                public_search: Some("Calendar MCP")
+            })
         );
         assert_eq!(find_hint(rows, "editor:main", &suggestion), None);
         assert_eq!(
             find_hint(&[missing(), missing()], MEMBER, &suggestion),
             None
         );
+        assert_eq!(
+            find_hint(rows, MEMBER, &format!("I need a calendar.\n{end}")),
+            Some(FindHint {
+                index: 0,
+                public_search: None
+            })
+        );
+        let longest = "ö".repeat(128);
+        assert_eq!(
+            find_hint(rows, MEMBER, &format!("Public search {longest}\n{end}")),
+            Some(FindHint {
+                index: 0,
+                public_search: Some(&longest)
+            })
+        );
         for invalid in [
+            format!("{end}\n{end}"),
+            format!("{end}\n{suggestion}"),
+            format!("{end} "),
+            format!("Public search\n{end}"),
+            format!(" Public search private\n{end}"),
+            format!("Public search A\u{200b}B\n{end}"),
+            format!("Public search A\u{202e}B\n{end}"),
+            format!("Public search A\u{2066}B\n{end}"),
+            format!("Public search {longest}x\n{end}"),
             suggestion.replace("minutes", "accounts"),
             suggestion.replace("check-dates", "write"),
             format!("{suggestion}\n/quit"),
@@ -1583,6 +1757,7 @@ revise B
         );
         let review = Review {
             finder: Some(super::super::finder::Settings {
+                provider: None,
                 model: "test".into(),
                 search: super::super::finder::Search::Off,
             }),
@@ -1642,6 +1817,8 @@ revise B
             json!({"output":line}),
             json!({"output":line,"output_truncated":true}),
             complete(&format!("quoted {line}")),
+            complete(&format!("{line}\n{line}")),
+            complete(&format!("Public search Calendar MCP\n{line}")),
             complete(&format!("{line}\n/grant 1")),
             complete(&rows[0].review_line()),
             complete(&line.replace("minutes", "invoices")),

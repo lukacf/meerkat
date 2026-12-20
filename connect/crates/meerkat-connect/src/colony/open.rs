@@ -181,6 +181,7 @@ impl Open {
             interactive: true,
             playtest_runner: self.playtest_runner,
             finder: self.find_reads.map(|model| super::finder::Settings {
+                provider: None,
                 model,
                 search: if self.exa_search {
                     super::finder::Search::Exa

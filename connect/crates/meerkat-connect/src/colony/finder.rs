@@ -10,6 +10,8 @@ use meerkat_core::Config;
 use std::io::BufRead;
 
 mod agent;
+#[cfg(unix)]
+pub(super) use agent::Discovery;
 pub(super) use agent::check_host;
 
 #[derive(Clone, Copy)]
@@ -44,6 +46,9 @@ pub(super) enum Search {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Settings {
     pub model: String,
+    // Browser requests use the reviewed profile's exact provider. An
+    // operator-supplied terminal model still uses Core's normal resolution.
+    pub provider: Option<meerkat_core::Provider>,
     pub search: Search,
 }
 
@@ -52,7 +57,7 @@ pub(super) struct Found {
     pub inspection: Option<Box<PublicInspection>>,
 }
 
-// Only the terminal confirmation below constructs this request. Keep the
+// Only the local operator can confirm a public question. Keep the
 // approved model and search route bound to it across the stdio channel.
 pub(super) struct ConfirmedNeed {
     need: String,
@@ -98,18 +103,94 @@ fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Sea
 }
 
 impl Finder<'_> {
+    /// For one browser-confirmed public question. This cannot share an
+    /// inventory or schema, submit a registry request or authorize a read.
+    #[cfg(unix)]
+    pub(super) async fn ask_public(&self, need: String, keywords: bool) -> Result<Answer> {
+        ReadLead::prompt(&need, self.settings.search == Search::Core)
+            .ok_or("Expected a public description of 1–256 bytes")?;
+        let task = if keywords {
+            Task::Keywords
+        } else {
+            Task::Select {
+                inventory: None,
+                approved_search: self.settings.search,
+            }
+        };
+        self.query(ConfirmedNeed {
+            need,
+            settings: self.settings.clone(),
+            task,
+        })
+        .await
+    }
+
+    /// The server supplied the list. The model may recommend a name but
+    /// cannot inspect it, choose an endpoint or request additional tools.
+    #[cfg(unix)]
+    pub(super) async fn suggest_listed(
+        &self,
+        need: &str,
+        inventory: &PublicInventory,
+    ) -> Result<ReadLead> {
+        if self.settings.search != Search::Off {
+            return Err("Listing assistance requires search to be off.".into());
+        }
+        let lead = Box::pin(agent::suggest(
+            self.config,
+            self.settings,
+            need,
+            Some(inventory),
+        ))
+        .await?;
+        if !inventory.operations().contains(&lead.operation) {
+            return Err("The suggested operation was not listed.".into());
+        }
+        Ok(lead)
+    }
+
+    /// Draft from one inspected definition in a fresh tool-free session.
+    /// Terminal and browser both check the answer before offering it.
+    pub(super) async fn draft_checked(
+        &self,
+        need: &str,
+        operation: &str,
+        inspection: &PublicInspection,
+    ) -> Result<meerkat_connect::fixed_http_read::PublicReadArguments> {
+        let args = self
+            .draft_values(need, operation, inspection.input_schema())
+            .await?;
+        inspection.check_arguments(&args)?;
+        if args.is_empty() {
+            return Err("No selectors drafted. Enter {} manually for an unfiltered read.".into());
+        }
+        Ok(args)
+    }
+
+    pub(super) async fn draft_values(
+        &self,
+        need: &str,
+        operation: &str,
+        schema: &serde_json::Value,
+    ) -> Result<meerkat_connect::fixed_http_read::PublicReadArguments> {
+        Ok(Box::pin(agent::draft(
+            self.config,
+            self.settings,
+            operation,
+            schema,
+            need,
+        ))
+        .await?)
+    }
+
     pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Answer> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
         }
         let (inventory, approved_search) = match request.task {
             Task::Keywords => {
-                let terms = Box::pin(agent::keywords(
-                    self.config,
-                    &self.settings.model,
-                    &request.need,
-                ))
-                .await?;
+                let terms =
+                    Box::pin(agent::keywords(self.config, self.settings, &request.need)).await?;
                 return Ok(Answer::Keywords(terms));
             }
             Task::Select {
@@ -121,21 +202,9 @@ impl Finder<'_> {
                     .inspection
                     .as_ref()
                     .ok_or("Missing inspected definition")?;
-                let args = Box::pin(agent::draft(
-                    self.config,
-                    &self.settings.model,
-                    &found.lead.operation,
-                    inspection.input_schema(),
-                    &request.need,
-                ))
-                .await?;
-                inspection.check_arguments(&args)?;
-                if args.is_empty() {
-                    return Err(
-                        "No selectors drafted. Enter {} manually for an unfiltered read.".into(),
-                    );
-                }
-                found.lead.public_arguments = args;
+                found.lead.public_arguments =
+                    Box::pin(self.draft_checked(&request.need, &found.lead.operation, inspection))
+                        .await?;
                 return Ok(Answer::Read(found));
             }
         };
@@ -399,7 +468,7 @@ pub(super) fn describe(lead: &ReadLead) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn model_selection_stays_in_the_terminal() {
+    fn model_selection_requires_a_single_visible_id() {
         assert!(model_id("provider/model-1.2").is_ok());
         for bad in ["", "-a", "a b", "a\nb", "a\u{202e}", &"a".repeat(257)] {
             assert!(model_id(bad).is_err());
@@ -409,6 +478,7 @@ mod tests {
     #[tokio::test]
     async fn keyword_request_does_not_consent_to_search_or_follow_a_changed_route() {
         let settings = Settings {
+            provider: None,
             model: "provider/model".into(),
             search: Search::Exa,
         };
@@ -444,6 +514,7 @@ mod tests {
     fn list_only_requires_an_inventory_and_never_changes_host_defaults() {
         for search in [Search::Core, Search::Exa, Search::Off] {
             let settings = Settings {
+                provider: None,
                 model: "provider/model".into(),
                 search,
             };
@@ -482,6 +553,7 @@ mod tests {
     #[tokio::test]
     async fn exa_needs_explicit_consent_for_the_selected_description_and_route() {
         let settings = Settings {
+            provider: None,
             model: "provider/model".into(),
             search: Search::Exa,
         };

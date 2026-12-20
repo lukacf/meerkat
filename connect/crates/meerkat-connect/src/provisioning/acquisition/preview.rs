@@ -42,14 +42,33 @@ impl<'a> Release<'a> {
     /// fetch. Never copy the pin from the model or the submitted proposal.
     pub fn checked(proposal: &'a Proposal, pin: &ContentDigest) -> Result<Self, PreviewError> {
         let lead = proposal.bundle.as_ref().ok_or(PreviewError::Lead)?;
+        let release = Self::validated(proposal, lead)?;
+        if lead.archive_sha256 != *pin {
+            return Err(PreviewError::Pin);
+        }
+        Ok(release)
+    }
+
+    /// Complete a citation-only suggestion with the host's independently
+    /// verified archive URL, SHA-256 and input schema for the cited operation.
+    /// The original proposal stays unchanged. Review the evidence separately
+    /// and retain the pin of the entire selection before installation.
+    pub fn from_citation(
+        proposal: &'a Proposal,
+        verified: &'a BundleLead,
+    ) -> Result<Self, PreviewError> {
+        if proposal.bundle.is_some() || proposal.public_read.is_some() || !verified.valid() {
+            return Err(PreviewError::Lead);
+        }
+        Self::validated(proposal, verified)
+    }
+
+    fn validated(proposal: &'a Proposal, lead: &'a BundleLead) -> Result<Self, PreviewError> {
         if !proposal::valid(proposal)
             || crate::public_https::PublicUrl::parse(&proposal.source).is_err()
             || download::archive_url(&lead.archive_url).is_err()
         {
             return Err(PreviewError::Lead);
-        }
-        if lead.archive_sha256 != *pin {
-            return Err(PreviewError::Pin);
         }
         Ok(Self { proposal, lead })
     }
@@ -63,22 +82,50 @@ impl<'a> Release<'a> {
     /// the whole ZIP and read its manifest without extracting to disk. Staging
     /// always checks the archive pin again, including for the same file.
     pub fn inspect(self, archive: &mut File) -> Result<Preview, PreviewError> {
+        let contents = ArchiveContents::read(archive, &self.lead.archive_sha256)?;
+        Ok(Preview {
+            proposal: self.proposal.clone(),
+            evidence: self.lead.clone(),
+            imported: contents.imported,
+            inventory: contents.inventory,
+            minimum_node: contents.minimum_node,
+        })
+    }
+}
+
+// The same ZIP, manifest and runtime checks apply before the operation
+// contract is known and when producing the final installation review.
+pub(super) struct ArchiveContents {
+    pub(super) imported: ImportedMcpbManifest,
+    pub(super) inventory: Vec<InspectedZipEntry>,
+    pub(super) minimum_node: [u32; 3],
+}
+
+pub(super) fn pinned_bytes(
+    archive: &mut File,
+    pin: &ContentDigest,
+) -> Result<Vec<u8>, PreviewError> {
+    let limits = PreparationLimits::default();
+    let meta = archive.metadata().map_err(|_| PreviewError::File)?;
+    if !meta.is_file() || meta.len() > limits.maximum_raw_bytes {
+        return Err(PreviewError::File);
+    }
+    archive.rewind().map_err(|_| PreviewError::File)?;
+    let mut raw = Vec::new();
+    archive
+        .take(limits.maximum_raw_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| PreviewError::File)?;
+    if raw.len() as u64 > limits.maximum_raw_bytes || ContentDigest::of_bytes(&raw) != *pin {
+        return Err(PreviewError::Pin);
+    }
+    Ok(raw)
+}
+
+impl ArchiveContents {
+    pub(super) fn read(archive: &mut File, pin: &ContentDigest) -> Result<Self, PreviewError> {
         let limits = PreparationLimits::default();
-        let meta = archive.metadata().map_err(|_| PreviewError::File)?;
-        if !meta.is_file() || meta.len() > limits.maximum_raw_bytes {
-            return Err(PreviewError::File);
-        }
-        archive.rewind().map_err(|_| PreviewError::File)?;
-        let mut raw = Vec::new();
-        archive
-            .take(limits.maximum_raw_bytes + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| PreviewError::File)?;
-        if raw.len() as u64 > limits.maximum_raw_bytes
-            || ContentDigest::of_bytes(&raw) != self.lead.archive_sha256
-        {
-            return Err(PreviewError::Pin);
-        }
+        let raw = pinned_bytes(archive, pin)?;
         let bound = ReviewedBundle::MAX_REVIEW_BYTES as u64;
         let zip = inspect_zip_selection(
             &raw,
@@ -98,8 +145,7 @@ impl<'a> Release<'a> {
         }) {
             return Err(PreviewError::Bundle);
         }
-        Ok(Preview {
-            proposal: self.proposal.clone(),
+        Ok(Self {
             imported,
             inventory: zip.inventory,
             minimum_node,
@@ -111,6 +157,7 @@ impl<'a> Release<'a> {
 /// nothing about code behavior, provenance, or the authenticity of a schema.
 pub struct Preview {
     proposal: Proposal,
+    evidence: BundleLead,
     imported: ImportedMcpbManifest,
     inventory: Vec<InspectedZipEntry>,
     minimum_node: [u32; 3],
@@ -131,6 +178,12 @@ pub(super) fn schema_digest(lead: &BundleLead) -> Option<ContentDigest> {
 }
 
 impl Preview {
+    /// The release evidence used to construct the recipe. Show the complete
+    /// schema to the operator even when the proposal supplied only a citation.
+    pub fn evidence(&self) -> &BundleLead {
+        &self.evidence
+    }
+
     pub fn manifest(&self) -> &McpbManifest {
         self.imported.manifest()
     }
@@ -149,7 +202,7 @@ impl Preview {
     /// [ReviewedBundle::from_review]. Never treat this output as consent.
     pub fn draft(&self, host: ReviewInputs) -> Result<Vec<u8>, PreviewError> {
         let manifest = self.manifest();
-        let lead = self.proposal.bundle.as_ref().ok_or(PreviewError::Lead)?;
+        let lead = self.evidence();
         let arguments = self
             .imported
             .node_arguments(&host.configuration)
@@ -241,8 +294,54 @@ mod tests {
         assert!(matches!(inspect(&mut file), Err(PreviewError::Bundle)));
     }
 
-    #[tokio::test]
-    async fn inspected_https_archive_yields_a_bound_selection_before_installation() {
+    #[test]
+    fn citation_completion_requires_a_bare_citation_and_valid_release() {
+        let digest = ContentDigest::of_bytes(b"archive");
+        let mut citation = proposal("https://example.org/package.mcpb", &digest);
+        let verified = citation.bundle.clone().unwrap();
+        assert!(Release::from_citation(&citation, &verified).is_err());
+        citation.public_read = Some(
+            serde_json::from_value(json!({
+                "resource":"docs", "purpose":"research", "arguments":{"query":"Example"}
+            }))
+            .unwrap(),
+        );
+        assert!(Release::from_citation(&citation, &verified).is_err());
+        assert!(Release::checked(&citation, &digest).is_err());
+        citation.bundle = None;
+        assert!(Release::from_citation(&citation, &verified).is_err());
+        citation.public_read = None;
+        assert!(Release::checked(&citation, &digest).is_err());
+        for url in [
+            "https://127.0.0.1/file.mcpb",
+            "https://example.org/file.mcpb?key=value",
+            "https://example.org/file.mcpb#fragment",
+        ] {
+            let mut invalid = verified.clone();
+            invalid.archive_url = url.into();
+            assert!(Release::from_citation(&citation, &invalid).is_err());
+        }
+        for schema in [
+            r#"{"type":"array"}"#.to_owned(),
+            r#"{"type":"array","type":"object"}"#.to_owned(),
+            format!(r#"{{"type":"object"}}{}"#, " ".repeat(16384)),
+        ] {
+            let mut invalid = verified.clone();
+            invalid.input_schema_json = schema;
+            assert!(Release::from_citation(&citation, &invalid).is_err());
+        }
+        let mut wrong_file = tempfile::tempfile().unwrap();
+        assert!(matches!(
+            Release::from_citation(&citation, &verified)
+                .unwrap()
+                .inspect(&mut wrong_file),
+            Err(PreviewError::Pin)
+        ));
+        citation.source = "https://127.0.0.1/docs".into();
+        assert!(Release::from_citation(&citation, &verified).is_err());
+    }
+
+    fn fixtures() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -263,6 +362,72 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        dir
+    }
+
+    #[test]
+    fn citation_preview_preserves_the_original_and_pins_the_host_contract() {
+        let dir = fixtures();
+        let path = dir.path().join("excel/artifact.mcpb");
+        let digest = ContentDigest::of_bytes(&std::fs::read(&path).unwrap());
+        let mut citation = proposal("https://example.org/excel.mcpb", &digest);
+        let mut verified = citation.bundle.take().unwrap();
+        verified.input_schema_json = r#"{
+            "type":"object", "required":["values"], "additionalProperties":false,
+            "properties":{"values":{"type":"array","minItems":3,"maxItems":3,
+            "items":{"type":"integer","minimum":-1000000,"maximum":1000000}}}
+        }"#
+        .into();
+        let inspect = || {
+            Release::from_citation(&citation, &verified)
+                .unwrap()
+                .inspect(&mut File::open(&path).unwrap())
+                .unwrap()
+        };
+        // Cancelling here leaves the original mirror usable, with no extraction.
+        drop(inspect());
+        assert!(!path.with_file_name("server.mjs").exists());
+        assert!(!path.with_file_name("manifest.json").exists());
+        let preview = inspect();
+        assert_eq!(preview.evidence(), &verified);
+        let bytes = preview.draft(inputs()).unwrap();
+        let pin = ContentDigest::of_bytes(&bytes);
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["proposal"], json!(citation));
+        let reviewed = ReviewedBundle::from_review(&bytes, &pin, &citation).unwrap();
+        assert_eq!(reviewed.recipe.archive_url, verified.archive_url);
+        assert_eq!(reviewed.archive_digest(), &digest);
+        let activation: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.with_file_name("activation.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            activation["exports"][0]["operations"][0]["schema_digest"],
+            reviewed.recipe.schema_digest.as_str()
+        );
+        let mut substituted = citation.clone();
+        substituted.bundle = Some(verified.clone());
+        assert!(matches!(
+            ReviewedBundle::from_review(&bytes, &pin, &substituted),
+            Err(AcquisitionError::Proposal)
+        ));
+        // The host selection pin binds these fields for a citation-only lead.
+        for (key, replacement) in [
+            ("archive_url", json!("https://example.org/other.mcpb")),
+            ("archive_digest", json!(ContentDigest::of_bytes(b"new"))),
+            ("schema_digest", json!(ContentDigest::of_bytes(b"other"))),
+        ] {
+            let mut changed = document.clone();
+            changed["recipe"][key] = replacement;
+            assert!(matches!(
+                ReviewedBundle::from_review(&canonical_json(&changed).unwrap(), &pin, &citation),
+                Err(AcquisitionError::Pin)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn inspected_https_archive_yields_a_bound_selection_before_installation() {
+        let dir = fixtures();
         let archive = std::fs::read(dir.path().join("excel/artifact.mcpb")).unwrap();
         let digest = ContentDigest::of_bytes(&archive);
         let server = Server::start(
@@ -287,6 +452,7 @@ mod tests {
             .unwrap();
         server.finish().await;
         let preview = release.inspect(&mut file).unwrap();
+        assert_eq!(preview.evidence(), proposal.bundle.as_ref().unwrap());
         assert_eq!(preview.minimum_node(), [22, 2, 0]);
         assert_eq!(preview.inventory().len(), 2);
         assert!(matches!(

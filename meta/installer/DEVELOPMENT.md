@@ -202,6 +202,27 @@ late correction. It does not establish a real native helper's execution past
 60 seconds. An unknown reply does not prove that native work stopped or
 authorize another helper.
 
+### Check a packaged Forge colony
+
+The download build runs the native deployment test on each extracted archive
+before writing its index and checksums. It uses the bundled Forge client,
+Python libraries and colony host in a fresh home. It checks service review,
+startup, reconnection, calendar confirmation and removal, then stops the host
+and reopens the saved plan. It runs without provider access. The desktop
+launcher and live workflow have separate checks.
+
+From `meta/installer`, set `MEERKAT_TEST_COLONY_HOST` to the absolute path of
+the verified bundle's `bin/meerkat-colony`. Run
+`python -m pytest -q tests/test_colony_native.py` to review, deploy, reconnect
+and stop in an isolated home. The default check sends no model requests.
+
+To also run a real workflow, set `MEERKAT_TEST_COLONY_LIVE_CONFIG` to an
+absolute path to a trusted test configuration for Claude Opus 5.5. The
+child starts with a fresh home and no inherited provider keys or stack
+overrides. The two members receive a synthetic launch briefing. Their
+model calls incur charges. The check follows the admitted run through
+completion, reads both outputs and verifies that the calendar is empty.
+
 ## Prepare a runnable product
 
 `start.sh` requires a complete prepared product for Meta startup. A source

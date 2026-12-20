@@ -11,7 +11,7 @@ pub(super) enum Candidate {
 impl Candidate {
     pub(super) fn reviewed_recipe(path: &Path, pin: String, options: &Options) -> Result<Self> {
         if options.node.is_none() {
-            return Err("Start with --node to use local packages".into());
+            return Err("Missing trusted Node executable".into());
         }
         let software = Software::preapproved(path, &pin)?;
         software.validate_source(options.mirror.as_deref())?;
@@ -38,13 +38,23 @@ impl Candidate {
 
     /// Only trusted terminal input supplies the directory. The writer
     /// rechecks the directory and refuses to replace a file at delivery.
-    pub(super) fn workbook(output: &Path, root: &Path) -> Result<Self> {
+    pub(super) fn workbook(output: &Path, root: &Path, source: Option<&str>) -> Result<Self> {
         let mirror = tempfile::Builder::new()
             .prefix("workbook-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(root)?;
         let directory = mirror.path().canonicalize()?;
-        let (recipe, archive) = workbook::package(output, &directory)?;
+        let digest = source.map(|text| ContentDigest::of_bytes(text.as_bytes()));
+        let (recipe, archive) = workbook::package_with_source(output, &directory, digest.as_ref())?;
+        if let Some(text) = source {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&recipe.configuration["source_file"])?
+                .write_all(text.as_bytes())?;
+        }
         let bytes = toolkit_package::canonical_json(&recipe)?;
         let pin = ContentDigest::of_bytes(&bytes);
         let bundle = ReviewedBundle::from_recipe(&bytes, &pin)?;
@@ -173,7 +183,7 @@ impl Local {
         let node = options
             .node
             .as_deref()
-            .ok_or("Start with --node to use local packages")?;
+            .ok_or("Missing trusted Node executable")?;
         let directory = self
             .private_mirror
             .as_ref()
@@ -246,6 +256,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verified_source_stays_in_the_private_offer_until_cancellation() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let output = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let text = "Snapshot\nZürich 🚂";
+        let candidate = Candidate::workbook(
+            &output.path().canonicalize().unwrap(),
+            root.path(),
+            Some(text),
+        )
+        .unwrap();
+        let catalog = serde_json::to_string(candidate.offer()).unwrap();
+        assert!(!catalog.contains("Zürich"));
+        assert!(!catalog.contains(root.path().to_str().unwrap()));
+        let Candidate::Local(local) = candidate else {
+            panic!("Expected local package")
+        };
+        let bundle = local.software.reviewed_bundle();
+        let recipe = bundle.recipe();
+        let path = std::path::PathBuf::from(&recipe.configuration["source_file"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            recipe.configuration["source_sha256"],
+            ContentDigest::of_bytes(text.as_bytes()).to_string()
+        );
+        drop(local);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn dropping_a_workbook_offer_removes_its_uninstalled_archive() {
         let root = tempfile::tempdir().unwrap();
         let output = tempfile::Builder::new()
@@ -253,7 +297,7 @@ mod tests {
             .tempdir()
             .unwrap();
         let output_path = output.path().canonicalize().unwrap();
-        let candidate = Candidate::workbook(&output_path, root.path()).unwrap();
+        let candidate = Candidate::workbook(&output_path, root.path(), None).unwrap();
         let name = "excel_save_workbook";
         assert!(!candidate.matches_attached(name, &[]));
         assert!(!candidate.matches_attached(name, &["other".into()]));

@@ -290,6 +290,29 @@ export function request(url, options = {}) {
 export function requestBlob(url, options = {}) {
   return requestBody(url, options, response => response.blob());
 }
+// The launcher can stop this server. Keep the quit control disabled until
+// every submitted change has finished, including response decoding.
+let writes = 0;
+const observers = new Set();
+export const changesPending = () => writes > 0;
+export function watchChanges(listener) {
+  observers.add(listener);
+  return () => observers.delete(listener);
+}
+function trackWrite(delta) {
+  writes += delta;
+  for (const listener of observers) listener();
+}
+const writesData = options => !["GET", "HEAD"].includes(String(options?.method ?? "GET").toUpperCase());
+
+// Some panels need the raw response to interpret protocol-specific failures.
+export async function trackedFetch(url, options) {
+  if (!writesData(options)) return fetch(url, options);
+  trackWrite(1);
+  try { return await fetch(url, options); }
+  finally { trackWrite(-1); }
+}
+
 async function requestBody(url, options, decode) {
   // Reads may opt into a deadline. Mutating requests retain their normal lifecycle.
   // Preserve uploaded files and editor text verbatim so the server can
@@ -348,9 +371,12 @@ async function requestBody(url, options, decode) {
     }
     return decode(result);
   };
+  const writing = writesData(options);
+  if (writing) trackWrite(1);
   try {
     return await (deadline ? Promise.race([read(), deadline]) : read());
   } finally {
+    if (writing) trackWrite(-1);
     clearTimeout(timer);
     if (controller && signal) signal.removeEventListener("abort", forwardAbort);
   }

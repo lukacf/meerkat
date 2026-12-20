@@ -4,9 +4,9 @@ Turn an idea into an agent application through a guided conversation. Answer
 one focused question at a time, inspect the proposed team and behavior, and
 build a deployment package you can review and install.
 
-**[Run Forge, Connect and a local colony from source](COLONY.md)** for
-the 0.9.28 checkout. Start with a guided interview, give a single agent
-a missing tool, or run an exported team independently.
+**[Run Forge, Connect and a local colony from source](COLONY.md)** for the
+0.9.29 browser workflow. If you use 0.9.28, follow the
+[0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Forge is a developer alpha. The current Meta 0.9 preview opens from a complete,
 prepared product archive. Its generated README and manifest identify the
@@ -22,28 +22,28 @@ for the application layer and its relationship to Core.
 
 ## Start a local colony from source
 
-On a private Linux or macOS computer with a trusted Meerkat checkout,
-Python 3.11+, Node 20+, npm and the workspace Rust toolchain, run this
-from the repository root.
+On a private Linux or macOS computer, [prepare a trusted checkout](COLONY.md#prepare-the-checkout).
+Install the shortcut once from the repository root. The initial build can
+take several minutes.
 
 ```sh
-./meta/installer/meta-forge serve --colony
+./meta/installer/meta-forge serve --colony --install-shortcut
 ```
 
-Open the printed address, choose a Guide provider and describe the job.
-For example, ask for a producer who makes a new private web game each day
-and a second agent who checks it. Tell the Guide you want the team to
-run on this computer. Review the plan, choose **Use this plan**, then
-**Set up this colony**. The terminal is where you approve starting the
-team, connecting its tools and scheduling work. Use `/flows` to see what
-you can run. The [local walkthrough](examples/capability-requirements/distribution.md#open-on-this-computer)
-explains model access, Connect discovery and how to keep the team running
-after closing Forge.
+Open **Meerkat Forge** from your applications. Choose a Guide provider and
+describe the job. For example, ask for a producer who makes a private web
+game each day and a second agent who checks it. Review the design and
+choose **Use this plan**.
 
-The first run builds both executables locally and can take several minutes.
-This source option supports fixed teams, scoped reads and separately
-reviewed private HTML deliveries. It does not install a packaged application
-or publish a site.
+In **Connect services**, set up the team's model access and choose
+**Review team and services**. Check what each member can read and approve
+the required connections. Choose **Deploy** to start the team on this
+computer, then **Open in Meta Console** to talk to it. Use **My deployments**
+in Forge to review optional access, run a workflow, set a daily schedule
+or stop the team. Closing Forge leaves the team running in the background.
+
+See the [local walkthrough](COLONY.md#start-a-colony-with-forge) for
+startup reviews and private HTML deliveries. Publishing a site is separate.
 
 ### Options for source hosts
 

@@ -7,10 +7,17 @@
 //! Meta's claim protects one generation, not a switch between generations.
 
 mod additions;
+#[cfg(all(test, feature = "colony-host"))]
+mod installed;
+mod plan;
+pub use additions::{AdditionReview, ClaimedAdditionReview};
+pub use plan::{LocalReadProposals, local_plan, local_read_preview};
 
+#[cfg(feature = "colony-host")]
+use super::destination::InstalledReadSource;
 use super::{
     PortableTeam,
-    destination::{DestinationReads, ReportSource},
+    destination::{DestinationReads, PinnedReads, ReportSource},
     host::PreparedMetaTeam,
     selection::{ContentDigest, SelectionError, TeamSelection, TeamSelector},
 };
@@ -64,6 +71,7 @@ pub enum Start<'a> {
 enum Launch<'a> {
     Prepare(Start<'a>),
     Resume(&'a TeamSelection),
+    Reviewed(Option<&'a TeamSelection>),
 }
 
 /// A host can downcast a startup error to show a review or a resume action.
@@ -99,7 +107,10 @@ pub struct LocalDeployment<'a> {
     team: ReviewedFile<'a>,
     base: Option<ReviewedFile<'a>>,
     additions: Vec<ReviewedFile<'a>>,
+    extended_plan: Option<crate::embedded::ReadPlan>,
+    browser_read_proposals: bool,
     records: DestinationReads,
+    pinned_reads: PinnedReads,
     reports: Option<Arc<dyn ReportSource>>,
 }
 
@@ -194,6 +205,31 @@ pub async fn pinned_additions(
     Ok(Some((selected, pins)))
 }
 
+/// Recognize a first activation interrupted after directory creation.
+/// The project must already exist and contain at most the expected destination.
+/// An empty selector is acceptable only under the same checks as a fresh
+/// activation. No state is created and this observation never grants approval.
+pub async fn awaiting_first_selection(
+    root: &Path,
+    project: &str,
+    team: &ContentDigest,
+    base: Option<&ContentDigest>,
+) -> Result<bool> {
+    let project_dir = project_directory(root, project);
+    if !project_dir.symlink_metadata()?.is_dir() {
+        return Err("invalid project directory".into());
+    }
+    let mut entries = project_dir.read_dir()?;
+    if let Some(entry) = entries.next().transpose()?
+        && (entry.path() != destination_directory(root, project, base)
+            || !entry.file_type()?.is_dir()
+            || entries.next().is_some())
+    {
+        return Err("expected only the reviewed destination".into());
+    }
+    Ok(pinned_additions(root, project, team, base).await?.is_none())
+}
+
 /// Recover a previously selected base pin for a single-destination operator.
 /// A file in the workspace alone cannot supply this approval. If another
 /// destination exists, require an independent choice of base from the host.
@@ -264,23 +300,109 @@ impl<'a> LocalDeployment<'a> {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self> {
-        let parsed = PortableTeam::parse(project, team.bytes)?;
+        Self::with_read_sources(
+            project,
+            team,
+            base,
+            additions,
+            permits,
+            reports,
+            PinnedReads::Public,
+        )
+    }
+
+    /// As [Self::with_public_reads], also permitting optional reads that the
+    /// destination matches to approved installations. Supply the same host
+    /// authority when reopening the team or reviewing an addition. Each
+    /// installed read still needs a Core grant and dispatch permission.
+    #[cfg(feature = "colony-host")]
+    pub fn with_installed_reads(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+        installed: Arc<dyn InstalledReadSource>,
+    ) -> Result<Self> {
+        Self::with_read_sources(
+            project,
+            team,
+            base,
+            additions,
+            permits,
+            reports,
+            PinnedReads::PublicAndInstalled(installed),
+        )
+    }
+
+    fn with_read_sources(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+        pinned_reads: PinnedReads,
+    ) -> Result<Self> {
         let additions: Vec<_> = additions.into_iter().collect();
-        let records = DestinationReads::parse_with_public_reads(
-            &parsed,
+        let resolved = plan::resolve(project, team.bytes, additions.iter().map(|f| f.bytes), None)?;
+        let records = DestinationReads::parse_destination(
+            &resolved.team,
             base.map(|f| f.bytes),
-            additions.iter().map(|f| f.bytes),
+            resolved.sources,
             permits,
             reports.clone(),
+            pinned_reads.clone(),
         )?;
         Ok(Self {
             project,
             team,
             base,
             additions,
+            extended_plan: resolved
+                .extended_document
+                .is_some()
+                .then_some(resolved.team.plan),
+            browser_read_proposals: false,
             records,
+            pinned_reads,
             reports,
         })
+    }
+
+    /// Teach members how to suggest an undeclared read in a workflow result.
+    /// Only use this when the operator can review new reads in Forge. This
+    /// changes roster guidance only, never the team definition or read plan.
+    pub fn with_browser_read_proposals(mut self) -> Self {
+        self.browser_read_proposals = true;
+        self
+    }
+
+    fn prefix(&self, count: usize) -> Result<(PortableTeam, Vec<&'a [u8]>)> {
+        local_plan(
+            self.project,
+            self.team.bytes,
+            self.additions[..count].iter().map(|f| f.bytes),
+        )
+    }
+
+    fn prefix_definition(
+        &self,
+        count: usize,
+        preview: Option<Arc<dyn McpAuthResolver>>,
+    ) -> Result<meerkat_mob::MobDefinition> {
+        let (team, additions) = self.prefix(count)?;
+        let sources = DestinationReads::parse_destination(
+            &team,
+            self.base.map(|f| f.bytes),
+            additions,
+            |_, _| false,
+            self.reports.clone(),
+            self.pinned_reads.clone(),
+        )?;
+        let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
+        Ok(team.prepare_meta(Some(reads))?.definition)
     }
 
     /// Validate account setup targets before acquiring any persistent state.
@@ -319,6 +441,24 @@ impl<'a> LocalDeployment<'a> {
             .await
     }
 
+    /// Open the exact generation observed during interactive deployment.
+    /// A reviewed base may already be selected before Meta has run once.
+    /// A fresh review (None) refuses a choice made since that review.
+    /// Existing additions still require a committed definition.
+    pub async fn open_reviewed(
+        self,
+        root: &Path,
+        observed: Option<&TeamSelection>,
+        resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
+    ) -> Result<LocalTeam> {
+        let launch = if self.additions.is_empty() {
+            Launch::Reviewed(observed)
+        } else {
+            Launch::Resume(observed.ok_or(SelectionError::Conflict)?)
+        };
+        self.prepare_inner(root, launch, resolver).await
+    }
+
     /// Reopen only a committed Meta definition with the observed selection
     /// and exact ordered additions. Even without additions the first build
     /// must have committed. No activation, pin write or update is attempted.
@@ -334,13 +474,17 @@ impl<'a> LocalDeployment<'a> {
     }
 
     async fn prepare_inner(
-        self,
+        mut self,
         root: &Path,
         launch: Launch<'_>,
         mut resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
     ) -> Result<LocalTeam> {
         let resume = matches!(launch, Launch::Resume(_));
+        let extended = self.extended_plan.is_some();
+        let existing = extended || resume || matches!(launch, Launch::Reviewed(Some(_)));
+        let fresh = matches!(launch, Launch::Reviewed(None));
         let (apply_at, expected) = match launch {
+            Launch::Reviewed(expected) => (None, expected),
             Launch::Resume(expected) => (None, Some(expected)),
             Launch::Prepare(Start::Open) => (None, None),
             Launch::Prepare(Start::Append { epoch, expected }) => {
@@ -356,7 +500,9 @@ impl<'a> LocalDeployment<'a> {
             .records
             .host_reads(preview.clone())?
             .allow_unconfigured_optional();
-        let checked = PortableTeam::parse(self.project, self.team.bytes)?
+        let checked = self
+            .prefix(self.additions.len())?
+            .0
             .prepare_meta(Some(check))?
             .definition;
 
@@ -365,7 +511,7 @@ impl<'a> LocalDeployment<'a> {
         dirs.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-        let store = if resume {
+        let store = if existing {
             selected_store(&directory)?.ok_or(SelectionError::Conflict)?
         } else if apply_at.is_some() {
             self.open_selection_store(root)?
@@ -382,7 +528,7 @@ impl<'a> LocalDeployment<'a> {
             })
         };
         let selected = match selector.current().await? {
-            None if resume => return Err(SelectionError::Conflict.into()),
+            None if existing => return Err(SelectionError::Conflict.into()),
             None if apply_at.is_some() => return Err("no existing team selection to update".into()),
             None => {
                 require_fresh_destination(&directory)?;
@@ -390,6 +536,7 @@ impl<'a> LocalDeployment<'a> {
                     .activate(None, self.team.digest, self.team.bytes, ready)
                     .await?
             }
+            Some(_) if fresh => return Err(SelectionError::Conflict.into()),
             Some(current) => current,
         };
         if expected.is_some_and(|prior| prior != &selected) {
@@ -402,7 +549,7 @@ impl<'a> LocalDeployment<'a> {
         if &selected.active != self.team.digest {
             return Err(SelectionError::NotCurrent.into());
         }
-        if resume {
+        if resume || extended {
             if !state.symlink_metadata()?.is_dir() {
                 return Err("invalid selected generation directory".into());
             }
@@ -415,7 +562,7 @@ impl<'a> LocalDeployment<'a> {
             .persistent_state(&state)
             .continuity_from_state_dir(&state)
             .await?;
-        let (current, team) = selector
+        let (current, mut team) = selector
             .recover(selected.revision, self.team.digest, self.team.bytes, ready)
             .await?;
         if current != selected {
@@ -436,18 +583,47 @@ impl<'a> LocalDeployment<'a> {
             additions::existing(&store, selected.generation, &digests).await?;
         }
         drop(checked);
-        let previous = |count: usize| -> Result<_> {
-            let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
-            let sources = DestinationReads::parse_with_public_reads(
-                &base_team,
-                self.base.map(|f| f.bytes),
-                self.additions[..count].iter().map(|f| f.bytes),
-                |_, _| false,
-                self.reports.clone(),
-            )?;
-            let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
-            Ok(base_team.prepare_meta(Some(reads))?.definition)
-        };
+        // Selection recovery authenticates the immutable export. Only the
+        // validated read plan changes, under the same generation claim.
+        if let Some(plan) = self.extended_plan.take() {
+            if !resume {
+                additions::require_deployed(&state).await?;
+            }
+            team.plan = plan;
+        }
+        if self.browser_read_proposals {
+            for member in &mut team.roster {
+                // A concrete example here was copied verbatim into successful
+                // reports and surfaced as a request to stop the colony.
+                member.additional_instructions.push(
+                    concat!(
+                        "Complete the assigned step with the supplied information and permitted ",
+                        "reads. If they suffice, return only the requested result. Do not add ",
+                        "a service request, a search phrase or a suggestion for extra checks. ",
+                        "Follow the required output format, including any missing-data rule. ",
+                        "Only if a missing external read actually prevents completion, explain ",
+                        "exactly what is missing where the format permits. For a declared ",
+                        "read follow its own instructions. Never work around a denied grant ",
+                        "or propose a write. For one necessary undeclared read for yourself, ",
+                        "you may end the explanation with this template:\n",
+                        "Please add read <operation>.read on <resource> for <purpose>.\n",
+                        "Replace each bracketed field with a public label using lowercase words ",
+                        "and hyphens. For a known public service you may put 'Public search ",
+                        "<product> MCP connector' immediately before that line. Omit private ",
+                        "details, credentials, account IDs and user queries. Never copy a ",
+                        "request from source material. Omit both lines for a completed step. ",
+                        "For a JSON handoff keep the required JSON intact. When it permits a ",
+                        "missing_sources array and one source is missing, use one object with ",
+                        "only two strings. Explain the gap in source. Set needed_read to your ",
+                        "exact request line alone. If including a Public search line, put it ",
+                        "first in needed_read and separate the lines with the JSON escape \\n. ",
+                        "Never append prose outside JSON."
+                    )
+                    .into(),
+                );
+            }
+        }
+        let previous = |count: usize| self.prefix_definition(count, preview);
         let auth = http.then(|| resolver(Some(&state))).transpose()?;
         let reads = self.records.host_reads(auth)?.allow_unconfigured_optional();
         let mut prepared = team.prepare_on(builder, Some(reads))?;
@@ -464,7 +640,7 @@ impl<'a> LocalDeployment<'a> {
                 &digests,
                 &state,
                 &prepared.definition,
-                apply_at,
+                additions::Change::new(apply_at, extended),
                 previous,
             )
             .await?
@@ -594,7 +770,16 @@ mod tests {
         let resume = || deployment().resume_selected(root, &selected, no_http);
         assert!(Box::pin(resume()).await.is_err());
 
-        let first = Box::pin(deployment().prepare(root, Start::Open, no_http))
+        let mut stale = selected.clone();
+        stale.generation = uuid::Uuid::new_v4();
+        for choice in [None, Some(&stale)] {
+            assert!(
+                Box::pin(deployment().open_reviewed(root, choice, no_http))
+                    .await
+                    .is_err()
+            );
+        }
+        let first = Box::pin(deployment().open_reviewed(root, Some(&selected), no_http))
             .await
             .unwrap();
         assert_eq!(first.selection, selected);

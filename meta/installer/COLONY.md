@@ -1,4 +1,7 @@
-# Run Forge and Connect from the 0.9.28 source tree
+# Run Forge and Connect from source
+
+The browser workflow targets 0.9.29. For 0.9.28, use the
+[0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
 [Connect](#give-one-agent-a-missing-tool) to find tools for one agent,
@@ -14,12 +17,13 @@ toolchain and rustup or curl. Forge also needs Python 3.11+ with `venv`
 and `pip`, Node.js 20+ and npm. Local Node connectors such as the Excel
 writer require Node.js 22.2+. Allow time and disk space for a Rust build.
 
-For a released tag, use a clean Git checkout. The launcher reads the Git
+For a released tag, set `VERSION` to the release number without its leading
+`v` and use a clean Git checkout. The launcher reads the Git
 revision, so a downloaded source ZIP is insufficient. If you already have
 the release checkout, start at `make install-build-deps` in its root.
 
 ```sh
-git clone --branch v0.9.28 --single-branch https://github.com/lukacf/meerkat.git
+git clone --branch "v${VERSION:?}" --single-branch https://github.com/lukacf/meerkat.git
 cd meerkat
 make install-build-deps
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -29,7 +33,7 @@ This installs the [pinned Rust toolchain](../../rust-toolchain.toml).
 Run the remaining shell commands from this directory. Keep the checkout
 clean and use private directories outside it for configuration and state.
 
-For live use, set `MODEL_CONFIG` to the absolute path of a trusted
+For the standalone commands below, set `MODEL_CONFIG` to the absolute path of a trusted
 [Meerkat model configuration](../../docs/guides/auth.mdx) and `MODEL`
 to a tool-capable model ID on that route. The colony uses the providers
 and models in its reviewed team file. Make sure the configuration serves
@@ -38,24 +42,765 @@ results to a provider. Keep account secrets out of prompts and exports.
 
 ## Start a colony with Forge
 
+Install the browser launcher once from the checkout root on a private
+desktop computer.
+
 ```sh
-./meta/installer/meta-forge serve --colony --prepare-only
-./meta/installer/meta-forge serve --colony --colony-config "$MODEL_CONFIG"
+./meta/installer/meta-forge serve --colony --install-shortcut
 ```
 
-The first command prepares the Python environment, web UI, Guide gateway,
-colony host and Connect CLI without starting a team. The second opens the operator
-terminal. Leave it open. Choose the Guide's provider in the browser at
-the printed local address. The Guide has its own model settings.
-The team does not inherit keys saved in the Guide.
-Forge withholds provider keys from the shell by default. If your route
-requires them, review [provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
-before adding `--inherit-provider-env` to the second command.
+This prepares the Python environment and web UI, builds the Guide gateway,
+colony host and Connect CLI, and installs **Meerkat Forge** in the Linux
+applications menu or in `~/Applications` on macOS. Keep the checkout,
+its Python environment and the private Forge home in place. The shortcut
+checks the original Git revision and native programs each time it starts
+Forge. Install it again after changing the checkout or moving Git.
+
+Set your desktop to open local HTML files in your browser. On Linux, Forge
+uses `xdg-open` or, when it is missing, `gio open`. If the file opens in
+an editor, close it without sharing or saving it, change the default
+application for HTML files and reopen Forge.
+
+Open **Meerkat Forge**. It opens a private browser tab. If you close the tab,
+open **Meerkat Forge** again to reconnect to the running instance for that
+home. A bookmark of the local address does not grant access to colony controls.
+
+1. **Describe** the outcome you want. For example, “Each day, have a
+   researcher draft a briefing from a project update and an editor check
+   the facts.” When prompted, choose a provider and a Guide model
+   your account can use. Enter your API key in the key field and select
+   **Save locally**. The list comes from the installed host. Saving does
+   not check access or send your idea. **Start guide** fixes the model
+   for this setup team. A host-managed model may already be selected.
+   You’ll review the colony’s own model access separately.
+2. **Refine** the plan. Check the members, instructions, workflows and
+   shared data. Check which reads are required at startup. To let a team start
+   without one, choose **Ask Guide to make optional** beside that read.
+   This sends the revised design to the Guide for review. Check that the
+   read now appears under **Optional requests for operator review** before
+   choosing **Use this plan**.
+3. Choose **Connect services or manage colony**. Set up model access for this team separately
+   from the Guide. Choose **Review team and services**. If a member needs
+   a source, check its recipient, operation, arguments and scope. Review
+   and approve the service setup and complete any sign-in prompts.
+   Optional sources need a separate grant after deployment.
+4. **Deploy** after checking the team and its requested access. This
+   authorizes the host to start the colony in the background. Wait for
+   Forge to confirm that the colony is running.
+5. **Open in Meta Console** to talk to the team and follow its work.
+
+In Forge, use **My deployments** and **Manage colony** to review access
+or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
+A stopped host cannot run scheduled work.
+
+For several deployments, choose **Open and manage**. If Forge cannot
+verify any deployment, choose **Check deployment records**, then
+**Refresh deployment records**. Check the revision and team fingerprint
+before choosing **Manage colony** for the verified colony you want.
+
+For a single run, open **Manage colony** in Forge. Under **Run a workflow
+once**, choose the workflow and enter a message or a JSON object. Choose
+**Review one-time run**. Every step receives your input, and dependent
+steps receive their predecessors’ full outputs. Check the recipients and
+inputs before choosing **Run once**. This can incur model charges. It leaves
+your schedules unchanged. If the start is uncertain, check **Recent workflow
+runs**. The list can be incomplete and include scheduled runs of the same
+workflow. If a duplicate would cause harm, wait until you can verify the
+outcome before starting another run.
+
+Under **Daily schedules**, choose the workflow, local time and time zone.
+Enter a message, leave it blank, or choose **JSON object (advanced)**.
+Use **Review daily schedule** to see which members will receive the inputs
+and which steps share their outputs. Check any differences between your
+inputs and the host’s values. Quote long IDs as strings to preserve them.
+Choose **Schedule daily run** to confirm. Every run uses the same inputs.
+Keep secrets out of them. Runs can overlap and incur model charges.
+
+Adding a service changes the reviewed deployment. An old schedule can no
+longer start the workflow. Under **Daily schedules**, choose **Review
+removal**. When the host can match the earlier team, workflow and recipients,
+you can copy the saved JSON inputs before removing the schedule. Choose
+**Remove and prepare replacement** to remove the old schedule and fill in
+the daily form with its time, time zone and inputs. This draft lives only
+in this tab. Check the inputs and who will receive them, then choose
+**Review daily schedule** and **Schedule daily run**. Until you save,
+there is no new schedule. This does not renew access grants or run missed
+occurrences.
+
+For each saved schedule, check the optional reads of its members. Forge
+flags missing direct grants, incomplete status and grants that expire by
+the next run. A workflow may use only some of those tools.
+
+For an optional read, open **Service access**. If the service needs an
+account, sign in first. Choose **Refresh** after an interrupted sign-in
+to check the account on the host. If the account differs from the saved
+one, select the approved account and workspace when signing in again.
+
+When available, choose **Review service input check** and then **Check
+service inputs**. The host contacts only that service to check the saved
+operation and arguments against its current tool list. This runs no tool
+and grants no access. The service can still change before a later call.
+
+Choose **Review 10-minute grant** for a short task. If the host offers **Longer grants for unattended
+work**, you can review 1, 8 or 24 hours instead. Choose the shortest time
+that covers the run. Check the member, read and duration before confirming.
+
+The grant clock starts on approval. If the receipt says access takes
+effect on the next member build, a member that has yet to start can
+pick up the grant on its first run. If the member is already running
+and **Review member rebuild** is available, wait until the member is idle,
+review the rebuild and choose **Rebuild member**. Check the host’s
+confirmation. Any turn by that member can use the read
+while the grant is active and the tool is available.
+
+A schedule never grants or renews access.
+Refresh and check the actual expiry against the next run. Stopping a
+colony or removing a schedule does not revoke a grant. An active direct
+grant hides new grant choices. To replace it, wait for expiry or use
+**Review revocation** and confirm before reviewing a new grant.
+
+A next run time only confirms the schedule. In **Manage colony**, choose
+**Refresh** and check **Recent workflow runs** for outcomes. Forge shows
+up to 12 recent runs that match the reviewed team and workflow, including
+runs from previous starts. To check an older run, choose **Find a run by ID**
+and paste the run ID from its start receipt. The host checks the run against
+the current team and workflow. This lookup never starts a run or sends its
+outputs to the browser. Expand **Steps and run ID** to see which step
+failed and which members were skipped. For a completed run, **View results**
+shows the members’ responses as plain text. Review any code before using it.
+This action does not approve a file or run the code.
+
+### Use a fixed excerpt
+
+For a one-time report from copied messages or spreadsheet rows, choose
+**Fixed excerpt**. Paste the text and check the preview before approval.
+Forge keeps line breaks, blank rows and tabs. The browser converts line
+endings to LF. Keep secrets out of the excerpt. The destination saves the
+approved text, and the member and its model can read it when given access.
+Running the workflow again uses the same text.
+
+### Download a workflow result in Excel
+
+Under **View results**, choose **Review Excel download** for a completed
+step. Check the table against your original source before choosing
+**Download Excel workbook**. Forge creates `report.xlsx` locally from the
+member's reply. It makes no new call to a model or service. This action
+gives the member no file permissions.
+
+If the whole reply is a simple Markdown table with a header, a separator
+and pipes at both edges of each row, choose **Review table columns**.
+Check the numeric columns and identifiers before downloading. Forge trims
+padding and treats a column as numeric only when all its values are plain
+decimals that round-trip exactly. Choose **Review reply as text** to keep
+the original lines. Close the preview to change your choice.
+
+For precise control of cell types and computed totals, ask for a single
+JSON object like this one.
+
+```json
+{"headers":["Region","Units"],"rows":[["North",12],["West",18]],"sum_columns":["Units"]}
+```
+
+Use distinct column names, up to 26 columns and 1,000 data rows. Put IDs
+in quotes to keep leading zeros. Use plain decimals without exponents or
+negative zero. Numeric cells support up to 15 significant digits and six
+decimal places. Use only numeric columns for optional totals.
+Strings remain text even when they begin with `=`.
+
+If the reply contains commentary or does not match the table format, the
+preview offers literal text, one line per row in a **Source** column.
+Each cell can hold up to 4,096 UTF-16 code units. If the result is too large,
+copy the original or ask for a smaller report. This workbook preserves
+the member's output, which can omit messages or contain mistakes.
+
+#### Check numbers against messages
+
+For one row per number, ask for the three columns **ID**, **Original** and
+**Value**, in that order. The writer should repeat the whole message in
+**Original** for each number. Open **Review Excel download**, paste the
+original messages into **Original messages** and select **Check pasted
+messages**. Put one message per line with a tab after the ID. The check
+runs locally and does not send the pasted text to the team.
+
+Forge skips IDs and reads ASCII digits with an optional adjacent sign
+and a decimal point between digits. It counts dates and ranges too.
+For example, `5-10` gives 5 and -10, and `1,000` gives 1 and 0. Use a
+different table layout for other conventions. A leading decimal point,
+Unicode minus sign or exponent prevents this check.
+
+A single reader can also supply the rows. Ask it to return a JSON extract
+like this, keeping the number strings in order and reporting any gaps.
+
+```json
+{"lines":[{"id":"007","original":"Sale -3 and -3","numbers":["-3","-3"]}],"gaps":[]}
+```
+
+On the reader’s result, choose **Review Excel download** and then **Review
+number table**. Forge builds the rows locally from that extract alone.
+The number table is unavailable if the reader reports gaps or the numbers
+disagree with the message text. Check against the originals before saving.
+A Slack page can omit older messages and thread replies.
+
+If you have a separate writer, pass the reader’s extract directly to it.
+Forge compares the writer’s **ID**, **Original** and **Value** rows with
+that input when you open the writer’s Excel preview.
+
+Agreement with the reader cannot establish that the reader copied every
+message. The pasted lines take precedence. If the rows differ, Forge
+holds the download. Select **Review rebuilt table** to see the rows
+calculated from the selected source. Check them before downloading.
+The saved run and the original reply stay unchanged.
+
+#### Compare a table with a public read
+
+For a public service that returns one record per line, ask the writer to
+include an exact **Source** column, one line per row in the original order.
+Keep duplicate and empty lines. If the first line is a title, you can
+instead repeat that line in **Heading** and put the remaining lines in
+**Source**. Keep all source cells as strings.
+
+In the Excel preview, choose the member who read the service and select
+**Compare source lines**. The host supplies SHA-256 fingerprints of
+complete public results from that member’s recent reads. Forge joins the
+copied lines with line feeds, including the heading once, and compares
+their UTF-8 bytes by length and fingerprint in your browser. The workbook
+stays in the browser. This check makes no new request to the service.
+
+A match identifies identical text in the member’s current session. It
+cannot establish which workflow used it, whether the service omitted
+records, or whether the writer interpreted the data correctly. Check
+other columns and totals separately. Truncated results, account-backed
+services such as Slack, and hosts that return only counts cannot supply
+this comparison.
+
+### Finding a service
+
+Choose **Help me find a service** for a missing read. Describe the public
+service you need, omitting private data, account IDs and credentials. Pick
+a team model and a research method. **Review Finder request** shows what
+you would send. You can ask for keywords first, then decide whether to
+search the public registry. Check the suggested service against its
+publisher before choosing it. Sending a research request grants no access.
+
+When you ask for a connector without specifying an operation or its
+inputs, **Suggest a service without web search** and **Research with web
+search** can return a service name, suggested documentation and registry
+keywords. The documentation is an unverified citation. Forge never opens
+it or uses it as the server address.
+
+If the registry has no suitable match, choose **Research with web search**
+and ask for the publisher’s public MCP server address. For example, ask
+“Which hosted MCP server can read Microsoft Learn documentation?”
+Check the model and public text before choosing **Send and allow web search**.
+Search availability depends on the host and provider.
+
+Finder may show a separate **Unverified public server** address. Select
+the **Team read** and choose **Copy public server address** to fill an
+empty endpoint field. This leaves the server disconnected. Check the
+domain and path against the publisher’s documentation before allowing
+Connect to list tools. Review the actual operation and its inputs before
+approving the read.
+
+Select the **Team read** that needs the service. **Review search** copies
+a keyword into that read’s search form. Check it before choosing **Search
+public registry**. Choose **Load more** to send the same keyword for
+another page, even when no server on the current page qualifies. Each
+request, including a failed lookup, counts toward eight searches shared
+across the reads in this browser setup. You can still choose an earlier
+result or enter a verified address when the searches run out.
+
+In terminal setup, type `more` when offered. Each confirmed keyword
+allows up to eight page requests. Earlier results keep their numbers.
+
+To use a suggested operation, choose **Link suggestion to read**. The documentation link may differ from the server address.
+Verify the address independently, list its tools and review the operation.
+If the inputs match, you can copy the suggested arguments into the form.
+Check every value before requesting access.
+
+For one public Slack channel, choose **Slack channel history**. Follow
+[Slack’s app setup instructions](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/).
+Use an eligible internal or Marketplace app with MCP enabled. Use a workspace
+user and the single user scope `channels:history`. This connector cannot use a
+bot or an enterprise-wide installation. Register the exact callback shown
+in the form. For port 3118 this is `http://127.0.0.1:3118/mcp/oauth/callback`.
+
+For a new internal app, enter the callback port and expand **Set up a new
+internal Slack app**. Check the displayed settings and choose **Copy Slack
+app manifest**. The JSON contains a fixed display name, the loopback callback
+and one user scope. It contains no team, account or client data.
+In [Slack app settings](https://api.slack.com/apps), create a new app using
+[Paste a manifest](https://docs.slack.dev/ai/slack-mcp-server/developing/).
+Choose the workspace and review the settings before creating the app. Enable
+the MCP server under **Agents**. Check **OAuth & Permissions** again if you
+change the port. Slack's user scope can cover other public channels, while
+Connect binds this read to the selected channel.
+
+Enter the app and client IDs. If you only know the `#channel` name, open
+Slack in your browser and select the public channel. Copy the address
+ending in `/client/T…/C…`. In Forge, choose **Use a Slack channel link**,
+paste the address, check both IDs and choose **Fill channel and workspace
+IDs**. An `/archives/C…` link supplies only the channel ID. The workspace
+ID is the `T…` part of the browser address. Forge reads the link locally.
+It cannot verify channel visibility or grant access.
+
+In your Slack profile, choose **More → Copy member ID**. Enter the ID
+(`U456` or `W456`) and a message limit from 1 to 100. Each read requests
+one page and can miss older messages or thread replies. The member and
+its model can see the channel ID and returned messages.
+
+Keep **Protected browser window** selected. For initial setup, choose
+**Review service access**, check the account (`T123:U456`) and scope, then
+choose **Approve service setup**. For an addition to a stopped colony,
+use **Review additional services** and **Apply additional services**.
+
+- **Required startup read** — In the account controls, confirm the server
+  and choose **Set Slack secret**. Return to Forge, check the account,
+  choose **Sign in**, then **Deploy**.
+- **Optional read** — Choose **Deploy** first. Under **Service access**,
+  choose **Review Slack secret setup**, then **Set Slack secret**.
+  Return to Forge, choose **Review sign-in**, then **Sign in**. Review
+  and grant the member’s access separately.
+
+Enter the client secret only in the host’s separate two-minute window.
+Verify the app, client ID and account there first. Core stores the
+registered client on this computer.
+
+If the window closes or a response is lost, check the account before
+trying again. To change an installed secret, choose **Reload Slack secret**
+at startup or **Review Slack secret reload** for a running colony. Confirm
+the replacement in the new window. Sign-in and grants stay unchanged.
+
+If your host already manages a private file, select **Private file on the
+host** during setup. Supply its absolute path. Use one line in a private
+file (0600) in your own private directory (0700). The host reads it at first
+sign-in. For replacement, update that same file before confirming reload.
+Each saved setup keeps its original method.
+
+For other services that need an account, choose **MCP service with sign-in**
+and **Find a service with sign-in**. If you already picked an address in
+the public search, choose **Use this address with sign-in** before selecting
+an operation. Only the address carries over. Check the publisher and your
+host’s sign-in support independently. A registry listing cannot confirm either.
+
+If you know the verified account subject ID and exact read operation, enter
+them directly. Otherwise, leave both blank and choose **Find my account and
+list tools** when available. Confirm the publisher's address, type the phrase
+shown and choose **Sign in and list tools**. Check the requested permissions
+in the provider's window. The provider may register a client and keep the
+permissions you approve there.
+
+The host uses a temporary login to verify your OpenID Connect subject and
+list tools. The provider must support client registration and account
+verification through UserInfo. No tool runs. Check that the account is
+yours and verify the operation and its inputs with the publisher.
+
+Choose **Fill account and operation** or **Discard lookup**. For simple
+operations, Forge can show the field names and types reported by the service.
+Choose **Fill account, operation and required fields** to start with blank
+rows for the required inputs. Enter the public values yourself. Check any
+other restrictions with the publisher. Changing the account or operation
+clears those rows. Changing the endpoint also clears the account and operation.
+
+Review the read before approval. Sign in again for the saved service, after
+approval for startup reads or after deployment for optional reads. The
+provider must confirm the same subject for that login. Optional reads
+also require a separate member grant. Never put passwords or tokens in this
+form.
+
+After signing in to a required service, you can check its inputs before
+deployment. In the account controls, verify the provider, type the
+confirmation shown and choose **Check service inputs**. The host contacts
+that service to list tools. It does not run the tool, grant access or start
+the team. The result applies to this check only.
+
+For a required service with sign-in, the host checks the tool list before
+starting the team. The service must still offer the operation to the model
+and accept the approved inputs according to its schema. No tool runs during
+this check. If the check fails, confirm the account and compare the saved
+inputs with the publisher’s current definition. The host cannot change a
+saved approval to fit a new definition.
+
+The host checks input schemas up to 64 KiB and follows local JSON pointers
+only. It stops after 32 levels or 8,192 values including repeated references.
+Schemas with external references, nested resource identifiers, anchors or
+recursive references need a simpler definition from the publisher.
+
+For an account-free public server, choose **Public MCP service or registry**.
+Check the address and confirm the hostname to list its tools. If you need
+help choosing among them, select **Help me choose an operation**. Enter
+the public task and select a team model. **Review Finder request** shows
+the endpoint and operation names the model will receive. Check them before
+you choose **Send to model**. **Copy operation name** selects the suggestion
+for review.
+
+After you copy a public address or operation from Finder, **Reuse public
+request** copies your earlier wording into the empty request field for that
+read. It also works when you use an address from a Finder keyword search.
+You can edit the text before choosing a model and reviewing the next send.
+Changing the address or source clears the shortcut.
+
+Choose **Review tool definition**. For help filling in the inputs, choose
+**Help me draft arguments** before entering values. Include only the exact
+public values the read should use. For example, ask to search Microsoft
+Learn for the exact term `AzureFunctions`. Review the operation and input
+schema for private data before sending this separate request. Check each
+suggested value before choosing **Fill public arguments**.
+
+Both requests use fresh model sessions with web search off and may incur
+charges. You can also choose the operation and enter arguments yourself.
+Confirm that the read is limited to the intended resource before reviewing
+access.
+
+For a public search with more than one useful query, choose **Add public
+search phrases**. Enter the parameter name from the inspected definition,
+such as `query`, and one exact public phrase per line. For example, a
+researcher comparing hosting plans could use these two searches.
+
+```text
+Azure Functions Flex Consumption
+Azure Functions Premium plan
+```
+
+The member can choose one phrase per call and repeat the search with
+another approved phrase. The host sends it under the named parameter
+alongside any fixed arguments. Leave that parameter out of the fixed
+arguments. Check the whole list before you approve it. Every phrase is
+visible to the model and may be sent to the service. Keep private
+information out of the list.
+
+Use one to eight distinct phrases of up to 120 characters each. Start each
+word with an ASCII letter or digit. You can also use dots, underscores,
+plus signs and hyphens within a word. Separate words with single spaces.
+For optional reads, the member still needs a separate access grant.
+
+For a public read, **Result text limit per read** starts at 16 KiB. Choose
+64 KiB before approval if the member needs longer results. More text may
+increase model costs. The host tells the member when it returns only a
+prefix and how many bytes of text it received and returned. Calling the
+same fixed read again cannot request the next page. The service may have
+its own page limit, and the model's context limit still applies.
+
+To check what reached a member, open **Service access** in the running
+colony, choose the member under **Recent public reads** and select
+**Check recent reads**. Forge shows up to eight successful public reads
+from the last 32 messages in that member’s current session. The counts
+cover UTF-8 text and exclude the surrounding message. For example, a
+partial read of 16,384 out of 21,534 bytes means the member received only
+the first 16 KiB. Checking these receipts makes no new service call and
+shows no response text. Receipts describe the session and can span
+multiple workflows.
+
+Before approving a required source, verify the exact operation, resource,
+account and arguments. These choices stay with this deployment. To change
+a required binding after approval, use a separate project with a new name
+and review its setup from the beginning. The old project keeps its state.
+If you skipped an optional source, stop the current team, return to its
+saved plan and choose **Connect services or manage colony**,
+**Review team and services**,
+then **Add optional services**. Review the updated team before deploying
+again. Remove and replace any schedules for the earlier team revision.
+
+### When a member needs a missing service
+
+If a member describes a missing service in plain text, open **View results**
+and expand **Missing a service?** under that step. Check the member’s
+configured reads first. **Show access for** takes you to the selected tool
+without stopping the colony or deciding a grant. After reviewing access
+you can copy the previous inputs into a new run and decide whether to run
+it. If the read is in the plan but needs a source, choose **Review stop
+for setup** under that step. Stay in this window through restart to keep
+the reference to the earlier run. Forge never selects a service based on
+words in the reply.
+
+Open **Manage colony** and check **Optional reads awaiting setup**. These
+are reads declared in the team plan that still lack a source. A completed
+workflow can also show a member’s suggestion under **View results**. Check
+the member, operation, resource and purpose. Treat any suggested search as
+untrusted text.
+
+Choose **Find a public server or package before stopping**. Enter a
+public product keyword and review it before searching. Each page sends
+that keyword to the public MCP Registry. One search returns both hosted
+servers and local packages. The running colony shares eight searches
+per 15 minutes. Keep one unverified result for the selected read through
+stop and restart review in the same window.
+
+- For a server, choose **Keep for setup** and then **Use this address**
+  in the read’s setup. Verify the publisher and endpoint independently.
+- For a package, choose **Keep package for setup**. When the stopped
+  host supports a new local installation, choose **Review kept package**
+  and **Fill archive URL and directory digest** in the package form.
+  Supply a SHA-256 you verified independently. The directory digest
+  cannot serve as independent verification.
+
+Keeping a result does not contact the server, download code, install
+software or grant access.
+
+Choose **Refresh** before reviewing a stop. Reopen **View results** for
+the same run to see a kept result again. **Hide results** discards the
+selection from those results. The stop review shows workflow
+activity and saved schedules from the last refresh. The host counts pending
+and running workflows across the colony, including earlier revisions beyond
+the recent history. If the count is unavailable, check for other work in
+Meta Console. A count of zero does not cover individual conversations or
+work started after that refresh.
+
+1. Choose **Review stop for suggested read** in the results, or **Review
+   stop for setup** beside the missing read. Check for unfinished work and
+   schedules. Choose **Keep running** to cancel, or **Confirm stop** to
+   stop the colony.
+2. Stay in this window. Choose **Review restart** if shown, then **Review
+   team and services** and **Add optional services**. Look for **Selected
+   read**. Closing the review discards the selection. You can still select
+   a missing read manually.
+3. To use a suggested search, choose **Help me find a service**. Check for
+   private details before choosing **Copy to public request**. Edit the
+   text, choose a model and method, and review what will be sent before
+   you confirm. A service suggestion can help you search the registry
+   without sharing the task’s inputs. You can also supply a source yourself.
+4. Review and approve the additional service, deploy again and review
+   the member’s grant separately. Replace schedules for the previous
+   team revision. Check prior results before starting a new run.
+
+### Installing software for an optional read
+
+For a stopped colony, choose **Local Node MCPB package** for a missing
+optional read. This option requires the host to allow public reads and
+find the trusted Node executable selected at installation or available on
+its search path. Choose a self-contained
+package that needs no account, configuration or extra launch arguments.
+
+**Only install software you trust.** Node runs the package without a
+sandbox. It can use the operating system user’s files and network.
+The read permission governs who can call the tool. It cannot restrict
+what the package code does once launched.
+
+If Finder suggests registry keywords, select the missing **Team read** and
+choose **Review package search** beside a keyword. Check the keyword
+before searching. In the results, **Help me choose a package** lets you
+ask a team model which release to investigate. Check the public request
+and the displayed registry records before sending. Finder sees up to 16
+results and can suggest one of them. It cannot inspect package contents.
+
+**Copy suggested archive URL and directory digest** fills those two fields
+in an empty form. It leaves the independent pin blank. No software is
+downloaded until you separately confirm inspection.
+
+1. Choose **Find an MCPB package** or enter a public release yourself.
+   Check the publisher and license. Get the archive SHA-256 independently
+   from a trusted source. A directory listing alone cannot establish trust.
+   If you already know the operation and its exact public input schema,
+   choose **Enter the operation and schema manually** to skip step 3.
+2. Confirm the release hostname. **Download and inspect package** fetches
+   the archive on the host. For **Use a local copy**, select an archive
+   up to 512 KiB and choose **Inspect local copy**. The host checks that
+   copy against the pin and skips the download. Inspection checks the
+   Node version and reads the archive without running its code.
+3. To discover operations, check the entry point, file list and digests.
+   Type `launch once to list tools` and choose **Launch once to list tools**.
+   The host starts the package in a temporary directory and requests its
+   tool list. **This runs unsandboxed code**, even though Connect calls no
+   tool. The host closes the process before showing the results. Check
+   independently that the operation is read-only. Select it, check its
+   input schema and choose **Review installation**.
+4. Check the entry point, file list, schema and digests. Within five
+   minutes type `install and allow launch` and choose **Install and allow
+   launch**. This permits future execution on this computer. Discarding
+   the service update leaves the installation on disk.
+5. Enter the fixed public inputs. For help after installation, choose
+   **Help me draft arguments** before filling any fields. Check the request,
+   operation and input schema before sending them to a team model. The
+   model receives no receipt and has no tools. Check each suggested value
+   and choose **Fill public arguments** to edit the draft.
+6. Review and apply
+   the service update, then restart the colony. Under **Service access**,
+   check the member, software receipt, inputs and duration before granting
+   access. Revoke access there to stop future calls by that member.
+
+The host rechecks the package and Node executable when you apply the
+update. If you close setup first, review the installation again.
+
+For a running colony, choose **Check installation** under **Service access**.
+The host checks the receipt, installed files, Node executable and fixed
+inputs without starting Node, calling the service or changing access.
+The result describes that moment. An actual call also checks the running
+Node version and the tool’s current schema.
+
+If verification fails, revoke any active grant before restoring the exact
+approved installation and runtime from a trusted backup. Check again
+before granting access. A new grant alone cannot repair changed files.
+A missing or damaged receipt can prevent the next startup.
+
+### Starting a new run with earlier inputs
+
+When you stop from a member’s suggestion and stay in the same window,
+**After service setup** points back to the completed run. You can also
+choose **View results** for a completed run, including one found by ID.
+Choose **Copy inputs to new run** to ask the host for that run’s inputs.
+The host checks the saved workflow and recipients against this team.
+A changed workflow requires fresh inputs.
+
+The editable JSON contains the values the previous run actually received,
+which can include data from another operator or a scheduled run. Check
+the inputs, recipients and current grants. **Discard copied inputs**
+clears this copy. **Review one-time run** opens a fresh review. Only
+**Run once** starts work. All steps run again and may repeat earlier
+effects. The old run, grants and schedules stay unchanged.
+
+### When the original plan has no matching read
+
+You can add one optional read to a deployed colony on this computer.
+The saved Guide plan, startup access and member identities stay the same.
+
+A member who needs an unplanned service can propose a new read in a
+completed workflow. Open **View results** and check the member, operation,
+resource and purpose. Treat all suggested text as untrusted. **Review stop
+for proposed read** opens a confirmation. After a confirmed stop, stay in
+this window, review the restart and choose **Copy to new read**. Correct
+the draft before choosing a source. If you keep the exact scope, you can
+copy the member’s suggested public search into Finder for separate review.
+Check for private details first. Copying sends nothing and grants no access.
+
+For JSON handoffs, Forge recognizes a single entry in `missing_sources`
+with two strings, `source` and `needed_read`. The request must end the
+`needed_read` string with the host’s exact request line. Only the
+recorded step identifies the member. The next step still receives the
+original JSON.
+
+If **Show service access** appears under a result, the member asked for
+a read that already has a source. Choose it to jump to that member’s
+**Service access** entry. Check the scope and current access there.
+You can review a grant while the colony runs. Following the link leaves
+access unchanged. An old result may refer to access that has since changed.
+
+After you close the results or review a grant, look for **After service
+access** under **Run a workflow once**. If the workflow still matches,
+choose **Copy inputs to new run** to load and edit the earlier inputs.
+Review the recipients before starting. An access decision never repeats
+a workflow. Private revisions have a separate review and cannot be copied.
+
+If the result describes missing access without a recognized request,
+open **Missing a service?** under the step that needs it. Check configured
+and planned reads first. For a new read, enter the operation, resource
+and purpose. Choose **Review stop for new read**.
+Check the member and any active work before stopping. Stay in the same
+window for **Review restart** and **Copy to new read**. You can edit
+the draft before the host checks it. Grant access separately after
+deployment.
+
+If the member described a need in chat or you have no suggestion to copy,
+enter the read yourself.
+
+1. In **Manage colony**, check for unfinished work and schedules. Choose
+   **Stop colony**, confirm the stop, then choose **Review restart**.
+   Open the team and services review.
+2. Choose **Add a read** and select the member. Give the read a logical
+   operation such as `documents.read`, a resource such as `learn-docs`
+   and a purpose such as `fact-check`. Use public names. The host checks
+   the request against the roster and existing reads.
+3. Choose **Choose a source**. You can use Finder here. Check the exact
+   service operation and inputs or the excerpt you supply. Review the new
+   read and its source together. **Discard service update** cancels the
+   proposal before approval.
+4. Apply the update and deploy. In **Manage colony**, review access for
+   that member separately. Existing grants can remain active. Replace
+   schedules tied to the earlier team revision.
+
+If the host stopped during an update, re-enter the same source and check
+the interrupted read before approving it again. The read remains pending
+until the host confirms the updated team definition.
+
+### Ending a service grant
+
+In **Manage colony**, find the member and the read. Check the grant ID and
+expiry, then choose **Review revocation** beside the grant you want to end.
+Verify the ID again before choosing **Revoke access**. If the list changes
+during review, refresh and check the grants again. Other grants can still
+give the member access to this service. Revoking a grant keeps the account
+signed in.
+
+### Returning to your colony
+
+**Quit Forge** closes the setup application. A running colony continues
+until stopped or the computer shuts down. Reopen Forge and use
+**My deployments** to check the host and return to Meta Console.
+If a stop is unconfirmed, check the host status before trying to start
+another copy.
+
+Under **Saved sources**, check which member can use each source at startup,
+which sources require a separate grant, and which reads still need a source.
+The host shows the installed tool name, the service origin for a remote
+read, or the maximum age of a local report. It keeps file paths, excerpts,
+account details and call arguments out of this summary. Check current grants
+in **Manage colony** after deployment.
+
+After a stop or reboot, choose **Manage colony** → **Review restart**.
+Check model access and choose **Review team and services**. If you closed
+the tab during that review, choose **Resume setup review**. The host keeps
+approved choices. You may need to re-enter unsaved inputs. Only **Deploy**
+starts the colony.
+
+If the launch process is still running after five minutes, choose
+**Check status**. A slow launch can still succeed. Wait for the host
+before starting another copy. If the host rejected the reviewed inputs,
+check the saved team, model settings and sources, then review again.
+
+Before stopping, check whether the setup has changed in another window.
+Forge cannot restart an older revision once a newer one is saved.
+If the saved setup has changed, choose **Open latest setup** to review
+the new plan. Deploying a changed team can create a separate colony with
+its own state.
+
+To remove a locally saved model key, choose **Check saved keys** under
+**My deployments**. Match the provider and team fingerprint, then confirm
+removal. A running team keeps its current settings until you stop it.
+
+For a private game build, use a workflow with a producer and an independent
+reviewer. Check the completed run, source and review before deciding whether
+to save the file privately. Chat alone cannot authorize a build. Forge
+does not run the HTML, playtest it or publish it online.
+
+To improve a game, ask the Guide to design a workflow that can revise a
+saved build from your feedback. The producer needs instructions to use
+`private_revision.source_html` and `private_revision.feedback`. The reviewer
+should check the changes. A workflow designed to select a game from a fresh
+analytics report may ignore a supplied build.
+
+1. Under **Private builds**, find the saved build and choose **Check delivery**.
+   Confirm the host reports an exact match.
+2. Choose **Revise build**, describe the changes in up to 4,096 UTF-8 bytes
+   and choose **Review revision**. Keep secrets out of the game and feedback.
+3. Review the entire source, feedback and recipients. **Run revision once**
+   sends both to every step of the original workflow. Model calls and tools
+   can incur charges. The host checks the completed run and exact private
+   file again before starting.
+4. Check **Recent workflow runs** for the new results. Saving the new game
+   requires another private save decision. Schedules stay unchanged.
+
+The local host reserves the top-level `private_revision` input for this
+action. To repeat the review, select the saved build again. You cannot
+copy these inputs into a regular run or daily schedule.
+
+### Other launch options
+
+Run `./meta/installer/meta-forge` to start the browser without installing a
+shortcut. For build-only use, `serve --colony --prepare-only` still prints
+the three program paths. Use `serve --colony --terminal` for foreground
+team review, including the `open PROJECT` confirmation and `/quit`.
+The `--find-reads MODEL` option also selects the terminal.
+
+To supply a native model configuration for the team, append
+`--colony-config "$MODEL_CONFIG"` to the installation or launch command.
+The colony never inherits keys saved for the Guide. Forge withholds shell
+provider keys by default. For manual launches only, review
+[provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
+before enabling `--inherit-provider-env`.
 
 On Linux, if you already have a native model binding, you can skip browser
 key setup. Set `XDG_CONFIG_HOME` to your existing private credential directory
 and append `--guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide`
-to the launch command. Use your provider, model and realm:binding names.
+to the installation or launch command. Use your provider, model and
+realm:binding names.
 Both paths must be absolute. Use a private config file (0600) and private
 directories (0700) owned by you, without links. Restart Forge after changing
 the file. Forge uses this binding for its own agents and for sample trial
@@ -68,24 +813,6 @@ older Guide, restart it under the original operating-system account with
 its original state directory (on Linux, `XDG_STATE_HOME` or the default
 under `HOME`). Changing only `--home` cannot recover missing identities.
 The Guide checks each member before reporting ready.
-
-1. Describe an outcome. Try “Make a private browser game each day.
-   Have a second agent check the game before I review it. Run the team
-   on this computer.”
-2. Review the members, instructions, tool requests and what the agents
-   will share. Choose **Use this plan**, **Set up this colony**, then
-   **Open on this computer**. The terminal displays the exact team.
-   Type the displayed `open PROJECT` line to proceed, or press Enter
-   to cancel. Review required data sources separately.
-3. Use `/flows` to find the workflow ID. For a workflow with no required
-   inputs, type `/run FLOW_ID` using that ID. Inspect each result with
-   `/status RUN_ID STEP_ID`. A private HTML save needs a separate
-   decision. Treat generated code as untrusted.
-4. Check `/handover` for the roster, tool visibility and schedule. Use
-   `/quit` to leave the foreground team. For unattended work, [schedule
-   a workflow](../../connect/crates/meerkat-connect/examples/portable_team/README.md#set-a-daily-time)
-   and confirm `/background` before closing Forge. Wait for **Background
-   team ready**. Scheduling alone cannot keep a stopped host running.
 
 This local path supports fixed teams, scoped reads and reviewed private
 deliveries. It does not publish a website. Check the destination and
@@ -131,11 +858,25 @@ Registry and Exa. Omit both search flags for private tasks.
 ```
 
 Ask “Find the Microsoft Learn MCP server in the registry and check its
-publisher. Wait for me to inspect it.” Type `/list`. For a registry lead,
-verify the publisher and HTTPS address independently. Use `/explore N`
-to review inspection of lead number N. Inspection lists the server's tools.
-Review the exact operation, arguments and access before using one. Ask
-the agent to continue the task after approval. Type `/quit` to exit.
+publisher. Wait for me to inspect it.” Type `/setup` and select the registry
+entry from that menu. Verify the publisher and HTTPS address independently.
+Confirm the hostname before listing tools. Review the exact operation and
+arguments, then use `/review` for access. When the last connection prompt
+offers it, type `connect NAME and continue` with the displayed server name
+to resume the task. This sends a model turn that can use available tools
+and incur charges. Type `/quit` to exit.
+
+If the registry has no match, ask the agent to find the publisher’s
+public MCP address with web search. For an account-free service, choose
+the web suggestion from `/setup`. Verify the citation and address yourself.
+Confirm the hostname to inspect the server. Check the tool names before
+sharing them with the model. This leaves access pending separate review.
+
+If a task later needs the Excel writer, choose it from `/setup` or type
+`/workbook`. When prompted, supply the absolute path of your own trusted
+Node.js 22.2+ executable, verify the resolved path and type `use node`.
+This sets the runtime for this session. Review the destination, installation
+and launch separately.
 
 The [agent walkthrough](../../connect/crates/meerkat-connect/examples/connect_agent/README.md)
 covers hosted services, local packages and the Excel writer. A successful

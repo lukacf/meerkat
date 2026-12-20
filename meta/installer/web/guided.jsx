@@ -22,8 +22,11 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
-import { canReviewPortableTeam, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
-import { PortableTeamReview } from "./capability-requirements.jsx";
+import { canReviewPortableTeam, changeReadRequirement, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
+import { MemberReads, PortableTeamReview } from "./capability-requirements.jsx";
+import { guideModel } from "./colony-session.mjs";
+import { QuitButton, QuitDialog } from "./quit-forge.jsx";
+import { BrowserColonySetup, LocalColonyReview } from "./colony-setup.jsx";
 import { guidePlan } from "./evolving-plan-state.mjs";
 import { NativeGuideChat, useGuideTimeline } from "./native-guide-chat.jsx";
 import { isSignInRequired } from "./sign-in-recovery.mjs";
@@ -487,12 +490,12 @@ function PackageInstallSteps({ plan }) {
 }
 
 export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onInstall, Icon, targetRef, downloadedKey,
-  deploymentObservation = "known", onRevise }) {
+  deploymentObservation = "known", onRevise, optionalExport = false }) {
   const plan = nativeTeamPackagePlan(state);
   if (!plan) return null;
   const proposed = state.status !== "ready" || !!state.proposal;
   const remaining = Array.isArray(state.readiness?.implementation_blockers) ? state.readiness.implementation_blockers : [];
-  const optional = remaining.length > 0;
+  const optional = optionalExport || remaining.length > 0;
   const installationKnown = deploymentObservation === "known";
   const packageReason = packagePreparationReason(state, plan);
   const content = <section className="setup-review-card setup-team-package" aria-label="Agent team package" ref={optional ? undefined : targetRef}>
@@ -528,10 +531,10 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
   </details> : content;
 }
 
-export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackage, checkedApplication, packageBusy, blocked,
+export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackage, checkedApplication, packageBusy, blocked, browserColony,
   downloaded, saving, onPackage, onBrief, onSave, onAdjust, Icon, briefBlocked = blocked }) {
   return <details className="setup-manual-export" ref={targetRef}>
-    <summary>Manual exports and terminal setup (optional)</summary>
+    <summary>{browserColony ? "Manual exports (optional)" : "Manual exports and terminal setup (optional)"}</summary>
     <p>{showPackage ? "Inspect your setup files, save a revision or download the implementation brief here."
       : "Download the implementation brief to keep your current plan for reference."}</p>
     {showPackage && <div className="setup-review-card">
@@ -559,23 +562,6 @@ export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackag
     <button className="setup-action" onClick={onBrief} disabled={briefBlocked}>Download implementation brief <Icon name="download" size={16} /></button>
     {toolPlanExport}
   </details>;
-}
-
-function LocalColonyReview({ title, sending, onDismiss, children }) {
-  const dialog = useRef(null);
-  React.useLayoutEffect(() => {
-    const element = dialog.current;
-    element.showModal();
-    return () => element.close();
-  }, []);
-  return <dialog className="local-colony-review" ref={dialog} aria-label="Set up this colony"
-    onCancel={event => { event.preventDefault(); if (!sending) onDismiss(); }}>
-    <header>
-      <h2>{title}</h2>
-      <button type="button" className="setup-action" disabled={sending} onClick={onDismiss}>Close review</button>
-    </header>
-    {children}
-  </dialog>;
 }
 
 const localTeamMessages = {
@@ -656,6 +642,7 @@ function AgentMessage({ children, className = "" }) {
 }
 
 export function GuidedSetup({
+  onQuit,
   active,
   bp,
   onBlueprint,
@@ -671,6 +658,7 @@ export function GuidedSetup({
 }) {
   const [state, setState] = useState(null),
     [loadError, setLoadError] = useState("");
+  const [quitOpen, setQuitOpen] = useState(false);
   const [providerOpen, setProviderOpen] = useState(false);
   const narrow = useSyncExternalStore(subscribeNarrowSetup, narrowSetupMatches, () => false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -728,6 +716,7 @@ export function GuidedSetup({
     [manualNote, setManualNote] = useState(null),
     [pendingMessage, setPendingMessage] = useState(null);
   // A product-launched Forge offers no agent team package: Build application is its path.
+  const browserColony = config?.local_team_browser === true;
   const agentTeamAvailable = config?.capabilities?.agent_team?.available !== false;
   const [runtime, setRuntime] = useState(config?.architect ?? null),
     [mobilePanel, setMobilePanel] = useState("chat");
@@ -753,6 +742,7 @@ export function GuidedSetup({
     [downloaded, setDownloaded] = useState(false),
     [nativeDownloadedKey, setNativeDownloadedKey] = useState(null),
     [packageBusy, setPackageBusy] = useState(false);
+  const dismissTeamReview = useCallback(() => setTeamReview(null), []);
   const [implementationSnapshot, setImplementationSnapshot] = useState(null);
   const latestBuildSnapshot = useRef(implementationSnapshot);
   latestBuildSnapshot.current = implementationSnapshot;
@@ -784,7 +774,7 @@ export function GuidedSetup({
     sendingToken = useRef(null),
     packagePreparing = useRef(false),
     terminalOwner = useRef(null),
-    countPreparing = useRef(null);
+    editPreparing = useRef(null);
   const chatScroll = useRef(null),
     conversationRef = useRef(null),
     questionRef = useRef(null),
@@ -1279,7 +1269,13 @@ export function GuidedSetup({
     if (state && !loadingSetup && !isForgeOpening(state, proposalPlan(manualNote, state), { pending: !!manualNote }) &&
         !providerDismissed && available === false && !runtime?.available) setProviderOpen(true);
   }, [providerDismissed, runtime?.available, state, manualNote, loadingSetup, config?.architect?.available]);
+  const wasBusy = useRef(false);
   useEffect(() => {
+    const finished = wasBusy.current && !busy;
+    wasBusy.current = busy;
+    // Short turns may finish before the first periodic status check.
+    if (browserColony && finished && !loadingSetup && state?.id)
+      void refreshRuntime(loadGate.current.token(), state.id);
     if (!busy) return;
     // Parent owner updates invalidate status reads started under the older owner.
     let stopped = false, reading = false;
@@ -1721,19 +1717,30 @@ export function GuidedSetup({
       options.expectedGuide?.id ? { expectedGuide: options.expectedGuide } : {});
     return true;
   }
-  async function changeCount(classId, count) {
+  function changeCount(classId, count) {
+    return editProposal(base => resizeClass(base, classId, count));
+  }
+  function deferRead(member, row) {
+    if (!browserColony || blocked || state !== latestState.current || timeline.authenticationRequired) return;
+    // Resolve the original row by reference in the displayed plan. Never
+    // carry the selection across a change of guide, version or proposal.
+    return editProposal(base => changeReadRequirement(base, { member, group: "needs", row },
+      { member, group: "may_request", operation: row.operation, resource: row.resource, purpose: row.purpose }),
+      { exact: true });
+  }
+  async function editProposal(change, { exact = false } = {}) {
     const guide = latestState.current, flags = latestLifecycle.current?.flags;
     const plan = latestManualNote.current?.blueprint || guide?.proposal || guide?.blueprint;
-    if (!plan || countPreparing.current || processing.current || packagePreparing.current || loadGate.current.pending() ||
+    if (!plan || editPreparing.current || processing.current || packagePreparing.current || loadGate.current.pending() ||
         !flags?.active || flags?.designBusy || flags?.packageBusy || latestManualNote.current ||
         guide?.operation?.status === "running" || latestInput.current.key !== inputKey(guide)) return;
     const pending = { navigationToken: loadGate.current.token(), guide: { id: guide?.id, version: guide?.version },
       inputs: canonicalJson({ plan, brief: guide?.brief }), manual: canonicalJson(latestManualNote.current), base: clone(plan) };
-    countPreparing.current = pending;
+    editPreparing.current = pending;
     const current = () => {
       const selected = latestState.current, lifecycle = latestLifecycle.current?.flags;
       const selectedPlan = latestManualNote.current?.blueprint || selected?.proposal || selected?.blueprint;
-      return countPreparing.current === pending && loadGate.current.current(pending.navigationToken) && !loadGate.current.pending() &&
+      return editPreparing.current === pending && loadGate.current.current(pending.navigationToken) && !loadGate.current.pending() &&
         selected?.id === pending.guide.id && selected?.version === pending.guide.version &&
         latestInput.current.key === inputKey(selected) && !!selectedPlan &&
         pending.inputs === canonicalJson({ plan: selectedPlan, brief: selected?.brief }) &&
@@ -1742,18 +1749,18 @@ export function GuidedSetup({
     };
     setPackageBusy(true);
     try {
-      const checked = await request("/api/blueprint/import", {
-        method: "POST",
-        body: resizeClass(pending.base, classId, count),
-      });
+      const candidate = change(plan);
+      const checked = await request("/api/blueprint/import", { method: "POST", body: candidate });
       if (!current()) return;
+      if (exact && canonicalJson(checked.blueprint) !== canonicalJson(candidate))
+        throw new Error("The checked proposal changed other settings. Ask the Guide to review this read.");
       const feedback = manualFeedback(pending.base, checked.blueprint);
       if (feedback) queueManual(feedback, { expectedGuide: pending.guide, isCurrent: current });
     } catch (e) {
       if (current()) setError(e.message);
     } finally {
-      if (countPreparing.current === pending) {
-        countPreparing.current = null;
+      if (editPreparing.current === pending) {
+        editPreparing.current = null;
         setPackageBusy(false);
       }
     }
@@ -2003,9 +2010,12 @@ export function GuidedSetup({
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
         if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
-        if (scope === "local" && result.local_team_terminal !== true)
+        if (scope === "local" && browserColony && result.local_team_browser !== true)
+          throw new Error("This host could not verify browser setup for this team. Ask the guide to review the saved plan.");
+        if (scope === "local" && !browserColony && result.local_team_terminal !== true)
           throw new Error("Local setup is unavailable for this team. Review the saved team under manual exports.");
-        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true,
+        setTeamReview({ file, ownsSelection, browser: scope === "local" && browserColony,
+          localTerminal: !browserColony && result.local_team_terminal === true,
           localSetup: scope === "local", localFinder: scope === "local" ? result.local_team_finder : undefined });
         return;
       }
@@ -2312,6 +2322,11 @@ export function GuidedSetup({
     review = setupProposalReviewable(state);
   const available =
     runtime?.available ?? state.capabilities?.available ?? config?.architect?.available;
+  const quitBusy = busy || saving || loadingSetup || packageBusy || attachmentPreparing || attachments.uploading ||
+    buildAdmissionPending || state.operation?.status === "running";
+  const modelLabel = available === false ? "Provider setup needed"
+    : guideModel(runtime, browserColony) ||
+      (!browserColony && (state.capabilities?.model || config?.architect?.model)) || "Meerkat + MobKit";
   const completed = [...new Set(state.completed_stages || [])];
   const blocked = busy || applyUnconfirmed || sendUnconfirmed || packageBusy || loadingSetup || !!manualNote;
   const toolsPlan = nativeTeamPackagePlan(state);
@@ -2323,9 +2338,9 @@ export function GuidedSetup({
   const canOpenLocalTeam = acceptedTeam && !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
   const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
   const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
-  const setupColony = acceptedTeam && toolsPlan && config?.local_team_terminal === true
+  const setupColony = acceptedTeam && toolsPlan && (browserColony || config?.local_team_terminal === true)
     ? () => inspectPackage(false, "local", state) : null;
-  const reviewedTeam = reviewableTeam && teamReview?.ownsSelection() && (
+  const reviewedTeam = reviewableTeam && !teamReview?.browser && teamReview?.ownsSelection() && (
     <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}
       localFinder={teamReview.localFinder}>
       {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
@@ -2389,9 +2404,12 @@ export function GuidedSetup({
   const journeyPhase = !firstTurnWaiting && (plan || messages.some(message => message.role === "user") ||
     state.answers?.length || Object.values(state.brief?.facts || {}).some(fact => fact?.summary?.trim()))
     ? "shape" : "idea";
+  const colonyJourney = browserColony && !hasLifecycle && (acceptedTeam || review);
+  const colonyPrimary = colonyJourney && setupColony && !manualNote && !busy &&
+    !loadingSetup && !error && !appError && !savedGuideFailure(state) && !timeline.authenticationRequired;
   const actionsOpen = actionsExpansion?.guideId === state.id
-    ? actionsExpansion.open : hasLifecycle || !question && !optionalBuildProgress;
-  const primaryProgress = progress && !designConversationActive &&
+    ? actionsExpansion.open : hasLifecycle || !browserColony && !question && !optionalBuildProgress;
+  const primaryProgress = progress && !colonyJourney && !designConversationActive &&
     (hasLifecycle || applicationBuildRequired || progress.kind === "package-pending" ||
       buildObservation !== "known" || deploymentObservation !== "known" || remoteObservation !== "known") ? progress : null;
   const showTools = primaryProgress?.kind === "package-pending" && toolPlanExport && plan &&
@@ -2457,7 +2475,17 @@ export function GuidedSetup({
     build_id: implementation.build_id, source_digest: implementation.source_digest,
     actions: progress.actions,
   } : null;
-  const statusText = guideStatusText({ state, error, appError, busy, ready, review, question, progress: primaryProgress, agentTeamAvailable });
+  const statusText = colonyPrimary ? "Plan saved. Connect services or manage an existing colony on this computer."
+    : guideStatusText({ state, error, appError, busy, ready, review, question, progress: primaryProgress, agentTeamAvailable });
+  const browserEntry = browserColony && setupColony && <section className="setup-current-status" aria-label="Local colony setup">
+    <div className="setup-current-status-copy">
+      <h2>{toolsPlan.project.name}</h2>
+      <p>Review access before deploying on this computer, or check an existing colony’s status and reopen Meta Console.</p>
+    </div>
+    <button type="button" disabled={blocked || !active} onClick={setupColony}>
+      {packageBusy ? "Checking plan…" : "Connect services or manage colony"} <Icon name="arrow" size={14} />
+    </button>
+  </section>;
   const file =
     validation?.files?.find((f) => f.path === selectedFile) ||
     validation?.files?.[0];
@@ -2514,8 +2542,8 @@ export function GuidedSetup({
           <img src="/assets/meerkat-transparent.png" alt="" />
           <strong>Meta Forge</strong>
         </div>
-        {welcome || firstTurnWaiting || designConversationActive ? <ForgeWelcomeOrientation
-          phase={journeyPhase} /> : <span className="setup-header-caption">
+        {browserColony || welcome || firstTurnWaiting || designConversationActive ? <ForgeWelcomeOrientation
+          colony={browserColony} phase={colonyPrimary ? "services" : journeyPhase} /> : <span className="setup-header-caption">
           An idea. A conversation. Your own agents.
         </span>}
         <button type="button" className="setup-mobile-menu-toggle" ref={mobileMenuButton}
@@ -2526,8 +2554,7 @@ export function GuidedSetup({
         <div id="setup-header-menu" className={`setup-header-actions${mobileMenuOpen ? " is-open" : ""}`}>
           <button onClick={() => { setProviderOpen(true); setMobilePanel("chat"); setMobileMenuOpen(false); }} aria-expanded={providerOpen}>
             Guide settings
-            <small className="setup-provider-model">{available === false ? "Provider setup needed"
-              : runtime?.model || state.capabilities?.model || config?.architect?.model || "Meerkat + MobKit"}</small>
+            <small className="setup-provider-model">{modelLabel}</small>
           </button>
           <button type="button" ref={deploymentsButton} onClick={() => { setDeploymentsOpen(true); setHistoryOpen(false); setMobileMenuOpen(false); }}>My deployments</button>
           <div className="setup-history-control">
@@ -2585,6 +2612,9 @@ export function GuidedSetup({
               </div>
             )}
           </div>
+          {browserColony && <QuitButton busy={quitBusy} onClick={() => {
+            setMobileMenuOpen(false); setHistoryOpen(false); setQuitOpen(true);
+          }} />}
           <GuideAdvancedTools guideId={state.id} active={active} disabled={blocked}
             savedToolsOpen={savedToolsOpen} onSavedTools={() => {
               releaseResponseFollow(); setMobileMenuOpen(false);
@@ -2607,13 +2637,14 @@ export function GuidedSetup({
           <div data-forge-workspace-slot="" />
         </div>
       </header>
-      {deploymentsOpen && <MyDeployments Icon={Icon} returnFocusRef={narrow ? mobileMenuButton : deploymentsButton}
+      {browserColony && quitOpen && <QuitDialog busy={quitBusy} onDismiss={() => setQuitOpen(false)} onQuit={onQuit} />}
+      {deploymentsOpen && <MyDeployments Icon={Icon} browserColony={browserColony} returnFocusRef={narrow ? mobileMenuButton : deploymentsButton}
         signInRequired={timeline.authenticationRequired} onCheckSignIn={timeline.checkSignIn}
         onSignInRequired={timeline.requireSignIn}
         onClose={() => setDeploymentsOpen(false)}
         onOpenSetup={id => { setDeploymentsOpen(false); switchSetup(id); }} />}
-      {narrow && !welcome && (firstTurnWaiting || designConversationActive) && <div className="forge-mobile-journey">
-        <ForgeWelcomeOrientation phase={journeyPhase} />
+      {narrow && !welcome && (browserColony || firstTurnWaiting || designConversationActive) && <div className="forge-mobile-journey">
+        <ForgeWelcomeOrientation colony={browserColony} phase={colonyPrimary ? "services" : journeyPhase} />
       </div>}
       <nav className="setup-mobile-tabs" aria-label="Setup views">
         <button
@@ -2698,7 +2729,8 @@ export function GuidedSetup({
               </a>
             )}
           </div>
-          {!primaryProgress && !hasLifecycle && !applicationBuildRequired && setupColony && !manualNote &&
+          {colonyPrimary && !journeyChat && browserEntry}
+          {!browserColony && !primaryProgress && !hasLifecycle && !applicationBuildRequired && setupColony && !manualNote &&
             !timeline.authenticationRequired && !busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) &&
             <section className="setup-current-status" aria-label="Local colony setup">
               <div className="setup-current-status-copy">
@@ -2709,13 +2741,16 @@ export function GuidedSetup({
                 Set up this colony <Icon name="arrow" size={14} />
               </button>
             </section>}
+          {browserColony && acceptedTeam && !blocked && !timeline.authenticationRequired && teamReview?.browser && teamReview.ownsSelection() &&
+            <BrowserColonySetup guideId={state.id} version={state.version} plan={toolsPlan}
+              review={teamReview} onDismiss={dismissTeamReview} />}
           {teamReview?.localSetup && reviewedTeam && canOpenLocalTeam && !timeline.authenticationRequired &&
             <LocalColonyReview title={toolsPlan.project.name} sending={terminalStatus === "sending"}
               onDismiss={() => setTeamReview(null)}>{reviewedTeam}</LocalColonyReview>}
           {timeline.authenticationRequired && !deploymentsOpen && <SignInRecovery key={state.id}
             className="setup-sign-in-anchor" onCheck={timeline.checkSignIn} />}
           {!journeyChat && !timeline.authenticationRequired && !busy && !error && !appError && !savedGuideFailure(state) &&
-            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
+            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={browserColony ? null : showTools && setupColony}
               disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
               resume={guideResume} onResume={resumeGuide} />}
           {journeyChat && !timeline.authenticationRequired && <section className="setup-journey-now" aria-label="Current step">
@@ -2727,10 +2762,11 @@ export function GuidedSetup({
                 <div className="setup-journey-summary"><strong>{loadingSetup ? "Opening saved conversation"
                   : busyAction === "apply" ? "Saving your plan" : statusText}</strong></div>}
               {!busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) && primaryProgress &&
-                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
+                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={browserColony ? null : showTools && setupColony}
                   disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
                   resume={guideResume} onResume={resumeGuide} />}
-              {!busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (
+              {colonyPrimary && browserEntry}
+              {!colonyPrimary && !busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (
                 question && !error && !appError && !savedGuideFailure(state)
                   ? <div className="setup-journey-question">
                     <span>Your turn</span>
@@ -2782,7 +2818,7 @@ export function GuidedSetup({
             {state.id && <ForgeOrganizationContext update={state.organization_update} disabled={blocked}
               onAdopt={organization_fingerprint => respond("organization", { organization_fingerprint },
                 { preserveInput: true, expectedGuide: { id: state.id, version: state.version } })} />}
-            {providerOpen && <ProviderSetup
+            {providerOpen && <ProviderSetup browserColony={browserColony}
               firstRun={welcome} idea={draft} startingContext={inputStartingHelp(input)} guideReady={runtime?.status === "ready"}
               onRuntime={publishRuntime} onClose={() => {
                 const guideId = state.id;
@@ -2879,14 +2915,15 @@ export function GuidedSetup({
             )}
             <SetupOperationFailure state={state} busy={busy} failureRef={operationFailureRef} onRetry={retryOperation}
               onReviewDraft={reviewCurrentDraft} reviewDraftDisabled={blocked || !active} />
-            {progress && !primaryProgress && !busy && !designConversationActive && <SetupProgressCard progress={progress} resume={guideResume}
+            {hasLifecycle && !busy && !manualNote && !timeline.authenticationRequired && browserEntry}
+            {!colonyJourney && progress && !primaryProgress && !busy && !designConversationActive && <SetupProgressCard progress={progress} resume={guideResume}
               onResume={resumeGuide} onNavigate={navigateProgressAction} disabled={blocked || loadingSetup} Icon={Icon} />}
             {question && !firstTurnWaiting && (
               <div className={`setup-current-question ${opening ? "setup-opening" : ""}`} ref={questionRef}
                 data-guide-id={state.id} data-guide-version={state.version}>
                 <AgentMessage>
                   <div className="setup-bubble setup-question-bubble">
-                    {welcome ? <ForgeWelcomeIntro /> : <SetupGuideQuestionHeading question={question} lifecycle={!!primaryProgress} waiting={busy} current={journeyChat} />}
+                    {welcome ? <ForgeWelcomeIntro colony={browserColony} /> : <SetupGuideQuestionHeading question={question} lifecycle={!!primaryProgress} waiting={busy} current={journeyChat} />}
                     <div className="setup-interactive-answer">
                       {opening && !welcome && <SetupStartingPoints organization={state.organization} draft={draft} disabled={blocked}
                         onReturnToTyping={() => inputRef.current?.focus()} onChoose={(text) => {
@@ -2927,12 +2964,16 @@ export function GuidedSetup({
                           : "Linux"}
                     </span>
                   </div>
+                  {browserColony && <MemberReads plan={plan} proposal onDefer={deferRead}
+                    disabled={blocked || timeline.authenticationRequired} />}
                   <p className="setup-review-expectation">
-                    {packagePreparationReason(state, plan)
+                    {browserColony
+                      ? "Save this design to review the team and connect services. You decide when to deploy."
+                      : packagePreparationReason(state, plan)
                       ? "Accepting saves this design and its choices. Package preparation is pending; you can keep refining the plan."
                       : "Accepting saves this plan. Before building, connect the required services and check access to the resources your application needs."}
                   </p>
-                  {packagePreparationReason(state, plan) && <div className="setup-readiness" role="status">
+                  {!browserColony && packagePreparationReason(state, plan) && <div className="setup-readiness" role="status">
                     <p>{packagePreparationReason(state, plan)}</p>
                     <button className="setup-action" disabled={blocked}
                       onClick={() => revisePackagePlan(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></button>
@@ -2955,7 +2996,7 @@ export function GuidedSetup({
                 </div>
               </AgentMessage>
             )}
-            {agentTeamAvailable && (state.proposal || state.blueprint) && !busy && <NativeTeamPackage state={state} packageBusy={packageBusy} blocked={blocked}
+            {agentTeamAvailable && (state.proposal || state.blueprint) && !busy && <NativeTeamPackage optionalExport={browserColony} state={state} packageBusy={packageBusy} blocked={blocked}
               deploymentObservation={deploymentObservation}
               onInstall={(displayed) => navigateInstallation("native-team", displayed)}
               onPackage={inspectPackage} Icon={Icon} targetRef={teamPackageRef} downloadedKey={nativeDownloadedKey} onRevise={revisePackagePlan} />}
@@ -2964,7 +3005,7 @@ export function GuidedSetup({
                 event.preventDefault();
                 setActionsExpansion({ guideId: state.id, open: !actionsOpen });
               }}>
-                <strong>Build, test and install</strong>
+                <strong>{browserColony ? "Custom application and installation options" : "Build, test and install"}</strong>
                 <span>Open a step to review its work. Your saved activity stays available.</span>
               </summary>
               {designConversationActive && progress && !busy && <SetupProgressCard progress={progress} resume={guideResume}
@@ -3007,7 +3048,7 @@ export function GuidedSetup({
               </div>
               </details>
             </details>}
-            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports targetRef={manualExports}
+            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports targetRef={manualExports} browserColony={browserColony}
               toolPlanExport={toolPlanExport} plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
               packageBusy={packageBusy} blocked={blocked} briefBlocked={blocked || loadingSetup} downloaded={downloaded} saving={saving}
               onPackage={inspectPackage} onBrief={downloadHandoff} onSave={onSave} onAdjust={openDetails} Icon={Icon} />}
@@ -3289,13 +3330,7 @@ export function GuidedSetup({
             </>}
             <div className="setup-composer-foot">
               <span>Powered by a real MobKit team</span>
-              <span>
-                {available === false
-                  ? "Provider setup needed"
-                  : runtime?.model || state.capabilities?.model ||
-                    config?.architect?.model ||
-                    "Meerkat + MobKit"}
-              </span>
+              <span>{modelLabel}</span>
             </div>
           </div>
         </section>

@@ -11,6 +11,8 @@ import {
 import "../../packages/console-components/src/styles/index.css";
 import "./fonts/fonts.css";
 import "./styles.css";
+import { guideModel, startColonySession } from "./colony-session.mjs";
+import { ForgeStopped } from "./quit-forge.jsx";
 import { GuidedSetup } from "./guided.jsx";
 import { CapabilityRequirements, PortableTeamReview } from "./capability-requirements.jsx";
 import { changeReadRequirement, connectionSummary, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
@@ -264,6 +266,10 @@ function Modal({ title, subtitle, children, onClose, wide = false }) {
   );
 }
 export function App() {
+  const [stopped, setStopped] = useState(false);
+  return stopped ? <ForgeStopped /> : <Workbench onQuit={() => setStopped(true)} />;
+}
+function Workbench({ onQuit }) {
   const [mode, setMode] = useState("guide"),
     [manualReturn, setManualReturn] = useState(null);
   const [bp, setBp] = useState(null),
@@ -844,7 +850,7 @@ export function App() {
         sending={architectBusy}
         phase={architectBusy ? "Designing your system" : null}
         targetLabel="Architect"
-        modelLabel={config?.architect?.model}
+        modelLabel={guideModel(config?.architect, config?.local_team_browser === true)}
         mainRowItems={[]}
         footerLeftItems={[
           { id: "runtime", kind: "sub-pill", label: "Powered by MobKit" },
@@ -974,6 +980,7 @@ export function App() {
         <Button onClick={() => downloadDraft(JSON.stringify(latest.current, null, 2))}>Download draft</Button>
       </div>}
       <GuidedSetup
+        onQuit={onQuit}
         active={mode === "guide"}
         bp={bp}
         onBlueprint={acceptGuidedBlueprint}
@@ -3941,4 +3948,7 @@ function ProjectsModal({ onClose, onLoad }) {
   );
 }
 const appRoot = typeof document === "undefined" ? null : document.getElementById("app");
-if (appRoot) createRoot(appRoot).render(<App />);
+if (appRoot) {
+  startColonySession();
+  createRoot(appRoot).render(<App />);
+}

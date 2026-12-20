@@ -14,6 +14,10 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub(super) fn record_digest(&self) -> &ContentDigest {
+        &self.record
+    }
+
     pub(super) fn member(&self) -> &str {
         &self.member
     }
@@ -61,7 +65,7 @@ pub(super) fn projection(run: &meerkat_mob::MobRun) -> Result<Value> {
 // Portable steps use one-to-one dispatch with collection policy All.
 // The ledger is credited to the flow machine. The single roster key
 // and the run's immutable role targets identify the actual member.
-fn text<'a>(run: &'a Value, step: &WorkflowStep) -> Option<&'a str> {
+pub(super) fn text<'a>(run: &'a Value, step: &WorkflowStep) -> Option<&'a str> {
     let output = run["root_step_outputs"].get(&step.step)?;
     let member = roster_member_id_for_identity(&step.member);
     let values = output.as_object()?;
@@ -194,11 +198,11 @@ pub(super) async fn read(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{PortableTeam, operator::Workflows};
 
-    fn fixture() -> (Review, RunId, Value) {
+    pub(crate) fn fixture() -> (Review, RunId, Value) {
         let team = PortableTeam::parse(
             "daily-arcade",
             include_bytes!("../../tests/fixtures/portable/studio.json"),

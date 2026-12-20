@@ -293,3 +293,85 @@ def test_download_checks_guide_selection_before_creating_state(launcher, bundle,
                                "relative.toml", "anthropic", "claude-opus-5-5", "global:guide"])
     with pytest.raises(ValueError, match="XDG_CONFIG_HOME"):
         launcher.run(args)
+
+
+@pytest.mark.parametrize("option", ["--terminal", "--inherit-provider-env", "--find-reads=model"])
+def test_shortcut_does_not_retain_terminal_or_shell_permissions(launcher, option):
+    with pytest.raises(SystemExit):
+        launcher.arguments(["serve", "--colony", "--install-shortcut", option])
+
+
+@pytest.mark.parametrize("option", ["--terminal", "--find-reads=model"])
+def test_prebuilt_terminal_modes_reject_a_missing_tty(launcher, bundle, monkeypatch, option):
+    root, _ = bundle
+    monkeypatch.setattr(launcher, "__file__", str(root / "launch.py"))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(os, "environ", {})
+    with pytest.raises(ValueError, match="interactive terminal"):
+        launcher.run(launcher.arguments(["serve", "--colony", option]))
+
+
+@pytest.mark.parametrize("action", ["start", "reopen", "prepare", "install"])
+def test_prebuilt_browser_launch_uses_verified_runtime_without_tty(launcher, bundle, monkeypatch, action):
+    from types import SimpleNamespace
+    import launchkit
+    from launchkit import bootstrap, colony_browser_session, local_team, owned_worker, startup_state
+    from launchkit import colony_shortcut
+
+    root, _ = bundle
+    home = root.parent / "state"
+    monkeypatch.chdir(root.parent)
+    monkeypatch.setattr(launcher, "__file__", str(root / "launch.py"))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "stdin", None)
+    monkeypatch.setattr(os, "environ", {"OPENAI_API_KEY": "withheld"})
+    monkeypatch.setattr(startup_state, "configure_saved_state_root", lambda path: None)
+    monkeypatch.setattr(launcher.metadata, "distributions", lambda **kw: [SimpleNamespace(version=SELECTED_VERSION)])
+    monkeypatch.setattr(owned_worker, "select_worker_import_roots", lambda path: None)
+    monkeypatch.setattr(bootstrap, "SelectedGuideRuntime", lambda **kw: kw)
+    monkeypatch.setattr(bootstrap, "configure_selected_guide_runtime", lambda guide: None)
+    monkeypatch.setitem(sys.modules, "meerkat_meta", SimpleNamespace(Meta=SimpleNamespace(builder=lambda: None)))
+    monkeypatch.setattr(launchkit, "server", SimpleNamespace(STUDIO_ROOT=home, forge_release=lambda: True), raising=False)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **kw: None)
+    calls = []
+
+    def reopen(path):
+        assert path == home
+        calls.append("open")
+        return action == "reopen"
+
+    def programs(path, manifest):
+        calls.append("check")
+        return {name: SimpleNamespace(path=path / "bin" / name)
+                for name in ("rpc_gateway", "meerkat-colony", "meerkat-connect")}
+
+    def install(args, command, path):
+        assert path == home
+        assert command == [sys.executable, "-I", "-B", "-S", str(root / "launch.py"),
+                           "serve", "--colony", "--home", str(home)]
+        calls.append("install")
+
+    async def serve(pin, config, port, **kw):
+        assert pin.path == root / "bin/meerkat-colony" and config is None and port == 8787
+        assert kw["browser_mode"] and "OPENAI_API_KEY" not in kw["colony_env"]
+        calls.append("serve")
+
+    monkeypatch.setattr(colony_browser_session, "reopen_colony_browser", reopen)
+    monkeypatch.setattr(launcher, "check_programs", programs)
+    monkeypatch.setattr(colony_shortcut, "install_shortcut", install)
+    monkeypatch.setattr(local_team, "serve", serve)
+    options = {"prepare": ["--prepare-only"], "install": ["--install-shortcut"]}.get(action, [])
+    launcher.run(launcher.arguments(["serve", "--colony", "--home", str(home), *options]))
+    assert calls == {"start": ["open", "check", "serve"], "reopen": ["open"], "prepare": ["check"],
+                     "install": ["check", "install"]}[action]
+
+
+def test_no_arguments_select_the_same_verified_colony_launcher(bundle):
+    root, _ = bundle
+    probe = root.parent / "interpreter"
+    probe.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    probe.chmod(0o700)
+    result = subprocess.run([root / "meta-forge"], stdin=subprocess.DEVNULL, check=True, text=True,
+                            capture_output=True, env={"PYTHON_BIN": str(probe), "PATH": os.defpath})
+    assert result.stdout.splitlines() == ["-I", "-B", "-S", str(root / "launch.py"), "serve", "--colony"]

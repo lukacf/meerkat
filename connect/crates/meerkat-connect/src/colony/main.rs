@@ -2,10 +2,20 @@
 //! destination files. Never expose this stream to an agent or the network.
 #[cfg(unix)]
 mod background;
+#[cfg(unix)]
+mod browser;
+#[cfg(unix)]
+mod browser_commands;
+#[cfg(unix)]
+mod browser_registry;
+#[cfg(unix)]
+mod console;
 mod daily;
 mod draft;
 mod finder;
 mod http;
+#[cfg(unix)]
+mod installed;
 mod managed;
 mod open;
 mod operator;
@@ -17,7 +27,12 @@ mod reload;
 mod report;
 mod runner;
 mod service;
+#[cfg(unix)]
+mod startup_review;
 mod stdio;
+#[cfg(unix)]
+#[path = "../unique_json.rs"]
+mod unique_json;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use meerkat_connect::{
@@ -26,7 +41,7 @@ use meerkat_connect::{
         PortableTeam,
         destination::DestinationReads,
         host::PreparedMetaTeam,
-        local::{DeclarationError, LocalDeployment, ReviewedFile, Start},
+        local::{DeclarationError, LocalDeployment, ReviewedFile, Start, local_plan},
         selection::{ContentDigest, TeamSelection},
     },
 };
@@ -52,7 +67,7 @@ struct Options {
     /// Required with --destination at startup. Use the digest reviewed with --check.
     #[arg(long, requires = "destination", visible_alias = "snapshots-sha256")]
     destination_sha256: Option<String>,
-    /// Append a file of previously unconfigured optional reads. Repeat in order.
+    /// Include reviewed optional read files in order, including any local declarations.
     #[arg(long)]
     add_reads: Vec<PathBuf>,
     /// Reviewed SHA-256 for each --add-reads file, in the same order.
@@ -136,12 +151,33 @@ fn catalog_with_additions(
     source: Option<&[u8]>,
     additions: &[Vec<u8>],
 ) -> Result<DestinationReads> {
+    catalog_sources(team, source, additions.iter().map(Vec::as_slice))
+}
+
+// Unwrap only for the catalog. File approval, selection and schedule bindings
+// all use the original export and the complete ordered additions.
+pub(crate) fn local_catalog(
+    project: &str,
+    team_bytes: &[u8],
+    base: Option<&[u8]>,
+    additions: &[Vec<u8>],
+) -> Result<(PortableTeam, DestinationReads)> {
+    let (team, sources) = local_plan(project, team_bytes, additions.iter().map(Vec::as_slice))?;
+    let records = catalog_sources(&team, base, sources)?;
+    Ok((team, records))
+}
+
+fn catalog_sources<'a>(
+    team: &PortableTeam,
+    source: Option<&[u8]>,
+    additions: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<DestinationReads> {
     // A single trusted operator supplies the local records. Core checks
     // the member session and grants. Other hosts can narrow local access.
     Ok(DestinationReads::parse_with_public_reads(
         team,
         source,
-        additions.iter().map(Vec::as_slice),
+        additions,
         |_, _| true,
         report::source(),
     )?)
@@ -170,6 +206,8 @@ enum Mode<'a> {
         #[cfg(unix)] Option<&'a background::Control>,
         #[cfg(not(unix))] std::marker::PhantomData<&'a ()>,
     ),
+    #[cfg(unix)]
+    Browser(uuid::Uuid),
     Direct,
     Guided,
 }
@@ -273,13 +311,12 @@ async fn run_team(
         .collect::<Result<Vec<_>>>()
         .map_err(|_| "additional reads differ from the reviewed SHA-256")?;
     if options.check {
-        let team = PortableTeam::parse(project, &bytes)?;
         let startup_draft = options
             .draft_startup
             .as_ref()
             .map(|_| {
                 draft::startup_with_policy(
-                    &team,
+                    &PortableTeam::parse(project, &bytes)?,
                     &mut std::io::stdin().lock(),
                     allow_public(config),
                 )
@@ -291,10 +328,10 @@ async fn run_team(
             .iter()
             .map(|bytes| ContentDigest::of_bytes(bytes))
             .collect::<Vec<_>>();
-        let catalog = |team, additions: &[Vec<u8>]| {
-            catalog_with_additions(team, destination.map(Vec::as_slice), additions)
+        let catalog = |additions: &[Vec<u8>]| {
+            local_catalog(project, &bytes, destination.map(Vec::as_slice), additions)
         };
-        let mut records = catalog(&team, &additions)?;
+        let (mut team, mut records) = catalog(&additions)?;
         // Only offer scopes that the host would report as unconfigured. Validate
         // the proposed bytes through exactly the same path as an --add-reads file.
         let check_reads = |sources: &DestinationReads| {
@@ -307,8 +344,7 @@ async fn run_team(
             http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
         };
         if options.draft_read.is_some() {
-            let current =
-                PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
+            let current = team.prepare_meta(Some(check_reads(&records)?))?;
             let draft = draft::collect_with_policy(
                 project,
                 &current.unconfigured_reads,
@@ -318,7 +354,7 @@ async fn run_team(
             )?;
             digests.push(ContentDigest::of_bytes(&draft));
             additions.push(draft);
-            records = catalog(&team, &additions)?;
+            (team, records) = catalog(&additions)?;
         }
         // Validate all optional names and routes before creating any durable state.
         // The check uses a memory-only account service and starts no server.
@@ -413,14 +449,26 @@ async fn run_team(
         .as_deref()
         .ok_or("missing destination state directory")?;
     let inputs = if allow_public(config) {
-        LocalDeployment::with_public_reads(
+        #[cfg(unix)]
+        let host = LocalDeployment::with_installed_reads(
             project,
             team_file,
             base,
             reviewed,
             |_, _| true,
             report::source(),
-        )?
+            Arc::new(installed::Store::new(root)),
+        )?;
+        #[cfg(not(unix))]
+        let host = LocalDeployment::with_public_reads(
+            project,
+            team_file,
+            base,
+            reviewed,
+            |_, _| true,
+            report::source(),
+        )?;
+        host
     } else {
         LocalDeployment::with_reports(
             project,
@@ -430,6 +478,12 @@ async fn run_team(
             |_, _| true,
             report::source(),
         )?
+    };
+    #[cfg(unix)]
+    let inputs = if matches!(mode, Mode::Browser(_)) {
+        inputs.with_browser_read_proposals()
+    } else {
+        inputs
     };
     let account_action = options
         .startup
@@ -452,6 +506,10 @@ async fn run_team(
         Ok(resolver)
     };
     let result = match (options.apply_reads_at, expected) {
+        #[cfg(unix)]
+        (None, choice) if matches!(mode, Mode::Browser(_)) => {
+            Box::pin(inputs.open_reviewed(root, choice, resolver)).await
+        }
         (None, Some(selection)) => {
             Box::pin(inputs.resume_selected(root, selection, resolver)).await
         }
@@ -494,12 +552,23 @@ async fn run_team(
     let mut prepared = local.prepared;
     let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
+    #[cfg(unix)]
+    let browser = match mode {
+        Mode::Browser(launch) => Some(background::Control::bind(
+            root,
+            &approved,
+            launch,
+            selected.generation,
+        )?),
+        _ => None,
+    };
     let inputs = reload::Inputs {
         selection: &selected,
         unattended: matches!(mode, Mode::Service(_)),
         #[cfg(unix)]
         background: match mode {
             Mode::Service(control) => control,
+            Mode::Browser(_) => browser.as_ref(),
             _ => None,
         },
         options,
@@ -508,15 +577,30 @@ async fn run_team(
         additions: &additions,
         config,
     };
-    let change = Box::pin(serve(
+    let session = Box::pin(serve(
         prepared,
         accounts,
         guided,
         &inputs,
         &local.generation_dir,
         &local.destination,
-    ))
-    .await?;
+    ));
+    #[cfg(unix)]
+    let change = if let Some(control) = browser.as_ref() {
+        let change = control.observe_browser_shutdown(session).await?;
+        if change.is_some() {
+            return Err("Unexpected change during browser shutdown".into());
+        }
+        change
+    } else {
+        session.await?
+    };
+    #[cfg(not(unix))]
+    let change = session.await?;
+    #[cfg(unix)]
+    if let Some(control) = browser {
+        control.finish().await;
+    }
     Ok(change.map(|change| (change, selected)))
 }
 
@@ -545,9 +629,9 @@ async fn serve(
         builder.keep_gating_state(true)
     };
     let review = if inputs.options.interactive || inputs.unattended {
-        let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
+        let (team, sources) = inputs.reviewed_plan()?;
         let mut flows = operator::Workflows::from_team(&team)?;
-        flows.binding = daily::binding(inputs);
+        (flows.binding, flows.earlier_bindings) = daily::bindings(inputs);
         let managed = guided && cfg!(unix) && inputs.managed();
         let finder = if managed {
             inputs.options.finder.clone()
@@ -555,12 +639,43 @@ async fn serve(
             None
         };
         let names = if finder.is_some() {
-            inputs.reserved_names()?
+            inputs.reserved_names(sources)?
         } else {
             Default::default()
         };
+        let roster = operator::Roster::reviewed(&team, destination)?;
+        let public_reads = roster
+            .required_tools()
+            .map(|(_, name)| name)
+            .chain(optional_reads.iter().map(|row| row.name.as_str()))
+            .filter_map(|name| {
+                destination
+                    .public_read(name)
+                    .map(|read| (name.to_owned(), read))
+            })
+            .collect();
+        let installed_reads = optional_reads
+            .iter()
+            .filter_map(|row| {
+                let name = row.name.as_str();
+                destination
+                    .installed_read(name)
+                    .map(|read| (name.to_owned(), read))
+            })
+            .collect();
         Some(Arc::new(operator::Review {
-            roster: operator::Roster::reviewed(&team, destination)?,
+            installed_reads,
+            roster,
+            #[cfg(unix)]
+            read_proposals: if inputs.browser() {
+                Some(meerkat_connect::portable::local::LocalReadProposals::new(
+                    &inputs.options.project,
+                    inputs.team,
+                    inputs.additions.iter().map(Vec::as_slice),
+                )?)
+            } else {
+                None
+            },
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
             managed,
@@ -568,15 +683,7 @@ async fn serve(
             finder,
             names,
             publications: publication_requests,
-            public_reads: optional_reads
-                .iter()
-                .filter_map(|row| {
-                    let name = row.name.as_str();
-                    destination
-                        .public_read(name)
-                        .map(|read| (name.to_owned(), read))
-                })
-                .collect(),
+            public_reads,
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,
@@ -600,6 +707,12 @@ async fn serve(
     if let Some(owner) = &accounts {
         Box::pin(owner.verify_startup(guided)).await?;
     }
+    #[cfg(unix)]
+    let builder = if inputs.browser() {
+        builder.access_controller(console::access()?)
+    } else {
+        builder
+    };
     let runtime = Arc::new(Box::pin(builder.build()).await?);
     let result = loop {
         let change = match Box::pin(stdio::serve(
@@ -635,7 +748,7 @@ async fn serve(
     if !report.cleanup_completed() {
         return Err("incomplete Meta shutdown".into());
     }
-    if change.is_some() || inputs.unattended {
+    if change.is_some() || inputs.unattended || inputs.browser() {
         use meerkat_mobkit::MobTerminalShutdownOutcome;
         if !matches!(&report.mob_terminal_shutdown, MobTerminalShutdownOutcome::Completed(r) if r.is_clean())
             || task.wait().await != meerkat_mob::MobActorTaskWait::Returned
@@ -649,13 +762,20 @@ async fn serve(
     Ok(change)
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
     // A workflow can overflow a default Tokio worker after admission. Run
     // both the main future and its workers on Core's host stack budget.
-    meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?
+    let result = meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?;
+    #[cfg(unix)]
+    if let Err(err) = &result
+        && let Some(failure) = err.downcast_ref::<browser::LaunchFailure>()
+    {
+        return Ok(std::process::ExitCode::from(*failure as u8));
+    }
+    result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
-async fn colony_main() -> Result<()> {
+fn colony_command() -> clap::Command {
     let cli = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)
@@ -684,7 +804,21 @@ async fn colony_main() -> Result<()> {
         clap::Command::new("background")
             .about("Check or stop the background host of one local team"),
     ));
-    let matches = cli.get_matches();
+    #[cfg(unix)]
+    let cli = browser::commands(cli);
+    cli
+}
+
+async fn colony_main() -> Result<()> {
+    let matches = colony_command().get_matches();
+    #[cfg(unix)]
+    if let Some((
+        name @ ("browser-models" | "browser-plan" | "browser-host" | "browser-control"),
+        args,
+    )) = matches.subcommand()
+    {
+        return Box::pin(browser::run(name, args)).await;
+    }
     #[cfg(unix)]
     if let Some(args) = matches.subcommand_matches("background") {
         return background::Inspect::from_arg_matches(args)?.run().await;

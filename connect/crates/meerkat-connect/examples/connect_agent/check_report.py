@@ -2,7 +2,34 @@
 import hashlib
 import unittest
 
+from live_public_read import guided_selection, recommended_listing
 from report import mentions_article, verify_departures
+
+
+class RegistryReview(unittest.TestCase):
+    name = "org.example/rail"
+    endpoint = "https://example.org/rail"
+    listing = f'"{name}" version "1" at "{endpoint}"'
+    reason = 'for "Times" · Unverified rationale "Closer than flights"'
+    rows = ('Registry lead 1   "org.example/air" version "1" at "https://example.org/air". '
+            'Use /explore 1 to review.\r\n'
+            f'Registry lead 2   {listing}. Use /explore 2 to review.\r\n')
+    note = f'Agent recommends registry lead 2   {reason}\r\n'
+
+    def test_verified_recommendation_and_separate_setup_number(self):
+        lead, reason = recommended_listing(self.rows + self.note, self.name, self.endpoint)
+        self.assertEqual((lead[1], lead[2], reason), ("2", self.listing, self.reason))
+        menu = f'Setup 3   Public registry · {self.listing}\r\n    Agent recommends this server {reason}\r\n'
+        self.assertEqual(guided_selection(menu, self.listing, reason), "3")
+        with self.assertRaises(AssertionError):
+            guided_selection(menu.replace("flights", "other"), self.listing, reason)
+
+    def test_no_selection_on_missing_wrong_duplicate_or_changed_evidence(self):
+        for output in [self.rows, self.rows + self.note.replace("lead 2", "lead 1"),
+                       self.rows + self.note * 2, self.rows * 2 + self.note,
+                       self.rows.replace(self.endpoint, self.endpoint + "/other") + self.note]:
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                recommended_listing(output, self.name, self.endpoint)
 
 
 class ArticleMatch(unittest.TestCase):
@@ -42,6 +69,31 @@ class DepartureSnapshot(unittest.TestCase):
             self.cells[a], self.cells[b] = self.cells[b], self.cells[a]
         with self.assertRaisesRegex(AssertionError, "changed the order"):
             verify_departures(self.cells, self.digest)
+
+    def test_extra_departures_require_the_complete_snapshot(self):
+        for row in (6, 7):
+            for col in "ABCD":
+                self.cells[f"{col}{row}"] = self.cells[f"{col}5"]
+        lines = [self.cells["D2"], *(self.cells[f"C{r}"] for r in range(2, 8))]
+        digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        self.assertEqual(verify_departures(self.cells, digest), 6)
+        with self.assertRaisesRegex(AssertionError, "byte for byte"):
+            verify_departures(self.cells, self.digest)
+        self.cells["B7"] = "Basel"
+        with self.assertRaisesRegex(AssertionError, "columns"):
+            verify_departures(self.cells, digest)
+        for col in "ABCD":
+            del self.cells[f"{col}7"]
+        with self.assertRaisesRegex(AssertionError, "byte for byte"):
+            verify_departures(self.cells, digest)
+
+    def test_too_few_departures_even_when_the_digest_matches(self):
+        for col in "ABCD":
+            del self.cells[f"{col}5"]
+        lines = [self.cells["D2"], *(self.cells[f"C{r}"] for r in range(2, 5))]
+        digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        with self.assertRaisesRegex(AssertionError, "at least four"):
+            verify_departures(self.cells, digest)
 
     def test_changed_suffix(self):
         self.cells["C3"] += "A"

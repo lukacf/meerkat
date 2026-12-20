@@ -1,0 +1,1053 @@
+"""Browser selections are bound to saved Guide bytes and one native launch."""
+import asyncio
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+import httpx
+import pytest
+
+from launchkit import browser_colony
+from launchkit.colony_client import ColonyError, LaunchExit
+from launchkit.guide_store import GuideStore
+from launchkit.portable_team import export_team
+
+
+ORIGIN = "http://127.0.0.1:8787"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
+
+
+@pytest.fixture
+async def api(tmp_path):
+    store = GuideStore(tmp_path)
+    state = store.create({"blueprint": json.loads(EXAMPLE.read_bytes()), "status": "ready"})
+    content = export_team(state["blueprint"])
+    selection = {"version": 1, "sha256": hashlib.sha256(content).hexdigest()}
+
+    exited = LaunchExit()
+
+    async def launch(identifier, *, before_launch):
+        await before_launch()
+        return exited
+
+    plan = SimpleNamespace(services={"required": [], "ready": False}, closed=False,
+                           setup=AsyncMock(), deploy=AsyncMock(side_effect=launch), close=AsyncMock())
+    client = SimpleNamespace(plan=AsyncMock(return_value=plan), control=AsyncMock(return_value={"status": "absent"}))
+    app = FastAPI()
+    app.state.browser = browser_colony.BrowserColony(client)
+
+    @app.api_route("/{identity}", methods=["POST", "GET"])
+    async def colony(request: Request, identity: str):
+        return await browser_colony.handle(request, identity, store, app.state.browser, ORIGIN)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
+        async def post(action, **data):
+            return await http.post(state["id"], json={**selection, "action": action, **data})
+
+        async def get():
+            return await http.get(state["id"], params=selection)
+
+        yield SimpleNamespace(store=store, state=state, selection=selection, content=content, client=client,
+                              plan=plan, post=post, get=get, http=http, app=app, exited=exited)
+    await app.state.browser.close()
+
+
+async def test_plan_and_setup_only_show_current_review_and_native_result(api):
+    assert (await api.get()).json() == {**api.selection, "status": "idle"}
+    api.client.plan.assert_not_called()
+    review = (await api.post("plan")).json()
+    assert review == {**api.selection, "status": "review", "review_id": review["review_id"],
+                      "team": api.content.decode(), "services": api.plan.services}
+    assert api.client.plan.await_args.args[0].content == api.content
+    assert (await api.get()).json() == (await api.post("plan")).json() == review
+    api.client.plan.assert_awaited_once()
+
+    async def setup(command):
+        api.plan.services = {"required": [], "ready": True}
+        return {"services": api.plan.services, "result": {"preview": "for this request only"}}
+
+    api.plan.setup.side_effect = setup
+    command = {"action": "prepare", "bindings": [{"kind": "text", "text": "private"}]}
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    result = await api.post("setup", review_id=review["review_id"], command=command)
+    api.plan.setup.assert_awaited_once_with(command)
+    assert result.json() == {**review, "services": api.plan.services, "result": {"preview": "for this request only"}}
+    assert (await api.get()).json() == {**review, "services": api.plan.services}
+    assert (await api.post("cancel", review_id=review["review_id"])).json()["status"] == "idle"
+    api.plan.close.assert_awaited_once()
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_service_input_check_only_relays_the_current_saved_server_selection(api):
+    review = (await api.post("plan")).json()
+    command = {"action": "account", "command": "verify_inputs",
+               "server": "connect-1", "confirm": "check connect-1"}
+    for extra in ({"url": "https://other.example"}, {"public_arguments": {}}, {"grant": True}):
+        response = await api.post("setup", review_id=review["review_id"], command={**command, **extra})
+        assert response.status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    result = {"message": "The current tool list matches the approved operation and inputs."}
+    api.plan.setup.return_value = {"result": result}
+    response = await api.post("setup", review_id=review["review_id"], command=command)
+    assert response.json() == {**review, "result": result}
+    api.plan.setup.assert_awaited_once_with(command)
+    assert (await api.get()).json() == review
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_extend_read_only_relays_a_scope_to_the_current_setup(api):
+    review = (await api.post("plan")).json()
+    review_id = review["review_id"]
+    scope = {"member": "editor:main", "operation": "issues.read",
+             "resource": "launch-issues", "purpose": "check-blockers"}
+    command = {"action": "extend_read", **scope}
+    for key in scope:
+        incomplete = {k: v for k, v in command.items() if k != key}
+        for invalid in (incomplete, {**command, key: []}):
+            assert (await api.post("setup", review_id=review_id, command=invalid)).status_code == 422
+    for extra in ({"tool": "mine"}, {"operator_reviewed": False}, {"bindings": []},
+                  {"grant": True}, {"confirm": "apply 1"}):
+        assert (await api.post("setup", review_id=review_id, command={**command, **extra})).status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"result": {}}
+    response = await api.post("setup", review_id=review_id, command=command)
+    assert response.json() == {**review, "result": {}}
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_software_inspection_and_installation_require_distinct_host_actions(api):
+    plan_id = (await api.post("plan")).json()["review_id"]
+    inspect = {"action": "inspect_package", "tool": "report", "publisher": "maps",
+               "license": "MIT", "source": "https://example.org/documentation",
+               "operation": "lookup", "archive_url": "https://example.org/maps.mcpb",
+               "archive_sha256": "a" * 64, "pin": "a" * 64, "input_schema_json": '{"type":"object"}',
+               "confirm": "example.org"}
+    install = {"action": "install_package", "review_id": str(uuid4()), "review_sha256": "b" * 64,
+               "confirm": "install and allow launch"}
+    for command in ({**inspect, "mirror_base64": None}, {**inspect, "mirror_base64": ""},
+                    {**inspect, "mirror_base64": "x" * 699_053}, {**inspect, "pin": None}, {**inspect, "archive_sha256": "BAD"},
+                    {**inspect, "node": "/bin/node"}, {**install, "argv": []},
+                    {**install, "review_id": "other"}, {**install, "review_sha256": "bad"},
+                    {**install, "confirm": True}, {**install, "grant": "report"}):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"services": api.plan.services, "result": {}}
+    for command in (inspect, {**inspect, "mirror_base64": "YWJj"}, install):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 200
+        api.plan.setup.assert_awaited_with(command)
+    api.plan.setup.reset_mock()
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    for command in (inspect, install):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+
+
+async def test_package_listing_only_relays_explicit_steps_to_an_inactive_host(api):
+    review = (await api.post("plan")).json()
+    plan_id = review["review_id"]
+    preview = {"action": "preview_package_listing", "tool": "report", "publisher": "maps",
+               "license": "MIT", "source": "https://example.org/documentation",
+               "archive_url": "https://example.org/maps.mcpb", "archive_sha256": "a" * 64,
+               "pin": "a" * 64, "confirm": "example.org"}
+    listing = {"action": "list_package_tools", "review_id": str(uuid4()), "review_sha256": "b" * 64,
+               "confirm": "launch once to list tools"}
+    select = {"action": "select_package_tool", "review_id": str(uuid4()), "review_sha256": "c" * 64,
+              "operation": "lookup"}
+    for command, invalid in (
+        (preview, [{"operation": "lookup"}, {"input_schema_json": "{}"}, {"mirror_base64": None},
+                   {"mirror_base64": ""}, {"mirror_base64": "x" * 699_053}, {"pin": "bad"},
+                   {"archive_sha256": "A" * 64}]),
+        (listing, [{"confirm": "install and allow launch"}, {"confirm": True}, {"argv": []},
+                   {"review_id": "bad"}, {"review_sha256": "bad"}, {"operation": "lookup"}]),
+        (select, [{"operation": []}, {"input_schema_json": "{}"}, {"confirm": "install and allow launch"},
+                  {"review_id": "bad"}, {"review_sha256": "bad"}, {"grant": True}]),
+    ):
+        for patch in invalid:
+            assert (await api.post("setup", review_id=plan_id, command={**command, **patch})).status_code == 422
+        for field in command:
+            incomplete = {key: value for key, value in command.items() if key != field}
+            assert (await api.post("setup", review_id=plan_id, command=incomplete)).status_code == 422
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+
+    for command in (preview, {**preview, "mirror_base64": "YWJj"}, listing, select):
+        result = {"message": "Host response for " + command["action"]}
+        api.plan.setup.return_value = {"services": api.plan.services, "result": result}
+        response = await api.post("setup", review_id=plan_id, command=command)
+        assert response.json() == {**review, "result": result}
+        api.plan.setup.assert_awaited_once_with(command)
+        api.plan.setup.reset_mock()
+
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    for command in (preview, listing, select):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_finder_confirmation_only_references_the_native_preview(api):
+    review = (await api.post("plan")).json()
+    plan_id = review["review_id"]
+    preview = {"action": "finder_preview", "model": "gpt-6.1-sol", "mode": "web", "need": "public transit"}
+    query = {"action": "finder_query", "review_id": str(uuid4()), "confirm": "find"}
+    registry = {"action": "registry", "keyword": "transit", "confirm": "search"}
+    for extra in ({"after": None}, {"after": 2}, {"after": "A" * 64}, {"after": "a" * 63},
+                  {"cursor": "remote"}, {"url": "https://other.example/"}):
+        assert (await api.post("setup", review_id=plan_id, command={**registry, **extra})).status_code == 422
+    for command in ({**preview, "provider": "other"}, {**preview, "mode": True},
+                    {**query, "need": "changed"}, {**query, "mode": "exa"}, {**query, "confirm": True}):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"services": api.plan.services, "result": {}}
+    for command in (preview, query, registry, {**registry, "after": "a" * 64}):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 200
+        api.plan.setup.assert_awaited_with(command)
+    assert "public transit" not in (await api.get()).text
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_package_finder_only_accepts_distinct_registry_ids(api):
+    review = (await api.post("plan")).json()
+    ids = [f"{n:064x}" for n in reversed(range(16))]
+    preview = {"action": "finder_packages", "tool": "departures", "model": "gpt-6.1-sol",
+               "need": "show departures", "package_ids": ids}
+
+    async def setup(**changes):
+        return await api.post("setup", review_id=review["review_id"], command={**preview, **changes})
+
+    record = {"id": ids[0], "archive_url": "https://example.org/transit.mcpb"}
+    for invalid in (None, ids[0], [], ids + ["a" * 64], [ids[0], ids[0]], [record], [None], [1],
+                    ["a" * 63], ["a" * 65], ["g" * 64], ["A" * 64], ["a" * 64 + "\n"]):
+        assert (await setup(package_ids=invalid)).status_code == 422
+    for extra in ({"packages": [record]}, {"url": record["archive_url"]}, {"records": [record]}):
+        assert (await setup(**extra)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=preview)).status_code == 409
+    api.plan.setup.assert_not_called()
+
+    api.plan.setup.return_value = {"result": {}}
+    assert (await setup()).json() == {**review, "result": {}}
+    api.plan.setup.assert_awaited_once_with(preview)
+
+
+@pytest.mark.parametrize("action,source", [
+    ("finder_select", {"url": "https://transit.example/mcp"}),
+    ("finder_draft", {"url": "https://transit.example/mcp", "operation": "departures",
+                      "definition_sha256": "01af" * 16}),
+    ("finder_packages", {"tool": "departures", "package_ids": ["ab01" * 16]}),
+    ("finder_installed_draft", {"tool": "departures", "receipt_sha256": "ab01" * 16}),
+])
+async def test_inspected_finder_previews_require_separate_confirmation(api, action, source):
+    review = (await api.post("plan")).json()
+
+    async def setup(command):
+        return await api.post("setup", review_id=review["review_id"], command=command)
+
+    preview = {"action": action, "model": "gpt-6.1-sol", "need": "show departures from Central", **source}
+    for field in source.keys() & {"definition_sha256", "receipt_sha256"}:
+        for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n"):
+            assert (await setup({**preview, field: digest})).status_code == 422
+    for field in {"url", "operation", "definition_sha256", "receipt_sha256", "tool"} - source.keys():
+        assert (await setup({**preview, field: "a" * 64})).status_code == 422
+    for key in preview:
+        assert (await setup({k: v for k, v in preview.items() if k != key})).status_code == 422
+        assert (await setup({**preview, key: []})).status_code == 422
+    for extra in ({"schema": {}}, {"operations": []}, {"settings": {}}, {"mode": "web"},
+                  {"provider": "other"}, {"arguments": {}}, {"confirm": "find"},
+                  {"input_schema_json": "{}"}, {"public_arguments": {}}):
+        assert (await setup({**preview, **extra})).status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=preview)).status_code == 422
+    assert (await api.post("setup", review_id=str(uuid4()), command=preview)).status_code == 409
+    api.plan.setup.assert_not_called()
+
+    finder_id = str(uuid4())
+    result = {"finder": {"review_id": finder_id}}
+    if action == "finder_installed_draft":
+        result["finder"].update(mode="installed_draft", model=preview["model"], provider="openai",
+                                need=preview["need"], operation="list_departures",
+                                receipt_sha256=source["receipt_sha256"], input_schema_json='{"type":"object"}')
+    api.plan.setup.return_value = {"result": result}
+    assert (await setup(preview)).json() == {**review, "result": result}
+    api.plan.setup.assert_awaited_once_with(preview)
+    assert (await api.get()).json() == review
+
+    query = {"action": "finder_query", "review_id": finder_id}
+    assert (await setup(query)).status_code == 422
+    query["confirm"] = "find"
+    for key in preview.keys() - {"action"}:
+        assert (await setup({**query, key: preview[key]})).status_code == 422
+    api.plan.setup.assert_awaited_once_with(preview)
+    draft = action in ("finder_draft", "finder_installed_draft")
+    result = {"public_arguments": {"station": "Central"}} if draft else {}
+    api.plan.setup.return_value = {"result": result}
+    assert (await setup(query)).json() == {**review, "result": result}
+    api.plan.setup.assert_awaited_with(query)
+    assert (await api.get()).json() == review
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_request_shape_does_not_select_a_process_or_authority(api):
+    for changes in [
+        {"version": True}, {"version": 0}, {"version": "1"}, {"version": 2**63},
+        {"sha256": " "}, {"sha256": False}, {"state_dir": "/tmp"},
+        {"operator": "echo"}, {"command": {}}, {"review_id": str(uuid4())},
+    ]:
+        assert (await api.post("plan", **changes)).status_code == 422
+    for action in ("setup", "deploy", "cancel", "control", "stop", "status", "console", [], None):
+        assert (await api.post(action)).status_code == 422
+    for command in ({"action": "console", "origin": ORIGIN}, {"action": "status"}, {"action": "stop"},
+                    {"action": "controls", "grant": True}, {"action": "prepare", "bindings": []},
+                    {"action": "confirm", "review_id": "x", "instance": "other"}):
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    for command in ({"action": "console"}, {"action": "deploy"}, {"action": "prepare", "bindings": {}},
+                    {"action": "registry", "keyword": "a"}, {"action": "discover", "url": "a", "confirm": True}):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+
+    url = api.state["id"]
+    for query in ("?version=1", "?version=1&version=1&sha256=" + api.selection["sha256"],
+                  "?version=01&sha256=" + api.selection["sha256"], "?token=x"):
+        assert (await api.http.get(url + query)).status_code == 422
+    assert (await api.http.get("invalid")).status_code == 422
+    body = json.dumps({**api.selection, "action": "setup", "review_id": str(uuid4()),
+                       "command": {"action": "prepare", "bindings": [{"kind": "text"}]}})
+    for data in (body.replace('"kind":', '"kind":"duplicate","kind":'),
+                 body.replace('"text"', 'NaN'), " " * 1_000_001):
+        assert (await api.http.post(url, content=data, headers={"Content-Type": "application/json"})).status_code == 422
+    assert (await api.http.post(url, content=body)).status_code == 422
+    api.client.plan.assert_not_called()
+    api.client.control.assert_not_called()
+
+
+async def test_saved_guide_rechecked_before_setup_and_deploy(api):
+    assert (await api.post("plan", sha256="0" * 64)).status_code == 409
+    assert (await api.post("plan", version=2)).status_code == 409
+    api.client.plan.assert_not_called()
+    review_id = (await api.post("plan")).json()["review_id"]
+    api.store.save_operation(api.state["id"], {"status": "running"})
+    assert (await api.post("deploy", review_id=review_id)).status_code == 409
+    api.store.save_operation(api.state["id"], {"status": "completed"})
+    api.store.save(api.state, 1)
+    assert (await api.get()).status_code == 409
+    for version in (1, 2):
+        assert (await api.post("deploy", version=version, review_id=review_id)).status_code == 409
+        assert (await api.post("setup", version=version, review_id=review_id,
+                               command={"action": "prepare", "bindings": []})).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+
+
+async def _deploy(api):
+    review_id = (await api.post("plan")).json()["review_id"]
+    first, second = await asyncio.gather(*(api.post("deploy", review_id=review_id) for _ in range(2)))
+    assert sorted([first.status_code, second.status_code]) == [200, 409]
+    api.plan.deploy.assert_awaited_once()
+    assert (await api.get()).json() == {**api.selection, "status": "starting"}
+    assert (await api.post("plan")).status_code == 409
+    return {"status": "running", "launch": api.plan.deploy.await_args.args[0], "instance": str(uuid4()),
+            "generation": str(uuid4()), "private": "must not reach browser"}
+
+
+async def test_registry_search_reaches_only_the_selected_running_instance(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "registry", "keyword": "maps", "confirm": "search"}
+    api.client.control.reset_mock()
+    for invalid in ({"keyword": []}, {"confirm": True}, {"after": None}, {"after": "c" * 63},
+                    {"after": "X" * 64}, {"endpoint": "https://example.org"}, {"member": "reader"}):
+        assert (await api.post("control", instance=instance, command={**command, **invalid})).status_code == 422
+    assert (await api.post("control", instance=instance, command={"action": "registry", "keyword": "maps"})).status_code == 422
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    for extra in ({}, {"after": "b" * 64}):
+        reply = {"listings": [], "registry_remaining": 3}
+        api.client.control.side_effect = [host, reply]
+        response = await api.post("control", instance=instance, command={**command, **extra})
+        assert response.json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], {**command, **extra}, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_run_inputs_only_reads_from_the_selected_running_instance(api):
+    host = await _deploy(api)
+    selection = {"run_id": str(uuid4()), "flow": "daily_brief-2", "definition_digest": "sha256:" + "a" * 64}
+    command = {"action": "run_inputs", **selection}
+    instance = host["instance"]
+    api.client.control.reset_mock()
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in selection:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await api.post("control", instance=instance, command=incomplete)).status_code == 422
+    for invalid in ({"run_id": str(uuid4()).replace("-", "")}, {"run_id": 1}, {"run_id": "unknown"},
+                    {"run_id": "00000000-0000-0000-0000-000000000000"}, {"run_id": "ABCD1234-1234-1234-1234-123456789012"},
+                    {"flow": ""}, {"flow": "Other"}, {"flow": "a" * 41}, {"flow": "a/b"},
+                    {"definition_digest": "a" * 64}, {"definition_digest": "sha256:" + "A" * 64},
+                    {"definition_digest": "sha256:" + "0" * 63}, {"definition_digest": "sha256:" + "z" * 64},
+                    {"params_json": "{}"}, {"review_id": str(uuid4())}, {"confirm": "yes"}):
+        assert (await api.post("control", instance=instance, command={**command, **invalid})).status_code == 422
+    assert (await api.post("control", version=2, instance=instance, command=command)).status_code == 409
+    api.client.control.assert_not_called()
+
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    api.client.control.reset_mock()
+    reply = {**selection, "params_json": '{"id":18446744073709551615}'}
+    api.client.control.side_effect = [host, reply]
+    response = await api.post("control", instance=instance, command=command)
+    assert response.json() == reply
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_revise_build_relays_only_a_selection_and_feedback_for_separate_host_review(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    command = {"action": "revise_build", "flow": "daily_arcade", "run_id": str(uuid4()), "step": "design",
+               "member": "designer:main", "resource": "prototype", "purpose": "playtest",
+               "content_sha256": "0abc" * 16, "feedback": " " + "é" * 2047 + "\n"}
+    api.client.control.reset_mock()
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for field in command:
+        incomplete = {key: value for key, value in command.items() if key != field}
+        assert (await control(incomplete)).status_code == 422
+        assert (await control({**command, field: []})).status_code == 422
+        assert (await control({**command, field: " "})).status_code == 422
+    for digest in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "sha256:" + "a" * 64):
+        assert (await control({**command, "content_sha256": digest})).status_code == 422
+    for invalid in ({"run_id": "00000000-0000-0000-0000-000000000000"}, {"run_id": str(uuid4()).replace("-", "")},
+                    {"flow": "other/flow"}, {"step": "other/step"}, {"feedback": ""}, {"feedback": " \t\n"},
+                    {"feedback": command["feedback"] + "x"}, {"filename": "build.html"}, {"local_file": "/other"},
+                    {"html": "<html>"}, {"source_html": "<html>"}, {"params_json": "{}"}, {"params": {}},
+                    {"effective_params_json": "{}"}, {"private_revision": {}},
+                    {"access": "grant"}, {"grant": True}, {"review_id": str(uuid4())}, {"confirm": True}):
+        assert (await control({**command, **invalid})).status_code == 422
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+
+    revision = {key: value for key, value in command.items() if key not in ("action", "flow")}
+    revision["source_html"] = "<html>From the host</html>"
+    offer = {"review_id": str(uuid4()), "summary": "Run this workflow once.",
+             "details": {"operation": "revise_build", "flow": command["flow"],
+                         "effective_params_json": json.dumps({"private_revision": revision})}}
+    api.client.control.reset_mock()
+    api.client.control.side_effect = [host, offer]
+    assert (await control(command)).json() == offer
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+
+    confirm = {"action": "confirm", "review_id": offer["review_id"]}
+    assert (await control({**confirm, "feedback": "Changed"})).status_code == 422
+    receipt = {"message": "Run started."}
+    api.client.control.side_effect = [host, receipt]
+    assert (await control(confirm)).json() == receipt
+    api.client.control.assert_awaited_with(api.selection["sha256"], confirm, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_input_check_relays_only_the_reviewed_selection(api):
+    host = await _deploy(api)
+    api.client.control.reset_mock()
+    command = {"action": "review", "operation": "verify_inputs", "identity": "editor:main", "tool": "calendar"}
+    for field in ("server", "url", "account", "public_arguments", "grant_window", "can_verify_inputs"):
+        response = await api.post("control", instance=host["instance"], command={**command, field: "override"})
+        assert response.status_code == 422
+    api.client.control.assert_not_called()
+    offer = {"review_id": str(uuid4()), "details": {"operation": "verify_inputs"}}
+    api.client.control.side_effect = [host, offer]
+    response = await api.post("control", instance=host["instance"], command=command)
+    assert response.json() == offer
+    api.client.control.assert_awaited_with(api.selection["sha256"], command, host["instance"])
+
+
+async def test_grant_windows_relay_only_the_selected_review_and_confirm_by_id(api):
+    host = await _deploy(api)
+    grant = {"action": "review", "operation": "grant", "identity": "editor:main", "tool": "release_calendar"}
+    windows = ["1h", "8h", "24h"]
+
+    async def relay(command, reply):
+        api.client.control.side_effect = [host, reply]
+        response = await api.post("control", instance=host["instance"], command=command)
+        assert response.json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, host["instance"])
+
+    await relay({"action": "controls"}, {"grant_windows": windows})
+    for window in [*windows, None]:
+        # Omitting the field preserves the host's ten-minute default.
+        selected = {"grant_window": window} if window else {}
+        review_id = str(uuid4())
+        await relay({**grant, **selected}, {"review_id": review_id, "details": {"operation": "grant", **selected}})
+        await relay({"action": "confirm", "review_id": review_id}, {"message": "Granted"})
+
+
+async def test_invalid_grant_windows_never_reach_the_host(api):
+    grant = {"action": "review", "operation": "grant", "identity": "editor:main", "tool": "release_calendar"}
+    invalid = [{**grant, "grant_window": value}
+               for value in (None, False, 1, ["1h"], {}, "", "10m", "2h", "1H", " 8h", "24h ")]
+    for command in ({**grant, "grant_id": str(uuid4())}, {**grant, "duration_ms": "3600000"},
+                    {**grant, "operation": "revoke", "grant_id": str(uuid4())},
+                    {**grant, "operation": "login"}, {**grant, "operation": "respawn"},
+                    {"action": "controls"}, {"action": "confirm", "review_id": str(uuid4())},
+                    {"action": "cancel", "review_id": str(uuid4())}):
+        invalid.append({**command, "grant_window": "1h"})
+    for command in invalid:
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    api.client.control.assert_not_called()
+
+
+async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
+    host = await _deploy(api)
+    api.store.save({**api.state, "status": "review", "proposal": api.state["blueprint"]}, 1)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": [api.selection]}
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    assert (await api.http.get(other["id"])).json() == {"deployments": []}
+    api.client.control.return_value = {**host, "launch": str(uuid4())}
+    assert (await api.get()).json() == {**api.selection, "status": "unavailable"}
+    assert (await api.post("stop", instance=host["instance"])).status_code == 409
+    api.client.control.return_value = host
+    assert (await api.get()).json() == {**api.selection, "status": "running", "instance": host["instance"]}
+    assert (await api.http.post(other["id"], json={**api.selection, "action": "stop",
+                                                   "instance": host["instance"]})).status_code == 409
+    assert (await api.post("plan")).status_code == 409
+    assert (await api.post("stop_for_setup", instance=host["instance"])).status_code == 409
+    assert not api.app.state.browser._stopping
+    assert (await api.post("control", instance=str(uuid4()), command={"action": "console"})).status_code == 409
+
+    output = {"run_id": str(uuid4()), "step": "edit", "resource": "brief", "member": "editor", "purpose": "share"}
+    for invalid in ("invalid", 42, output["run_id"].replace("-", "")):
+        lookup = {"action": "run_status", "run_id": invalid}
+        assert (await api.post("control", instance=host["instance"], command=lookup)).status_code == 422
+    history = {"action": "recent_public_reads", "identity": "researcher:main"}
+    fingerprints = {**history, "action": "public_read_fingerprints"}
+    for command in (history, fingerprints):
+        for extra in ({"session_id": str(uuid4())}, {"offset": 0}, {"tool": "any"}, {"identity": 123},
+                      {"text": "no workbook here"}, {"text_sha256": "a" * 64}):
+            assert (await api.post("control", instance=host["instance"], command={**command, **extra})).status_code == 422
+    for name in ("delivery", "publish", "run_status", "run_results"):
+        command = {**output, "action": name, "path": "/private"}
+        assert (await api.post("control", instance=host["instance"], command=command)).status_code == 422
+    read = {"action": "review", "identity": "editor:main", "tool": "release_calendar"}
+    check = {**read, "action": "check_installation"}
+    for extra in ({"path": "other"}, {"receipt_sha256": "a" * 64}, {"operation": "grant"},
+                  {"public_arguments": {}}, {"identity": 13}, {"tool": None}):
+        assert (await api.post("control", instance=host["instance"], command={**check, **extra})).status_code == 422
+    revoke = {**read, "operation": "revoke", "grant_id": str(uuid4())}
+    for invalid in ({**read, "operation": "revoke"}, {**revoke, "grant_id": ""},
+                    {**revoke, "grant_id": 12}, {**revoke, "operation": "grant"},
+                    {**revoke, "operation": "respawn"}, {**revoke, "target": "another"}):
+        assert (await api.post("control", instance=host["instance"], command=invalid)).status_code == 422
+    once = {"action": "run_once", "flow": "briefing"}
+    for extra in ({"method": "meta/run_flow"}, {"params_json": {}}, {"time": "12:00"},
+                  {"review_id": str(uuid4())}, {"member": "another:main"}, {"flow": 1}):
+        assert (await api.post("control", instance=host["instance"], command={**once, **extra})).status_code == 422
+    assert (await api.post("control", instance=str(uuid4()), command=once)).status_code == 409
+    # Preserve the original JSON, including duplicates, for the host's strict parser.
+    for command in (history, fingerprints, check, revoke, {**read, "operation": "grant"}, once, {**once, "params_json": '{"text":"a","text":"b"}'},
+                    {"action": "delivery", **output}, {"action": "publish", **output},
+                    {"action": "run_status", "run_id": output["run_id"]},
+                    {"action": "run_results", "run_id": output["run_id"]},
+                    {"action": "console"}, {"action": "controls"}, {"action": "confirm", "review_id": str(uuid4())},
+                    {"action": "daily", "time": "09:45", "timezone": "Europe/Stockholm", "flow": "briefing",
+                     "params_json": '{"a":1,"a":2}'}):
+        api.client.control.side_effect = [host, {"result": "native"}]
+        response = await api.post("control", instance=host["instance"], command=command)
+        assert response.json() == {"result": "native"}
+        forwarded = {**command, "origin": ORIGIN} if command["action"] == "console" else command
+        api.client.control.assert_awaited_with(api.selection["sha256"], forwarded, host["instance"])
+
+
+async def _after_stop(api):
+    async with asyncio.timeout(2):
+        while (status := (await api.get()).json())["status"] == "stopping":
+            await asyncio.sleep(0)
+        return status
+
+
+async def test_deployment_view_retains_an_open_setup_for_the_same_team(api):
+    host = await _deploy(api)
+    api.client.control.side_effect = [host, {"status": "stopped", "instance": host["instance"]}]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "stopped"
+
+    query = {**api.selection, "view": "deployment"}
+    review = (await api.post("plan")).json()
+    assert review["status"] == "review"
+    response = await api.http.get(api.state["id"], params=query)
+    assert response.json() == {**api.selection, "status": "stopped", "setup_pending": True}
+    assert (await api.get()).json() == review
+    api.client.control.return_value = host
+    assert (await api.http.get(api.state["id"], params=query)).json() == {
+        **api.selection, "status": "running", "instance": host["instance"], "setup_pending": True}
+    assert (await api.get()).json() == review
+    assert (await api.post("stop_for_setup", instance=host["instance"])).status_code == 409
+    assert not api.app.state.browser._stopping
+    api.plan.close.assert_not_called()
+    api.plan.setup.assert_not_called()
+    assert (await api.post("cancel", review_id=review["review_id"])).json()["status"] == "idle"
+
+
+async def test_deployment_view_requires_exact_launch_and_keeps_historical_status(api):
+    identity = api.state["id"]
+    query = {**api.selection, "view": "deployment"}
+    assert (await api.http.get(identity, params=query)).status_code == 409
+    api.client.control.assert_not_called()
+    host = await _deploy(api)
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    api.store.save(api.state, 1)
+    api.client.control.reset_mock()
+    for guide, params in ((other["id"], query), (identity, {**query, "version": 2}),
+                          (identity, {**query, "sha256": "0" * 64})):
+        assert (await api.http.get(guide, params=params)).status_code == 409
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    expected = {**api.selection, "status": "running", "instance": host["instance"]}
+    assert (await api.http.get(identity, params=query)).json() == expected
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.post("plan", version=2)).json()["status"] == "review"
+    api.client.control.return_value = host
+    assert (await api.http.get(identity, params=query)).json() == expected
+    api.client.control.return_value = {**host, "launch": str(uuid4())}
+    assert (await api.http.get(identity, params=query)).json() == {**api.selection, "status": "unavailable"}
+
+
+async def test_deployment_view_neither_advertises_nor_removes_a_closed_setup(api):
+    host = await _deploy(api)
+    identity = api.state["id"]
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.post("plan")).json()["status"] == "review"
+    review = api.app.state.browser._reviews[identity]
+    api.plan.closed = True
+    response = await api.http.get(identity, params={**api.selection, "view": "deployment"})
+    assert response.json()["status"] == "unconfirmed" and "setup_pending" not in response.json()
+    assert api.app.state.browser._reviews[identity] is review
+
+
+async def test_deployment_view_is_only_for_an_exact_management_get(api, authenticated):
+    http, endpoint = authenticated
+    query = {**api.selection, "view": "deployment"}
+    for params in ({"view": "deployment"}, {**query, "view": ""}, {**query, "view": "review"},
+                   {**query, "extra": "x"}, [*query.items(), ("view", "deployment")],
+                   [*query.items(), ("view", "review")], [*query.items(), ("version", 1)]):
+        assert (await http.get(endpoint, params=params)).status_code == 422
+    assert (await http.get(endpoint + "/providers", params=query)).status_code == 422
+    assert (await http.post(endpoint, json={**query, "action": "plan"})).status_code == 422
+    response = await http.post(endpoint, params={"view": "deployment"}, json={**api.selection, "action": "plan"})
+    assert response.status_code == 422
+    api.client.control.assert_not_called()
+    api.client.plan.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["stop", "stop_for_setup"])
+async def test_stop_waits_for_native_status_without_holding_browser_request(api, action):
+    host = await _deploy(api)
+    stop = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        assert digest == api.selection["sha256"]
+        if command == {"action": "status"}:
+            return {"status": "absent"} if stopped.is_set() else host
+        assert command == {"action": "stop"} and instance == host["instance"]
+        await stop.wait()
+        stopped.set()
+        return {"status": "stopped", "instance": instance}
+
+    api.client.control.side_effect = control
+    assert (await api.post(action, instance=host["instance"], public_search="sensitive")).status_code == 422
+    response = await asyncio.wait_for(api.post(action, instance=host["instance"]), 2)
+    assert response.json() == {**api.selection, "status": "stopping"}
+    assert (await api.get()).json()["status"] == "stopping"
+    assert (await api.post("stop", instance=host["instance"])).status_code == 409
+    stop.set()
+    await asyncio.wait_for(stopped.wait(), 2)
+    assert (await _after_stop(api))["status"] == "stopped"
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "stopped"
+    # A later launch has no receipt, even if an earlier launch stopped cleanly.
+    api.plan.deploy.reset_mock()
+    await _deploy(api)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "unconfirmed"
+
+
+async def test_transport_failure_never_exposes_process_details(api):
+    api.client.control.side_effect = ColonyError("unconfirmed")
+    assert (await api.get()).json() == {**api.selection, "status": "unavailable"}
+    api.client.control.side_effect = None
+    api.client.plan.side_effect = OSError("private process details")
+    response = await api.post("plan")
+    assert response.status_code == 409 and "private" not in response.text
+
+
+async def test_native_refusal_cannot_create_a_deployment(api):
+    review = (await api.post("plan")).json()
+    api.plan.deploy.side_effect = ColonyError("Finish setup first.")
+    response = await api.post("deploy", review_id=review["review_id"])
+    assert response.status_code == 409
+    assert (await api.get()).json() == review
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+async def test_edit_during_native_approval_prevents_launch(api):
+    review = (await api.post("plan")).json()
+
+    async def launch(identifier, *, before_launch):
+        api.store.save(api.state, 1)
+        await before_launch()
+        pytest.fail("Stale approval must not reach host startup")
+
+    api.plan.deploy.side_effect = launch
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+@pytest.fixture
+async def authenticated(api, monkeypatch):
+    from launchkit import colony_browser_session, server
+
+    session = colony_browser_session.ColonyBrowserSession(8787, api.store.root)
+    ticket = None
+
+    async def opener(path):
+        nonlocal ticket
+        ticket = re.search(r"#forge-colony=([A-Za-z0-9_-]{43})", path.read_text())[1]
+        return True
+
+    monkeypatch.setattr(colony_browser_session, "_open_file", opener)
+    monkeypatch.setattr(server.app.state, "colony_browser", session, raising=False)
+    monkeypatch.setattr(server.app.state, "browser_colony", api.app.state.browser, raising=False)
+    monkeypatch.setattr(server, "guide", SimpleNamespace(store=api.store))
+    endpoint = f"/api/guide/{api.state['id']}/colony"
+    try:
+        await session.open_when_ready(SimpleNamespace(started=True))
+        transport = httpx.ASGITransport(app=server.app, client=("127.0.0.1", 1234))
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN}) as http:
+            assert (await http.post(endpoint, json={**api.selection, "action": "plan"})).status_code == 403
+            assert (await http.get(endpoint + "/providers", params=api.selection)).status_code == 403
+            exchange = await http.post("/api/colony/session", headers={"X-Forge-Colony": ticket})
+            assert exchange.status_code == 200
+            http.headers["X-Forge-Colony"] = exchange.json()["session"]
+            yield http, endpoint
+    finally:
+        session.close()
+
+
+async def test_authenticated_server_routes_bound_review_to_console(api, authenticated):
+    http, endpoint = authenticated
+    response = await http.post(endpoint, json={**api.selection, "action": "plan"})
+    assert response.headers["cache-control"] == "no-store"
+    review_id = response.json()["review_id"]
+    decision = {**api.selection, "review_id": review_id}
+    api.plan.setup.return_value = {"result": {}}
+    response = await http.post(endpoint, json={**decision, "action": "setup", "command": {"action": "skip"}})
+    assert response.json()["review_id"] == review_id
+    api.plan.setup.assert_awaited_once_with({"action": "skip"})
+    response = await http.post(endpoint, json={**decision, "action": "deploy"})
+    assert response.json()["status"] == "starting"
+    instance = str(uuid4())
+    host = {"status": "running", "instance": instance, "launch": api.plan.deploy.await_args.args[0]}
+    handoff = {"action": "http://127.0.0.1:3000/admit", "ticket": "private"}
+    api.client.control.side_effect = [host, host, handoff]
+    status = await http.get(endpoint, params=api.selection)
+    assert status.json() == {**api.selection, "status": "running", "instance": instance}
+    response = await http.post(endpoint, json={**api.selection, "action": "control", "instance": instance,
+                                               "command": {"action": "console"}})
+    api.client.control.assert_awaited_with(api.selection["sha256"], {"action": "console", "origin": ORIGIN}, instance)
+    assert response.json() == handoff and response.headers["cache-control"] == "no-store"
+
+
+async def test_model_edit_retires_only_obsolete_review_of_this_guide(api, authenticated):
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    identity = api.state["id"]
+    settings = {"host_configured": False, "providers": []}
+    api.client.providers = AsyncMock(return_value=settings)
+    api.client.save_provider = AsyncMock(return_value=settings)
+    stale = (await api.post("plan")).json()
+    api.store.save(api.state, 1)  # new Guide revision, identical exported bytes
+    current = {**api.selection, "version": 2}
+    edit = {**current, "provider": "openai", "api_key": "private"}
+    assert (await http.get(url, params=current)).status_code == 200
+    assert (await http.post(url, json={**edit, "version": 1})).status_code == 409
+    assert (await http.post(url, json={**edit, "sha256": "0" * 64})).status_code == 409
+    api.plan.close.assert_not_called()
+    api.client.save_provider.assert_not_called()
+
+    assert (await http.post(url, json=edit)).json() == {**current, **settings}
+    api.plan.close.assert_awaited_once()
+    assert identity not in api.app.state.browser._reviews
+    api.client.save_provider.assert_awaited_once()
+    assert (await api.post("deploy", version=2, review_id=stale["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    assert (await api.http.post(other["id"], json={**api.selection, "action": "plan"})).status_code == 200
+    assert (await http.post(url, json=edit)).status_code == 409
+    api.plan.close.assert_awaited_once()
+    api.client.save_provider.assert_awaited_once()
+
+
+async def test_private_destination_provider_route(api, authenticated):
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    row = {"provider": "openai", "configured": True, "editable": True, "source": "saved"}
+    api.client.providers = AsyncMock(return_value={"host_configured": False, "providers": [row]})
+    private = {"host_configured": False, "providers": [{**row, "api_key": "private"}], "secret": "private"}
+    api.client.save_provider = AsyncMock(return_value=private)
+    api.client.remove_provider = AsyncMock(return_value=private)
+    expected = {**api.selection, "host_configured": False, "providers": [row]}
+    assert (await http.get(url)).status_code == 422
+    assert (await http.get(url, params=api.selection)).json() == expected
+    team = api.client.providers.await_args.args[0]
+    assert team.content == api.content
+    body = {**api.selection, "provider": "openai"}
+    save = {**body, "api_key": "private"}
+    for data in ({}, body, {**body, "remove": 1}, {**save, "remove": True}, {**save, "provider": "OTHER"},
+                 {**save, "api_key": 5}, {**save, "api_key": ""}, {**save, "api_key": "x" * 40_000}):
+        response = await http.post(url, json=data)
+        assert response.status_code == 422 and "private" not in response.text
+    assert (await http.post(url, json={**save, "version": 2})).status_code == 409
+    assert (await http.post(url, json={**save, "sha256": "0" * 64})).status_code == 409
+    api.client.save_provider.assert_not_called()
+    response = await http.post(url, json=save)
+    assert response.json() == expected and response.headers["cache-control"] == "no-store"
+    api.client.save_provider.assert_awaited_once_with(team, "openai", "private")
+    assert (await http.post(url, json={**body, "remove": True})).json() == expected
+    api.client.remove_provider.assert_awaited_once_with(team, "openai")
+    assert api.store.get(api.state["id"]) == api.state
+    await api.post("plan")
+    assert (await http.post(url, json=save)).status_code == 409
+    host = await _deploy(api)
+    assert (await http.post(url, json=save)).status_code == 409
+    for status in (host, {**host, "status": "stopping"}, {"status": "unavailable"}):
+        api.client.control.return_value = status
+        assert (await http.post(url, json=save)).status_code == 409
+    api.client.save_provider.assert_awaited_once()
+
+
+async def test_authenticated_provider_changes_are_private_to_the_destination(api, authenticated, monkeypatch):
+    from launchkit.colony_client import ColonyClient
+
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    root = api.store.root
+    client = ColonyClient(root, root / "unused", None, colony_env={"HOME": str(root)})
+    monkeypatch.setattr(client, "control", api.client.control)
+    monkeypatch.setattr(api.app.state.browser, "_client", client)
+    current = await http.get(url, params=api.selection)
+    [row] = current.json()["providers"]
+    assert row["editable"] and not row["configured"]
+    body = {**api.selection, "provider": row["provider"]}
+    saved = await http.post(url, json={**body, "api_key": "test-destination-only"})
+    assert saved.json()["providers"] == [{**row, "configured": True, "source": "saved"}]
+    assert "test-destination-only" not in saved.text
+    assert not (root / "provider-settings.json").exists()
+    assert api.store.get(api.state["id"]) == api.state
+    removed = await http.post(url, json={**body, "remove": True})
+    assert removed.json() == current.json()
+
+
+async def test_startup_waits_for_host_and_rechecks_after_early_exit(api):
+    host = await _deploy(api)
+    api.client.control.side_effect = ColonyError("Busy")
+    assert (await api.get()).json()["status"] == "starting"
+    api.exited.set()
+    assert (await api.get()).json()["status"] == "unavailable"
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "failed"
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+
+
+async def test_late_host_still_owns_its_launch_after_poll_deadline(api):
+    host = await _deploy(api)
+    start = api.app.state.browser._starting[api.selection["sha256"]]
+    start.deadline = 0
+    status = (await api.get()).json()
+    assert status["status"] == "unavailable" and "still running" in status["detail"]
+    assert (await api.post("plan")).status_code == 409
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+    assert not api.app.state.browser._starting
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    (41, "launch receipt"), (42, "model settings"), (43, "service setup"),
+    (44, "changed after review"), (-9, "exited"), (1, "exited"), (0, "exited"),
+])
+async def test_launch_hints_require_an_exited_process_and_absent_host(api, code, message):
+    host = await _deploy(api)
+    api.exited.returncode = code
+    assert (await api.get()).json()["status"] == "starting"
+    api.exited.set()
+    status = (await api.get()).json()
+    assert status["status"] == "failed" and message in status["detail"]
+    api.client.control.return_value = host
+    confirmed = (await api.get()).json()
+    assert confirmed["status"] == "running" and "detail" not in confirmed
+
+
+async def test_deploy_cannot_replace_a_host_that_started_during_review(api):
+    review = (await api.post("plan")).json()
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+@pytest.mark.parametrize("reply", [
+    ColonyError("Lost the stop response"), {"status": "stopped"}, {"status": "stopped", "instance": str(uuid4())},
+    {"status": "stopping"}, {"error": "no confirmation"},
+])
+async def test_absent_host_without_exact_stop_receipt_is_unconfirmed_and_recoverable(api, reply):
+    host = await _deploy(api)
+    api.client.control.side_effect = [host, reply]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "unconfirmed"
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "unconfirmed"
+    assert (await api.post("plan")).json()["status"] == "review"
+    api.plan.deploy.assert_awaited_once()
+
+
+async def test_failed_stop_allows_retry_only_for_running_instance(api):
+    host = await _deploy(api)
+    api.client.control.return_value = host
+    api.client.control.side_effect = [host, ColonyError("not confirmed")]
+    await api.post("stop", instance=host["instance"])
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    result = (await api.get()).json()
+    assert result["status"] == "running" and "not confirmed" in result["detail"]
+    assert (await api.post("stop", instance=str(uuid4()))).status_code == 409
+    api.client.control.side_effect = [host, {"status": "stopped", "instance": host["instance"]}]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.get()).json()["status"] == "stopped"
+
+
+async def test_same_version_operation_at_launch_record_fences_deployment(api, monkeypatch):
+    review = (await api.post("plan")).json()
+    database = api.store._database
+
+    @contextmanager
+    def concurrent_operation():
+        GuideStore(api.store.root).save_operation(api.state["id"], {"status": "running"})
+        with database() as db:
+            yield db
+
+    monkeypatch.setattr(api.store, "_database", concurrent_operation)
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+async def test_pending_host_command_does_not_hold_up_another_team_or_stop(api):
+    host = await _deploy(api)
+    blueprint = api.state["blueprint"]
+    alternate = {**blueprint, "project": {**blueprint["project"], "slug": "other-desk"}}
+    other = api.store.create({"blueprint": alternate, "status": "ready"})
+    selection = {"version": 1, "sha256": hashlib.sha256(export_team(alternate)).hexdigest()}
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            return host if digest == api.selection["sha256"] else {"status": "absent"}
+        if command["action"] == "stop":
+            return {"status": "stopped", "instance": instance}
+        entered.set()
+        await finish.wait()
+        return {"result": "done"}
+
+    api.client.control.side_effect = control
+    task = asyncio.create_task(api.post("control", instance=host["instance"],
+                                       command={"action": "confirm", "review_id": str(uuid4())}))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            assert (await api.http.get(other["id"], params=selection)).json()["status"] == "idle"
+            assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    finally:
+        finish.set()
+        result = await task
+    assert result.json() == {"result": "done"}
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+
+
+async def test_closing_forge_during_stop_preserves_uncertainty(api):
+    host = await _deploy(api)
+    entered = asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            return host
+        entered.set()
+        await asyncio.Future()
+
+    api.client.control.side_effect = control
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.wait_for(entered.wait(), 2)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "unconfirmed"
+
+async def test_account_lookup_stays_in_setup_and_never_binds_or_persists_the_reply(api):
+    plan_id = (await api.post("plan")).json()["review_id"]
+    command = {"action": "lookup_account", "url": "https://maps.example/mcp", "confirm": "sign in maps.example"}
+    for patch in ({"account": "other"}, {"callback": "other"}, {"confirm": True}, {"operation": "read"}, {"inputs": []}):
+        assert (await api.post("setup", review_id=plan_id, command={**command, **patch})).status_code == 422
+    api.plan.setup.assert_not_called()
+    result = {
+        "url": command["url"],
+        "account": "verified-operator",
+        "operations": ["get_map"],
+        "inputs": [{"operation": "get_map", "fields": [{"name": "map_region", "type": "string", "required": True}]}],
+    }
+    api.plan.setup.return_value = {"services": api.plan.services, "result": result}
+    response = await api.post("setup", review_id=plan_id, command=command)
+    assert response.status_code == 200 and response.json()["result"] == result
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()
+    saved = (await api.get()).text
+    assert "verified-operator" not in saved and "map_region" not in saved
+    assert api.store.get(api.state["id"]) == api.state

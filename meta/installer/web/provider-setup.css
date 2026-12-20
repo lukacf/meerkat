@@ -99,6 +99,8 @@
 .setup-provider-configured-label > span, .setup-provider-configured-label > strong { display: block; }
 .setup-provider-configured-label > strong { margin-top: 3px; overflow-wrap: anywhere; font-size: 12px; }
 .setup-provider-model { display: flex; flex-wrap: wrap; gap: 3px 10px; margin: 2px 0 0; color: var(--setup-muted); font-size: 12px; line-height: 1.5; }
+.setup-provider[data-browser-colony] .setup-provider-model { display: flex; margin-left: 0; max-width: none; }
+.setup-provider[data-browser-colony] .setup-provider-picker { grid-template-columns: minmax(0, 1fr); }
 .setup-provider-model strong { color: var(--setup-ink); overflow-wrap: anywhere; font-weight: 500; margin-inline-start: 6px; }
 .setup-provider-key-help { margin: 0; border-top: 1px solid #e4e1d9; padding-top: 10px; color: #6b6a64; font-size: 12px; line-height: 1.55; }
 .setup-provider-key-help > summary { width: fit-content; padding: 4px 0; cursor: pointer; color: #45443f; }

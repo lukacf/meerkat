@@ -28,7 +28,7 @@ From a trusted Meerkat checkout, run the following in an interactive
 terminal on a private Linux or macOS computer.
 
 ```sh
-./meta/installer/meta-forge serve --colony
+./meta/installer/meta-forge serve --colony --terminal
 ```
 
 Forge prepares the local Python environment and web UI, builds the Guide's

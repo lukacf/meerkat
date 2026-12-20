@@ -36,6 +36,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     let value;
     try {
       if (params?.name === tool.name && args && typeof args === "object" && !Array.isArray(args)) {
+        if (invoke.checkSource && !invoke.checkSource(args)) {
+          reply(id, { result: { isError: true, content: [{ type: "text",
+            text: "No file written. Use null in every Source cell to copy the reviewed text in order, one row per line. To repeat the first line as Heading, also use null in Heading and omit the heading row. Keep the same snapshot."
+          }] } });
+          continue;
+        }
         value = invoke(args);
       }
     } catch {

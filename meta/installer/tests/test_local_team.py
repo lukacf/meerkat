@@ -67,6 +67,18 @@ async def accepted(client, proposal):
     return saved
 
 
+async def test_browser_acceptance_separates_local_review_from_application_packaging(client, proposal):
+    server.guide.local_colony_browser = lambda: True
+    response = await client.post(f"/api/guide/{proposal['id']}/apply", json={"version": proposal["version"]})
+    assert response.status_code == 200
+    state = server.guide.store.get(proposal["id"])
+    assert (await server.guide.package_availability(state))["available"] is False
+    message = state["messages"][-1]["text"]
+    assert "Connect services or manage colony" in message and "when to deploy" in message
+    assert "optional application package" in message
+    assert "compatible host" not in message
+
+
 def endpoint(state):
     return f"/api/guide/{state['id']}/local-team"
 
@@ -112,14 +124,15 @@ def test_finder_rejects_inconsistent_launch_choices(selection):
         local_team.Finder.selected(*selection)
 
 
-async def test_guide_checks_the_same_export_as_local_review(accepted, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["local_colony_terminal", "local_colony_browser"])
+async def test_guide_checks_the_same_export_as_local_review(accepted, tmp_path, monkeypatch, mode):
     from launchkit.architect import ArchitectService
 
     architect = ArchitectService(tmp_path)
     request = {"blueprint": accepted["blueprint"]}
     baseline = await architect.validate(request)
     assert baseline["valid"]
-    architect.guide_context = {"local_colony_terminal": True}
+    architect.guide_context = {mode: True}
     local = await architect.validate(request)
     assert local["checks"][:-1] == baseline["checks"]
     assert local["checks"][-1]["label"] == "Local colony export"
@@ -134,7 +147,7 @@ async def test_guide_checks_the_same_export_as_local_review(accepted, tmp_path, 
     oversized = await architect.validate(request)
     assert oversized["valid"]
     assert oversized["checks"][-1]["status"] == "unavailable"
-    assert "terminal review limit" in oversized["checks"][-1]["detail"]
+    assert "local review limit" in oversized["checks"][-1]["detail"]
 
 
 async def test_terminal_gets_exact_reviewed_bytes_before_admission_ends(client, terminal, accepted, monkeypatch):
@@ -217,7 +230,7 @@ async def test_terminal_size_limit_applies_to_both_preview_and_admission(client,
     preview = await client.post("/api/blueprint/validate", json=plan)
     assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
     assert preview.json()["portable_team_sha256"] == selection(accepted)["sha256"]
-    assert "terminal review limit" in preview.json()["local_team_unavailable"]
+    assert "local review limit" in preview.json()["local_team_unavailable"]
     response = await client.post(endpoint(accepted), json=selection(accepted))
     assert response.status_code == 409 and terminal.pending is None
 

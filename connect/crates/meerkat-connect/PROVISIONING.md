@@ -72,17 +72,22 @@ removes the mirror names, stages from the held files and checks the XLSX.
 ## From research to a reviewable release
 
 A host with `remote-mcpb` can use
-[`acquisition::preview`](src/provisioning/acquisition/preview.rs) when a
-proposal has a `bundle`. The agent supplies only untrusted evidence for
-one release and one operation. Keep a missing lead absent when constructing
-a Rust `Proposal` by setting `bundle: None`. The wire field is optional.
+[`acquisition::preview`](src/provisioning/acquisition/preview.rs) to review
+one Node MCPB release and one operation. Keep the original proposal intact.
 
-- Verify the proposed URL and release independently. Pass the original
-  proposal and a trusted archive digest to `Release::checked`. Call
-  `fetch` only if the host authorizes this network request, or open a
+- When the proposal includes a `bundle`, verify the URL, release and input
+  schema independently. Pass the proposal and a trusted archive digest to
+  `Release::checked`.
+- When the agent provided only a citation and operation, leave `bundle`
+  and `public_read` absent. The host can supply an independently verified
+  `BundleLead` with the archive URL, SHA-256 and public input schema via
+  `Release::from_citation`. This cannot replace an existing bundle or
+  turn a fixed public read into a software installation.
+- Call `fetch` only if the host authorizes this network request, or open a
   local mirror. Never follow the citation as an installation command.
-- On a blocking worker call `inspect` with the file. Inspect the inventory,
-  manifest, public settings and platform requirements. The same Toolkit
+- On a blocking worker call `inspect` with the file. Review the input schema
+  in `Preview::evidence()`, inventory, manifest, public settings and platform
+  requirements. The same Toolkit
   launch rules apply during preview and staging. Review the actual software
   and the proposed operation's behavior independently.
 - Call `Preview::draft` with the host's verified publisher and license,
@@ -210,6 +215,26 @@ This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
+
+### Collect registry recommendations
+
+With `remote-mcpb`, give each standalone session its own
+`provisioning::research::registry::Registry`. Mount it with
+`ConnectorTools::with_registry_search`. Add
+`with_registry_recommendations` with a `RegistryRecommendationSink` to
+let the agent recommend observed servers and packages for inspection.
+Both options are required. Before revealing private details, call
+`Registry::finish` to block new registry searches. This leaves earlier
+listings available for review. Close Exa separately with `Exa::finish`
+if enabled. Requests already in flight can still complete on either route.
+
+The sink receives the registry’s exact listing, the agent’s public need
+and rationale, and the session, run and call IDs. Deduplicate those IDs
+across all suggestion kinds. Check `PackageListing::conflicts_with`
+against the latest `Registry::packages()` before showing a recommendation.
+A later search can reveal conflicting checksums for the same URL.
+Treat the listing and recommendation as unverified. Keep publisher checks,
+software approval, launch and access decisions separate.
 
 ### Make host setup options discoverable
 

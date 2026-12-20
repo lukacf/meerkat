@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - 'meta/installer/**'
+      - 'connect/crates/meerkat-connect/examples/workbook/xlsx.mjs'
       - 'meta/console/**'
       - 'meta/packages/console-core/**'
       - 'meta/packages/console-components/**'

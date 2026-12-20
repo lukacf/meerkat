@@ -93,7 +93,9 @@ Set `ModelCapabilities::google_backend_scope` to `None` in existing
 literals to preserve the previous Google route policy. Update custom
 turn drivers for the run ID on `TurnExecutionEffect::CheckCompaction`
 and the new boundary and extraction events. Rebuild any numeric effect
-tables from the new declarations.
+tables from the new declarations. If you store effect numbers outside
+Meerkat, decode existing records with their original schema before migrating
+them. The same number can now refer to a [different effect](https://github.com/lukacf/meerkat/blob/v0.9.29/CHANGELOG.md#L78-L87).
 
 If you implement a schedule store, verify that a refill and its replacement
 occurrence cannot both disappear from the same wake calculation. Return
@@ -107,7 +109,8 @@ correct any reported fault and rerun the dry run before applying changes.
 
 ### Meta memory and retries
 
-Upgrade the Meta gateway and SDKs together. If the gateway cannot measure
+Upgrade the Meta gateway and SDKs together. The 0.9.28 Python and TypeScript
+SDKs reject records with either of the new usage statuses. If the gateway cannot measure
 or read a memory revision's lifetime counts, `usage` now contains only
 `status` and `turn_injections`. Check for `unmeasured` or `unreadable`
 before ranking records. Python returns `None` and TypeScript returns

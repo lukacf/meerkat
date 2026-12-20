@@ -91,17 +91,27 @@ Scheduling is owned by Meerkat's `ScheduleService`. See [Scheduling](/concepts/s
 
 ## Startup health
 
-`ModuleHealthState` has five values:
+`ModuleStartMachine` owns one installation, from the first process start or tool probe through publication or refusal. Discovery, `spawn_member` and reconciliation all report the same five health states.
 
 | State | Meaning during startup supervision |
 |-------|------------------------------------|
 | `Starting` | Startup or MCP probing began |
-| `Healthy` | The generic boundary yielded its first valid event, or the MCP tool probe succeeded |
-| `Failed` | A startup attempt or MCP probe failed |
+| `Healthy` | The attempt succeeded. A final `Healthy` means the runtime installed it. An intermediate `Healthy` can precede an `Always` restart |
+| `Failed` | A start, tool probe or retirement failed |
 | `Restarting` | A generic subprocess retry is about to run |
-| `Stopped` | Startup ended without a live module |
+| `Stopped` | This installation ended without publishing its candidate |
 
-Each `ModuleHealthTransition` records `module_id`, optional `from` state, `to` state, and attempt number. Transitions are retained in `SupervisorReport`; they are not emitted as `health_transition` unified events.
+Each `ModuleHealthTransition` records `module_id`, optional `from` state, `to` state, and attempt number. Read these transitions in `SupervisorReport`. A `Starting` entry has attempt zero. The first call is attempt one.
+
+After shutdown, `spawn_member` and `reconcile_modules` return `RuntimeMutationError::Stopped` before changing discovery, probing tools or launching a process. Cleanup can still progress. Use a new runtime to start modules again.
+
+An attempt with unconfirmed cleanup ends that start, even with retries left. An explicit spawn or reconciliation for the same module checks the retained process owner before starting again. While the child remains there the call returns `ProcessBoundaryError::CleanupUnconfirmed` and records a warning without logging a new attempt. Other modules can start independently.
+
+With a direct `MetaRuntimeHandle`, call `progress_module_cleanup()` until you receive the child's reap confirmation. With `UnifiedRuntime` (including `meta/spawn_member` and `meta/reconcile`), each explicit request that would start the module first advances its cleanup once without waiting. If cleanup is still pending, retry the request later. The host never schedules an automatic restart after an unconfirmed stop.
+
+An `Always` restart that cannot confirm its previous attempt stopped discards the candidate. A ready event from before that stop cannot prove the process survived it.
+
+When replacing a module, the supervisor waits for the previous child to stop before publishing the replacement. If the previous child cannot stop, the runtime keeps it, discards the candidate and records `Failed` followed by `Stopped` for the attempted installation. The replacement's ready event stays unpublished. Any child whose cleanup is still unconfirmed remains visible through `module_cleanup_observation()`.
 
 A successful MCP probe emits `event_type: "mcp.ready"` with the discovered tool names. A terminal startup error emits `event_type: "supervisor.warning"` with the error payload. The `ModulesStarted` lifecycle stage means startup attempts have completed, not that every module is healthy.
 

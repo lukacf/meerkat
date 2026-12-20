@@ -144,6 +144,60 @@ impl MetaRuntimeHandle {
         modules: Vec<String>,
         timeout: Duration,
     ) -> Result<usize, RuntimeMutationError> {
+        self.module_edits(None)?.reconcile(modules, timeout)
+    }
+
+    pub fn spawn_member(
+        &mut self,
+        module_id: &str,
+        timeout: Duration,
+    ) -> Result<(), RuntimeMutationError> {
+        self.module_edits(None)?.spawn(module_id, timeout)
+    }
+
+    // Only the runtime can admit a new installation. The exclusive borrow
+    // spans discovery edits, every attempt and publication. Shutdown cannot
+    // interleave, and a waiter arriving after shutdown cannot reopen intake.
+    pub(crate) fn module_edits(
+        &mut self,
+        report_reap: Option<fn(ModuleCleanupReapedProcess)>,
+    ) -> Result<ModuleEdits<'_>, RuntimeMutationError> {
+        if !self.running {
+            return Err(RuntimeMutationError::Stopped);
+        }
+        Ok(ModuleEdits {
+            report_reap,
+            config: &mut self.config,
+            options: &self.runtime_options,
+            events: &mut self.merged_events,
+            slots: ModuleSlots {
+                loaded: &mut self.loaded_modules,
+                live: &mut self.live_children,
+                retained: &mut self.retained_cleanup,
+                transitions: &mut self.supervisor_report.transitions,
+            },
+        })
+    }
+}
+
+/// A borrow from a running host. Bootstrap constructs its initial slots
+/// before there is a runtime handle to borrow.
+pub(crate) struct ModuleEdits<'a> {
+    // The unified host owns cleanup on behalf of its callers. Direct handle
+    // users collect their own receipts with progress_module_cleanup().
+    report_reap: Option<fn(ModuleCleanupReapedProcess)>,
+    config: &'a mut MetaConfig,
+    options: &'a RuntimeOptions,
+    events: &'a mut Vec<EventEnvelope<UnifiedEvent>>,
+    slots: ModuleSlots<'a>,
+}
+
+impl ModuleEdits<'_> {
+    pub(crate) fn reconcile(
+        &mut self,
+        modules: Vec<String>,
+        timeout: Duration,
+    ) -> Result<usize, RuntimeMutationError> {
         for module_id in &modules {
             if self
                 .config
@@ -160,16 +214,16 @@ impl MetaRuntimeHandle {
         self.config.discovery.modules = modules.clone();
         let mut added = 0_usize;
         for module_id in modules {
-            if self.loaded_modules.contains(&module_id) {
+            if self.slots.loaded.contains(&module_id) {
                 continue;
             }
-            self.spawn_member(&module_id, timeout)?;
+            self.spawn(&module_id, timeout)?;
             added += 1;
         }
         Ok(added)
     }
 
-    pub fn spawn_member(
+    pub(crate) fn spawn(
         &mut self,
         module_id: &str,
         timeout: Duration,
@@ -191,32 +245,21 @@ impl MetaRuntimeHandle {
             .iter()
             .find(|data| data.module_id == module_id);
 
-        let mut result = supervise_module_start(module, pre_spawn, timeout, &self.runtime_options);
-        self.supervisor_report
-            .transitions
-            .append(&mut result.transitions);
-        for process in result.retained.drain(..) {
-            self.retained_cleanup.retain(process);
+        // Only progress an existing owner before an explicit start. The
+        // supervisor still decides whether a fresh attempt is admissible.
+        if let Some(report) = self.report_reap {
+            for receipt in self.slots.retained.progress_matching(Some(module_id)) {
+                report(receipt);
+            }
         }
 
-        if let Some(error) = result.terminal_error.clone() {
-            insert_event_sorted(
-                &mut self.merged_events,
-                supervisor_warning_event(module_id, &error),
-            );
-        }
-
-        let Some(event) = result.event else {
-            return Err(RuntimeMutationError::Runtime(
-                result
-                    .terminal_error
-                    .unwrap_or(RuntimeBoundaryError::Process(
-                        ProcessBoundaryError::EmptyOutput,
-                    )),
-            ));
-        };
-        let module_is_mcp = module_uses_mcp(module, pre_spawn);
-
+        let start = self
+            .slots
+            .supervise_module_start(module, pre_spawn, timeout, self.options);
+        let event = start.map_err(|refused| {
+            insert_event_sorted(self.events, refused.warning);
+            RuntimeMutationError::Runtime(refused.error)
+        })?;
         if !self
             .config
             .discovery
@@ -226,266 +269,308 @@ impl MetaRuntimeHandle {
         {
             self.config.discovery.modules.push(module_id.to_string());
         }
-
-        if !module_is_mcp {
-            let Some(mut child) = result.child else {
-                return Err(RuntimeMutationError::Runtime(
-                    result
-                        .terminal_error
-                        .unwrap_or(RuntimeBoundaryError::Process(
-                            ProcessBoundaryError::EmptyOutput,
-                        )),
-                ));
-            };
-            if let Some(mut existing_child) = self.live_children.remove(module_id)
-                && let Err(err) = existing_child
-                    .terminate(self.runtime_options.supervisor_test_force_terminate_failure)
-            {
-                self.live_children
-                    .insert(module_id.to_string(), existing_child);
-
-                let mut error_message =
-                    format!("failed to terminate existing child before respawn: {err}");
-                if let Err(replacement_err) = child.terminate(false) {
-                    error_message.push_str(&format!(
-                        "; failed to terminate replacement child after aborted respawn: {replacement_err}"
-                    ));
-                    // The old child stays live above; the unconfirmed
-                    // replacement stays owned as retained cleanup.
-                    self.retained_cleanup.retain(child);
-                }
-                let runtime_error =
-                    RuntimeBoundaryError::Process(ProcessBoundaryError::Io(error_message));
-                insert_event_sorted(
-                    &mut self.merged_events,
-                    supervisor_warning_event(module_id, &runtime_error),
-                );
-                return Err(RuntimeMutationError::Runtime(runtime_error));
-            }
-            self.loaded_modules.insert(module_id.to_string());
-            self.live_children.insert(module_id.to_string(), child);
-            insert_event_sorted(&mut self.merged_events, event);
-            return Ok(());
-        }
-
-        if let Some(mut existing_child) = self.live_children.remove(module_id)
-            && let Err(err) = existing_child
-                .terminate(self.runtime_options.supervisor_test_force_terminate_failure)
-        {
-            self.live_children
-                .insert(module_id.to_string(), existing_child);
-            let runtime_error = RuntimeBoundaryError::Process(ProcessBoundaryError::Io(format!(
-                "failed to terminate existing child before MCP respawn: {err}"
-            )));
-            insert_event_sorted(
-                &mut self.merged_events,
-                supervisor_warning_event(module_id, &runtime_error),
-            );
-            return Err(RuntimeMutationError::Runtime(runtime_error));
-        }
-
-        self.loaded_modules.insert(module_id.to_string());
-        insert_event_sorted(&mut self.merged_events, event);
+        insert_event_sorted(self.events, event);
         Ok(())
     }
 }
 
-pub(super) struct SuperviseModuleStartResult {
-    pub event: Option<EventEnvelope<UnifiedEvent>>,
-    pub child: Option<ModuleProcess>,
-    pub transitions: Vec<ModuleHealthTransition>,
-    pub terminal_error: Option<RuntimeBoundaryError>,
-    /// Children of failed start attempts whose termination was not
-    /// confirmed. The caller retains them; they are never released as reaped.
-    pub retained: Vec<ModuleProcess>,
+mod start;
+
+use start::{
+    ModuleStartMachineAuthority as StartOwner, ModuleStartMachineMutator, StartEffect as Effect,
+    StartInput as Input,
+};
+
+/// One mutable installation site, borrowed for the synchronous start. The
+/// incumbent stays in place until the machine issues Publish.
+pub(super) struct ModuleSlots<'a> {
+    pub loaded: &'a mut BTreeSet<String>,
+    pub live: &'a mut BTreeMap<String, ModuleProcess>,
+    pub retained: &'a mut module_process::RetainedModuleCleanup,
+    pub transitions: &'a mut Vec<ModuleHealthTransition>,
 }
 
-pub(super) fn supervise_module_start(
+/// Each attempt to install one module publishes one event. A refusal
+/// also returns its cause to the caller of an explicit spawn.
+pub(super) struct ModuleStartFailure {
+    pub error: RuntimeBoundaryError,
+    pub warning: EventEnvelope<UnifiedEvent>,
+}
+
+type ModuleStartReceipt = Result<EventEnvelope<UnifiedEvent>, Box<ModuleStartFailure>>;
+
+struct Candidate {
+    event: EventEnvelope<UnifiedEvent>,
+    child: Option<ModuleProcess>,
+}
+
+#[derive(Default)]
+struct Evidence {
+    candidate: Option<Candidate>,
+    published: Option<EventEnvelope<UnifiedEvent>>,
+    failure: Option<RuntimeBoundaryError>,
+}
+
+fn protocol_error() -> RuntimeBoundaryError {
+    RuntimeBoundaryError::Process(ProcessBoundaryError::Io(
+        "module start instruction and process evidence disagree".into(),
+    ))
+}
+
+fn start_request(
     module: &ModuleConfig,
     pre_spawn: Option<&PreSpawnData>,
-    timeout: Duration,
     options: &RuntimeOptions,
-) -> SuperviseModuleStartResult {
+) -> Input {
     if module_uses_mcp(module, pre_spawn) {
-        return supervise_mcp_module_start(module, pre_spawn, timeout);
+        return Input::Probe;
+    }
+    match module.restart_policy {
+        RestartPolicy::Never => Input::Once,
+        RestartPolicy::OnFailure => Input::OnFailure {
+            retries: options.on_failure_retry_budget.into(),
+            report_limit: u32::MAX.into(),
+        },
+        RestartPolicy::Always => Input::Always {
+            retries: options.always_restart_budget.into(),
+            report_limit: u32::MAX.into(),
+        },
+    }
+}
+
+impl ModuleSlots<'_> {
+    pub(super) fn supervise_module_start(
+        &mut self,
+        module: &ModuleConfig,
+        pre_spawn: Option<&PreSpawnData>,
+        timeout: Duration,
+        options: &RuntimeOptions,
+    ) -> ModuleStartReceipt {
+        let mut evidence = Evidence::default();
+        self.drive(module, pre_spawn, timeout, options, &mut evidence)
+            .map_err(|error| {
+                // A malformed instruction must not drop an acquired child.
+                if let Some(process) = evidence.candidate.and_then(|candidate| candidate.child) {
+                    self.retained.retain(process);
+                }
+                Box::new(ModuleStartFailure {
+                    warning: supervisor_warning_event(&module.id, &error),
+                    error,
+                })
+            })
     }
 
-    let mut transitions = vec![ModuleHealthTransition {
-        module_id: module.id.clone(),
-        from: None,
-        to: ModuleHealthState::Starting,
-        attempt: 0,
-    }];
+    /// The history is a write-only projection. Only the last effect of a
+    /// command instructs the executor, and the next input reports its outcome.
+    fn command(
+        &mut self,
+        owner: &mut StartOwner,
+        module_id: &str,
+        previous: &mut Option<ModuleHealthState>,
+        input: Input,
+    ) -> Result<Effect, RuntimeBoundaryError> {
+        let mut effects = owner
+            .apply(input)
+            .map_err(|_| protocol_error())?
+            .into_effects();
+        let instruction = effects.pop().ok_or_else(protocol_error)?;
+        for mark in effects {
+            let to = match mark {
+                Effect::Starting => ModuleHealthState::Starting,
+                Effect::Healthy => ModuleHealthState::Healthy,
+                Effect::Restarting => ModuleHealthState::Restarting,
+                Effect::Failed => ModuleHealthState::Failed,
+                Effect::Stopped => ModuleHealthState::Stopped,
+                _ => return Err(protocol_error()),
+            };
+            let attempt = if to == ModuleHealthState::Starting {
+                0
+            } else {
+                u32::try_from(owner.state().attempt).map_err(|_| protocol_error())?
+            };
+            self.transitions.push(ModuleHealthTransition {
+                module_id: module_id.to_owned(),
+                from: previous.replace(to.clone()),
+                to,
+                attempt,
+            });
+        }
+        Ok(instruction)
+    }
 
-    let mut attempts = 0_u32;
-    let mut state = ModuleHealthState::Starting;
-    let mut retained = Vec::new();
-
-    loop {
-        attempts += 1;
-        let result = spawn_module_capture_first_event(
-            module,
-            pre_spawn,
-            timeout,
-            options.supervisor_test_force_terminate_failure,
-        );
-
-        match result {
-            Ok((event, mut child)) => {
-                transitions.push(ModuleHealthTransition {
-                    module_id: module.id.clone(),
-                    from: Some(state.clone()),
-                    to: ModuleHealthState::Healthy,
-                    attempt: attempts,
-                });
-
-                let should_restart = match module.restart_policy {
-                    RestartPolicy::Always => attempts <= options.always_restart_budget,
-                    _ => false,
-                };
-
-                if should_restart {
-                    transitions.push(ModuleHealthTransition {
-                        module_id: module.id.clone(),
-                        from: Some(ModuleHealthState::Healthy),
-                        to: ModuleHealthState::Restarting,
-                        attempt: attempts,
-                    });
-                    if let Err(err) =
-                        child.terminate(options.supervisor_test_force_terminate_failure)
-                    {
-                        transitions.push(ModuleHealthTransition {
-                            module_id: module.id.clone(),
-                            from: Some(ModuleHealthState::Restarting),
-                            to: ModuleHealthState::Failed,
-                            attempt: attempts,
-                        });
-                        transitions.push(ModuleHealthTransition {
-                            module_id: module.id.clone(),
-                            from: Some(ModuleHealthState::Failed),
-                            to: ModuleHealthState::Healthy,
-                            attempt: attempts,
-                        });
-                        return SuperviseModuleStartResult {
-                            event: Some(event),
+    fn drive(
+        &mut self,
+        module: &ModuleConfig,
+        pre_spawn: Option<&PreSpawnData>,
+        timeout: Duration,
+        options: &RuntimeOptions,
+        evidence: &mut Evidence,
+    ) -> Result<EventEnvelope<UnifiedEvent>, RuntimeBoundaryError> {
+        let mut owner = StartOwner::new();
+        let mut previous = None;
+        let id = &module.id;
+        // The exclusive borrow covers both the custody read and installation.
+        // Never reconstruct cleanup from a previous attempt's health report.
+        let prior = self.retained.unconfirmed_child(id);
+        let mut input = Input::Inspect {
+            retained: prior.is_some(),
+        };
+        let force = options.supervisor_test_force_terminate_failure;
+        loop {
+            input = match self.command(&mut owner, id, &mut previous, input)? {
+                Effect::ReadPolicy => start_request(module, pre_spawn, options),
+                Effect::CleanupBlocked => {
+                    return Err(RuntimeBoundaryError::Process(
+                        ProcessBoundaryError::CleanupUnconfirmed {
+                            pid: prior.ok_or_else(protocol_error)?,
+                            source: format!(
+                                "a prior start of module {id} still owns this child. Call progress_module_cleanup before retrying"
+                            ),
+                        },
+                    ));
+                }
+                Effect::Spawn => {
+                    match spawn_module_capture_first_event(module, pre_spawn, timeout, force) {
+                        Ok((event, child)) => evidence.observe(Ok(Candidate {
+                            event,
                             child: Some(child),
-                            transitions,
-                            terminal_error: Some(RuntimeBoundaryError::Process(
-                                ProcessBoundaryError::Io(format!(
-                                    "terminate child failed during restart: {err}"
-                                )),
-                            )),
-                            retained: std::mem::take(&mut retained),
-                        };
+                        })),
+                        Err(failed) => {
+                            let (error, unconfirmed) = *failed;
+                            if let Some(process) = unconfirmed {
+                                self.retained.retain(process);
+                                evidence.failure = Some(error);
+                                Input::CleanupOutstanding
+                            } else {
+                                evidence.observe(Err(error))
+                            }
+                        }
                     }
-                    apply_restart_backoff(options);
-                    state = ModuleHealthState::Restarting;
-                    continue;
                 }
-
-                return SuperviseModuleStartResult {
-                    event: Some(event),
-                    child: Some(child),
-                    transitions,
-                    terminal_error: None,
-                    retained: std::mem::take(&mut retained),
-                };
-            }
-            Err(failed) => {
-                let (err, unconfirmed) = *failed;
-                retained.extend(unconfirmed);
-                transitions.push(ModuleHealthTransition {
-                    module_id: module.id.clone(),
-                    from: Some(state.clone()),
-                    to: ModuleHealthState::Failed,
-                    attempt: attempts,
-                });
-
-                let should_retry = match module.restart_policy {
-                    RestartPolicy::Never => false,
-                    RestartPolicy::OnFailure => attempts <= options.on_failure_retry_budget,
-                    RestartPolicy::Always => attempts <= options.always_restart_budget,
-                };
-
-                if should_retry {
-                    transitions.push(ModuleHealthTransition {
-                        module_id: module.id.clone(),
-                        from: Some(ModuleHealthState::Failed),
-                        to: ModuleHealthState::Restarting,
-                        attempt: attempts,
-                    });
+                Effect::FetchTools => evidence.observe(
+                    probe_module_mcp_tools(module, pre_spawn, timeout).map(|tools| Candidate {
+                        event: mcp_ready_event(module, tools),
+                        child: None,
+                    }),
+                ),
+                Effect::EndAttempt => evidence.end_attempt(force)?,
+                Effect::Wait => {
                     apply_restart_backoff(options);
-                    state = ModuleHealthState::Restarting;
-                    continue;
+                    Input::Waited
                 }
-
-                transitions.push(ModuleHealthTransition {
-                    module_id: module.id.clone(),
-                    from: Some(ModuleHealthState::Failed),
-                    to: ModuleHealthState::Stopped,
-                    attempt: attempts,
-                });
-                return SuperviseModuleStartResult {
-                    event: None,
-                    child: None,
-                    transitions,
-                    terminal_error: Some(err),
-                    retained: std::mem::take(&mut retained),
-                };
-            }
+                Effect::CheckPrior => Input::Prior {
+                    present: self.live.contains_key(id),
+                },
+                Effect::EndPrior => {
+                    let incumbent = self.live.get_mut(id).ok_or_else(protocol_error)?;
+                    match incumbent.terminate(force) {
+                        Ok(()) => Input::PriorReleased,
+                        Err(err) => {
+                            let candidate =
+                                evidence.candidate.as_ref().ok_or_else(protocol_error)?;
+                            let kind = if candidate.child.is_some() {
+                                "respawn"
+                            } else {
+                                "MCP respawn"
+                            };
+                            evidence.failure = Some(RuntimeBoundaryError::Process(
+                                ProcessBoundaryError::Io(format!(
+                                    "failed to terminate existing child before {kind}: {err}"
+                                )),
+                            ));
+                            Input::PriorStillOwned
+                        }
+                    }
+                }
+                Effect::Discard { replacement } => {
+                    evidence.discard(self.retained, replacement)?;
+                    Input::DiscardSettled
+                }
+                Effect::Publish => {
+                    let candidate = evidence.candidate.take().ok_or_else(protocol_error)?;
+                    if let Some(process) = candidate.child {
+                        self.live.insert(id.clone(), process);
+                    } else {
+                        self.live.remove(id);
+                    }
+                    self.loaded.insert(id.clone());
+                    evidence.published = Some(candidate.event);
+                    Input::Published
+                }
+                Effect::Accept => return evidence.published.take().ok_or_else(protocol_error),
+                Effect::Reject => {
+                    return Err(evidence.failure.take().unwrap_or_else(protocol_error));
+                }
+                Effect::Starting
+                | Effect::Healthy
+                | Effect::Failed
+                | Effect::Restarting
+                | Effect::Stopped => {
+                    return Err(protocol_error());
+                }
+            };
         }
     }
 }
 
-fn supervise_mcp_module_start(
-    module: &ModuleConfig,
-    pre_spawn: Option<&PreSpawnData>,
-    timeout: Duration,
-) -> SuperviseModuleStartResult {
-    let mut transitions = vec![ModuleHealthTransition {
-        module_id: module.id.clone(),
-        from: None,
-        to: ModuleHealthState::Starting,
-        attempt: 0,
-    }];
+impl Evidence {
+    fn observe(&mut self, result: Result<Candidate, RuntimeBoundaryError>) -> Input {
+        match result {
+            Ok(candidate) => {
+                self.candidate = Some(candidate);
+                self.failure = None;
+                Input::Ready
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                Input::AttemptFailed
+            }
+        }
+    }
 
-    match probe_module_mcp_tools(module, pre_spawn, timeout) {
-        Ok(tools) => {
-            transitions.push(ModuleHealthTransition {
-                module_id: module.id.clone(),
-                from: Some(ModuleHealthState::Starting),
-                to: ModuleHealthState::Healthy,
-                attempt: 1,
-            });
-            SuperviseModuleStartResult {
-                event: Some(mcp_ready_event(module, tools)),
-                child: None,
-                transitions,
-                terminal_error: None,
-                retained: Vec::new(),
+    fn end_attempt(&mut self, force: bool) -> Result<Input, RuntimeBoundaryError> {
+        let child = self
+            .candidate
+            .as_mut()
+            .and_then(|candidate| candidate.child.as_mut())
+            .ok_or_else(protocol_error)?;
+        match child.terminate(force) {
+            Ok(()) => {
+                self.candidate = None;
+                Ok(Input::AttemptStopped)
+            }
+            Err(error) => {
+                self.failure = Some(RuntimeBoundaryError::Process(ProcessBoundaryError::Io(
+                    format!("terminate child failed during restart: {error}"),
+                )));
+                Ok(Input::AttemptStillOwned)
             }
         }
-        Err(error) => {
-            transitions.push(ModuleHealthTransition {
-                module_id: module.id.clone(),
-                from: Some(ModuleHealthState::Starting),
-                to: ModuleHealthState::Failed,
-                attempt: 1,
-            });
-            transitions.push(ModuleHealthTransition {
-                module_id: module.id.clone(),
-                from: Some(ModuleHealthState::Failed),
-                to: ModuleHealthState::Stopped,
-                attempt: 1,
-            });
-            SuperviseModuleStartResult {
-                event: None,
-                child: None,
-                transitions,
-                terminal_error: Some(error),
-                retained: Vec::new(),
-            }
+    }
+
+    fn discard(
+        &mut self,
+        cleanup: &mut module_process::RetainedModuleCleanup,
+        replacement: bool,
+    ) -> Result<(), RuntimeBoundaryError> {
+        let candidate = self.candidate.take().ok_or_else(protocol_error)?;
+        if let Some(mut child) = candidate.child
+            && let Err(error) = child.terminate(false)
+        {
+            cleanup.retain(child);
+            let Some(RuntimeBoundaryError::Process(ProcessBoundaryError::Io(detail))) =
+                &mut self.failure
+            else {
+                return Err(protocol_error());
+            };
+            let target = if replacement {
+                "replacement child after aborted respawn"
+            } else {
+                "candidate after aborted installation"
+            };
+            detail.push_str(&format!("; failed to terminate {target}: {error}"));
         }
+        Ok(())
     }
 }
 

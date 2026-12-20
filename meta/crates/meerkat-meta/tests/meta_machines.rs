@@ -29,6 +29,10 @@ mod relay;
 mod relay_cases;
 #[path = "../src/console_aggregator/send_machine.rs"]
 mod send;
+#[path = "../src/runtime/supervisor/start.rs"]
+mod start;
+#[path = "meta_machines/supervision_cases.rs"]
+mod supervision_cases;
 #[path = "../src/topology_control/transaction_machine.rs"]
 mod transaction;
 
@@ -271,6 +275,7 @@ fn current_machine_artifacts() {
     send_domains(&mut send);
     let fingerprints = [
         call_schema(),
+        supervision_cases::schema(),
         chain,
         notice::ApprovalNoticeMachineState::schema(),
         send,

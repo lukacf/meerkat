@@ -104,6 +104,18 @@ fn an_aborted_respawn_retains_its_replacement_when_terminating_it_fails() {
         running_or_unreaped(started[0]),
         "existing child stays owned"
     );
+    // Even with the incumbent still serving, its retained replacement
+    // must block another swap until its own process confirms the reap.
+    let retry = runtime
+        .spawn_member("respawn", Duration::from_secs(5))
+        .expect_err("the replacement is still in retained cleanup");
+    assert!(matches!(
+        retry,
+        RuntimeMutationError::Runtime(RuntimeBoundaryError::Process(
+            ProcessBoundaryError::CleanupUnconfirmed { pid, .. }
+        )) if pid == started[1]
+    ));
+    assert_eq!(pids(&pid_file), started);
     let settled = progress_until_settled(&mut runtime);
     assert_eq!(settled.reaped.len(), 1);
     assert_eq!(settled.reaped[0].process_id, started[1]);

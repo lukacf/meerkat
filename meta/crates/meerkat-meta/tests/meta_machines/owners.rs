@@ -21,6 +21,11 @@ const BRIDGES: &[Bridge] = &[
         consumers: &[("command", 1)],
     },
     Bridge {
+        path: "runtime/supervisor.rs",
+        machines: &["ModuleStartMachine"],
+        consumers: &[("command", 1)],
+    },
+    Bridge {
         path: "runtime/gating/protocol.rs",
         machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
         consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],

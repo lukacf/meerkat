@@ -126,7 +126,7 @@ pub use session_store::{
 pub use supervisor::{run_discovered_module_once, run_module_boundary_once};
 
 use event_transport::{insert_event_sorted, merge_unified_events};
-use supervisor::supervise_module_start;
+use supervisor::ModuleSlots;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizationError {
@@ -694,12 +694,16 @@ pub struct LifecycleEvent {
     pub stage: LifecycleStage,
 }
 
+/// Historical report for one installation attempt. Process owners report
+/// physical cleanup separately through [MetaRuntimeHandle::module_cleanup_observation].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModuleHealthState {
     Starting,
     Healthy,
     Failed,
     Restarting,
+    /// The installation ended without publishing its candidate. The
+    /// incumbent may still be serving and cleanup can still be outstanding.
     Stopped,
 }
 
@@ -1954,6 +1958,8 @@ impl std::error::Error for RpcRouteError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeMutationError {
+    /// A shutdown runtime can finish cleanup but cannot install modules.
+    Stopped,
     Config(ConfigResolutionError),
     Runtime(RuntimeBoundaryError),
 }
@@ -1961,6 +1967,7 @@ pub enum RuntimeMutationError {
 impl std::fmt::Display for RuntimeMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stopped => write!(f, "module runtime has shut down"),
             Self::Config(err) => write!(f, "config resolution: {err}"),
             Self::Runtime(err) => write!(f, "runtime boundary: {err}"),
         }
@@ -1970,6 +1977,7 @@ impl std::fmt::Display for RuntimeMutationError {
 impl std::error::Error for RuntimeMutationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Stopped => None,
             Self::Config(err) => Some(err),
             Self::Runtime(err) => Some(err),
         }

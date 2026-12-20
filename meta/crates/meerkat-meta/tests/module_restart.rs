@@ -514,6 +514,25 @@ fn phase_d_respawn_terminate_failure_keeps_existing_child_tracked_and_aborts_swa
         other => panic!("unexpected error shape: {other:?}"),
     };
     assert!(message.contains("failed to terminate existing child before respawn"));
+    let history: Vec<_> = runtime
+        .supervisor_report()
+        .transitions
+        .iter()
+        .filter(|step| step.module_id == "respawn-probe")
+        .map(|step| (step.to.clone(), step.attempt))
+        .collect();
+    assert_eq!(
+        history,
+        [
+            (ModuleHealthState::Starting, 0),
+            (ModuleHealthState::Healthy, 1),
+            (ModuleHealthState::Starting, 0),
+            (ModuleHealthState::Failed, 1),
+            (ModuleHealthState::Stopped, 1),
+        ],
+        "a refused replacement cannot append a second healthy installation"
+    );
+    assert_eq!(runtime.loaded_modules(), vec!["respawn-probe".to_string()]);
 
     // Attempt 2 started; the refused swap keeps the original child running
     // and terminates and reaps the replacement.
@@ -625,4 +644,302 @@ fn phase_d_boundary_timeout_cleanup_terminate_failure_is_propagated() {
     // kills and reaps the module (see tests/module_startup_cleanup.rs).
     thread::sleep(Duration::from_millis(120));
     runtime.shutdown();
+}
+
+#[test]
+fn an_unconfirmed_restart_can_neither_publish_its_old_ready_line_nor_spawn_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = respawn_probe_script(&attempts);
+    let mut config = single_mutation_module_config("respawn-probe", &script);
+    config.modules[0].restart_policy = RestartPolicy::Always;
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        Duration::from_secs(2),
+        RuntimeOptions {
+            always_restart_budget: 2,
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    let result = runtime.spawn_member("respawn-probe", Duration::from_secs(2));
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "1");
+    assert!(runtime.loaded_modules().is_empty());
+    assert!(
+        !runtime
+            .merged_events()
+            .iter()
+            .any(|e| e.event_id == "evt-respawn-1")
+    );
+    assert_eq!(
+        runtime.supervisor_report().transitions.last().unwrap().to,
+        ModuleHealthState::Stopped
+    );
+    assert!(!running_or_unreaped(respawn_probe_pid(&attempts, 1)));
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+}
+
+#[test]
+fn a_start_with_cleanup_outstanding_cannot_consume_the_retry_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = format!(
+        "echo $$ >> '{}'; printf '%s\n' 'invalid'; exec sleep 30",
+        attempts.display()
+    );
+    let mut config = single_mutation_module_config("pending", &script);
+    config.modules[0].restart_policy = RestartPolicy::OnFailure;
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        Duration::from_secs(2),
+        RuntimeOptions {
+            on_failure_retry_budget: 2,
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        runtime
+            .spawn_member("pending", Duration::from_secs(2))
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&attempts).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(runtime.module_cleanup_observation().outstanding.len(), 1);
+    assert!(runtime.loaded_modules().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.progress_module_cleanup().phase != ModuleCleanupPhase::Settled
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+}
+
+#[test]
+fn a_stopped_host_cannot_admit_another_module_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = respawn_probe_script(&attempts);
+    let timeout = Duration::from_secs(5);
+    let mut runtime = start_meta_runtime_with_options(
+        respawn_probe_config(&script),
+        vec![],
+        timeout,
+        RuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+    assert!(!runtime.is_running());
+    let events = runtime.merged_events().len();
+    let steps = runtime.supervisor_report().transitions.len();
+    let refused = Err(RuntimeMutationError::Stopped);
+    assert_eq!(runtime.spawn_member("respawn-probe", timeout), refused);
+    for modules in [vec!["respawn-probe".into()], vec![]] {
+        assert_eq!(
+            runtime.reconcile_modules(modules, timeout),
+            Err(RuntimeMutationError::Stopped)
+        );
+    }
+    assert!(runtime.loaded_modules().is_empty());
+    assert_eq!(runtime.merged_events().len(), events);
+    assert_eq!(runtime.supervisor_report().transitions.len(), steps);
+    assert_eq!(std::fs::read_to_string(attempts).unwrap().trim(), "1");
+    assert_eq!(
+        runtime.module_cleanup_observation().phase,
+        ModuleCleanupPhase::Settled
+    );
+}
+
+#[test]
+fn new_starts_cannot_outrun_the_same_modules_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let starts = dir.path().join("starts");
+    let script = r#"if [ ! -f '__STARTS__' ]; then
+        echo $$ >> '__STARTS__'
+        printf '%s\n' 'invalid'
+    else
+        echo $$ >> '__STARTS__'
+        printf '%s\n' '{"event_id":"recovered","source":"module","timestamp_ms":1,"event":{"kind":"module","module":"retry","event_type":"ready","payload":{}}}'
+    fi
+    exec sleep 30"#.replace("__STARTS__", &starts.display().to_string());
+    let mut config = single_mutation_module_config("retry", &script);
+    config.modules.push(shell_module(
+        "independent",
+        r#"printf '%s\n' '{"event_id":"other","source":"module","timestamp_ms":2,"event":{"kind":"module","module":"independent","event_type":"ready","payload":{}}}'; exec sleep 30"#,
+        RestartPolicy::Never,
+    ));
+    let timeout = Duration::from_secs(2);
+    let mut runtime = start_meta_runtime_with_options(
+        config,
+        vec![],
+        timeout,
+        RuntimeOptions {
+            supervisor_test_force_terminate_failure: true,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(runtime.spawn_member("retry", timeout).is_err());
+    let pending = runtime.module_cleanup_observation().outstanding;
+    assert_eq!(pending.len(), 1);
+    let child = pending[0].process_id;
+    let history = runtime.supervisor_report().clone();
+    let refused = |error| {
+        assert!(matches!(
+            error,
+            RuntimeMutationError::Runtime(RuntimeBoundaryError::Process(
+                ProcessBoundaryError::CleanupUnconfirmed { pid, .. }
+            )) if pid == child
+        ));
+    };
+    refused(runtime.spawn_member("retry", timeout).unwrap_err());
+    refused(
+        runtime
+            .reconcile_modules(vec!["retry".into()], timeout)
+            .unwrap_err(),
+    );
+    assert_eq!(runtime.module_cleanup_observation().outstanding, pending);
+    assert_eq!(*runtime.supervisor_report(), history);
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    assert!(runtime.loaded_modules().is_empty());
+
+    runtime.spawn_member("independent", timeout).unwrap();
+    assert_eq!(runtime.loaded_modules(), vec!["independent"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cleanup = runtime.progress_module_cleanup();
+        if cleanup.phase == ModuleCleanupPhase::Settled {
+            assert_eq!(cleanup.reaped.len(), 1);
+            assert_eq!(cleanup.reaped[0].process_id, child);
+            break;
+        }
+        assert!(Instant::now() < deadline, "retained child did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        runtime
+            .reconcile_modules(vec!["retry".into()], timeout)
+            .unwrap(),
+        1
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+    assert_eq!(runtime.loaded_modules(), vec!["independent", "retry"]);
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_rpc_retries_reap_only_the_requested_module_before_relaunch() {
+    use meerkat_meta::{UnifiedRuntime, handle_unified_rpc_json};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    async fn cleanup(host: &UnifiedRuntime) -> meerkat_meta::ModuleCleanupObservation {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(observation) = host.try_module_cleanup_observation() {
+                    return observation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("module runtime remained busy")
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let module = |id: &str| {
+        // A zombie still answers kill -0. Check from the replacement itself
+        // so a reap after publication cannot make a premature launch pass.
+        let script = r#"starts='__STARTS__'
+            if [ ! -f "$starts" ]; then
+                echo $$ > "$starts"
+                printf '%s\n' 'invalid'
+            else
+                read -r previous < "$starts"
+                echo $$ >> "$starts"
+                if kill -0 "$previous" 2>/dev/null; then exit 1; fi
+                printf '%s\n' '{"event_id":"ready-__ID__","source":"module","timestamp_ms":1,"event":{"kind":"module","module":"__ID__","event_type":"ready","payload":{}}}'
+            fi
+            exec sleep 30"#
+            .replace("__STARTS__", &dir.path().join(id).display().to_string())
+            .replace("__ID__", id);
+        shell_module(id, &script, RestartPolicy::Never)
+    };
+    let config = MetaConfig {
+        modules: vec![module("first"), module("second")],
+        discovery: DiscoverySpec {
+            namespace: "rpc-retry".into(),
+            modules: vec![],
+        },
+        pre_spawn: vec![],
+    };
+    let definition = meerkat_mob::MobDefinition::from_toml(
+        r#"[mob]
+id = "module-retry"
+[profiles.default]
+model = "gpt-5.5"
+external_addressable = true
+"#,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(2);
+    let host = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(definition)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .module_config(config)
+            .runtime_options(RuntimeOptions {
+                supervisor_test_force_terminate_failure: true,
+                ..RuntimeOptions::default()
+            })
+            .timeout(timeout)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    for id in ["first", "second"] {
+        assert!(host.spawn_member(id, timeout).await.is_err());
+    }
+    let retained = cleanup(&host).await.outstanding;
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().all(|child| !child.kill_sent));
+
+    for (id, method, params) in [
+        ("first", "meta/spawn_member", json!({"module_id": "first"})),
+        ("second", "meta/reconcile", json!({"modules": ["second"]})),
+    ] {
+        let request =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = handle_unified_rpc_json(&host, &request, timeout, None, None).await;
+            let reply: Value = serde_json::from_str(&raw).unwrap();
+            if reply["result"]["accepted"] == true {
+                break;
+            }
+            assert!(raw.contains("CleanupUnconfirmed"), "{raw}");
+            assert!(Instant::now() < deadline, "cleanup did not advance: {raw}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let starts = std::fs::read_to_string(dir.path().join(id)).unwrap();
+        assert_eq!(starts.lines().count(), 2);
+        assert!(host.loaded_modules().await.contains(&id.to_string()));
+        if id == "first" {
+            let pending = cleanup(&host).await.outstanding;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].module_id, "second");
+            assert!(!pending[0].kill_sent);
+        }
+    }
+    assert_eq!(cleanup(&host).await.phase, ModuleCleanupPhase::Settled);
+    assert_eq!(host.shutdown().await.module_shutdown.orphan_processes, 0);
 }

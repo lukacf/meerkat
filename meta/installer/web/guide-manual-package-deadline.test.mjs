@@ -48,6 +48,9 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
   const browser = scenario?.startsWith('browser');
+  const withoutGuide = scenario === 'browser-reopen-without-guide';
+  const reopen = scenario === 'browser-reopen' || withoutGuide;
+  const guideStatus = withoutGuide ? { available: false } : { available: true, status: 'ready' };
   const unsupportedColony = scenario === 'terminal-unsupported';
   const plainColony = scenario === 'terminal-plain' || scenario === 'browser-plain' || unsupportedColony;
   const localFinder = scenario === 'terminal-finder';
@@ -268,7 +271,7 @@ async function manualExportRecovery(kind, scenario = null) {
       if (url === `/api/guide/${a.id}`) result = structuredClone(a);
       else if (url === `/api/guide/${b.id}`) result = structuredClone(b);
       else if (url === '/api/guide/list') result = { setups: [a, b].map(owner => ({ id: owner.id, name: owner.blueprint.project.name, status: owner.status })) };
-      else if (url === '/api/architect/status') result = { available: true, status: 'ready', busy: false, model: 'gpt-6.1-sol' };
+      else if (url === '/api/architect/status') result = withoutGuide ? guideStatus : { ...guideStatus, busy: false, model: 'gpt-6.1-sol' };
       else if (url === '/api/capabilities') result = { capabilities: {} };
       else if (url === '/api/checker-setup') result = { status: 'ready', can_prepare: false, detail: 'Inert ready checker' };
       else {
@@ -327,7 +330,7 @@ async function manualExportRecovery(kind, scenario = null) {
     const { createRoot } = require('react-dom/client');
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, local_team_browser: browser === true, architect: { available: true, status: 'ready' } } })); await settle(); });
+      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, local_team_browser: browser === true, architect: guideStatus } })); await settle(); });
     await act(settle);
     if (browser) {
       const entry = document.querySelector('[aria-label="Local colony setup"]');
@@ -336,14 +339,20 @@ async function manualExportRecovery(kind, scenario = null) {
         /Plan saved\. Connect services or manage an existing colony/);
       assert.equal(entry.querySelectorAll('button').length, 1);
       assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Opening a saved plan does not poll the host');
-      if (scenario === 'browser-reopen') host = { ...selection, status: 'running', instance: 'existing' };
+      if (withoutGuide) {
+        const guideSettingsButton = document.querySelector('.setup-provider-model').closest('button');
+        assert.equal(guideSettingsButton.disabled, false);
+        assert.equal(guideSettingsButton.getAttribute('aria-expanded'), 'false');
+        assert.ok(!document.querySelector('[aria-label="Setup guide provider"]'));
+      }
+      if (reopen) host = { ...selection, status: 'running', instance: 'existing' };
       await click(named('Connect services or manage colony'));
       await observeRead(0);
       assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Check the exact plan first');
       await finish(held[0]);
       const modal = document.querySelector('dialog[aria-label="Set up this colony"]');
       assert.ok(modal);
-      if (scenario === 'browser-reopen') {
+      if (reopen) {
         await act(settle);
         assert.match(modal.textContent, /Your colony is running/);
         assert.equal(named('Open in Meta Console').disabled, false);
@@ -710,6 +719,7 @@ test('manual checked-application export recovers a held ZIP body without losing 
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
   ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
+  ['browser-reopen-without-guide', 'manages an accepted team without opening Guide settings when the Guide is offline'],
   ['browser-reopen', 'offers management from a saved plan and reopens an existing colony without starting it again'],
   ['browser-service', 'requires startup services and allows canceling the review before deploy'],
   ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],

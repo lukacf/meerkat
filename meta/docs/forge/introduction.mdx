@@ -9,6 +9,11 @@ describe a useful job, answer one focused question at a time, and inspect the
 proposed team of agents and its behavior. Forge then installs the result on
 your computer, or gives you a package you can review and install yourself.
 
+For a team that runs in the background, start with [a local colony](/forge/quickstart#run-a-local-colony).
+You can review services, deploy the team, open Meta Console and schedule
+work from your browser. For an installable application, follow the
+[standalone ZIP walkthrough](/forge/quickstart#choose-a-standalone-zip).
+
 <Note>
 Forge is a developer alpha. A running process or an attractive simulation does
 not establish that your job works. Try a real task in the installed
@@ -22,7 +27,7 @@ application, correct it, and restart it before you rely on it.
 | Meerkat Core | Runs agents and mobs. Owns agent, session, communication and workflow semantics. |
 | Meerkat Meta | Composes applications around Core with lasting identities, policy and the Console, and provides the SDKs and gateways. |
 | Meta Forge | Owns the desired design (the blueprint), reviewable proposals, compilation and packaging. |
-| Meerkat Connect | Optional integration setup. A Forge release package carries a selected Connect product, and an application built with it can offer **Connect setup** in its installed Console. |
+| Meerkat Connect | Helps agents find tools and request access. The destination host and Core enforce access for a running colony. Applications built from the standalone ZIP can offer **Connect setup** in their installed Console. |
 
 Forge runs on your own computer as a local web application. It is a
 single-user tool, not a multi-tenant public server, and it listens only on

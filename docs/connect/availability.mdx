@@ -4,6 +4,14 @@ description: "Choose the CLI, application components or SDK for your environment
 icon: "circle-info"
 ---
 
+For **one running agent**, use [the companion quickstart](/connect/quickstart#give-one-agent-a-tool).
+For **a local team**, use [Forge in the browser](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#create-and-deploy-a-colony)
+with the 0.9.29 workflow. Check [Releases](https://github.com/lukacf/meerkat/releases) for a matching
+`colony-v` download for your platform. The companion includes the Connect
+CLI and the colony host. Forge also needs CPython 3.12.
+
+## Standalone Connect releases
+
 Choose a published tag in [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v). Use that tag's archives, SDKs and checksums together. At the selected tag, the root `Cargo.toml` gives the Core release (`workspace.package.version`). The Python wheel specifies the Meta version required by its `native-host` extra. Connect 0.9.16 shipped with Core and Meta 0.9.16 from one source commit.
 
 <Note>

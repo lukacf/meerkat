@@ -18,6 +18,7 @@
  * person the gateway judges by a rule is answered. No row shows a read or
  * a save through a gateway.
  */
+import { submitAgentEdit } from "../../fixtures/submit-agent-edit";
 import React from "react";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -241,10 +242,10 @@ async function editing(of: Family) {
 const toolRow = (section: HTMLElement, name: string) => within(section).getByTestId(`identity-tool-entry:${name}`);
 const control = (section: HTMLElement, name: string) => within(section).queryByTestId(`identity-tool-entry-control:${name}`);
 const press = (section: HTMLElement, name: string) => fireEvent.click(within(section).getByTestId(`identity-tool-entry-control:${name}`));
-const save = (view: ReturnType<typeof render>) => fireEvent.submit(view.getByTestId("identity-edit:scout"));
+const save = (view: ReturnType<typeof render>) => submitAgentEdit(view.getByTestId("identity-edit:scout"));
 const savedLines = async (view: ReturnType<typeof render>) => (await view.findAllByTestId("identity-notice-saved")).map((line) => line.textContent);
 
-const SAVED = "Saved. The agent's next build takes these choices; until then it keeps the tools it has, and nothing it is doing now is stopped.";
+const SAVED = "Saved. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run. Check its live tools to confirm.";
 const NOBODY = "No administrator is listed in this host's access settings, so tools cannot be added or handed back here.";
 
 /** How often `text` says `sentence`. */
@@ -434,7 +435,7 @@ describe("mock: the tools of a family one by one, in the Edit agent form", () =>
     const row = toolRow(section, "web_search");
     expect(row.getAttribute("data-mark")).toBe("adding");
     expect(within(row).getByTestId("identity-tool-entry-state").textContent).toBe("To be added");
-    expect(within(row).getByTestId("identity-tool-entry-unsaved:web_search").textContent).toBe("Not saved yet. It is added when you save; the agent's next build then takes it.");
+    expect(within(row).getByTestId("identity-tool-entry-unsaved:web_search").textContent).toBe("Not saved yet. Save to add this tool, then check its availability after the agent runs.");
     expect(control(section, "web_search")?.textContent).toBe("Do not add");
     expect(within(section).getByTestId("identity-tool-entries:builtins").querySelector("summary")?.textContent).toBe("3 tools one by one, 2 added");
     expect(laid.sent).toEqual([]);
@@ -461,7 +462,7 @@ describe("mock: the tools of a family one by one, in the Edit agent form", () =>
     expect((laid.sent[0].set as Wire).tool_overrides).toEqual({ families: {}, tools: ["read_file", "web_search"] });
     // Said of the record read after the save, and of the tools read after it: one more read of the tools.
     expect(await savedLines(view)).toEqual([
-      "Saved. The record holds the added tool web_search; the agent's next build takes it, and until then it keeps the tools it has, and nothing it is doing now is stopped.",
+      "Saved. The record holds the added tool web_search. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.",
       "read_file: no longer stored as an added tool. The agent's profile already gives this tool.",
     ]);
     expect(toolsReads(of)).toBe(readsBefore + 1);
@@ -506,7 +507,7 @@ describe("mock: the tools of a family one by one, in the Edit agent form", () =>
     press(section, "read_file");
     const row = toolRow(section, "read_file");
     expect(row.getAttribute("data-mark")).toBe("handing_back");
-    expect(within(row).getByTestId("identity-tool-entry-unsaved:read_file").textContent).toBe("Not saved yet. It is handed back when you save; until its next build the agent keeps the tools it has.");
+    expect(within(row).getByTestId("identity-tool-entry-unsaved:read_file").textContent).toBe("Not saved yet. Save to hand this tool back. Tool changes alone leave current work running.");
     expect(control(section, "read_file")?.textContent).toBe("Keep it");
     press(section, "web_search");
     save(view);
@@ -928,7 +929,7 @@ describe("mock: a family that is on only by the single tools added for the agent
     const row = builtinsRow(running.section);
     expect(row.getAttribute("data-mark")).toBe("off");
     expect(within(row).getByTestId("identity-tool-state").textContent).toBe("Off");
-    expect(familyLines(row)).toEqual(["The agent does not have it now.", "Its next build includes the 2 added tools only. Until then it keeps what it has now."]);
+    expect(familyLines(row)).toEqual(["The agent does not have it now.", "Its next build includes the 2 added tools only."]);
     expect(choiceOf(running.section, "builtins", "inherit").says).toBe(`As the profile says${PARTLY_HINT}`);
     expect(row.textContent).not.toContain("Its next build includes it.");
     cleanup();

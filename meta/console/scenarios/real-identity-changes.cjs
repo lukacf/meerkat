@@ -216,6 +216,7 @@ async function individualToolStory({ page, fixture, agent, openAgent, outcome, c
   await edit.getByTestId("identity-field:display_name").waitFor();
   await choose(edit, { name }, "hand_back");
   assert.equal(updates().length, 0);
+  await edit.getByTestId("identity-review").click();
   await edit.getByTestId("identity-submit").click();
   await outcome(/is updated$/);
   assert.equal(updates().length, 1);
@@ -482,6 +483,7 @@ async function statefulStory({ individualTools = false } = {}) {
     assert.equal(await edit.getByTestId("identity-field:display_name").inputValue(), "Scout");
     await edit.getByTestId("identity-field:display_name").fill("Chief scout");
     await edit.getByTestId("identity-field:instructions:0").fill("Scout the vault.");
+    await edit.getByTestId("identity-review").click();
     await edit.getByTestId("identity-submit").click();
     await outcome(/is updated$/);
     const updates = sent(fixture, "meta/identity/update");
@@ -542,6 +544,7 @@ async function statefulStory({ individualTools = false } = {}) {
     await settings.getByTestId("identity-addressability:addressable").check();
     await settings.getByTestId("identity-runtime-mode:autonomous_host").check();
     await page.screenshot({ path: path.join(evidence, "real-identity-story-settings.png"), fullPage: true });
+    await settings.getByTestId("identity-review").click();
     await settings.getByTestId("identity-submit").click();
     await outcome(/is updated$/);
     const settingsUpdates = sent(fixture, "meta/identity/update");

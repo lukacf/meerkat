@@ -20,7 +20,7 @@ import {
   shortSpan,
 } from "../lib/agent-activity";
 import { LifecycleConfirm, type ConfirmedLifecycleAction } from "./LifecycleConfirm";
-import { ROSTER_LISTING_SUPERSEDED_NOTE, type AgentIdentityControls } from "../lib/identity-changes";
+import { ROSTER_LISTING_SUPERSEDED_NOTE, type AgentIdentityControls, type AgentOutcome } from "../lib/identity-changes";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentChangePanel, type OpenAgentChange } from "./IdentityChangePanels";
 import {
@@ -285,9 +285,17 @@ export function AgentDetailsPanel({
   // shows that agent. The name is the one the agent had when it opened: an
   // archived or removed agent leaves the roster, and its outcome still
   // names it as it was asked for.
-  const [changing, setChangingState] = React.useState<{ change: OpenAgentChange; identity: string; displayName: string } | null>(null);
+  const [changing, setChangingState] = React.useState<{ change: OpenAgentChange; identity: string; displayName: string; session?: string } | null>(null);
+  const [saved, setSaved] = React.useState<{ identity: string; session: string; outcome: AgentOutcome } | null>(null);
+  const editButton = React.useRef<HTMLButtonElement>(null);
+  const editor = React.useRef<HTMLDivElement>(null);
+  const editing = Boolean(identityChanges && changing?.identity === identity && changing.change === "edit");
+  React.useLayoutEffect(() => {
+    if (editing) editor.current?.querySelector("form")?.focus({ preventScroll: true });
+  }, [editing, identity]);
   const [refreshing, setRefreshing] = React.useState(false);
   const view = inspect as ConsoleInspectView | undefined | null;
+  const session = view?.continuity?.session_id ?? undefined;
   const refreshDisabled = refreshing || (view === undefined && (asleepTeam === undefined || teamUnavailable));
   function refresh() {
     if (!onRefresh || refreshDisabled) return;
@@ -363,7 +371,7 @@ export function AgentDetailsPanel({
   const setChanging = (change: OpenAgentChange) =>
     setChangingState((current) => (current && current.identity === identity
       ? { ...current, change }
-      : { change, identity, displayName: name }));
+      : { change, identity, displayName: name, session }));
   if (identityControls?.edit) {
     menuItems.push({ kind: "item", id: "edit", label: "Edit…", textValue: "Edit", onSelect: () => setChanging("edit"), testId: `inspect-action:${identity}:edit` });
   }
@@ -411,6 +419,11 @@ export function AgentDetailsPanel({
         actions={
           <>
             {status ? <StatusPill tone={status.tone} testId={`inspect-status:${identity}`}>{status.label}</StatusPill> : null}
+            {identityControls?.edit ? (
+              <Button ref={editButton} aria-expanded={editing} onClick={() => editing ? editor.current?.querySelector("form")?.focus() : setChanging("edit")} data-testid={`inspect-edit:${identity}`}>
+                Edit
+              </Button>
+            ) : null}
             {onOpenChat ? (
               <Button variant="primary" className="agent-details__chat" onClick={onOpenChat} title={openChatLabel} data-testid={`inspect-chat:${identity}`}>
                 {openChatLabel}
@@ -438,7 +451,7 @@ export function AgentDetailsPanel({
         </div>
       ) : null}
       {changing && changing.identity === identity && identityChanges ? (
-        <div className="agent-details__confirm agent-details__change" data-testid={`inspect-change:${identity}`}>
+        <div ref={editor} className={`agent-details__confirm agent-details__change${editing ? " is-editing" : ""}`} data-testid={`inspect-change:${identity}`}>
           <AgentChangePanel
             key={changing.identity}
             api={identityChanges.api}
@@ -446,7 +459,15 @@ export function AgentDetailsPanel({
             name={changing.identity}
             displayName={changing.displayName}
             controls={identityChanges.controls}
-            onClose={() => setChangingState(null)}
+            onSaved={(outcome) => {
+              // Timing in a receipt describes the session that was edited.
+              // A replacement conversation needs its own observations.
+              if (changing.session && changing.session === session) setSaved({ identity, session, outcome });
+            }}
+            onClose={() => {
+              setChangingState(null);
+              if (editing) editButton.current?.focus();
+            }}
             onSwitch={setChanging}
           />
         </div>
@@ -514,6 +535,16 @@ export function AgentDetailsPanel({
                   <CommandBlock command={repair.apply_command} testId="inspect-session-repair-apply" label="repair" />
                 </Notice>
               </div>
+            ) : null}
+            {sessionReads && asleepTeam === undefined && !teamUnavailable ? (
+              <AgentModelAndTools
+                identity={identity}
+                view={view}
+                agent={agent}
+                api={sessionReads}
+                work={work}
+                expected={saved?.identity === identity && saved.session === session ? saved.outcome : undefined}
+              />
             ) : null}
             <PanelSection label="Overview" padded>
               <Part label="Now" testId={`inspect-now:${identity}`}>
@@ -652,15 +683,6 @@ export function AgentDetailsPanel({
                   })}
                 </div>
               </PanelSection>
-            ) : null}
-            {sessionReads && asleepTeam === undefined && !teamUnavailable ? (
-              <AgentModelAndTools
-                identity={identity}
-                view={view}
-                agent={agent}
-                api={sessionReads}
-                work={work}
-              />
             ) : null}
             <div className="agent-details__tech">
               <TechnicalDetails

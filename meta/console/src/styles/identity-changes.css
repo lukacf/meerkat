@@ -305,3 +305,209 @@
 }
 .identity-tools__entry-name { font-size: var(--_cc-panel-fs-meta); }
 .identity-tools__entry[data-invalid="true"] { border-left: 2px solid var(--_cc-negative); }
+
+/* New agent and Edit share a single scroll surface in a dock, a drawer
+   and a full-width pane. Measure the form, not the whole workbench. */
+.identity-form--agent {
+  container: agent-form / inline-size;
+  max-width: 760px;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.identity-form__inputs[hidden] { display: none; }
+.identity-form__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(154px, 100%), 1fr));
+  gap: 12px;
+}
+.identity-form__heading {
+  margin: 6px 0 -2px;
+  padding-top: 16px;
+  border-top: 1px solid var(--_cc-border-soft);
+  font-size: var(--_cc-panel-fs-label);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--_cc-foreground-meta);
+}
+.identity-form__heading:first-child { margin-top: 0; padding-top: 0; border: 0; }
+.identity-form--agent .identity-form__label { font-size: var(--_cc-panel-fs-body); }
+.identity-form--agent .identity-form__required {
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.identity-form--agent .identity-form__field { gap: 5px; }
+.identity-form--agent .identity-form__field .cc-input:not(textarea) { min-height: 32px; }
+.identity-form--agent .identity-form__option { min-height: 32px; }
+.identity-form--agent .identity-form__option input {
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--_cc-link-ink);
+}
+.identity-form--agent .identity-form__option:has(input:checked) {
+  background: color-mix(in oklch, var(--_cc-link) 8%, var(--_cc-surface-card));
+}
+.identity-form--agent .identity-form__option:has(input:focus-visible) {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -2px;
+}
+.identity-form--agent .identity-form__option .cc-chip { margin-inline-start: auto; }
+.identity-form--agent :is(.identity-form__option-hint, .identity-form__verdict-detail) { padding-inline-start: 21px; }
+.identity-form__profile {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.identity-form__profile > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  cursor: pointer;
+  color: var(--_cc-foreground-meta);
+}
+.identity-form__profile > summary::-webkit-details-marker { display: none; }
+.identity-form__profile strong { color: var(--_cc-foreground); font-weight: 600; }
+.identity-form__profile-action {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: auto;
+  color: var(--_cc-link-ink);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.identity-form__profile-action .cc-glyph { width: 16px; height: 16px; }
+.identity-form__profile[open] .cc-glyph { transform: rotate(180deg); }
+.identity-form__profile .identity-form__label { display: none; }
+.identity-form__instruction {
+  display: grid;
+  gap: 4px;
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.identity-form__instruction + .identity-form__instruction,
+.identity-review__section + .identity-review__section { margin-top: 6px; }
+.identity-form__advanced {
+  border-block-start: 1px solid var(--_cc-border-soft);
+  padding-block: 8px;
+}
+.identity-form__advanced > summary,
+.identity-review summary {
+  padding-block: 5px;
+  cursor: pointer;
+  color: var(--_cc-foreground-muted);
+  font-weight: 500;
+}
+.identity-form__advanced > .identity-form__field { margin-top: 10px; }
+.identity-form--agent .identity-form__actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  padding: 10px 16px;
+  margin-inline: -16px;
+  border-top: 1px solid var(--_cc-border-strong);
+  box-shadow: 0 -5px 12px color-mix(in srgb, var(--_cc-foreground) 6%, transparent);
+  background: var(--_cc-surface-card);
+}
+.identity-form--agent .identity-form__actions .cc-btn--ghost:last-child { margin-inline-start: auto; }
+.identity-form--agent :is(button, input, select, textarea, summary) { scroll-margin-block: 12px; }
+.roster__drawer:has(.identity-form--agent), .agent-details__change.is-editing { scroll-padding-block-end: 78px; }
+.roster__drawer:has(.identity-form--agent) .cc-drawer__body { padding-bottom: 0; }
+@container agent-form (max-width: 295px) {
+  .identity-form--agent .identity-form__actions .cc-btn { padding-inline: 6px; }
+  .identity-form__label-row { flex-wrap: wrap; }
+}
+@container agent-form (min-width: 510px) {
+  .identity-form__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .identity-form__grid:has([data-field="name"]) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container cc-pane (max-height: 200px) {
+  .identity-form--agent .identity-form__actions { position: static; }
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .identity-form--agent :is(.cc-btn, .identity-form__option, .identity-form__field .cc-input:not(textarea)),
+  .identity-confirm .cc-btn,
+  .identity-form--agent .identity-form__profile > summary,
+  .identity-form--agent .identity-form__advanced > summary,
+  .identity-archived .cc-btn,
+  .identity-record-actions .cc-btn { min-height: 42px; }
+}
+
+/* Keep the details read mounted and current while editing in its place. */
+.agent-details__change.is-editing {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding-bottom: 0;
+  min-height: 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.agent-details__change.is-editing ~ :is(.agent-details__body, .cc-glance, .cc-glance-toggle) { display: none; }
+@container cc-panel (max-width: 359px) {
+  .agent-details__head .cc-panel-head__actions { flex-wrap: wrap; }
+}
+
+/* A separate review, with saved and requested values readable in both
+   themes. Long instructions wrap and are never truncated. */
+.identity-review h3 {
+  margin: 0;
+  color: var(--_cc-foreground);
+  font-size: var(--_cc-panel-fs-title);
+  font-weight: 600;
+  outline: none;
+}
+.identity-review__continuity {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 10px;
+  border-radius: var(--_cc-radius-sm);
+  background: var(--_cc-surface-soft);
+  color: var(--_cc-foreground-muted);
+}
+.identity-review__continuity .cc-glyph,
+.identity-confirm .cc-glyph { width: 16px; height: 16px; flex: none; margin-top: 1px; }
+.identity-review dl { margin: 0; }
+.identity-review__change {
+  display: grid;
+  gap: 5px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.identity-review dt { color: var(--_cc-foreground); font-weight: 600; }
+.identity-review dd, .identity-review dd p { margin: 0; white-space: pre-wrap; }
+.identity-review dd p + p { margin-top: 6px; }
+.identity-review ul { margin: 0; padding-inline-start: 18px; }
+.identity-review details {
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+  margin-bottom: 5px;
+}
+.identity-review__values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  color: var(--_cc-foreground-meta);
+}
+.identity-review__values strong { color: var(--_cc-foreground); font-weight: 500; }
+.identity-review .identity-form__plan { padding-top: 6px; }
+
+.identity-record-actions {
+  padding-top: 10px;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.identity-confirm {
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+.identity-confirm[data-action="remove"] .cc-glyph { color: var(--_cc-negative-ink); }
+.identity-confirm .lifecycle-confirm__actions { margin-top: 8px; }
+.identity-confirm .lifecycle-confirm__actions > :last-child { margin-inline-start: auto; }
+.identity-confirm__schedules {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.identity-archived > .cc-btn[aria-expanded="false"] .cc-glyph { transform: rotate(-90deg); }
+@container agent-form (max-width: 509px) {
+  .identity-form__grid:has([data-field="name"]) [data-field="group"] { grid-column: 1 / -1; }
+}

@@ -7,6 +7,7 @@ import { parseAgentRecord } from "../lib/identity-changes";
 import { sessionModels, sessionTools } from "../lib/agent-observations";
 import { useIdentityChanges, type IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentDetailsPanel, type AgentWorkItem } from "./AgentDetailsPanel";
+import { AgentModelAndTools } from "./AgentModelAndTools";
 
 const identity = "desk/reviewer";
 const session = { identity, sessionId: "session-A" };
@@ -257,5 +258,201 @@ describe("checking a session in Agent Details", () => {
     expect(sessionModels({ ...owner, baseline_model: "base", effective_model: "gpt-5.5" }, session)).toMatchObject({
       effective: "gpt-5.5", provider: "Unknown", turn: "None", operation: "None", pending: "None",
     });
+  });
+});
+
+describe("checking an edit against this session", () => {
+  const member = { ...agent, mob_id: "desk", role: "reader" };
+  const saved = { name: "reviewer", specDigest: "digest", specRevision: 7, state: "committed" };
+  const slot = {
+    ...spec, identity: "reviewer", mob_id: "desk", session_id: session.sessionId, spec_revision: 7,
+    state: "pending", revision: 3, recorded_revision: 3, effective_revision: 2, reason: "awaiting_run_start",
+  };
+  function fresh(changes = {}, instructions: unknown = slot) {
+    return parseAgentRecord({
+      ...spec, name: identity, readiness: "live", spec_revision: 7, model: "review",
+      instructions: ["Review evidence."], instruction_status: instructions,
+      tool_overrides: { tools: ["search"] }, ...changes,
+    })!;
+  }
+  function catalogue(changes = {}, details = {}) {
+    const active = { source: "live", state: "on" };
+    return { kind: "tools" as const, tools: parseAgentTools({
+      ...spec, spec_revision: 7, session_id: session.sessionId, units: [
+        { kind: "family", id: "builtins", active, usable: { state: "yes" }, tools: ["search"],
+          entries: [{ name: "search", stored: "add", active, usable: { state: "yes" }, ...details }] },
+      ], ...changes,
+    }, { name: identity })! };
+  }
+  function detail(api: IdentityChangesApi, expected = saved, roster = member) {
+    return <AgentModelAndTools api={api} agent={roster} view={view} identity={identity} expected={expected} />;
+  }
+
+  it("compares the three settings independently and never equates a receipt, family or live name with use", async () => {
+    const api = reads({
+      loadObservedRecord: vi.fn().mockResolvedValueOnce(fresh()).mockResolvedValue(fresh({}, {
+        ...slot, state: "effective", effective_revision: 3, reason: undefined,
+      })),
+      loadRoutingStatus: vi.fn().mockResolvedValueOnce(routing).mockResolvedValue({
+        ...owner, baseline_model: "review", effective_model: "review",
+      }),
+      loadObservedTools: vi.fn().mockResolvedValueOnce(catalogue({}, {
+        usable: { state: "no", reason: "grant_required" },
+      })).mockResolvedValue(catalogue()),
+    });
+    const page = render(detail(api));
+    const ui = facts(page.container);
+    expect(api.loadObservedTools).not.toHaveBeenCalled();
+    const row = (name: string) => page.getByTestId(`inspect-${name}:${identity}`);
+    ui.check();
+    await ui.ready();
+    expect(row("model").dataset.state).toBe("pending");
+    expect(row("charter").dataset.state).toBe("pending");
+    expect(row("charter").textContent).toContain("next run");
+    expect(ui.value("Saved instructions")).toBe("Revision 3");
+    expect(ui.value("In effect")).toBe("Revision 2");
+    expect(row("tools").dataset.state).toBe("blocked");
+    expect(ui.value("search")).toContain("Not usable · it needs a grant");
+    ui.check();
+    await ui.ready();
+    for (const name of ["model", "tools", "charter"]) expect(row(name).dataset.state).toBe("in-use");
+    expect(ui.value("search")).toBe("Usable");
+    expect(ui.value("In effect")).toBe("Revision 3");
+    expect(api.change).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale settings and delayed answers across profile, work and receipt changes", async () => {
+    let finish!: (record: unknown) => void;
+    const api = reads({
+      loadObservedRecord: vi.fn().mockReturnValueOnce(new Promise(done => { finish = done; }))
+        .mockResolvedValueOnce(fresh({ spec_revision: 6 })).mockResolvedValue(fresh()),
+    });
+    const page = render(detail(api));
+    const ui = facts(page.container);
+    ui.check();
+    page.rerender(detail(api, saved, { ...member, role: "editor" }));
+    await act(async () => finish(fresh()));
+    expect(page.container.textContent).not.toContain("custom-image");
+    page.rerender(detail(api));
+    ui.check();
+    await ui.ready();
+    expect(page.container.textContent).toContain("could not be matched");
+    expect(page.container.textContent).not.toContain("Review evidence.");
+    ui.check();
+    await ui.ready();
+    expect(page.container.textContent).toContain("Review evidence.");
+    page.rerender(detail(api, { ...saved, specDigest: "another" }));
+    expect(page.container.textContent).not.toContain("Review evidence.");
+    expect(api.loadObservedRecord).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not promise a pending switch for a difference or infer a charter from another session", async () => {
+    const api = reads({
+      loadObservedRecord: vi.fn().mockResolvedValueOnce(fresh({ model: "base" }, {
+        ...slot, state: "blocked", reason: "durability_unavailable",
+      })).mockResolvedValue(fresh({}, { ...slot, session_id: "old" })),
+    });
+    const page = render(detail(api));
+    const ui = facts(page.container);
+    ui.check();
+    await ui.ready();
+    expect(page.getByTestId(`inspect-model:${identity}`).dataset.state).toBe("different");
+    expect(page.getByTestId(`inspect-charter:${identity}`).dataset.state).toBe("blocked");
+    ui.check();
+    await ui.ready();
+    expect(page.getByTestId(`inspect-charter:${identity}`).dataset.state).toBe("unknown");
+  });
+
+  it("requires matching per-tool evidence even for a usable family", async () => {
+    const loadObservedTools = vi.fn();
+    const page = render(detail(reads({ loadObservedRecord: async () => fresh(), loadObservedTools })));
+    const ui = facts(page.container);
+    for (const tools of [
+      catalogue({ session_id: "old" }), catalogue({ spec_revision: 6 }), catalogue({ spec_revision: null }),
+      catalogue({ profile: "elsewhere" }), catalogue({ spec_digest: "old" }), catalogue({ session_id: undefined }),
+      catalogue({}, { stored: undefined }), catalogue({}, { active: { source: "recorded", state: "on" } }),
+      catalogue({}, { usable: { state: "yes", reason: "grant_required" } }),
+      catalogue({}, { usable: { state: "yes", reason: false } }),
+      catalogue({}, { active: { source: "live", state: "off" }, usable: { state: "no" } }),
+    ]) {
+      loadObservedTools.mockResolvedValueOnce(tools);
+      ui.check();
+      await ui.ready();
+      expect(ui.value("search")).toBe("Unknown");
+    }
+  });
+
+  it("uses only an exact record to report an outstanding runtime switch", async () => {
+    const api = reads({
+      loadObservedRecord: vi.fn().mockResolvedValueOnce(fresh({ build_release_owed: true }))
+        .mockResolvedValueOnce(fresh({ build_release_owed: false }))
+        .mockResolvedValueOnce(fresh({ build_release_owed: true, spec_revision: 8 })),
+      loadRoutingStatus: async () => ({ ...owner, baseline_model: "old", effective_model: "old" }),
+    });
+    const page = render(detail(api));
+    const ui = facts(page.container);
+    ui.check();
+    await ui.ready();
+    expect(page.getByTestId("inspect-build-pending").textContent).toContain("Switch pending");
+    ui.check();
+    await ui.ready();
+    expect(page.queryByTestId("inspect-build-pending")).toBeNull();
+    expect(page.getByTestId(`inspect-model:${identity}`).dataset.state).toBe("different");
+    ui.check();
+    await ui.ready();
+    expect(page.queryByTestId("inspect-build-pending")).toBeNull();
+    expect(ui.value("Effective model")).toBe("old");
+    expect(ui.value("Configured model")).toBe("Unknown");
+  });
+
+  it("keeps an explicitly deferred charter separate from a successful save and a live model", async () => {
+    const api = reads({
+      loadObservedRecord: async () => fresh({}, { ...slot, state: "effective", reason: undefined, effective_revision: 3 }),
+      loadRoutingStatus: async () => ({ ...owner, baseline_model: "review", effective_model: "review" }),
+    });
+    const receipt = { ...saved, instructions: { kind: "applies_at_next_session" } };
+    const page = render(detail(api, receipt));
+    const ui = facts(page.container);
+    ui.check();
+    await ui.ready();
+    expect(page.getByTestId(`inspect-model:${identity}`).dataset.state).toBe("in-use");
+    expect(page.getByTestId(`inspect-charter:${identity}`).dataset.state).toBe("pending");
+    expect(page.container.textContent).toContain("new conversation");
+    expect(ui.value("In effect")).toBe("Unknown");
+  });
+
+  it("shows an addition missing from the live catalog without assigning a pending grant or a revoked grant", async () => {
+    const off = { source: "live", state: "off" };
+    const no = { state: "no" };
+    const api = reads({
+      loadObservedRecord: async () => fresh(),
+      loadResolvedTools: async () => ({ ...live, tools: [] }),
+      loadObservedTools: async () => catalogue({ units: [{
+        kind: "family", id: "builtins", active: off, usable: no, tools: [],
+        entries: [{ name: "search", stored: "add", active: off, usable: no }],
+      }] }),
+    });
+    const page = render(detail(api));
+    const ui = facts(page.container);
+    ui.check();
+    await ui.ready();
+    expect(ui.value("search")).toBe("Not visible now");
+    const tools = page.getByTestId(`inspect-tools:${identity}`);
+    expect(tools.dataset.state).toBe("different");
+    expect(tools.textContent).not.toMatch(/pending|revoked/i);
+  });
+
+  it("rejects conflicting presence, generations and unobserved profile facts", () => {
+    const api = reads();
+    for (const inspect of [
+      { ...view, role: "editor" },
+      { ...view, unobserved: { fields: ["role"], reason: "not_observed" } },
+      { ...view, generation: 3 },
+    ]) {
+      const page = render(pane(api, inspect, member));
+      expect(page.queryByTestId(`inspect-check:${identity}`)).toBeNull();
+      page.unmount();
+    }
+    expect(api.loadObservedRecord).not.toHaveBeenCalled();
   });
 });

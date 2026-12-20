@@ -366,7 +366,63 @@ describe("reading the family's answers", () => {
     expect(page.profiles[2]).toStrictEqual({ profile: "blank", verdict: "allowed", lines: [] });
     expect(page.peers[0]).not.toHaveProperty("modelChoices");
     expect(refusalFormField("create", "agents[0].model")).toBe("model");
-    expect(refusalFormField("update", "set.model")).toBeNull();
+    expect(refusalFormField("update", "set.model")).toBe("model");
+    expect(refusalFormField("update", "set.clear_model")).toBe("model");
+  });
+
+  it("only offers edits from the member’s own model choices, preserving a reset-only offer", () => {
+    const source = createScriptedIdentityFamily().handle("meta/identity/get", { name: "warden" }).result;
+    const saved = { ...source, model: "fast", model_override: "fast", profile_model: "base" };
+    const read = parseAgentRecord({ ...saved, model_choices: ["fast", "deep", "fast"] })!;
+    expect(read).toMatchObject({ modelChoices: ["fast", "deep"], profileModel: "base", modelOverride: "fast" });
+    const draft = editDraftOf(read);
+    expect(draft.model).toBe("fast");
+    expect(updateAgentRequest(read, draft)).toMatchObject({ changed: false });
+    expect(updateAgentRequest(read, { ...draft, model: "deep" })).toEqual({
+      request: { name: read.name, expected_spec_digest: read.specDigest, set: { model: "deep" } },
+      changed: true,
+    });
+    const resetOnly = parseAgentRecord({ ...saved, model_choices: [] })!;
+    expect(updateAgentRequest(resetOnly, { ...draft, model: "" })).toEqual({
+      request: { name: read.name, expected_spec_digest: read.specDigest, set: { clear_model: true } },
+      changed: true,
+    });
+    expect(updateAgentRequest(resetOnly, { ...draft, model: "deep" })).toHaveProperty("modelError");
+    expect(updateAgentRequest(read, { ...draft, model: "deep", profile: "other" })).toHaveProperty("modelError");
+    for (const choices of [undefined, null, "fast", [" fast"], ["fast", false]]) {
+      const legacy = parseAgentRecord({ ...saved, model_choices: choices })!;
+      expect(legacy.modelChoices).toBeUndefined();
+      expect(editDraftOf(legacy).model).toBeUndefined();
+      expect(updateAgentRequest(legacy, { ...draft, model: "" })).toHaveProperty("modelError");
+    }
+  });
+
+  it("preserves untouched blank charter sections during a model-only update", () => {
+    const current = record({ displayName: " Keeper ", instructions: ["A", "", "  ", "B"], modelChoices: ["new"] });
+    const draft = { ...editDraftOf(current), model: "new" };
+    expect(updateAgentRequest(current, draft)).toEqual({
+      request: { name: current.name, expected_spec_digest: DIGEST, set: { model: "new" } },
+      changed: true,
+    });
+    expect(updateAgentRequest(current, { ...draft, instructions: ["", "", "  ", "B"] }))
+      .toMatchObject({ request: { set: { model: "new", instructions: ["", "  ", "B"] } } });
+  });
+
+  it("distinguishes a release still owed from a missing or malformed observation", () => {
+    const source = createScriptedIdentityFamily().handle("meta/identity/get", { name: "warden" }).result;
+    for (const value of [true, false, null, "false", 1, undefined]) {
+      expect(parseAgentRecord({ ...source, build_release_owed: value })?.buildReleaseOwed)
+        .toBe(typeof value === "boolean" ? value : undefined);
+    }
+  });
+
+  it("does not clear an unlisted saved override when editing the charter", () => {
+    const current = record({ modelOverride: "retired", modelChoices: ["new"] });
+    const draft = { ...editDraftOf(current), instructions: ["Inspect the report."] };
+    expect(updateAgentRequest(current, draft)).toEqual({
+      request: { name: current.name, expected_spec_digest: DIGEST, set: { instructions: draft.instructions } },
+      changed: true,
+    });
   });
 
   it("reads the directory's flat verdict and says each in words", () => {
@@ -725,6 +781,12 @@ describe("an outcome in words", () => {
     expect(updated.title).toBe("Scout is updated");
     expect(updated.lines.join(" ")).toContain("at its next run");
     expect(outcomeWords("update", done("committed"), "Scout").lines).toEqual([]);
+    for (const build_release of ["deferred", "blocked"]) {
+      const result = outcomeWords("update", done("committed", { build_release }), "Scout");
+      expect(result.tone).toBe("warn");
+      expect(result.lines.join(" ")).toContain("Settings saved.");
+    }
+    expect(outcomeWords("update", done("committed", { build_release: "future" }), "Scout").lines).toEqual([]);
     expect(outcomeWords("archive", done("archived"), "Scout").title).toBe("Scout is archived");
     expect(outcomeWords("archive", done("archiving"), "Scout").title).toBe("Scout is stopping");
     expect(outcomeWords("unarchive", done("restored"), "Scout").title).toBe("Scout is back");

@@ -205,3 +205,78 @@
   color: var(--_cc-foreground-muted);
 }
 .lifecycle-confirm__actions { margin-top: 4px; }
+
+/* A check also opens inside a single member of a team review. Measure
+   the space the check actually gets there, independently of the panel. */
+.agent-readback {
+  container: agent-readback / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+  color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.agent-readback__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 10px;
+}
+.agent-readback__head .cc-btn {
+  height: auto;
+  min-height: 28px;
+  padding-block: 5px;
+  max-width: 100%;
+  white-space: normal;
+  line-height: 1.3;
+}
+.agent-readback__head .cc-btn[aria-disabled="true"] { cursor: progress; }
+.agent-readback__setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding-top: 11px;
+  border-top: 1px solid var(--_cc-border-soft);
+  margin-top: 4px;
+}
+.agent-readback__setting strong { font-weight: 600; }
+.agent-readback .cc-kv { grid-template-columns: minmax(0, 38%) minmax(0, 1fr); column-gap: 10px; }
+.agent-readback .cc-kv dt { white-space: normal; }
+.agent-readback .cc-kv dd { margin: 0; }
+.agent-readback p {
+  margin: 0;
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.5;
+}
+.agent-readback summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 4px;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+  cursor: pointer;
+}
+.agent-readback summary:hover { color: var(--_cc-foreground); }
+.agent-readback summary:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
+.agent-readback details > * + * { margin-top: 5px; }
+.agent-readback__text {
+  white-space: pre-wrap;
+  padding: 8px 10px;
+  background: var(--_cc-surface-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+@container agent-readback (min-width: 380px) {
+  .agent-readback .cc-kv { grid-template-columns: 140px minmax(0, 1fr); }
+}
+@container agent-readback (max-width: 239px) {
+  .agent-readback .cc-kv { grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+  .agent-readback .cc-kv__row + .cc-kv__row { margin-top: 5px; }
+}
+@media (pointer: coarse) {
+  .agent-readback summary, .agent-readback__head .cc-btn { padding-block: 10px; }
+}

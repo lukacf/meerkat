@@ -10,6 +10,7 @@
  * is a save into the script, and the form is a mock of a form until a save
  * through a gateway has been read back.
  */
+import { submitAgentEdit } from "../../fixtures/submit-agent-edit";
 import React from "react";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -178,7 +179,7 @@ function lockNotSaidOf(id: string) {
   });
 }
 
-const SAVED = "Saved. The agent's next build takes these choices; until then it keeps the tools it has, and nothing it is doing now is stopped.";
+const SAVED = "Saved. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run. Check its live tools to confirm.";
 const NOT_STORED = "not stored, because it is what the profile already gives; the agent keeps following its profile for it.";
 const CARRIED_DENIED = "The agent has tool choices of its own, and the host's rules do not allow them for the agent as this change would leave it. Nothing was changed. With its tool choices reset to its profile's in the same save, the change can be made.";
 const CARRIED_DENIED_BY_LABELS = "The agent has tool choices of its own, and the host's rules do not allow them for the agent as this change would leave it. Nothing was changed. With its tool choices reset to its profile's in the same save, they no longer stand in the way: the host's rules then decide the change of its labels, and may make it, send it for a person's approval, or refuse it.";
@@ -189,7 +190,7 @@ const CHANGE_DENIED = "The host's rules do not allow you this change. It was not
 const CARRIED_NO_ACCESS_ALONE = "The agent has tool choices of its own, and this change would carry them: you would have to be allowed to change this agent's tools both as it is now and as this change would leave it, and you are not. Nothing was changed.";
 const CARRIED_SOMEONE_CAN_ASK = "Someone who may change this agent's tools can ask for this change, or first for a reset of its tool choices, and the host's rules then decide what they ask.";
 const CARRIED_NO_ACCESS = `${CARRIED_NO_ACCESS_ALONE} ${CARRIED_SOMEONE_CAN_ASK}`;
-const UNTIL_THEN = "until then it keeps the tools it has, and nothing it is doing now is stopped.";
+const TOOL_TIMING = "Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.";
 const NOT_COMPARED = "Saved. Read the agent again to see which tool choices the record holds.";
 const RESET_WITH_MOVE = "This agent has tool choices of its own. The host's rules do not allow tool choices for it on the profile chosen in this form, so a move that keeps them is refused. Reset them to send the reset in the same save as the move.";
 const RESET_CHOSEN = "The reset is in this form and is sent in the same save as the move. The host's rules decide it for the agent as it is now: the Profile field says what they give the move and the reset together.";
@@ -267,12 +268,12 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Enabled in the record, and the running agent does not have it: Off, with what its next build includes.
     const shell = rowOf(section, "shell");
     expect(within(shell).getByTestId("identity-tool-state").textContent).toBe("Off");
-    expect(shell.textContent).toContain("Its next build includes it. Until then it keeps what it has now.");
+    expect(shell.textContent).toContain("Its next build includes it.");
     expect(shell.textContent).toContain("This agent's own choice: enable.");
     // Disabled in the record, and the running agent still has it: On, and the save took nothing back.
     const memory = rowOf(section, "memory");
     expect(within(memory).getByTestId("identity-tool-state").textContent).toBe("On");
-    expect(memory.textContent).toContain("Its next build does not include it. Until then it keeps what it has now.");
+    expect(memory.textContent).toContain("Its next build does not include it.");
     expect(memory.textContent).toContain("This agent's own choice: disable.");
     // The record the form holds carries the same choices, so the section is not closed over a disagreement.
     expect(within(section).queryByTestId("identity-tools-state")).toBeNull();
@@ -286,7 +287,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // The standing notes of a section that may be changed.
     expect(within(section).getByTestId("identity-tools-notes").textContent).toContain("The shared profile is not changed here");
     // The section says once when an agent is built anew.
-    expect(within(section).getByTestId("identity-tools-notes").textContent).toContain("For example, an agent is built anew when it next wakes or is resumed, when it next runs after a move to another profile or after it is archived and unarchived, and when its gateway restarts. Until then a running agent keeps the tools it has.");
+    expect(within(section).getByTestId("identity-tools-notes").textContent).toContain("An idle agent can pick up saved choices on its next run. Otherwise, choices wait for a later build. For example, the agent can reload when it wakes or is resumed, when it runs after a move to another profile or after being archived and unarchived, or when its gateway restarts.");
     // A family with nothing in its way: two choices, the stored one chosen.
     const pick = (id: string, value: string) => within(section).getByTestId(`identity-tool-choice:${id}:${value}`) as HTMLInputElement;
     expect(within(rowOf(section, "shell")).getAllByTestId(/^identity-tool-choice:shell:/).map((radio) => (radio as HTMLInputElement).value)).toEqual(["inherit", "enable"]);
@@ -384,7 +385,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     await showTools(view);
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the first"));
     expect(Object.keys(lastUpdate(of)!.params.set)).toEqual(["display_name"]);
     // And the notice says nothing of tools.
@@ -408,7 +409,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
       .toBe("Not saved yet. Nothing changes until you save, and the state shown here is the agent's as it was read.");
     expect(within(rowOf(section, "shell")).getByTestId("identity-tool-state").textContent).toBe("Off");
     expect(updates(of)).toBe(0);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     // The whole value, at the digest of the record the form read.
     expect(lastUpdate(of)!.params).toMatchObject({ name: "scout", expected_spec_digest: digest, set: { tool_overrides: { families: { shell: "enable" } } } });
@@ -429,7 +430,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect((within(again).getByTestId("identity-tool-choice:schedule:enable") as HTMLInputElement).checked).toBe(true);
     // A choice taken back is no choice.
     choose(again, "schedule", "inherit");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: { shell: "enable" } } });
   });
@@ -455,7 +456,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect((within(section).getByTestId("identity-tool-choice:builtins:inherit") as HTMLInputElement).checked).toBe(true);
     expect(within(section).queryByTestId("identity-tools-reset")).toBeNull();
     expect(updates(of)).toBe(1);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect("tool_overrides" in recordOf(of)).toBe(false));
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: {} } });
     expect(await savedLines(view)).toEqual([SAVED]);
@@ -464,7 +465,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
   it("mock: says of a choice that only restates the profile that it does, and sends no save whose only content it is", async () => {
     const of = family();
     const view = await opened(of);
-    const save = () => view.getByTestId("identity-submit") as HTMLButtonElement;
+    const save = () => view.getByTestId("identity-review") as HTMLButtonElement;
     const section = await showTools(view);
     // The choice stays one a person can make, and its hint says what the host does with it.
     expect(rowOf(section, "memory").textContent).toContain("The profile already turns it on: the host keeps this choice as following the profile.");
@@ -472,7 +473,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     choose(section, "builtins", "enable");
     // The save stays a button a person can press, as for a form that changed nothing: pressed, it is answered, and nothing is sent.
     expect(save().disabled).toBe(false);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain("Nothing is changed: the tool choices you made are what the profile already gives, so the agent keeps the choices it has.");
     expect(updates(of)).toBe(0);
@@ -482,7 +483,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(save().disabled).toBe(false);
     // With another change the form is sent, and the choice goes with it: the console drops nothing on its own judgment.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain", tool_overrides: { families: { builtins: "enable", memory: "enable" } } });
     // The scripted gateway stores none of it, and the form says so of each, by what the record holds: never that a build takes them.
@@ -502,7 +503,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(rowOf(section, "builtins").textContent).not.toContain("The profile already turns it on");
     choose(section, "builtins", "enable");
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     // The choice went with the save, and the record does not hold it.
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain", tool_overrides: { families: { builtins: "enable" } } });
@@ -530,7 +531,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Another family is changed: the whole value goes with the save, the stored disable with it, untouched.
     choose(section, "shell", "enable");
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain", tool_overrides: { families: { schedule: "disable", shell: "enable" } } });
     expect(recordOf(of).tool_overrides).toEqual({ families: { schedule: "disable", shell: "enable" } });
@@ -544,9 +545,9 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     choose(section, "shell", "enable");
     choose(section, "memory", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([
-      "Saved. The agent's next build takes the choice for Shell; until then it keeps the tools it has, and nothing it is doing now is stopped.",
+      "Saved. The agent's next build takes the choice for Shell. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.",
       `Memory: ${NOT_STORED}`,
     ]);
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: { memory: "enable", shell: "enable" } } });
@@ -559,7 +560,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     choose(await showTools(view), "shell", "enable");
     // The read of the record that follows the save is lost.
     of.scriptNext("meta/identity/get", { fail: "before" });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual(["Saved. Read the agent again to see which tool choices the record holds."]);
     // The read ended, by failing: the line that said the record is being read is gone.
     expect(view.queryByTestId("identity-notice-saved-reading")).toBeNull();
@@ -577,7 +578,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // The read of the record that follows the save is held open.
     let release = () => {};
     recordReadGate = new Promise<void>((resolve) => { release = resolve; });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The notice shows the change's own outcome, and nothing of tool choices: the record was not read yet.
     const notice = await view.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='done']")).not.toBeNull();
@@ -595,7 +596,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(of.calls.filter((call: { method: string }) => call.method === "meta/identity/get").at(-1)).toMatchObject({ params: { name: "scout" } });
   });
 
-  it("mock: says of a stored choice the save took back that it is taken back, and that the agent keeps its tools until its next build", async () => {
+  it("mock: says of a stored choice the save took back that it is taken back, and that current work continues", async () => {
     // The agent's record holds a disable of a family its profile turns on (written past the form, as a record an
     // earlier build wrote holds it), and the agent is built without it.
     const of = family();
@@ -608,9 +609,9 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // "Enable for this agent" is what the profile already gives. The scripted gateway stores none of it, and takes
     // the stored disable back with the save.
     choose(section, "memory", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([
-      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it. ${TOOL_TIMING} `
       + "The choice made now (enable) is what the profile already gives, and is not stored.",
     ]);
     // Not that the agent keeps following its profile (it had the disable), and not that the tool is on or off now.
@@ -632,7 +633,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     // The person changes another family and leaves that one as it is stored.
     choose(await showTools(view), "schedule", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The whole value went with the save, the stored enable with it. The scripted family carries a family written
     // as the record holds it, also where it has come to restate the profile: the record holds both, and the notice
     // says the one sentence. Nothing is called taken back, and nothing a choice made now.
@@ -653,7 +654,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // The row of the stored enable says what the record holds and that the team does not offer it.
     expect(rowOf(section, "shell").getAttribute("data-mark")).toBe("not_offered");
     choose(section, "schedule", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     // Nothing was refused at the stored enable, or anywhere: the save is made, and the notice says no refusal.
     expect(view.queryByTestId("identity-tool-error:shell")).toBeNull();
@@ -672,7 +673,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     expect(rowOf(section, "shell").textContent).toContain("This agent's own choice, as stored. The profile gives the same now.");
     choose(section, "memory", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain("Nothing is changed: the tool choices you made are what the profile already gives, so the agent keeps the choices it has.");
     expect(updates(of)).toBe(1);
@@ -688,9 +689,9 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     choose(section, "memory", "inherit");
     choose(section, "builtins", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([
-      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN}`,
+      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it. ${TOOL_TIMING}`,
       `Built-in tools: ${NOT_STORED}`,
     ]);
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: { builtins: "enable" } } });
@@ -707,7 +708,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // it takes the stored enable back.
     let release = () => {};
     recordReadGate = new Promise<void>((resolve) => { release = resolve; });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     await view.findByTestId("identity-notice-saved-reading");
     answerOf(of, "meta/identity/update", { request_id: "tools-field-other-writer", name: "scout", expected_spec_digest: recordOf(of).spec_digest, set: { tool_overrides: {} } });
@@ -726,7 +727,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     of.setToolsChange("require_approval");
     const view = await opened(of);
     choose(await showTools(view), "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     await act(async () => { await Promise.resolve(); });
@@ -743,7 +744,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     of.setToolsChange("require_approval");
     const view = await opened(of);
     choose(await showTools(view), "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const waiting = await view.findByTestId("identity-notice");
     expect(waiting.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     of.setToolsOffered(of.TOOL_FAMILIES.filter((id: string) => id !== "shell"));
@@ -768,11 +769,11 @@ describe("mock: the Tools section of the Edit agent form", () => {
     made.setToolsChange("require_approval");
     const second = await opened(made);
     choose(await showTools(second), "shell", "enable");
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     await second.findByTestId("identity-notice");
     expect(made.decide(made.decisionStatuses()[0].decision_id)).toBe(true);
     await act(async () => { await pageChanges!.refreshPending(); });
-    await waitFor(() => expect(second.getByTestId("identity-notice").querySelector("[data-outcome='settled']")).not.toBeNull());
+    await waitFor(() => expect(second.getByTestId("identity-notice").querySelector("[data-outcome='done']")?.textContent).toContain("is updated"));
     expect(second.getByTestId("identity-notice").textContent).not.toContain("refused");
     expect(recordOf(made).tool_overrides).toEqual({ families: { shell: "enable" } });
   });
@@ -788,7 +789,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     choose(await showTools(view), "shell", "enable");
     // The save is held for a person, and its answer is lost: the form knows of no decision.
     of.scriptNext("meta/identity/update", { fail: "after" });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='failed']")).not.toBeNull());
     expect(of.decisionStatuses()).toHaveLength(1);
     expect(pageChanges!.pending).toEqual([]);
@@ -824,7 +825,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     choose(await showTools(view), "shell", "enable");
     of.scriptNext("meta/identity/update", { fail: "after" });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='failed']")).not.toBeNull());
     expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } });
     of.scriptNext("meta/identity/update", { refuse: { kind: "unsupported", field: "set.tool_overrides.families.shell", feature: "tool_family_not_offered_by_host" } });
@@ -853,7 +854,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
       of.setToolsChange("require_approval");
       const view = await opened(of);
       choose(await showTools(view), "shell", "enable");
-      fireEvent.submit(view.getByTestId("identity-edit:scout"));
+      submitAgentEdit(view.getByTestId("identity-edit:scout"));
       await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='pending_decision']")).not.toBeNull());
       return { of, view };
     };
@@ -903,7 +904,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Where the answer does not say whether something locks a family, the console does not call a choice for it a
     // restatement; the script does, and refuses the save as one that changes nothing.
     choose(section, "builtins", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     await waitFor(() => expect(updates(of)).toBe(1));
     expect(notice.textContent).toContain("Nothing was changed: the tool choices you made are what the profile already gives, so the agent keeps the choices it has.");
@@ -917,7 +918,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     choose(section, "shell", "enable");
     of.scriptNext("meta/identity/update", { refuse: { kind: "unsupported", field: "set.tool_overrides.families.shell", feature: "tool_family_grant_required" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await within(section).findByTestId("identity-tool-error:shell");
     toolsAnswerAs = answer => ({
       ...answer,
@@ -935,7 +936,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     choose(section, "shell", "enable");
     // The scripted gateway refuses the next save at the family's field.
     of.scriptNext("meta/identity/update", { refuse: { kind: "unsupported", field: "set.tool_overrides.families.shell", feature: "tool_family_grant_required" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const rowError = await within(view.getByTestId("identity-tools")).findByTestId("identity-tool-error:shell");
     expect(rowError.textContent).toBe("This tool needs a grant that has not been given, and a choice made here gives none. Nothing was changed.");
     expect(rowOf(view.getByTestId("identity-tools"), "shell").getAttribute("data-invalid")).toBe("true");
@@ -956,7 +957,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect((within(view.getByTestId("identity-tools")).getByTestId("identity-tool-choice:shell:enable") as HTMLInputElement).checked).toBe(true);
     // A refusal of the tool choices as a whole shows at the section's head, and takes the row's place.
     of.scriptNext("meta/identity/update", { refuse: { kind: "unsupported", field: "set.tool_overrides", feature: "tool_overrides_of_a_placed_agent" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const sectionError = await within(view.getByTestId("identity-tools")).findByTestId("identity-tools-error");
     expect(sectionError.textContent).toBe("This agent is placed by its host's configuration (on another host or an outside runtime). Tool choices are not kept for such an agent. Nothing was changed.");
     expect(within(view.getByTestId("identity-tools")).queryByTestId("identity-tool-error:shell")).toBeNull();
@@ -972,7 +973,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     choose(await showTools(view), "shell", "enable");
     of.setToolsChange("deny");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain("The host's rules do not allow these tool choices. Nothing was changed.");
     expect(notice.textContent).not.toMatch(/asking again/);
@@ -986,7 +987,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const second = await opened(refused);
     choose(await showTools(second), "shell", "enable");
     refused.setToolsCaller({ can_change: false });
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     const said = await second.findByTestId("identity-tools-error");
     expect(said.textContent).toBe("You may not change this agent's tools. Nothing was changed. Only someone the host's access settings allow to change them can.");
     expect(second.getByTestId("identity-tools-error-details").textContent).toContain("access denied: agent.tool_grants.manage");
@@ -1017,7 +1018,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(within(view.getByTestId("identity-tools")).getByTestId("identity-tools-reload-says").textContent)
       .toBe("Reading the agent again replaces what you changed in this form, your tool choices included, with what the agent's record holds.");
     expect(within(view.getByTestId("identity-tools")).getByTestId("identity-tools-reload-agent").getAttribute("title")).toBeNull();
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain("The tool choices made in this form are not saved. The agent's record and its tools were not read at the same revision of the agent.");
     // Nothing was sent: not the tool choices, and not the rest of the form without them.
@@ -1042,14 +1043,14 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await readToolsAgain(view, of);
     expect(within(section).getByTestId("identity-tools-held-back").textContent).toContain("This form holds tool choices that cannot be sent from this section as it is now.");
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent).toContain("The tool choices made in this form are not saved. You can see this agent's tools but not change them. Only someone the host's access settings allow to change this agent's tools can.");
     expect(updates(of)).toBe(0);
     // Dropped by the person, the form holds what the record holds of tools, and the other change is saved without them.
     fireEvent.click(within(view.getByTestId("identity-tools")).getByTestId("identity-tools-drop"));
     expect(within(view.getByTestId("identity-tools")).queryByTestId("identity-tools-held-back")).toBeNull();
     expect(within(view.getByTestId("identity-tools")).queryByTestId("identity-tool-unsaved:shell")).toBeNull();
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain" });
     expect("tool_overrides" in recordOf(of)).toBe(false);
@@ -1067,14 +1068,14 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Saved with another change, the form says that the tool choices are not saved, and sends nothing: not the
     // other change without them either.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain("The tool choices made in this form are not saved: the agent's tools are not read at the moment. Read the tools again, then save.");
     expect(updates(of)).toBe(0);
     // Read again and answered, the choice is still the form's, and the save carries both.
     await readToolsAgain(view, of);
     expect((within(view.getByTestId("identity-tools")).getByTestId("identity-tool-choice:shell:enable") as HTMLInputElement).checked).toBe(true);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the first", tool_overrides: { families: { shell: "enable" } } });
   });
@@ -1089,14 +1090,14 @@ describe("mock: the Tools section of the Edit agent form", () => {
     fireEvent.click(view.getByTestId("identity-tools-reread"));
     await waitFor(() => expect(view.queryByTestId("identity-tools-loading")).not.toBeNull());
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent)
       .toContain("The tool choices made in this form are not saved: the agent's tools are not read at the moment. Read the tools again, then save.");
     expect(updates(of)).toBe(0);
     // The read comes back: the choice is the form's still, and the save carries it.
     await act(async () => { release(); });
     await settled(view);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
   });
 
@@ -1138,7 +1139,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.getByTestId("identity-tools-open")).toBeTruthy();
     expect(toolsCalls(of)).toHaveLength(calls);
     choose(await showTools(view), "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: { shell: "enable" } } });
   });
@@ -1155,7 +1156,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect((within(section).getByTestId("identity-tool-choice:shell:inherit") as HTMLInputElement).checked).toBe(true);
     expect(within(section).queryByTestId("identity-tool-unsaved:shell")).toBeNull();
     // Saved, the move goes alone: nothing of the dropped choice is sent.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").profile).toBe("reviewer"));
     expect(lastUpdate(of)!.params.set).toEqual({ profile: "reviewer" });
     expect("tool_overrides" in recordOf(of)).toBe(false);
@@ -1180,7 +1181,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(third, "reviewer");
     expect(within(third.getByTestId("identity-tools")).getByTestId("identity-tools-dropped")).toBeTruthy();
     answerOf(reread, "meta/identity/update", { request_id: "tools-field-drop-reread", name: "scout", expected_spec_digest: recordOf(reread).spec_digest, set: { display_name: "Scout the second" } });
-    fireEvent.submit(third.getByTestId("identity-edit:scout"));
+    submitAgentEdit(third.getByTestId("identity-edit:scout"));
     fireEvent.click(await third.findByTestId("identity-reload"));
     await waitFor(() => expect((third.getByTestId("identity-field:display_name") as HTMLInputElement).value).toBe("Scout the second"));
     expect(within(third.getByTestId("identity-tools")).queryByTestId("identity-tools-dropped")).toBeNull();
@@ -1192,7 +1193,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     chooseMove(view, "reviewer");
     choose(await showTools(view), "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     // One update carries both; the scripted family judges the choices on the profile the agent moves to.
     expect(updates(of)).toBe(1);
@@ -1215,10 +1216,10 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // The stored choice is shown as stored, on the new profile's row.
     expect(rowOf(section, "shell").textContent).toContain("This agent's own choice: enable.");
     choose(section, "schedule", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([
-      `Saved. The agent's next build takes the choice for Schedules; ${UNTIL_THEN}`,
-      `Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. The agent's next build takes the choice for Schedules. ${TOOL_TIMING}`,
+      `Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it. `
       + "It is what the profile gives now, and is no longer stored.",
     ]);
     expect(lastUpdate(of)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: { schedule: "enable", shell: "enable" } } });
@@ -1233,7 +1234,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     });
     const view = await opened(of);
     chooseMove(view, "reviewer");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The move is sent alone. The form reads the record once more and says what it holds of the stored choices.
     expect(await savedLines(view)).toEqual([
       "Saved. This agent's own tool choices are kept through the move: Memory (disable) and Shell (enable). "
@@ -1248,7 +1249,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const plain = family();
     const second = await opened(plain);
     chooseMove(second, "reviewer");
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(plain.agents.get("scout").profile).toBe("reviewer"));
     await act(async () => { await Promise.resolve(); });
     expect(second.queryByTestId("identity-notice-saved")).toBeNull();
@@ -1264,7 +1265,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const third = await opened(stays);
     const before = recordReads(stays);
     fireEvent.change(third.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(third.getByTestId("identity-edit:scout"));
+    submitAgentEdit(third.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(stays.agents.get("scout").display_name).toBe("Scout the plain"));
     await act(async () => { await Promise.resolve(); });
     expect(third.queryByTestId("identity-notice-saved")).toBeNull();
@@ -1281,7 +1282,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(view, "reviewer");
     let release = () => {};
     recordReadGate = new Promise<void>((resolve) => { release = resolve; });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await view.findByTestId("identity-notice-saved-reading");
     // While the record is read nothing is said of the stored choices: not that they are kept either.
     expect(view.queryByTestId("identity-notice-saved")).toBeNull();
@@ -1312,7 +1313,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.container.textContent).toContain(CARRIED_DENIED);
     expect(view.container.textContent).not.toContain("asking again changes nothing");
     // Saved all the same, the notice says the same; nothing was moved and the stored choice is as it was.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(CARRIED_DENIED);
     expect(notice.textContent).not.toContain("The host's rules do not allow you this change.");
@@ -1353,7 +1354,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(view, "reviewer");
     // The line beside the profile says that a person decides, before the save.
     await waitFor(() => expect(view.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"));
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     // Nothing is moved until a person decides, and nothing is said of the stored choices as kept.
@@ -1383,7 +1384,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     expect((within(section).getByTestId("identity-tool-choice:shell:enable") as HTMLInputElement).checked).toBe(true);
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the first"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the first" });
     expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } });
@@ -1394,7 +1395,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const second = await opened(closed);
     await showTools(second);
     fireEvent.change(second.getByTestId("identity-field:display_name"), { target: { value: "Scout the second" } });
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(closed.agents.get("scout").display_name).toBe("Scout the second"));
     expect(lastUpdate(closed)!.params.set).toEqual({ display_name: "Scout the second" });
     expect(second.queryByTestId("identity-notice")?.textContent ?? "").not.toContain("may not change this agent's tools");
@@ -1410,7 +1411,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(plans(of).every((plan) => !("tool_overrides" in plan.params.set))).toBe(true);
     expect(view.queryByTestId("identity-profile-plan-covers")).toBeNull();
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the moved" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").profile).toBe("reviewer"));
     // The move and the other change, and no member of tool choices: the stored set is carried as it is.
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the moved", profile: "reviewer" });
@@ -1421,7 +1422,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const of = storing();
     const view = await opened(of);
     choose(await showTools(view), "schedule", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     // The whole value: the choice made now and the one the record held, which the person did not touch.
     expect(lastUpdate(of)!.params.set).toEqual({ tool_overrides: { families: { schedule: "enable", shell: "enable" } } });
@@ -1438,7 +1439,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(within(section).queryByTestId("identity-tools-reset-with-move")).toBeNull();
     fireEvent.click(within(section).getByTestId("identity-tools-reset"));
     await waitFor(() => expect(plans(of).at(-1)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: {} } }));
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     expect(updates(of)).toBe(2);
     expect(lastUpdate(of)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: {} } });
@@ -1483,7 +1484,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.getByTestId("identity-field:profile").getAttribute("aria-invalid")).toBeNull();
     expect(view.container.textContent).not.toContain(CARRIED_DENIED);
     // ONE save carries both, and the scripted family makes both.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     expect(updates(of)).toBe(2);
     expect(lastUpdate(of)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: {} } });
@@ -1554,7 +1555,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.container.textContent).not.toContain("The host's rules do not allow you this change.");
     expect(view.container.textContent).not.toContain(CARRIED_DENIED);
     // Saved all the same: one update, refused, and the notice says the same sentence.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(RESET_DENIED);
     expect(notice.textContent).not.toContain("The host's rules do not allow you this change.");
@@ -1577,7 +1578,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(plans(of).at(-1)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: { shell: "enable" } } });
     expect(view.container.textContent).toContain(TOOLS_DENIED);
     expect(view.container.textContent).not.toContain("The host's rules do not allow you this change.");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(TOOLS_DENIED);
     expect(notice.textContent).not.toContain("The host's rules do not allow you this change.");
@@ -1617,7 +1618,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
       const view = await opened(of);
       // The label the rules select by is taken off in the form, and nothing of tools is touched.
       fireEvent.click(view.getByTestId("identity-label-remove:0"));
-      fireEvent.submit(view.getByTestId("identity-edit:scout"));
+      submitAgentEdit(view.getByTestId("identity-edit:scout"));
       // Without the label the agent is one no rule allows tool choices for, and the change would carry the stored
       // one: refused as a change of tools, with no field, whatever the rules give the change of the label itself.
       // The notice says that the stored choices are the reason. It does not say that the change can be made with
@@ -1643,7 +1644,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(within(section).queryByTestId("identity-tools-reset-with-move")).toBeNull();
     fireEvent.click(within(section).getByTestId("identity-tools-reset"));
     expect(updates(of)).toBe(1);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // ONE save carries both. It is not made at once: the change of the label waits for a person, and the reset with it.
     const notice = await view.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
@@ -1665,7 +1666,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect("open_operations" in recordOf(of)).toBe(false);
     // The page reads its waiting requests again: the notice stops saying that the request waits.
     await act(async () => { await pageChanges!.refreshPending(); });
-    await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='settled']")).not.toBeNull());
+    await waitFor(() => expect(view.getByTestId("identity-notice").querySelector("[data-outcome='done']")?.textContent).toContain("is updated"));
   });
 
   it("mock: says a label taken off as saved under a host that allows what no rule names, with a reset of the tool choices and alone", async () => {
@@ -1678,7 +1679,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     fireEvent.click(view.getByTestId("identity-label-remove:0"));
     fireEvent.click(within(await showTools(view)).getByTestId("identity-tools-reset"));
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     expect(view.getByTestId("identity-notice").querySelector("[data-outcome='done']")).not.toBeNull();
     expect(lastUpdate(of)!.params.set).toEqual({ labels_remove: ["tier"], tool_overrides: { families: {} } });
@@ -1689,7 +1690,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Alone, of an agent that stores no choice: made at once, and nothing is said of tool choices.
     const second = await opened(of, { name: "marked" });
     fireEvent.click(second.getByTestId("identity-label-remove:0"));
-    fireEvent.submit(second.getByTestId("identity-edit:marked"));
+    submitAgentEdit(second.getByTestId("identity-edit:marked"));
     const notice = await second.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='done']")).not.toBeNull();
     expect(second.queryByTestId("identity-notice-saved")).toBeNull();
@@ -1708,7 +1709,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     fireEvent.click(view.getByTestId("identity-label-add"));
     fireEvent.change(view.getByTestId("identity-label-key:0"), { target: { value: "tier" } });
     fireEvent.change(view.getByTestId("identity-label-value:0"), { target: { value: "trusted" } });
-    fireEvent.submit(view.getByTestId("identity-edit:plain"));
+    submitAgentEdit(view.getByTestId("identity-edit:plain"));
     // The refusal names a label and no field. It is said at the Labels field, where the person wrote the label, as
     // the other refusal of a label's change is, and not in a notice under the form. The sentence names the label
     // the gateway named, as one the agent would carry after the save, and gives no advice.
@@ -1731,7 +1732,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     other.scriptNext("meta/identity/update", { refuse: { kind: "authority_field_needs_approval", key: "tier" } });
     const second = await opened(other);
     fireEvent.change(second.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     const notice = await second.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='refused']")?.textContent).toBe("This label is one that is set only with a person's approval. Leave it out.");
     expect(second.queryByTestId("identity-field-error:labels")).toBeNull();
@@ -1765,7 +1766,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of, { name: "marked" });
     expect((view.getByTestId("identity-label-key:1") as HTMLInputElement).value).toBe("tier");
     fireEvent.click(view.getByTestId("identity-label-remove:1"));
-    fireEvent.submit(view.getByTestId("identity-edit:marked"));
+    submitAgentEdit(view.getByTestId("identity-edit:marked"));
     const offOne = await saidAt(view);
     expect(offOne).toBe(NAMED);
     expect(offOne).not.toMatch(/[Ll]eave it out|tier/);
@@ -1779,7 +1780,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     fireEvent.click(second.getByTestId("identity-label-add"));
     fireEvent.change(second.getByTestId("identity-label-key:1"), { target: { value: "tier" } });
     fireEvent.change(second.getByTestId("identity-label-value:1"), { target: { value: "gold" } });
-    fireEvent.submit(second.getByTestId("identity-edit:single"));
+    submitAgentEdit(second.getByTestId("identity-edit:single"));
     expect(await saidAt(second)).toBe(NAMED);
     expect(lastUpdate(added)!.params.set).toEqual({ labels: { tier: "gold" } });
     expect(recordOf(added, "single").labels).toEqual({ team: "core" });
@@ -1790,7 +1791,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const changed = two();
     const third = await opened(changed, { name: "single" });
     fireEvent.change(third.getByTestId("identity-label-value:0"), { target: { value: "field" } });
-    fireEvent.submit(third.getByTestId("identity-edit:single"));
+    submitAgentEdit(third.getByTestId("identity-edit:single"));
     const valueChanged = await saidAt(third);
     expect(valueChanged).toBe(NAMED);
     expect(valueChanged).not.toMatch(/[Ll]eave it out/);
@@ -1802,7 +1803,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     unnamed.scriptNext("meta/identity/update", { refuse: { kind: "authority_field_needs_approval" } });
     const fourth = await opened(unnamed, { name: "single" });
     fireEvent.change(fourth.getByTestId("identity-label-value:0"), { target: { value: "field" } });
-    fireEvent.submit(fourth.getByTestId("identity-edit:single"));
+    submitAgentEdit(fourth.getByTestId("identity-edit:single"));
     expect((await fourth.findByTestId("identity-field-error:labels")).textContent).toBe("This label is one that is set only with a person's approval. Leave it out.");
   });
 
@@ -1811,7 +1812,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     fireEvent.click(view.getByTestId("identity-label-remove:0"));
     chooseMove(view, "reviewer");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The save would carry the stored choice onto an agent no rule allows tool choices for. With a reset the move
     // could be made, but the change of the label would still be the host's rules' to decide: the notice says so.
     const notice = await view.findByTestId("identity-notice");
@@ -1826,7 +1827,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const view = await opened(of);
     fireEvent.click(view.getByTestId("identity-label-remove:0"));
     fireEvent.click(within(await showTools(view)).getByTestId("identity-tools-reset"));
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The refusal names the change of the label as its class, and no field. It is said at the Labels field, where
     // the person made that change, and never of the tool choices: the reset is not what was refused.
     const said = await view.findByTestId("identity-field-error:labels");
@@ -1846,7 +1847,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     plain.scriptNext("meta/identity/update", { refuse: { kind: "change_denied", change: "authority" } });
     const second = await opened(plain);
     fireEvent.change(second.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     const notice = await second.findByTestId("identity-notice");
     expect(notice.textContent).toContain(CHANGE_DENIED);
     expect(second.queryByTestId("identity-field-error:labels")).toBeNull();
@@ -1869,7 +1870,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.container.textContent).not.toContain("You do not have access to this.");
     expect(view.queryByTestId("identity-profile-plan")).toBeNull();
     // Saved all the same, the notice says the same; nothing was moved.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(CARRIED_NO_ACCESS_ALONE);
     expect(notice.textContent).not.toContain(CARRIED_SOMEONE_CAN_ASK);
@@ -1882,7 +1883,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // the profile and the notice of the save then say who else can ask.
     await showTools(view);
     await waitFor(() => expect(view.container.textContent).toContain(CARRIED_NO_ACCESS));
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(view.getByTestId("identity-notice").textContent).toContain(CARRIED_NO_ACCESS));
     expect(of.agents.get("scout").profile).toBe("worker");
     cleanup();
@@ -1899,7 +1900,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const second = await opened(plain);
     chooseMove(second, "reviewer");
     plain.scriptNext("meta/identity/update", { error: { code: -32030, message: "access denied: agent.tool_grants.manage", data: { kind: "access_denied", action: "agent.tool_grants.manage", resource: "scout" } } });
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     const plainNotice = await second.findByTestId("identity-notice");
     expect(plainNotice.textContent).not.toContain("tool choices of its own");
   });
@@ -1924,7 +1925,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(within(again).queryByTestId(/^identity-tool-choice:/)).toBeNull();
     expect(within(again).getByTestId("identity-tools-held-back")).toBeTruthy();
     // Saved all the same, nothing is sent: the form says that its tool choices cannot be saved.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent).toContain("The tool choices made in this form are not saved.");
     expect(updates(of)).toBe(0);
     expect(of.agents.get("scout").profile).toBe("worker");
@@ -1956,7 +1957,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect(view.getByTestId("identity-profile-plan").textContent).toContain("A person must approve this change before it is made.");
     expect(view.getByTestId("identity-profile-plan-covers").textContent).toBe("Asked for the move together with the tool choices this form holds.");
     // The save is what the line said: it waits for a decision.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     expect(lastUpdate(of)!.params.set).toEqual({ profile: "reviewer", tool_overrides: { families: { shell: "enable" } } });
@@ -2024,7 +2025,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(second, "reviewer");
     await waitFor(() => expect(second.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("allow"));
     late.setProfileChange("reviewer", "deny");
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(updates(late)).toBe(1));
     await waitFor(() => expect(profileField(second).getAttribute("data-invalid")).toBe("true"));
     expect(profileField(second).textContent).toContain(DENIED);
@@ -2039,7 +2040,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(third, "reviewer");
     await waitFor(() => expect(third.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("allow"));
     other.scriptNext("meta/identity/update", { refuse: { kind: "change_denied", change: "capability" } });
-    fireEvent.submit(third.getByTestId("identity-edit:scout"));
+    submitAgentEdit(third.getByTestId("identity-edit:scout"));
     const notice = await third.findByTestId("identity-notice");
     expect(notice.textContent).toContain(DENIED);
     cleanup();
@@ -2050,7 +2051,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     chooseMove(fourth, "reviewer");
     await waitFor(() => expect(fourth.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("allow"));
     odd.scriptNext("meta/identity/update", { refuse: { kind: "approval_unavailable", change: "profile" } });
-    fireEvent.submit(fourth.getByTestId("identity-edit:scout"));
+    submitAgentEdit(fourth.getByTestId("identity-edit:scout"));
     expect(await fourth.findByTestId("identity-notice")).not.toBeNull();
     expect(fourth.queryByTestId("identity-field:profile")?.getAttribute("aria-invalid") ?? null).toBeNull();
   });
@@ -2066,11 +2067,11 @@ describe("mock: the Tools section of the Edit agent form", () => {
     await readToolsAgain(view, of);
     expect(within(view.getByTestId("identity-tools")).getByTestId("identity-tools-unread")).toBeTruthy();
     // Saved with nothing else changed, it is a form that changed nothing: not one whose tool choices are not saved.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent).toBe("Nothing is changed yet.");
     // Saved with another change, that change is sent, and nothing of tools.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain" });
     expect(view.getByTestId("identity-notice").textContent).not.toContain("not saved");
@@ -2224,7 +2225,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     // Another surface changes the agent; the form's save is refused as made on a record that changed since.
     answerOf(of, "meta/identity/update", { request_id: "tools-field-across", name: "scout", expected_spec_digest: first, set: { display_name: "Scout the second" } });
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the first" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await view.findByTestId("identity-reload");
     // The tools are read, on the record the form still holds, and the read is under way.
     let release = () => {};
@@ -2246,7 +2247,7 @@ describe("mock: the Tools section of the Edit agent form", () => {
     const section = await showTools(view);
     expect(within(section).queryByTestId("identity-tools-state")).toBeNull();
     choose(section, "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } }));
     expect(lastUpdate(of)!.params).toMatchObject({ expected_spec_digest: second, set: { tool_overrides: { families: { shell: "enable" } } } });
   });
@@ -2314,7 +2315,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(section).queryByTestId("identity-tools-state")).toBeNull();
     expect((within(section).getByTestId("identity-tool-choice:shell:enable") as HTMLInputElement).disabled).toBe(false);
     choose(section, "shell", "enable");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect(await savedLines(view)).toEqual([SAVED]);
     expect(recordOf(of).tool_overrides).toEqual({ families: { shell: "enable" } });
     cleanup();
@@ -2334,7 +2335,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(reads.map((call) => call.params.name)).toEqual(["scout", "drafter"]);
     // Another field of that agent is this person's to change: the save names no tool choice, and is made.
     fireEvent.change(other.getByTestId("identity-field:display_name"), { target: { value: "The drafter" } });
-    fireEvent.submit(other.getByTestId("identity-edit:drafter"));
+    submitAgentEdit(other.getByTestId("identity-edit:drafter"));
     await waitFor(() => expect(of.agents.get("drafter").display_name).toBe("The drafter"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "The drafter" });
   });
@@ -2346,7 +2347,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     choose(section, "shell", "enable");
     // The right is taken from this person while the form is open.
     of.setToolsRight([]);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The scripted gateway refuses the write. The refusal is said at the Tools field, where the choice was made, in the
     // console's words, with the gateway's own under Details; no notice under the form says it, and nothing was changed.
     const said = await view.findByTestId("identity-tools-error");
@@ -2370,13 +2371,13 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(again).getByTestId("identity-tool-unsaved:shell").textContent).toBe(`The choice made in this form (enable) cannot be saved. ${READ_ONLY}`);
     // Nothing of the form is sent without it either: another change saved beside it is held with it.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent).toContain("The tool choices made in this form are not saved.");
     expect(updates(of)).toBe(1);
     // Dropped by the person, the other change is saved without a tool choice.
     fireEvent.click(within(view.getByTestId("identity-tools")).getByTestId("identity-tools-drop"));
     expect(within(view.getByTestId("identity-tools")).queryByTestId("identity-tools-held-back")).toBeNull();
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain" });
     expect("tool_overrides" in recordOf(of)).toBe(false);
@@ -2389,7 +2390,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     of.setToolsRight([]);
     // The read the form will make after the refusal is lost on its way.
     of.scriptNext("meta/identity/tools", { fail: "before" });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-tools-error")).textContent).toBe(LOST);
     await waitFor(() => expect(view.queryByTestId("identity-tools-unread")).not.toBeNull());
     // No answer is no permission: the rows the person chose in are gone, and nothing is offered.
@@ -2399,7 +2400,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(field).queryByTestId(/^identity-tool-choice:/)).toBeNull();
     expect(view.getByTestId("identity-tools-error").textContent).toBe(LOST);
     // Saved again, the form says that the choice has no read to be judged in, and sends nothing.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     expect((await view.findByTestId("identity-notice")).textContent).toContain(NOT_JUDGED);
     expect(updates(of)).toBe(1);
     expect("tool_overrides" in recordOf(of)).toBe(false);
@@ -2422,7 +2423,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     // of its own: the move would carry the stored one.
     of.setToolsRight([]);
     const before = toolsCalls(of).length;
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(CARRIED_NO_ACCESS);
     // The refusal is of this person's right on this agent's tools: the section open in the form is read again by the
@@ -2440,7 +2441,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     const view = await opened(ruled);
     choose(await showTools(view), "shell", "enable");
     ruled.setToolsChange("deny");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await view.findByTestId("identity-notice");
     expect(toolsCalls(ruled)).toHaveLength(1);
     expect((within(view.getByTestId("identity-tools")).getByTestId("identity-tool-choice:shell:enable") as HTMLInputElement).checked).toBe(true);
@@ -2450,7 +2451,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     const closed = await opened(of);
     of.setManageRight([]);
     fireEvent.change(closed.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(closed.getByTestId("identity-edit:scout"));
+    submitAgentEdit(closed.getByTestId("identity-edit:scout"));
     await closed.findByTestId("identity-notice");
     expect(toolsCalls(of)).toEqual([]);
     expect(closed.getByTestId("identity-tools-open")).toBeTruthy();
@@ -2469,7 +2470,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(section).queryByTestId(/^identity-tool-choice:/)).toBeNull();
     // Another field of the agent is this person's to change, and names no tool choice.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain" });
   });
@@ -2480,7 +2481,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     choose(await showTools(view), "shell", "enable");
     // While the form is open the host's rules come to have a person decide a change of this agent's tools.
     of.setToolsChange("require_approval");
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // Refused, at the Tools field, in the console's words for this case and not in the sentence of a team with nobody
     // to ask; the gateway's own words under Details. No notice says that the change waits: nothing is held.
     const said = await view.findByTestId("identity-tools-error");
@@ -2512,7 +2513,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(plans(of).at(-1)!.params.set).toEqual({ profile: "analyst" });
     // Saved all the same: the same sentence at the same field, the gateway's words under Details there, no notice
     // that anything waits, nothing moved and no decision open.
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(updates(of)).toBe(2));
     const said = await view.findByTestId("identity-field-error:profile");
     expect(said.textContent).toBe(NOT_HELD_CARRIED);
@@ -2528,7 +2529,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     of.setAuthorityChange("require_approval");
     const view = await opened(of);
     fireEvent.change(view.getByTestId("identity-label-value:0"), { target: { value: "field" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const said = await view.findByTestId("identity-field-error:labels");
     expect(said.textContent).toBe(NOT_HELD_CARRIED);
     expect(within(said.closest("[data-field='labels']") as HTMLElement).getByTestId("identity-refusal-details").textContent).toContain("is not held");
@@ -2546,7 +2547,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     const section = await showTools(view);
     expect(within(section).queryByTestId("identity-tools-state")).toBeNull();
     fireEvent.change(view.getByTestId("identity-label-value:0"), { target: { value: "south" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The gateway refuses it for the tools right: the change would leave the stored choices on an agent this person
     // has no right on. The notice says that the stored choices are the reason, and nothing was changed.
     const notice = await view.findByTestId("identity-notice");
@@ -2623,7 +2624,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(section).queryByTestId("identity-tools-reset")).toBeNull();
     // Another field's change is saved, and names no tool choice.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "Scout the plain" } });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(of.agents.get("scout").display_name).toBe("Scout the plain"));
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "Scout the plain" });
   });
@@ -2695,7 +2696,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(within(other).queryByTestId(/^identity-tool-unsaved:/)).toBeNull();
     // A save of this agent names it and no tool choice; neither agent's record holds one.
     fireEvent.change(view.getByTestId("identity-field:display_name"), { target: { value: "The drafter" } });
-    fireEvent.submit(view.getByTestId("identity-edit:drafter"));
+    submitAgentEdit(view.getByTestId("identity-edit:drafter"));
     await waitFor(() => expect(of.agents.get("drafter").display_name).toBe("The drafter"));
     expect(lastUpdate(of)!.params).toMatchObject({ name: "drafter", set: { display_name: "The drafter" } });
     expect(lastUpdate(of)!.params.set).toEqual({ display_name: "The drafter" });
@@ -2724,7 +2725,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     expect(view.container.textContent).toContain(CARRIED_NO_ACCESS_ALONE);
     expect(view.container.textContent).not.toContain(CARRIED_SOMEONE_CAN_ASK);
     expect(plans(of).at(-1)!.params.set).toEqual({ profile: "analyst" });
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     const notice = await view.findByTestId("identity-notice");
     expect(notice.textContent).toContain(CARRIED_NO_ACCESS_ALONE);
     expect(notice.textContent).not.toContain(CARRIED_SOMEONE_CAN_ASK);
@@ -2735,7 +2736,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     const second = await opened(both);
     chooseMove(second, "analyst");
     await waitFor(() => expect(second.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("allow"));
-    fireEvent.submit(second.getByTestId("identity-edit:scout"));
+    submitAgentEdit(second.getByTestId("identity-edit:scout"));
     await waitFor(() => expect(both.agents.get("scout").profile).toBe("analyst"));
     expect(recordOf(both).tool_overrides).toEqual({ families: { shell: "enable" } });
   });
@@ -2745,7 +2746,7 @@ describe("mock: the Tools section for a person the access rules give the tools o
     const view = await opened(of);
     choose(await showTools(view), "shell", "enable");
     of.setManageRight([]);
-    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    submitAgentEdit(view.getByTestId("identity-edit:scout"));
     // The gateway refuses the update for its own right, which it asks first. The form's notice says that this person
     // has no access; nothing is said at the Tools field, whose choice was not what was refused.
     const notice = await view.findByTestId("identity-notice");

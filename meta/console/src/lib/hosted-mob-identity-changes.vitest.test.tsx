@@ -1,3 +1,4 @@
+import { submitAgentEdit } from "../../fixtures/submit-agent-edit";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -119,7 +120,7 @@ describe("a change of a hosted mob's agent whose launch mob has an agent of the 
     const edit = await screen.findByTestId(`identity-edit:${HOSTED}`, undefined, { timeout: 5_000 });
     const field = await within(edit).findByTestId("identity-field:instructions:0", undefined, { timeout: 5_000 });
     fireEvent.change(field, { target: { value: "Review the work twice." } });
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await waitFor(() => expect(reviewerOf(gateway.families!.hosted).instructions).toEqual(["Review the work twice."]), { timeout: 6_000 });
     expect(reviewerOf(gateway.families!.launch).instructions).toEqual(["Review the work."]);
     expect(launchAskedAboutAnAgent(gateway)).toEqual([]);
@@ -138,7 +139,7 @@ describe("a change of a hosted mob's agent whose launch mob has an agent of the 
     fireEvent.click(await within(edit).findByTestId("identity-profile:reviewer", undefined, { timeout: 5_000 }));
     // The plan is the hosted mob's: a person must decide.
     await waitFor(() => expect(screen.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"), { timeout: 5_000 });
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await screen.findByTestId("identity-notice", undefined, { timeout: 5_000 });
     await waitFor(() => expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull(), { timeout: 5_000 });
     const requestId = asked(gateway.families!.hosted, "meta/identity/update")[0].request_id;
@@ -170,7 +171,7 @@ describe("a held change of a hosted mob's agent whose mob idled and went to slee
     const edit = await screen.findByTestId(`identity-edit:${HOSTED}`, undefined, { timeout: 5_000 });
     fireEvent.click(await within(edit).findByTestId("identity-profile:reviewer", undefined, { timeout: 5_000 }));
     await waitFor(() => expect(screen.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"), { timeout: 5_000 });
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await screen.findByTestId("identity-notice", undefined, { timeout: 5_000 });
     await waitFor(() => expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull(), { timeout: 5_000 });
     const requestId = asked(gateway.families!.hosted, "meta/identity/update")[0].request_id;

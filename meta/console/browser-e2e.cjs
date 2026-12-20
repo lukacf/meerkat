@@ -6429,6 +6429,10 @@ async function runIdentityChangesStoryProof() {
     assert.equal(await edit.getByTestId("identity-addressability:internal_only").isChecked(), true);
     assert.equal(await edit.getByTestId("identity-runtime-mode:turn_driven").isChecked(), true);
     await edit.getByTestId("identity-runtime-mode:autonomous_host").check();
+    await edit.getByTestId("identity-review").click();
+    await edit.getByTestId("identity-review-instructions").getByText("Scout the vault.").waitFor();
+    assert.equal(familyCalls("meta/identity/update").length, 0);
+    await page.screenshot({ path: path.join(evidenceDir, "identity-changes-review.png"), fullPage: true });
     await edit.getByTestId("identity-submit").click();
     await notice.getByText("Scout is updated").waitFor();
     await notice.getByText(/reach the agent at its next run/).waitFor();

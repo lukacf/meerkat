@@ -587,6 +587,45 @@ machine! {
                 ledger_epoch: u64,
                 record_names_binding: bool,
             },
+            // A dependency can close without advancing the dependent item's
+            // revision. Only the store's own committed close supplies a cause.
+            // Reconsider the record on a copy inside a start decision. A hint
+            // contributes none of these facts.
+            ObserveDependencyReady {
+                expected_revision: u64,
+                item_revision: u64,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+                continuity_carried: bool,
+                turn_starts_enabled: bool,
+                pursues: bool,
+                still_ready: bool,
+                latest_sequence: u64,
+                covered_sequence: u64,
+                started_sequence: u64,
+            },
+            // Only the same resolution that withdrew a start without
+            // admission can supply its saved baseline. Reinstating that
+            // baseline prevents a later blocker from being bypassed as
+            // though an ordinary write were still owed.
+            // The ordinary withdrawal clears the store's proof of a chain
+            // of own writes. Carry its pre-withdrawal value into the same
+            // transaction's restore step. Zero means there was no chain.
+            RestoreUnadmittedDependency {
+                started_revision: u64,
+                recorded_own_revision: u64,
+                observed_item_revision: u64,
+                starts: u64,
+                prior: Enum<AttentionWeighingRecord>,
+                captured_sequence: u64,
+                covered_sequence: u64,
+                latest_sequence: u64,
+                record_epoch: u64,
+                ledger_epoch: u64,
+                record_names_binding: bool,
+                continuity_carried: bool,
+            },
             // The unweighed mark. `item_revision` is the item's revision as
             // the store reads it with the claim: a mark reopens nothing at a
             // revision the record already stands at. `written_by` is who
@@ -2372,6 +2411,77 @@ machine! {
         // incomplete end stands unacknowledged the unweighed mark is not
         // taken at all: a record that stands at a revision then has a
         // mark arm of its own as well.
+        transition ReconsiderReleasedDependency {
+            on input ObserveDependencyReady {
+                expected_revision, item_revision, record_epoch, ledger_epoch,
+                record_names_binding, continuity_carried, turn_starts_enabled,
+                pursues, still_ready, latest_sequence, covered_sequence, started_sequence
+            }
+            guard "active" { self.lifecycle_phase == Phase::Active }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "turn_starts_enabled" { turn_starts_enabled == true }
+            guard "pursuing" { pursues == true }
+            guard "dependency_still_released" { still_ready == true }
+            guard "new_close" { latest_sequence > covered_sequence }
+            guard "no_start_outstanding" { started_sequence == 0 }
+            guard "settled_record" {
+                self.weighing_record == AttentionWeighingRecord::Weighed
+                    || self.weighing_record == AttentionWeighingRecord::Baselined
+            }
+            guard "same_revision" { self.weighed_item_revision == item_revision }
+            guard "no_unresolved_end" { self.incomplete_end_starts == 0 }
+            guard "no_unweighed_write" { self.marked_item_revision == 0 }
+            update {
+                self.weighing_record = AttentionWeighingRecord::NeverWeighed;
+                self.weighed_item_revision = 0;
+            }
+            to Active
+            emit AttentionWeighingRecorded {
+                record: AttentionWeighingRecord::NeverWeighed,
+                item_revision: 0
+            }
+        }
+
+        transition RestoreReleasedDependency {
+            per_phase [Active, Paused, Superseded, Stopped]
+            on input RestoreUnadmittedDependency {
+                started_revision, recorded_own_revision, observed_item_revision, starts, prior,
+                captured_sequence, covered_sequence, latest_sequence,
+                record_epoch, ledger_epoch, record_names_binding, continuity_carried
+            }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "continuity_carried" { continuity_carried == true }
+            guard "after_withdrawal" { self.weighing_record == AttentionWeighingRecord::NeverWeighed }
+            guard "same_attempt" { self.weighing_starts == starts && starts > 0 }
+            guard "settled_before_start" {
+                prior == AttentionWeighingRecord::Weighed || prior == AttentionWeighingRecord::Baselined
+            }
+            guard "real_revision" { started_revision > 0 }
+            guard "not_ahead_of_item" { started_revision <= observed_item_revision }
+            guard "own_writes_follow_start" {
+                recorded_own_revision == 0 || recorded_own_revision > started_revision
+            }
+            guard "own_writes_not_ahead_of_item" { recorded_own_revision <= observed_item_revision }
+            guard "uncovered_at_start" { captured_sequence > covered_sequence }
+            guard "captured_in_ledger" { captured_sequence <= latest_sequence }
+            guard "no_unresolved_end" { self.incomplete_end_starts == 0 }
+            guard "no_unweighed_write" { self.marked_item_revision == 0 }
+            update {
+                self.weighing_record = prior;
+                if recorded_own_revision == 0 {
+                    self.weighed_item_revision = started_revision;
+                } else {
+                    self.weighed_item_revision = recorded_own_revision;
+                }
+            }
+            to Active
+            emit AttentionWeighingRecorded { record: prior, item_revision: self.weighed_item_revision }
+        }
+
         transition MarkUnweighedClaimed {
             on input MarkAttentionUnweighed {
                 expected_revision,

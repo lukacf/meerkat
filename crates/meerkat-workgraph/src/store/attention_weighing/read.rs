@@ -131,6 +131,7 @@ fn view_of(
         own_writes_through_item_revision: _,
         exchange_depth: _,
         exchange_owed_depth: _,
+        dependency: _,
     } = row.weighing;
     Ok(AttentionWeighingView::row(
         record,
@@ -223,10 +224,14 @@ fn answer(
     binding: &WorkAttentionBinding,
     item: &WorkItem,
     ledger: LedgerRead<'_>,
+    readiness: impl FnOnce() -> Result<bool, WorkGraphError>,
     turn_starts_enabled: bool,
     now: DateTime<Utc>,
 ) -> Result<AttentionWeighingReading, WorkGraphError> {
-    let scene = weighing_scene(binding, item, ledger.row, ledger.epoch, now)?;
+    let mut scene = weighing_scene(binding, item, ledger.row, ledger.epoch, now)?;
+    if scene.weighing.dependency.pending() {
+        scene.dependency_ready = readiness()?;
+    }
     // The machine's answer under the host's switch, for the record as it
     // was read (no record where there is none to read). Only whether the
     // machine went past the switch is taken from it.
@@ -380,6 +385,7 @@ fn incomplete_end_of(
         own_writes_through_item_revision: _,
         exchange_depth: _,
         exchange_owed_depth: _,
+        dependency: _,
     } = row.weighing;
     if incomplete_end_starts == 0 {
         return Ok(None);
@@ -492,7 +498,14 @@ impl MemoryWorkGraphStore {
                 }
             }
         };
-        answer(binding, item, ledger, turn_starts_enabled, now)
+        answer(
+            binding,
+            item,
+            ledger,
+            || guard.dependency_ready_now(item, now),
+            turn_starts_enabled,
+            now,
+        )
     }
 }
 
@@ -687,7 +700,7 @@ impl SqliteWorkGraphStore {
                     }
                 }
             };
-            answer(&binding, &item, ledger, turn_starts_enabled, now)
+            answer(&binding, &item, ledger, || super::dependency_ready_tx(conn, &item, now), turn_starts_enabled, now)
         })
     }
 }

@@ -630,6 +630,43 @@ pub trait WorkGraphStore: Send + Sync {
         .map_err(AttentionMarkedWriteError::Write)
     }
 
+    /// Commit an item and its binding changes, returning any dependent
+    /// readiness observed by this exact write. Stores without a hint
+    /// channel retain their normal marked or unmarked commit path. The
+    /// absence of a hint says nothing about what the durable ledger owes.
+    async fn update_item_and_attention_with_readiness(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        written_by: Option<AttentionItemWriteMark>,
+    ) -> Result<(WorkItem, Option<crate::WorkGraphDependenciesReady>), AttentionMarkedWriteError>
+    {
+        let closed = match written_by {
+            Some(mark) => {
+                self.update_item_and_attention_cas_written_by(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                    mark,
+                )
+                .await?
+            }
+            None => {
+                self.update_item_and_attention_cas(
+                    item,
+                    expected_previous_revision,
+                    item_event,
+                    attention_updates,
+                )
+                .await?
+            }
+        };
+        Ok((closed, None))
+    }
+
     async fn get_item(
         &self,
         realm_id: &str,
@@ -4299,12 +4336,33 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn update_item_and_attention_cas_written_by(
         &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_and_attention_with_readiness(
+            item,
+            expected_previous_revision,
+            item_event,
+            attention_updates,
+            Some(written_by),
+        )
+        .await
+        .map(|(item, _)| item)
+    }
+
+    async fn update_item_and_attention_with_readiness(
+        &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
-        written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        written_by: Option<AttentionItemWriteMark>,
+    ) -> Result<(WorkItem, Option<crate::WorkGraphDependenciesReady>), AttentionMarkedWriteError>
+    {
+        let written_by = written_by.unwrap_or_else(AttentionItemWriteMark::none);
         WorkGraphMachine::validate_item_projection(&item)?;
         self.require_the_opt_in(&item)?;
         let mut guard = self.inner.write().await;
@@ -4380,6 +4438,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut item_event,
         )?;
+        let ready = crate::WorkGraphDependenciesReady::from_close(&item, &item_event);
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
         let updated: Vec<&WorkAttentionBinding> = attention_updates
@@ -4388,6 +4447,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect();
         let marks =
             guard.item_write_marks(&item, expected_previous_revision, &updated, &written_by)?;
+        let dependencies = guard.dependency_marks(ready.as_ref(), &written_by)?;
         let ended_waits = guard.waits_ended_by(&item)?;
         let wakes_owed = !ended_waits.is_empty();
         let previous_labels = labels_before_change(Some(&previous), &item);
@@ -4396,6 +4456,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             self.recorded_for(item_event, &written_by)
                 .with_previous_labels(previous_labels),
         )?;
+        guard.apply_dependency_marks(dependencies);
         for (attention, _, event) in attention_updates {
             let key = attention_key(
                 &attention.work_ref.realm_id,
@@ -4411,7 +4472,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         if wakes_owed {
             self.wait_timer.wakes_may_be_owed();
         }
-        Ok(item)
+        Ok((item, ready))
     }
 
     async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
@@ -5366,7 +5427,10 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
 /// in the Memory store, read before the step changes anything
 /// ([`MemoryWorkGraphState::order_step_item_write_marks`]).
 #[derive(Debug, Default)]
-pub(crate) struct OrderStepItemWriteMarks(attention_weighing::AttentionItemWriteMarks);
+pub(crate) struct OrderStepItemWriteMarks {
+    item: attention_weighing::AttentionItemWriteMarks,
+    dependencies: attention_weighing::AttentionItemWriteMarks,
+}
 
 /// Who the events of an order step's write of an existing item are recorded
 /// for: the writer the write's mark names, as the events of every other
@@ -5395,14 +5459,27 @@ impl MemoryWorkGraphState {
         previous_item_revision: u64,
         written_by: &AttentionItemWriteMark,
     ) -> Result<OrderStepItemWriteMarks, AttentionMarkedWriteError> {
-        self.item_write_marks(item, previous_item_revision, &[], written_by)
-            .map(OrderStepItemWriteMarks)
+        self.order_step_marks_with_dependencies(item, previous_item_revision, written_by, None)
+    }
+
+    pub(crate) fn order_step_marks_with_dependencies(
+        &self,
+        item: &WorkItem,
+        previous_item_revision: u64,
+        written_by: &AttentionItemWriteMark,
+        ready: Option<&crate::WorkGraphDependenciesReady>,
+    ) -> Result<OrderStepItemWriteMarks, AttentionMarkedWriteError> {
+        Ok(OrderStepItemWriteMarks {
+            item: self.item_write_marks(item, previous_item_revision, &[], written_by)?,
+            dependencies: self.dependency_marks(ready, written_by)?,
+        })
     }
 
     /// Write the marks [`Self::order_step_item_write_marks`] answered, with
     /// the step they belong to and in front of its stops.
     pub(crate) fn apply_order_step_item_write_marks(&mut self, marks: OrderStepItemWriteMarks) {
-        self.apply_item_write_marks(marks.0);
+        self.apply_item_write_marks(marks.item);
+        self.apply_dependency_marks(marks.dependencies);
     }
 
     /// Record `record`. An event that carries its item records the item as
@@ -6421,6 +6498,13 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     items.push(current.clone());
     let scoped_edges = joined_edges;
 
+    // Readiness is evidence of this write. Never carry a caller's
+    // proposed facts into a dependency notice or the weighing ledger.
+    if event.kind == WorkGraphEventKind::Closed {
+        event
+            .facts
+            .retain(|fact| !matches!(fact, WorkGraphFact::ItemReady { .. }));
+    }
     let current_terminal = WorkGraphMachine::classify_terminality(current)?;
     // ItemReady describes live work. Once the owner has witnessed this
     // item's end, its own readiness cannot contribute a fact. Do not
@@ -6460,7 +6544,14 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     // that target was written. Judge it once even if both edges link it.
     let mut open_target = false;
     let mut terminal_targets = BTreeSet::new();
-    if previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed) {
+    if let Some(previous) = previous
+        && event.kind == WorkGraphEventKind::Closed
+        && event.realm_id == current.realm_id
+        && event.namespace == current.namespace
+        && event.item_id.as_ref() == Some(&current.id)
+        && current_terminal
+        && !WorkGraphMachine::classify_terminality(previous)?
+    {
         let targets = scoped_edges
             .iter()
             .filter(|edge| {
@@ -6469,6 +6560,7 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
             })
             .map(|edge| &edge.to_id)
             .collect::<BTreeSet<_>>();
+        let mut before = None;
         for id in targets {
             let Some(target) = items.iter().find(|item| &item.id == id) else {
                 continue;
@@ -6479,6 +6571,18 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
             }
             open_target = true;
             if item_ready_with_graph(target, event.at, &items, scoped_edges)? {
+                // An edge alone is no proof the close released this target.
+                // Compare the same graph and clock with only the closing
+                // item's preimage restored. The machine owns both answers.
+                let before = before.get_or_insert_with(|| {
+                    let mut before = items.clone();
+                    before.pop();
+                    before.push(previous.clone());
+                    before
+                });
+                if item_ready_with_graph(target, event.at, before, scoped_edges)? {
+                    continue;
+                }
                 push_fact_once(
                     event,
                     WorkGraphFact::ItemReady {
@@ -8963,12 +9067,33 @@ impl WorkGraphStore for OnThisThread<'_> {
 
     async fn update_item_and_attention_cas_written_by(
         &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        self.update_item_and_attention_with_readiness(
+            item,
+            expected_previous_revision,
+            item_event,
+            attention_updates,
+            Some(written_by),
+        )
+        .await
+        .map(|(item, _)| item)
+    }
+
+    async fn update_item_and_attention_with_readiness(
+        &self,
         mut item: WorkItem,
         expected_previous_revision: u64,
         mut item_event: WorkGraphEvent,
         attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
-        written_by: AttentionItemWriteMark,
-    ) -> Result<WorkItem, AttentionMarkedWriteError> {
+        written_by: Option<AttentionItemWriteMark>,
+    ) -> Result<(WorkItem, Option<crate::WorkGraphDependenciesReady>), AttentionMarkedWriteError>
+    {
+        let written_by = written_by.unwrap_or_else(AttentionItemWriteMark::none);
         WorkGraphMachine::validate_item_projection(&item)?;
         let ended_waits = std::cell::Cell::new(false);
         // Set where the commit call fails: whether the write was committed
@@ -8984,6 +9109,7 @@ impl WorkGraphStore for OnThisThread<'_> {
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             let previous = select_item(&tx, &item.realm_id, &item.namespace, &item.id)?;
             enrich_item_transition_facts_tx(&tx, previous.as_ref(), &mut item, &mut item_event)?;
+            let ready = crate::WorkGraphDependenciesReady::from_close(&item, &item_event);
             let changed =
                 update_item_noting_waits_tx(&tx, &item, expected_previous_revision, &ended_waits)?;
             if changed == 0 {
@@ -9003,6 +9129,11 @@ impl WorkGraphStore for OnThisThread<'_> {
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
             self.append_event_tx(&tx, &item_event, actor.as_ref(), previous_labels.as_ref())?;
+            if let Err(error) = self.record_dependencies_tx(&tx, ready.as_ref(), &written_by) {
+                let refused = WorkGraphError::Store(error.to_string());
+                typed_answer = Some(error);
+                return Err(refused);
+            }
             for (attention, expected_revision, event) in &attention_updates {
                 let changed = update_attention_tx(&tx, attention, *expected_revision)?;
                 if changed == 0 {
@@ -9055,12 +9186,12 @@ impl WorkGraphStore for OnThisThread<'_> {
                 // error, as the method without the suffix answers it.
                 let detail = error.to_string();
                 typed_answer = attention_weighing::commit_call_failed(
-                    self.holds_attention_continuity_witness(),
+                    self.holds_attention_continuity_witness() && written_by.carries_a_mark(),
                     &detail,
                 );
                 return Err(WorkGraphError::Store(detail));
             }
-            Ok(item)
+            Ok((item, ready))
         });
         self.wakes_may_be_owed_after_item_write(&written, &commit_call_failed, &ended_waits);
         attention_weighing::marked_write(written, typed_answer)
@@ -11848,7 +11979,7 @@ impl SqliteWorkGraphStore {
     /// Every write appends its event in its own transaction and returns
     /// this error with the transaction dropped, so nothing of a refused
     /// write is committed.
-    fn append_event_tx(
+    pub(crate) fn append_event_tx(
         &self,
         tx: &Transaction<'_>,
         event: &WorkGraphEvent,

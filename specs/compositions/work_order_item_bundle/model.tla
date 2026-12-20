@@ -210,6 +210,7 @@ UnchangedFrame_2e89620c56f8d62b == UNCHANGED << order_version, order_offer_expir
 UnchangedFrame_2fb1e89c177617e3 == UNCHANGED << order_phase, order_version, order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_phase, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_record, attention_weighed_item_revision, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
 UnchangedFrame_3245ac222442f962 == UNCHANGED << order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_phase, workgraph_revision, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_claim_owner_key, workgraph_claimed_at_utc_ms, workgraph_lease_expires_at_utc_ms, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_phase, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_record, attention_weighed_item_revision, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
 UnchangedFrame_4676e4324858d389 == UNCHANGED << order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, workgraph_phase, workgraph_revision, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_claim_owner_key, workgraph_claimed_at_utc_ms, workgraph_lease_expires_at_utc_ms, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_phase, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_record, attention_weighed_item_revision, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
+UnchangedFrame_58d0aeeb608a24ba == UNCHANGED << order_phase, order_version, order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_phase, workgraph_revision, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_claim_owner_key, workgraph_claimed_at_utc_ms, workgraph_lease_expires_at_utc_ms, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
 UnchangedFrame_5c3756d148bc544d == UNCHANGED << order_phase, order_version, order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_phase, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_record, attention_weighed_item_revision, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
 UnchangedFrame_622c6908e555156a == UNCHANGED << order_phase, order_version, order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_phase, workgraph_revision, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_claim_owner_key, workgraph_claimed_at_utc_ms, workgraph_lease_expires_at_utc_ms, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_record, attention_weighed_item_revision, attention_bound_claimed_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_marked_item_revision, attention_started_over_record, attention_started_over_item_revision, attention_own_writes_through_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
 UnchangedFrame_661014f46f8df66e == UNCHANGED << order_phase, order_version, order_offer_expires_at_utc_ms, order_offerer_kind, order_acceptor_kind, order_take_back_requested, workgraph_phase, workgraph_revision, workgraph_unresolved_blocker_count, workgraph_topology_item_keys, workgraph_topology_edge_keys, workgraph_blocks_reachability, workgraph_parent_reachability, workgraph_claim_owner_key, workgraph_claimed_at_utc_ms, workgraph_lease_expires_at_utc_ms, workgraph_due_at_utc_ms, workgraph_not_before_utc_ms, workgraph_snoozed_until_utc_ms, workgraph_completion_policy, workgraph_completion_supervisor_owner_key, workgraph_completion_reviewer_quorum_threshold, workgraph_terminal_at_utc_ms, workgraph_evidence_count, workgraph_host_confirmation_count, workgraph_principal_confirmation_count, workgraph_supervisor_confirmation_owner_keys, workgraph_reviewer_confirmation_owner_keys, workgraph_failed_child_join_policy, workgraph_cancelled_child_join_policy, workgraph_audience, attention_revision, attention_paused_until_utc_ms, attention_superseded_by_binding_key, attention_terminal_at_utc_ms, attention_weighing_starts, attention_started_claimed_at_utc_ms, attention_incomplete_end_starts, attention_started_over_record, attention_started_over_item_revision, admission_phase, admission_admission_key, admission_request_digest, witness_current_script_input, witness_remaining_script_inputs >>
@@ -22365,6 +22366,230 @@ attention_InitializeWeighingUnresolvedNotActiveStopped(arg_origin, arg_item_revi
        /\ model_step_count' = model_step_count + 1
 
 
+attention_ReconsiderReleasedDependency(arg_expected_revision, arg_item_revision, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_continuity_carried, arg_turn_starts_enabled, arg_pursues, arg_still_ready, arg_latest_sequence, arg_covered_sequence, arg_started_sequence) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "ObserveDependencyReady"
+       /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ packet.payload.turn_starts_enabled = arg_turn_starts_enabled
+       /\ packet.payload.pursues = arg_pursues
+       /\ packet.payload.still_ready = arg_still_ready
+       /\ packet.payload.latest_sequence = arg_latest_sequence
+       /\ packet.payload.covered_sequence = arg_covered_sequence
+       /\ packet.payload.started_sequence = arg_started_sequence
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ (attention_revision = packet.payload.expected_revision)
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (packet.payload.turn_starts_enabled = TRUE)
+       /\ (packet.payload.pursues = TRUE)
+       /\ (packet.payload.still_ready = TRUE)
+       /\ (packet.payload.latest_sequence > packet.payload.covered_sequence)
+       /\ (packet.payload.started_sequence = 0)
+       /\ (IF (attention_weighing_record = "Weighed") THEN TRUE ELSE (attention_weighing_record = "Baselined"))
+       /\ (attention_weighed_item_revision = packet.payload.item_revision)
+       /\ (attention_incomplete_end_starts = 0)
+       /\ (attention_marked_item_revision = 0)
+       /\ attention_phase' = "Active"
+       /\ attention_weighing_record' = "NeverWeighed"
+       /\ attention_weighed_item_revision' = 0
+       /\ UnchangedFrame_58d0aeeb608a24ba
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> 0, record |-> "NeverWeighed"], effect_id |-> (model_step_count + 1), source_transition |-> "ReconsiderReleasedDependency"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "ReconsiderReleasedDependency", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_RestoreReleasedDependencyActive(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_continuity_carried) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "RestoreUnadmittedDependency"
+       /\ packet.payload.started_revision = arg_started_revision
+       /\ packet.payload.recorded_own_revision = arg_recorded_own_revision
+       /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.starts = arg_starts
+       /\ packet.payload.prior = arg_prior
+       /\ packet.payload.captured_sequence = arg_captured_sequence
+       /\ packet.payload.covered_sequence = arg_covered_sequence
+       /\ packet.payload.latest_sequence = arg_latest_sequence
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Active"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (attention_weighing_record = "NeverWeighed")
+       /\ ((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))
+       /\ (IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))
+       /\ (packet.payload.started_revision > 0)
+       /\ (packet.payload.started_revision <= packet.payload.observed_item_revision)
+       /\ (IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))
+       /\ (packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)
+       /\ (packet.payload.captured_sequence > packet.payload.covered_sequence)
+       /\ (packet.payload.captured_sequence <= packet.payload.latest_sequence)
+       /\ (attention_incomplete_end_starts = 0)
+       /\ (attention_marked_item_revision = 0)
+       /\ attention_phase' = "Active"
+       /\ attention_weighing_record' = packet.payload.prior
+       /\ attention_weighed_item_revision' = IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision
+       /\ UnchangedFrame_58d0aeeb608a24ba
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> (IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision), record |-> packet.payload.prior], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreReleasedDependencyActive"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "RestoreReleasedDependencyActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_RestoreReleasedDependencyPaused(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_continuity_carried) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "RestoreUnadmittedDependency"
+       /\ packet.payload.started_revision = arg_started_revision
+       /\ packet.payload.recorded_own_revision = arg_recorded_own_revision
+       /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.starts = arg_starts
+       /\ packet.payload.prior = arg_prior
+       /\ packet.payload.captured_sequence = arg_captured_sequence
+       /\ packet.payload.covered_sequence = arg_covered_sequence
+       /\ packet.payload.latest_sequence = arg_latest_sequence
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (attention_weighing_record = "NeverWeighed")
+       /\ ((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))
+       /\ (IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))
+       /\ (packet.payload.started_revision > 0)
+       /\ (packet.payload.started_revision <= packet.payload.observed_item_revision)
+       /\ (IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))
+       /\ (packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)
+       /\ (packet.payload.captured_sequence > packet.payload.covered_sequence)
+       /\ (packet.payload.captured_sequence <= packet.payload.latest_sequence)
+       /\ (attention_incomplete_end_starts = 0)
+       /\ (attention_marked_item_revision = 0)
+       /\ attention_phase' = "Paused"
+       /\ attention_weighing_record' = packet.payload.prior
+       /\ attention_weighed_item_revision' = IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision
+       /\ UnchangedFrame_58d0aeeb608a24ba
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> (IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision), record |-> packet.payload.prior], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreReleasedDependencyPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "RestoreReleasedDependencyPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_RestoreReleasedDependencySuperseded(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_continuity_carried) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "RestoreUnadmittedDependency"
+       /\ packet.payload.started_revision = arg_started_revision
+       /\ packet.payload.recorded_own_revision = arg_recorded_own_revision
+       /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.starts = arg_starts
+       /\ packet.payload.prior = arg_prior
+       /\ packet.payload.captured_sequence = arg_captured_sequence
+       /\ packet.payload.covered_sequence = arg_covered_sequence
+       /\ packet.payload.latest_sequence = arg_latest_sequence
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Superseded"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (attention_weighing_record = "NeverWeighed")
+       /\ ((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))
+       /\ (IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))
+       /\ (packet.payload.started_revision > 0)
+       /\ (packet.payload.started_revision <= packet.payload.observed_item_revision)
+       /\ (IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))
+       /\ (packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)
+       /\ (packet.payload.captured_sequence > packet.payload.covered_sequence)
+       /\ (packet.payload.captured_sequence <= packet.payload.latest_sequence)
+       /\ (attention_incomplete_end_starts = 0)
+       /\ (attention_marked_item_revision = 0)
+       /\ attention_phase' = "Superseded"
+       /\ attention_weighing_record' = packet.payload.prior
+       /\ attention_weighed_item_revision' = IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision
+       /\ UnchangedFrame_58d0aeeb608a24ba
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> (IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision), record |-> packet.payload.prior], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreReleasedDependencySuperseded"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "RestoreReleasedDependencySuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_RestoreReleasedDependencyStopped(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_continuity_carried) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "RestoreUnadmittedDependency"
+       /\ packet.payload.started_revision = arg_started_revision
+       /\ packet.payload.recorded_own_revision = arg_recorded_own_revision
+       /\ packet.payload.observed_item_revision = arg_observed_item_revision
+       /\ packet.payload.starts = arg_starts
+       /\ packet.payload.prior = arg_prior
+       /\ packet.payload.captured_sequence = arg_captured_sequence
+       /\ packet.payload.covered_sequence = arg_covered_sequence
+       /\ packet.payload.latest_sequence = arg_latest_sequence
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.continuity_carried = arg_continuity_carried
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Stopped"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (packet.payload.continuity_carried = TRUE)
+       /\ (attention_weighing_record = "NeverWeighed")
+       /\ ((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))
+       /\ (IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))
+       /\ (packet.payload.started_revision > 0)
+       /\ (packet.payload.started_revision <= packet.payload.observed_item_revision)
+       /\ (IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))
+       /\ (packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)
+       /\ (packet.payload.captured_sequence > packet.payload.covered_sequence)
+       /\ (packet.payload.captured_sequence <= packet.payload.latest_sequence)
+       /\ (attention_incomplete_end_starts = 0)
+       /\ (attention_marked_item_revision = 0)
+       /\ attention_phase' = "Stopped"
+       /\ attention_weighing_record' = packet.payload.prior
+       /\ attention_weighed_item_revision' = IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision
+       /\ UnchangedFrame_58d0aeeb608a24ba
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> (IF (packet.payload.recorded_own_revision = 0) THEN packet.payload.started_revision ELSE packet.payload.recorded_own_revision), record |-> packet.payload.prior], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreReleasedDependencyStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "RestoreReleasedDependencyStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
+       /\ model_step_count' = model_step_count + 1
+
+
 attention_MarkUnweighedClaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_written_by, arg_writer_is_the_bindings_target) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "attention"
@@ -26746,6 +26971,11 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Paused") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Superseded") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
     \/ /\ (packet.variant = "InitializeAttentionWeighing") /\ (attention_phase = "Stopped") /\ ((attention_weighing_record = "NoRecord")) /\ ((packet.payload.origin = "EarlierStartUnresolved")) /\ ((packet.payload.item_revision > 0))
+    \/ /\ (packet.variant = "ObserveDependencyReady") /\ (attention_phase = "Active") /\ ((attention_revision = packet.payload.expected_revision)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.turn_starts_enabled = TRUE)) /\ ((packet.payload.pursues = TRUE)) /\ ((packet.payload.still_ready = TRUE)) /\ ((packet.payload.latest_sequence > packet.payload.covered_sequence)) /\ ((packet.payload.started_sequence = 0)) /\ ((IF (attention_weighing_record = "Weighed") THEN TRUE ELSE (attention_weighing_record = "Baselined"))) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_incomplete_end_starts = 0)) /\ ((attention_marked_item_revision = 0))
+    \/ /\ (packet.variant = "RestoreUnadmittedDependency") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))) /\ ((IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))) /\ ((packet.payload.started_revision > 0)) /\ ((packet.payload.started_revision <= packet.payload.observed_item_revision)) /\ ((IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))) /\ ((packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)) /\ ((packet.payload.captured_sequence > packet.payload.covered_sequence)) /\ ((packet.payload.captured_sequence <= packet.payload.latest_sequence)) /\ ((attention_incomplete_end_starts = 0)) /\ ((attention_marked_item_revision = 0))
+    \/ /\ (packet.variant = "RestoreUnadmittedDependency") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))) /\ ((IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))) /\ ((packet.payload.started_revision > 0)) /\ ((packet.payload.started_revision <= packet.payload.observed_item_revision)) /\ ((IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))) /\ ((packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)) /\ ((packet.payload.captured_sequence > packet.payload.covered_sequence)) /\ ((packet.payload.captured_sequence <= packet.payload.latest_sequence)) /\ ((attention_incomplete_end_starts = 0)) /\ ((attention_marked_item_revision = 0))
+    \/ /\ (packet.variant = "RestoreUnadmittedDependency") /\ (attention_phase = "Superseded") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))) /\ ((IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))) /\ ((packet.payload.started_revision > 0)) /\ ((packet.payload.started_revision <= packet.payload.observed_item_revision)) /\ ((IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))) /\ ((packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)) /\ ((packet.payload.captured_sequence > packet.payload.covered_sequence)) /\ ((packet.payload.captured_sequence <= packet.payload.latest_sequence)) /\ ((attention_incomplete_end_starts = 0)) /\ ((attention_marked_item_revision = 0))
+    \/ /\ (packet.variant = "RestoreUnadmittedDependency") /\ (attention_phase = "Stopped") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((packet.payload.continuity_carried = TRUE)) /\ ((attention_weighing_record = "NeverWeighed")) /\ (((attention_weighing_starts = packet.payload.starts) /\ (packet.payload.starts > 0))) /\ ((IF (packet.payload.prior = "Weighed") THEN TRUE ELSE (packet.payload.prior = "Baselined"))) /\ ((packet.payload.started_revision > 0)) /\ ((packet.payload.started_revision <= packet.payload.observed_item_revision)) /\ ((IF (packet.payload.recorded_own_revision = 0) THEN TRUE ELSE (packet.payload.recorded_own_revision > packet.payload.started_revision))) /\ ((packet.payload.recorded_own_revision <= packet.payload.observed_item_revision)) /\ ((packet.payload.captured_sequence > packet.payload.covered_sequence)) /\ ((packet.payload.captured_sequence <= packet.payload.latest_sequence)) /\ ((attention_incomplete_end_starts = 0)) /\ ((attention_marked_item_revision = 0))
     \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ (attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms)) /\ ((attention_weighing_record # "Started")) /\ ((attention_weighing_record # "EndedIncomplete")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision))) /\ ((attention_incomplete_end_starts = 0))
     \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record # "NoRecord")) /\ ((attention_weighing_record # "Unresolved")) /\ ((attention__entry_packet__attention_claim_live(packet.payload.claimed_at_utc_ms, packet.payload.lease_expires_at_utc_ms, packet.payload.now_utc_ms) = FALSE)) /\ ((attention_weighing_record # "Started")) /\ ((attention_weighing_record # "EndedIncomplete")) /\ ((IF ((attention_weighing_record # "Baselined") /\ (attention_weighing_record # "Weighed")) THEN TRUE ELSE (packet.payload.item_revision > attention_weighed_item_revision))) /\ ((attention_incomplete_end_starts = 0))
     \/ /\ (packet.variant = "WeighAttentionPursuerWrite") /\ (attention_phase = "Active") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record = "Baselined")) /\ ((packet.payload.written_item_revision <= packet.payload.item_revision)) /\ ((packet.payload.written_item_revision = (attention_weighed_item_revision + 1))) /\ ((attention_marked_item_revision = 0))
@@ -28153,6 +28383,11 @@ CoreNext ==
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActivePaused(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActiveSuperseded(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
     \/ \E arg_origin \in AttentionWeighingOriginValues : \E arg_item_revision \in 0..2 : \E arg_creator \in AttentionBindingCreatorValues : \E arg_mode \in WorkAttentionModeValues : \E arg_replaced_record \in AttentionWeighingRecordValues : \E arg_replaced_weighed_item_revision \in 0..2 : attention_InitializeWeighingUnresolvedNotActiveStopped(arg_origin, arg_item_revision, arg_creator, arg_mode, arg_replaced_record, arg_replaced_weighed_item_revision)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_latest_sequence \in 0..2 : \E arg_covered_sequence \in 0..2 : \E arg_started_sequence \in 0..2 : attention_ReconsiderReleasedDependency(arg_expected_revision, arg_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE, TRUE, TRUE, TRUE, TRUE, arg_latest_sequence, arg_covered_sequence, arg_started_sequence)
+    \/ \E arg_started_revision \in 0..2 : \E arg_recorded_own_revision \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_starts \in 0..2 : \E arg_prior \in AttentionWeighingRecordValues : \E arg_captured_sequence \in 0..2 : \E arg_covered_sequence \in 0..2 : \E arg_latest_sequence \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_RestoreReleasedDependencyActive(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, TRUE, TRUE)
+    \/ \E arg_started_revision \in 0..2 : \E arg_recorded_own_revision \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_starts \in 0..2 : \E arg_prior \in AttentionWeighingRecordValues : \E arg_captured_sequence \in 0..2 : \E arg_covered_sequence \in 0..2 : \E arg_latest_sequence \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_RestoreReleasedDependencyPaused(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, TRUE, TRUE)
+    \/ \E arg_started_revision \in 0..2 : \E arg_recorded_own_revision \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_starts \in 0..2 : \E arg_prior \in AttentionWeighingRecordValues : \E arg_captured_sequence \in 0..2 : \E arg_covered_sequence \in 0..2 : \E arg_latest_sequence \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_RestoreReleasedDependencySuperseded(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, TRUE, TRUE)
+    \/ \E arg_started_revision \in 0..2 : \E arg_recorded_own_revision \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_starts \in 0..2 : \E arg_prior \in AttentionWeighingRecordValues : \E arg_captured_sequence \in 0..2 : \E arg_covered_sequence \in 0..2 : \E arg_latest_sequence \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_RestoreReleasedDependencyStopped(arg_started_revision, arg_recorded_own_revision, arg_observed_item_revision, arg_starts, arg_prior, arg_captured_sequence, arg_covered_sequence, arg_latest_sequence, arg_record_epoch, arg_ledger_epoch, TRUE, TRUE)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_written_by \in AttentionWriteAttributionValues : \E arg_writer_is_the_bindings_target \in BOOLEAN : attention_MarkUnweighedClaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE, arg_written_by, arg_writer_is_the_bindings_target)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_written_by \in AttentionWriteAttributionValues : \E arg_writer_is_the_bindings_target \in BOOLEAN : attention_MarkUnweighedUnclaimed(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE, arg_written_by, arg_writer_is_the_bindings_target)
     \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_written_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_WeighPursuerWriteBaselinedActive(arg_expected_revision, arg_item_revision, arg_written_item_revision, arg_record_epoch, arg_ledger_epoch, TRUE)

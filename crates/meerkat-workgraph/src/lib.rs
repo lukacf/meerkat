@@ -243,7 +243,8 @@ pub use service::operational::{
 };
 pub use service::{
     AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,
-    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin, WorkGraphService,
+    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin,
+    WorkGraphDependenciesReady, WorkGraphService,
 };
 #[doc(hidden)]
 pub use store::disposition::WorkDispositionOperation;

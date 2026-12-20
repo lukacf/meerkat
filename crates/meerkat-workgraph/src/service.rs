@@ -379,6 +379,54 @@ impl WorkGraphCommitNotice {
     }
 }
 
+/// A host-only hint to recheck the ledger of work made ready by a close.
+/// The items are the other items named by the closing event's typed
+/// readiness facts. No item in this set was written by the close. This
+/// notice carries neither a writer nor a turn entitlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkGraphDependenciesReady {
+    realm_id: String,
+    namespace: WorkNamespace,
+    items: BTreeSet<WorkItemId>,
+}
+
+impl WorkGraphDependenciesReady {
+    /// Taken from the enriched item event inside the transaction. Only
+    /// the successful commit result carries it to the service.
+    pub(crate) fn from_close(item: &WorkItem, event: &WorkGraphEvent) -> Option<Self> {
+        if event.kind != WorkGraphEventKind::Closed || event.item_id.as_ref() != Some(&item.id) {
+            return None;
+        }
+        let items: BTreeSet<_> = event
+            .facts
+            .iter()
+            .filter_map(|fact| match fact {
+                crate::WorkGraphFact::ItemReady { item_id, .. } if item_id != &item.id => {
+                    Some(item_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        (!items.is_empty()).then(|| Self {
+            realm_id: item.realm_id.clone(),
+            namespace: item.namespace.clone(),
+            items,
+        })
+    }
+
+    pub fn realm_id(&self) -> &str {
+        &self.realm_id
+    }
+
+    pub fn namespace(&self) -> &WorkNamespace {
+        &self.namespace
+    }
+
+    pub fn items(&self) -> &BTreeSet<WorkItemId> {
+        &self.items
+    }
+}
+
 /// Who a commit origin names as the maker of an item write, as the
 /// attention weighing ledger takes it. An origin that names nobody states
 /// nothing; a member is named by the owner key its tools write under, a
@@ -423,6 +471,11 @@ fn writer_of(origin: &WorkGraphCommitOrigin) -> AttentionWriteAttribution {
 /// the notices that would have followed it are not given.
 pub trait WorkGraphCommitObserver: Send + Sync {
     fn committed(&self, notice: WorkGraphCommitNotice);
+
+    /// A committed close observed readiness on other items. The same
+    /// host-only, nonblocking rules as for [`Self::committed`] apply.
+    /// A missing or replayed hint must not affect durable eligibility.
+    fn dependencies_ready(&self, _notice: WorkGraphDependenciesReady) {}
 
     /// Told that a started attention turn was resolved through the
     /// service: its completion or the withdrawal of its start was
@@ -4170,42 +4223,24 @@ impl WorkGraphService {
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await;
         self.unit(move |service| async move {
-            let closed = match written_by {
-                Some(written_by) => {
-                    let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
-                    let closed = service
-                        .store
-                        .update_item_and_attention_cas_written_by(
-                            item,
-                            expected_previous_revision,
-                            event,
-                            attention_updates,
-                            written_by,
-                        )
-                        .await;
-                    service
-                        .answer_of_a_marked_write(&realm_id, &namespace, closed)
-                        .await?
-                }
-                None => {
-                    service
-                        .store
-                        .update_item_and_attention_cas(
-                            item,
-                            expected_previous_revision,
-                            event,
-                            attention_updates,
-                        )
-                        .await?
-                }
-            };
-            // The bindings this write stopped are the closed item's own: the
-            // item's notice stands for them.
+            let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+            let result = service
+                .store
+                .update_item_and_attention_with_readiness(
+                    item,
+                    expected_previous_revision,
+                    event,
+                    attention_updates,
+                    written_by,
+                )
+                .await;
+            let (closed, ready) = service
+                .answer_of_a_marked_write(&realm_id, &namespace, result)
+                .await?;
+            // The bindings this write stopped are the closed item's own.
+            // A dependent's readiness is a separate hint, never its write.
             service.notify_item(&closed);
-            // Dependent readiness and parent joins are derived from the
-            // committed graph by the next atomic claim/readiness observation.
-            // Returning from this method never reports failure after the
-            // close already committed.
+            service.notify_dependencies_ready(ready);
             Ok((closed, bindings))
         })
         .await
@@ -5714,6 +5749,12 @@ impl WorkGraphService {
         F: std::future::Future<Output = T>,
     {
         crate::write_unit::write_unit(rest(self.clone())).await
+    }
+
+    pub(crate) fn notify_dependencies_ready(&self, ready: Option<WorkGraphDependenciesReady>) {
+        if let (Some(observer), Some(notice)) = (&self.commit_observer, ready) {
+            observer.dependencies_ready(notice);
+        }
     }
 
     pub(crate) fn notify_item(&self, item: &WorkItem) {

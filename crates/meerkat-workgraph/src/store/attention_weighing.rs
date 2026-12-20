@@ -111,6 +111,7 @@ use crate::types::{
 };
 
 mod adoption;
+mod dependency;
 mod witness;
 // Named by the host start's callers: why the witness does or does not name
 // the ledger, and why a store was not given its file witness.
@@ -219,6 +220,35 @@ pub(crate) struct AttentionWeighing {
     /// leaves 0. Written only when not 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) exchange_owed_depth: u64,
+    /// Event positions observed by this ledger row. Absent on older rows.
+    #[serde(default, skip_serializing_if = "DependencyProgress::empty")]
+    pub(crate) dependency: DependencyProgress,
+}
+
+/// Sequence of the latest external dependency release, the sequence
+/// captured at admission to an attempt and the last completed position.
+/// All three belong to one binding and ledger epoch. Ordinary writes keep
+/// them, including a later close during the turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DependencyProgress {
+    pub(crate) latest: u64,
+    pub(crate) started: u64,
+    pub(crate) covered: u64,
+    pub(crate) owed_depth: u64,
+    /// Saved only when this close alone prompted the start. An ordinary
+    /// outstanding write has no such prior record to restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<attention_dsl::AttentionWeighingRecord>,
+}
+
+impl DependencyProgress {
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+    fn pending(&self) -> bool {
+        self.latest > self.covered
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -793,6 +823,9 @@ pub(crate) enum AttentionTurnStartDecision {
     /// A start is outstanding, at the item's revision or behind it: no second
     /// turn is started until that start's completion.
     AlreadyStarted,
+    /// Same verdict, with a close beyond this attempt's snapshot under
+    /// the same lock. The producer can listen for resolution.
+    AlreadyStartedWithDependency,
     /// The record's claim is lost: it is bound to a claim the target no
     /// longer holds, the target's own claim lapsed, or another owner key
     /// holds the item. A bound record never returns to "never bound":
@@ -1218,6 +1251,7 @@ pub(crate) struct AttentionAttemptReading {
 struct WeighingScene {
     binding: WorkAttentionBinding,
     weighing: AttentionWeighing,
+    dependency_ready: bool,
     item_revision: u64,
     claim: ClaimObservation,
     evidence: LedgerEvidence,
@@ -1294,7 +1328,11 @@ fn record_verdict_if_carried(
 ) -> Result<attention_dsl::AttentionWeighingVerdict, WorkGraphError> {
     let assumed = ContinuityObservation::carried_at(scene.evidence.ledger_epoch);
     let carried = scene.clone().with_continuity(assumed)?;
-    classify_weighing(&carried, carried.weighing, true)
+    classify_weighing(
+        &carried,
+        prepare_dependency(&carried, carried.weighing, true)?,
+        true,
+    )
 }
 
 /// Ask the machine whether a continuity observation carries the ledger: the
@@ -1484,6 +1522,7 @@ fn weighing_scene(
     Ok(WeighingScene {
         binding: binding.clone(),
         weighing: row.map(|row| row.weighing).unwrap_or_default(),
+        dependency_ready: false,
         item_revision: item.revision,
         claim: observe_claim(item, binding, now)?,
         evidence: observe_evidence(binding, row, ledger_epoch),
@@ -1492,6 +1531,43 @@ fn weighing_scene(
         continuity_cause: attention_dsl::AttentionContinuityCause::NotCarriedByTheWitness,
         handover_target: None,
     })
+}
+
+impl MemoryWorkGraphState {
+    fn dependency_ready_now(
+        &self,
+        item: &WorkItem,
+        now: DateTime<Utc>,
+    ) -> Result<bool, WorkGraphError> {
+        let edges: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|e| {
+                e.realm_id == item.realm_id && e.namespace == item.namespace && e.to_id == item.id
+            })
+            .cloned()
+            .collect();
+        let items: Vec<_> = edges
+            .iter()
+            .filter_map(|e| {
+                self.items
+                    .get(&item_key(&e.realm_id, &e.namespace, &e.from_id))
+                    .cloned()
+            })
+            .collect();
+        super::item_ready_with_graph(item, now, &items, &edges)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dependency_ready_tx(
+    conn: &Connection,
+    item: &WorkItem,
+    now: DateTime<Utc>,
+) -> Result<bool, WorkGraphError> {
+    let joined =
+        super::sqlite_joined_to_a_write(conn, &item.realm_id, &item.namespace, &item.id, false)?;
+    super::item_ready_with_graph(item, now, &joined.items, &joined.edges)
 }
 
 /// Recover the machine from the binding's stored state with the record's
@@ -1551,6 +1627,20 @@ fn apply_weighing(
                 0
             },
             exchange_owed_depth: weighing.exchange_owed_depth,
+            dependency: DependencyProgress {
+                started: if next.weighing_record == attention_dsl::AttentionWeighingRecord::Started
+                {
+                    weighing.dependency.started
+                } else {
+                    0
+                },
+                prior: if next.weighing_record == attention_dsl::AttentionWeighingRecord::Started {
+                    weighing.dependency.prior
+                } else {
+                    None
+                },
+                ..weighing.dependency
+            },
         },
         transition,
     ))
@@ -1773,6 +1863,46 @@ fn classify_attempt(
         verdict,
         weighing: scene.weighing,
     })
+}
+
+/// On a copy of an otherwise current record, ask the machine about
+/// a close that advanced the event sequence but not the item revision.
+/// Nothing reopens on a hint, a replay, or a stale projection alone.
+/// A refusal to start leaves the original record in place.
+fn prepare_dependency(
+    scene: &WeighingScene,
+    weighing: AttentionWeighing,
+    enabled: bool,
+) -> Result<AttentionWeighing, WorkGraphError> {
+    let seq = weighing.dependency;
+    if !seq.pending() || !scene.dependency_ready {
+        return Ok(weighing);
+    }
+    let input = attention_dsl::WorkAttentionLifecycleInput::ObserveDependencyReady {
+        expected_revision: scene.binding.machine_state.revision,
+        item_revision: scene.item_revision,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+        continuity_carried: scene.continuity_carried,
+        turn_starts_enabled: enabled,
+        pursues: scene.binding.mode == WorkAttentionMode::Pursue,
+        still_ready: scene.dependency_ready,
+        latest_sequence: seq.latest,
+        covered_sequence: seq.covered,
+        started_sequence: seq.started,
+    };
+    match apply_weighing(&scene.binding, weighing, input) {
+        Ok((record, _)) => Ok(record),
+        Err(
+            WeighingRefusal::GuardRejected { .. } | WeighingRefusal::NoMatchingTransition { .. },
+        ) => Ok(weighing),
+        Err(error) => Err(refused(
+            &scene.binding,
+            "the dependency readiness observation",
+            &error,
+        )),
+    }
 }
 
 /// Ask the machine for its verdict. Fails closed when the machine refuses to
@@ -2041,11 +2171,19 @@ fn ask_owed_start(
     offer: &AttentionTurnStartOffer,
 ) -> OwedStart {
     let binding = &scene.binding;
-    let owed_depth = weighing.exchange_owed_depth;
+    let mut dependency = weighing.dependency;
+    let mut owed_depth = weighing.exchange_owed_depth;
+    if scene.dependency_ready && dependency.pending() {
+        dependency.started = dependency.latest;
+        dependency.prior =
+            (scene.weighing.record != weighing.record).then_some(scene.weighing.record);
+        owed_depth = owed_depth.max(dependency.owed_depth);
+    }
     match apply_weighing(binding, weighing, start_input(scene, owed_depth, offer)) {
         Ok((started, _)) => OwedStart::Taken(AttentionWeighing {
             exchange_depth: owed_depth,
             exchange_owed_depth: 0,
+            dependency,
             ..started
         }),
         Err(refusal) if owed_depth == 0 => OwedStart::Refused(refusal),
@@ -2097,6 +2235,12 @@ fn decide_in(
         written = Some(bound);
         verdict = classify_weighing(scene, weighing, offer.turn_starts_enabled)?;
     }
+    // Bind the actual record before reconsidering a settled revision. Only
+    // a successful start may commit the result of that reconsideration.
+    if verdict == attention_dsl::AttentionWeighingVerdict::UpToDate && scene.dependency_ready {
+        weighing = prepare_dependency(scene, weighing, offer.turn_starts_enabled)?;
+        verdict = classify_weighing(scene, weighing, offer.turn_starts_enabled)?;
+    }
     let decision = match verdict {
         attention_dsl::AttentionWeighingVerdict::Owed => {
             match ask_owed_start(scene, weighing, offer) {
@@ -2128,7 +2272,12 @@ fn decide_in(
         }
         attention_dsl::AttentionWeighingVerdict::UpToDate => AttentionTurnStartDecision::UpToDate,
         attention_dsl::AttentionWeighingVerdict::Started => {
-            AttentionTurnStartDecision::AlreadyStarted
+            let seq = weighing.dependency;
+            if seq.pending() && seq.latest > seq.started {
+                AttentionTurnStartDecision::AlreadyStartedWithDependency
+            } else {
+                AttentionTurnStartDecision::AlreadyStarted
+            }
         }
         attention_dsl::AttentionWeighingVerdict::ClaimLost => {
             tracing::warn!(
@@ -2240,6 +2389,12 @@ fn owed_turn_held_if_carried(
         // them. It stays as the fail-closed answer, as in the decision.
         verdict = classify_weighing(&carried, weighing, offer.turn_starts_enabled)?;
     }
+    // Bind the actual record before reconsidering a settled revision. Only
+    // a successful start may commit the result of that reconsideration.
+    if verdict == attention_dsl::AttentionWeighingVerdict::UpToDate && carried.dependency_ready {
+        weighing = prepare_dependency(&carried, weighing, offer.turn_starts_enabled)?;
+        verdict = classify_weighing(&carried, weighing, offer.turn_starts_enabled)?;
+    }
     if verdict != attention_dsl::AttentionWeighingVerdict::Owed {
         return Ok(None);
     }
@@ -2290,7 +2445,19 @@ fn complete_in(
             weighed_through_item_revision,
         ),
     )
-    .map(|(weighed, _)| weighed)
+    .map(|(mut weighed, _)| {
+        // Only a successful completion acknowledges this attempt's
+        // snapshot. A later close remains pending even at the same item
+        // revision. A withdrawal has no such effect.
+        let captured = scene.weighing.dependency.started;
+        if captured > 0 {
+            weighed.dependency.covered = captured;
+            if captured == weighed.dependency.latest {
+                weighed.dependency.owed_depth = 0;
+            }
+        }
+        weighed
+    })
     .map_err(|refusal| machine_refused("the turn completion", refusal))
 }
 
@@ -2347,8 +2514,40 @@ fn withdraw_in(
         scene.weighing,
         withdrawal_input(scene, item_revision, offered_starts),
     )
-    .map(|(withdrawn, _)| depth_given_back(scene.weighing, withdrawn))
     .map_err(|refusal| machine_refused("the withdrawal of a start", refusal))
+    .and_then(|(withdrawn, _)| restore_after_withdrawal(scene, withdrawn))
+}
+
+/// Only a withdrawal or a receipt proving no staging can restore the
+/// baseline. A replay while reblocked must wait for another release.
+/// Carry only the contiguous own writes proved by the store before the
+/// withdrawal. A later write by another member still owes a turn.
+fn restore_after_withdrawal(
+    scene: &WeighingScene,
+    after: AttentionWeighing,
+) -> Result<AttentionWeighing, AttentionLedgerError> {
+    let before = scene.weighing;
+    let seq = before.dependency;
+    let Some(prior) = seq.prior else {
+        return Ok(depth_given_back(before, after));
+    };
+    let restore = attention_dsl::WorkAttentionLifecycleInput::RestoreUnadmittedDependency {
+        started_revision: before.weighed_item_revision,
+        recorded_own_revision: before.own_writes_through_item_revision,
+        observed_item_revision: scene.item_revision,
+        starts: before.starts,
+        prior,
+        captured_sequence: seq.started,
+        covered_sequence: seq.covered,
+        latest_sequence: seq.latest,
+        record_epoch: scene.evidence.record_epoch,
+        ledger_epoch: scene.evidence.ledger_epoch,
+        record_names_binding: scene.evidence.record_names_binding,
+        continuity_carried: scene.continuity_carried,
+    };
+    apply_weighing(&scene.binding, after, restore)
+        .map(|(restored, _)| restored)
+        .map_err(|refusal| machine_refused("restoring a withdrawn dependency start", refusal))
 }
 
 /// The exchange members after a start ended without its turn having
@@ -2438,14 +2637,14 @@ fn end_turn_in(
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
     scene.resolution_on_a_level_store()?;
     apply_weighing(&scene.binding, scene.weighing, turn_end_input(scene, end))
-        .map(|(ended, _)| {
+        .map_err(|refusal| machine_refused("the incomplete end of a turn", refusal))
+        .and_then(|(ended, _)| {
             if ended.record == attention_dsl::AttentionWeighingRecord::EndedIncomplete {
-                ended
+                Ok(ended)
             } else {
-                depth_given_back(scene.weighing, ended)
+                restore_after_withdrawal(scene, ended)
             }
         })
-        .map_err(|refusal| machine_refused("the incomplete end of a turn", refusal))
 }
 
 /// A reconciliation as its actor gives it: the binding revision and the item
@@ -2723,6 +2922,12 @@ fn reconcile_in(
             });
         }
     }
+    // Reconciliation baselines a row. Never replay evidence of an
+    // earlier epoch or of a turn whose effects were unknown.
+    let reconciled = AttentionWeighing {
+        dependency: DependencyProgress::default(),
+        ..reconciled
+    };
     // The exchange: a reconciliation leaves nothing owed by a chain. The
     // one turn it can leave owed is the turn of a named write whose mark
     // an acknowledgment kept, by the machine's word above: that turn
@@ -2927,7 +3132,7 @@ fn mint_first_record_created_by(
 
 fn first_ledger_row(
     binding: &WorkAttentionBinding,
-    first: AttentionFirstRecord,
+    first: &AttentionFirstRecord,
     ledger_epoch: u64,
 ) -> Result<AttentionLedgerRow, WorkGraphError> {
     let derived = mint_first_record_created_by(
@@ -2937,7 +3142,7 @@ fn first_ledger_row(
         first.creator,
         first.replaced,
     )?;
-    if derived != first {
+    if &derived != first {
         return Err(WorkGraphError::Store(format!(
             "the first weighing record of attention binding {} is not the machine's initialization",
             binding.binding_id
@@ -3161,7 +3366,7 @@ impl MemoryWorkGraphState {
         let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings, creation);
         let replaced = replaced_record_among(&rows, replaces);
         match mint_first_record_created_by(attention, item.revision, origin, creator, replaced)
-            .and_then(|first| first_ledger_row(attention, first, ledger_epoch))
+            .and_then(|first| first_ledger_row(attention, &first, ledger_epoch))
         {
             Ok(row) => Some(row),
             Err(error) => {
@@ -3519,7 +3724,12 @@ impl MemoryWorkGraphState {
             row,
             ledger_epoch,
         } = self.weighing_reading(realm_id, namespace, binding_id, now)?;
-        let scene = scene.with_continuity(self.observe_continuity())?;
+        let mut scene = scene.with_continuity(self.observe_continuity())?;
+        if scene.weighing.dependency.pending() {
+            let work = &scene.binding.work_ref;
+            let item = &self.items[&item_key(realm_id, namespace, &work.item_id)];
+            scene.dependency_ready = self.dependency_ready_now(item, now)?;
+        }
         let (decision, written) = decide_in(&scene, &offer)?;
         if let Some(weighing) = written {
             let witness = self.attention_continuity_witness.clone();
@@ -5395,7 +5605,7 @@ fn write_first_row(
     let origin = origin_for_new_binding(item, ledger_epoch, &rows, &bindings.readable, creation);
     let replaced = replaced_record_among(&rows, replaces);
     let first = mint_first_record_created_by(attention, item.revision, origin, creator, replaced)?;
-    let row = first_ledger_row(attention, first, ledger_epoch)?;
+    let row = first_ledger_row(attention, &first, ledger_epoch)?;
     write_ledger_row(
         conn,
         &work_ref.realm_id,
@@ -6067,6 +6277,9 @@ fn weigh_in_transaction<T>(
     };
     let mut scene = weighing_scene(&binding, &item, row.as_ref(), ledger_epoch, now)?
         .with_handover_target(handover_target);
+    if matches!(act, WeighingAct::Decision { .. }) && scene.weighing.dependency.pending() {
+        scene.dependency_ready = dependency_ready_tx(conn, &item, now)?;
+    }
     if !matches!(act, WeighingAct::Mark | WeighingAct::NamedMark { .. }) {
         // The witness is read at the head of the act's own transaction,
         // with the ledger as it stands for this act: a decision, the ask
@@ -7913,6 +8126,72 @@ pub(super) mod tests {
                 marked_item_revision: 0,
                 ..Default::default()
             }
+        );
+        scene.assert_binding_and_item_untouched().await;
+    }
+
+    /// The store supplies the position of the external close. Its delivery
+    /// can be replayed, or reach an actor behind another outstanding turn.
+    /// No ordinary item revision or synthetic write accompanies it.
+    #[tokio::test]
+    async fn dependency_start_covers_only_the_snapshot_the_machine_accepted() {
+        let scene = Scene::new("two dependency episodes").await;
+        let rev = scene.item.revision;
+        scene.mark_at(Utc::now()).await;
+        assert_eq!(
+            scene.decide_at(rev, 0, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 1 }
+        );
+        let weighed = scene.complete(rev, 0).await.expect("first completion");
+        let old = serde_json::to_value(weighed).unwrap();
+        assert!(old.get("dependency").is_none());
+        assert_eq!(
+            serde_json::from_value::<AttentionWeighing>(old).unwrap(),
+            weighed
+        );
+        let close = async |sequence| {
+            let key = super::attention_key(
+                &scene.item.realm_id,
+                &scene.item.namespace,
+                &scene.binding.binding_id,
+            );
+            let mut store = scene.store.inner.write().await;
+            let row = store.attention_weighing.get_mut(&key).unwrap();
+            row.weighing.dependency.latest = sequence;
+        };
+
+        close(11).await;
+        let stale = scene.decide_at(rev - 1, 1, Utc::now()).await;
+        assert_refused(&stale);
+        assert_eq!(scene.weighing().await.dependency.started, 0);
+        assert_eq!(
+            scene.decide_at(rev, 1, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 2 }
+        );
+        assert_eq!(scene.weighing().await.dependency.started, 11);
+        assert_eq!(
+            scene.decide_at(rev, 2, Utc::now()).await,
+            AttentionTurnStartDecision::AlreadyStarted
+        );
+        close(18).await;
+        close(24).await;
+        assert!(matches!(
+            scene.decide_at(rev, 2, Utc::now()).await,
+            AttentionTurnStartDecision::AlreadyStartedWithDependency
+        ));
+        let after = scene.complete(rev, 1).await.expect("first dependency");
+        assert_eq!(after.dependency.covered, 11);
+        assert_eq!(after.dependency.latest, 24);
+        assert_eq!(after.dependency.started, 0);
+        assert_eq!(
+            scene.decide_at(rev, 2, Utc::now()).await,
+            AttentionTurnStartDecision::Started { starts: 3 }
+        );
+        let done = scene.complete(rev, 2).await.expect("second dependency");
+        assert_eq!(done.dependency.covered, 24);
+        assert_eq!(
+            scene.decide_at(rev, 3, Utc::now()).await,
+            AttentionTurnStartDecision::UpToDate
         );
         scene.assert_binding_and_item_untouched().await;
     }
@@ -28098,6 +28377,7 @@ pub(super) mod tests {
             "with its targets, in that one write"
         );
     }
+    mod dependency;
     /// Rows for a store that a writer which knows no ledger wrote past the
     /// ledger. They use this module's scenes.
     mod store_written_past;

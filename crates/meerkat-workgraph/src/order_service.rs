@@ -3402,6 +3402,7 @@ impl WorkGraphService {
             && let Some(item) = &committed.item
         {
             self.notify_item(item);
+            self.notify_dependencies_ready(committed.ready.clone());
         }
         if let (WorkOrderStepOutcome::Committed(_), Some(facts)) =
             (&outcome, self.order_host_facts())

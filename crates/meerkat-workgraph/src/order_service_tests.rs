@@ -5895,3 +5895,123 @@ fn a_marked_steps_failed_commit_call_is_commit_not_known() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_order_close_releases_a_pursued_goal_at_the_closed_event_sequence() {
+    for ledger in [LedgerStore::sqlite(), LedgerStore::memory().await] {
+        let rig = MarkRig::over(ledger);
+        const REALM: &str = "mob.alpha";
+        let service = WorkGraphService::with_scope(rig.ledger.store(), REALM, namespace())
+            .with_order_host_facts(rig.facts.clone());
+        let liaison = service
+            .clone()
+            .bound_to(liaison_actor())
+            .for_caller(member("liaison"))
+            .await
+            .unwrap();
+        let reviewer = service
+            .clone()
+            .bound_to(reviewer_actor())
+            .for_caller(member("reviewer"))
+            .await
+            .unwrap();
+        let offer = committed(
+            liaison
+                .offer_order(assign("reviewer", "blocker"), key("offer"))
+                .await
+                .unwrap(),
+        );
+        let accepted = committed(
+            reviewer
+                .order_input(input(&offer, WorkOrderInput::accept()), key("accept"))
+                .await
+                .unwrap(),
+        );
+        let source = service
+            .get(None, None, accepted.item.as_ref().unwrap().item_id.clone())
+            .await
+            .unwrap();
+        let target = service
+            .create(crate::CreateWorkItemRequest {
+                title: "downstream".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let binding = service
+            .bind_goal_attention(crate::types::GoalBindExistingRequest {
+                item_id: target.id.clone(),
+                expected_item_revision: target.revision,
+                realm_id: None,
+                namespace: None,
+                target: crate::types::GoalAttentionTarget::Owner {
+                    owner_key: member("analyst"),
+                },
+                mode: crate::types::WorkAttentionMode::Pursue,
+                delegated_authority: crate::types::AttentionDelegatedAuthority::AddEvidence,
+                projection_policy: crate::types::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .unwrap()
+            .attention;
+        service
+            .link(crate::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: crate::WorkEdgeKind::Blocks,
+                from_id: source.id.clone(),
+                to_id: target.id.clone(),
+            })
+            .await
+            .unwrap();
+        service
+            .add_evidence(AddEvidenceRequest {
+                id: source.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: source.revision,
+                evidence: WorkEvidenceRef::new("report", "ev-1"),
+            })
+            .await
+            .unwrap();
+        committed(
+            reviewer
+                .order_input(
+                    input(
+                        &accepted,
+                        WorkOrderInput::close(
+                            WorkOrderCloseOutcome::Completed,
+                            vec![WorkOrderEvidenceRef::item("ev-1")],
+                        ),
+                    ),
+                    key("close"),
+                )
+                .await
+                .unwrap(),
+        );
+        let seq = rig
+            .ledger
+            .store()
+            .list_events(WorkGraphEventFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.kind == WorkGraphEventKind::Closed
+                    && event.item_id.as_ref() == Some(&source.id)
+            })
+            .and_then(|event| event.seq)
+            .unwrap();
+        let row = match &rig.ledger {
+            LedgerStore::Sqlite { store, .. } => store
+                .attention_ledger_row(REALM, &namespace(), &binding.binding_id)
+                .unwrap()
+                .unwrap(),
+            LedgerStore::Memory(store) => store
+                .attention_ledger_row(REALM, &namespace(), &binding.binding_id)
+                .await
+                .unwrap(),
+        };
+        assert_eq!(row.weighing.dependency.latest, u64::try_from(seq).unwrap());
+    }
+}

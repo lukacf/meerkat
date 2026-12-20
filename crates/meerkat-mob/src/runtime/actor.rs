@@ -22013,7 +22013,8 @@ impl MobActor {
                         .admit_attention_continuation(&member_ref, input, completion_tx)
                         .await
                         .map(|admission| {
-                            let _ = admission_tx.send(admission);
+                            let _ = admission_tx
+                                .send(super::state::AttentionAdmission::Admitted(admission));
                         })
                 };
                 #[cfg(not(feature = "runtime-adapter"))]
@@ -67411,6 +67412,9 @@ impl MobActor {
                     || expected_session_id.is_some()
                 {
                     let current_state = self.state();
+                    super::state::AttentionContinuationDelivery::reject_before_ingress(
+                        attention_continuation,
+                    );
                     return Err(Self::resolve_submit_work_projection_missing_or_rejection(
                         &mut self.dsl_authority,
                         declared_submit_work_admitted,
@@ -67612,6 +67616,9 @@ impl MobActor {
         // realized is an obligation nobody closes.
         if attention_continuation.is_some() {
             if remotely_hosted || entry.member_ref.bridge_session_id().is_none() {
+                super::state::AttentionContinuationDelivery::reject_before_ingress(
+                    attention_continuation,
+                );
                 return Err(MobError::UnsupportedForMode {
                     mode: entry.runtime_mode,
                     reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
@@ -67842,6 +67849,9 @@ impl MobActor {
             .is_err()
         {
             let current_state = self.state();
+            super::state::AttentionContinuationDelivery::reject_before_ingress(
+                attention_continuation,
+            );
             return Err(Self::resolve_submit_work_rejection_in_authority(
                 &mut self.dsl_authority,
                 &dsl_identity,
@@ -67950,6 +67960,9 @@ impl MobActor {
                         "SubmitWork rejected after durable completion Record ({rejection}); pre-send closure also failed ({close_error})"
                     ))));
                 }
+                super::state::AttentionContinuationDelivery::reject_before_ingress(
+                    attention_continuation,
+                );
                 return Err(rejection);
             }
         };

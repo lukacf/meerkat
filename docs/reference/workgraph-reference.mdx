@@ -1807,6 +1807,35 @@ host that stopped between the start and the completion does not start that
 turn again when it comes back. Nothing is replayed or queued again
 automatically.
 
+**When a dependency clears.** Suppose a member has already considered a
+goal and the last blocker closes. The goal can become ready without a change
+to its revision. On an opted-in host, a close by a distinct, identified
+member or authenticated operator records the closing event's sequence on
+the goal's existing `pursue` binding in the same transaction. A close by the
+pursuer, an unknown writer or a session with ambiguous ownership supplies
+no such evidence. Automatic parent closure without a named writer follows
+the same rule.
+
+The host checks the binding after commit and at startup. Before starting a
+turn the store checks current readiness, the claim and the ledger. A paused
+binding waits. Repeated notifications about the same close cannot create
+additional starts. Completion covers only the sequence captured when the
+turn started. If more dependencies cleared while it ran, the host checks
+once for the newer work. A withdrawal or a receipt proving no request was
+staged preserves the pending release. A new blocker keeps that release
+waiting. An attempt whose effects are unknown follows the existing
+incomplete-end rules.
+
+**Rolling back a host.** Older ledger rows load without dependency
+progress. Once an opted-in host records a qualifying close, that binding's
+row carries a `dependency` field, even after the turn has completed. A
+0.9.29 reader rejects that row and cannot resume the binding. Preserve a
+consistent pre-upgrade backup of the store. Keep the continuity witness
+independent and current. With the host stopped, use the
+documented restore and reconciliation procedure before resuming. Review
+any work performed since the backup. Removing the field by
+hand can lose a pending wake or repeat a completed turn.
+
 **What closed means.** A closed binding is one the host starts no attention
 turn for. That is every binding with no record, with a record the ledger's
 evidence does not carry (written under another ledger epoch, naming another

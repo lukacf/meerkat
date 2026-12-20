@@ -486,7 +486,7 @@ pub use meerkat_workgraph::{
 // The notice of a committed WorkGraph write, in a statement of its own.
 pub use meerkat_workgraph::{
     AttentionTurnResolvedNotice, WorkGraphCommitNotice, WorkGraphCommitObserver,
-    WorkGraphCommitOrigin,
+    WorkGraphCommitOrigin, WorkGraphDependenciesReady,
 };
 // What a host needs around an attention turn that is started through the
 // WorkGraph attention weighing ledger, in a statement of its own for the

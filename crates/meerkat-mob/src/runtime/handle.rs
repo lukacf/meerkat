@@ -15798,12 +15798,10 @@ impl MobHandle {
     /// from content. No prompt is ever built from it. The answer comes once
     /// the member's session admitted the continuation: the handle carries
     /// the session's canonical admission, which says whether an earlier
-    /// handover of the same continuation was matched. Everything else is a
-    /// refusal and nothing was handed over: a member hosted elsewhere or
-    /// without a session binding ([`MobError::UnsupportedForMode`]), a wake
-    /// that was refused or failed, a provisioner that admits no
-    /// continuation, and the session's own refusal
-    /// ([`MobError::MemberInputRefused`]).
+    /// handover of the same continuation was matched. A refusal means
+    /// the member took no input. A missing local binding before submission
+    /// is such a refusal. After submission only a definite rejection lets
+    /// the ledger withdraw the start. A lost reply leaves it outstanding.
     ///
     /// Its one caller is the mob's idle pursuit, which exists on native
     /// targets only.
@@ -15811,13 +15809,17 @@ impl MobHandle {
     pub(crate) async fn start_attention_continuation(
         &self,
         identity: &AgentIdentity,
+        prepared_session: &SessionId,
         input: meerkat_runtime::ContinuationInput,
-    ) -> Result<MemberTurnHandle, MobError> {
+    ) -> Result<MemberTurnHandle, meerkat::AttentionTurnHandOverError<MobError>> {
+        use meerkat::AttentionTurnHandOverError::{Failed, Refused};
+        // Up to SubmitWork we know this attempt has not reached the actor.
+        // After enqueue, losing the reply cannot establish that fact.
         if input.continuation_kind != meerkat_runtime::ContinuationKind::WorkgraphAttention {
-            return Err(MobError::Internal(
+            return Err(Refused(MobError::Internal(
                 "only a WorkGraph attention continuation is handed over through this door"
                     .to_string(),
-            ));
+            )));
         }
         let handling_mode = input.handling_mode;
         let domain_identity = AgentIdentity::from(identity.as_str());
@@ -15828,19 +15830,23 @@ impl MobHandle {
             ))
             .map(|material| material.to_domain_for_identity(&domain_identity))
         else {
-            return Err(self
-                .resolve_submit_work_missing_runtime_rejection(
+            return Err(Refused(
+                self.resolve_submit_work_missing_runtime_rejection(
                     identity,
                     WorkOrigin::Internal,
                     "start_attention_continuation",
                 )
-                .await);
+                .await,
+            ));
         };
         let session_id =
             Self::machine_bridge_session_id_for_identity(&domain_identity, &machine_state)
-                .ok_or_else(|| MobError::UnsupportedForMode {
-                    mode: crate::MobRuntimeMode::TurnDriven,
-                    reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION.to_string(),
+                .ok_or_else(|| {
+                    Refused(MobError::UnsupportedForMode {
+                        mode: crate::MobRuntimeMode::TurnDriven,
+                        reason: super::state::ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION
+                            .to_string(),
+                    })
                 })?;
         // The contract of this door: the continuation is the hand-over of a
         // started attention turn, under that start's key. One that carries
@@ -15848,10 +15854,12 @@ impl MobHandle {
         // anything is admitted: it would run as an ordinary input, which no
         // check before dispatch keeps from being sent again.
         if !super::state::attention_continuation_carries_its_start(&input) {
-            return Err(MobError::AttentionContinuationUnbound { session_id });
+            return Err(Refused(MobError::AttentionContinuationUnbound {
+                session_id,
+            }));
         }
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
-        let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
+        let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
         // The same SubmitWork admission, member lane and settlement as any
         // internal work; only the realization carries the continuation.
         let payload = Box::new(super::state::SubmitWorkPayload {
@@ -15885,9 +15893,10 @@ impl MobHandle {
             // No operator notice: only host human input carries one, and
             // a continuation is internal work of the mob.
             operator_notice: None,
-            // Bound to the session read above: the admission refuses it if
-            // the member's binding moved since.
-            expected_session_id: Some(session_id.clone()),
+            // The ledger recorded the prepared session as this attempt's
+            // destination. Let SubmitWork refuse any move since preparation,
+            // including a move before the handle read its machine snapshot.
+            expected_session_id: Some(prepared_session.clone()),
             governed_input: None,
             attention_continuation: Some(Box::new(super::state::AttentionContinuationDelivery {
                 input,
@@ -15895,14 +15904,30 @@ impl MobHandle {
             })),
         });
         self.send_actor_command(|reply_tx| MobCommand::SubmitWork { payload, reply_tx })
-            .await??;
+            .await
+            .map_err(|error| match error {
+                MobError::ActorCommandChannelClosed => Refused(error),
+                _ => Failed(error),
+            })?
+            .map_err(|error| {
+                // The actor sends pre-ingress evidence before the error.
+                // The same error from a later stage can have unknown effects.
+                if matches!(
+                    admission_rx.try_recv(),
+                    Ok(super::state::AttentionAdmission::RejectedBeforeIngress)
+                ) {
+                    Refused(error)
+                } else {
+                    super::workgraph_pursuit::hand_over_error(error)
+                }
+            })?;
         // The member lane forwards the native admission before it answers.
-        let admission = admission_rx.await.map_err(|_| {
-            MobError::Internal(
+        let Ok(super::state::AttentionAdmission::Admitted(admission)) = admission_rx.await else {
+            return Err(Failed(MobError::Internal(
                 "a WorkGraph attention continuation was admitted without its canonical admission"
                     .to_string(),
-            )
-        })?;
+            )));
+        };
         Ok(MemberTurnHandle {
             receipt: MemberDeliveryReceipt {
                 identity: identity.clone(),

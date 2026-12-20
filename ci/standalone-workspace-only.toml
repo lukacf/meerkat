@@ -1078,6 +1078,7 @@ tests = [
     "adapter::tests::governed_control_is_staged_with_its_payload_and_asked_only_at_physical_entry",
     "adapter::tests::lifecycle_action_reload_invalidates_plan_resolved_while_connection_was_pending",
     "adapter::tests::mcp_reload_rebuild_requires_fresh_live_resolution",
+    "adapter::tests::retirement_delivers_each_removal_notice_once",
     "adapter::tests::retry_after_shutdown_is_router_closed_and_reinstalls_nothing",
     "adapter::tests::retry_staged_before_shutdown_is_discarded_by_shutdown",
     "adapter::tests::router_lifecycle_handle_none_is_noop",

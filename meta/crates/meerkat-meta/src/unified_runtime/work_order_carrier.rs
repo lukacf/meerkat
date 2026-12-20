@@ -304,6 +304,7 @@
 //! gateway's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use meerkat::{
@@ -318,6 +319,9 @@ use meerkat::{
 use meerkat_mob::{AgentIdentity, MobHandle, MobId, MobMachineStateChanges};
 use sha2::{Digest, Sha256};
 
+mod relay;
+use relay::{OrderRelayMachineAuthority, OrderRelayMachineMutator, RelayEffect, RelayInput};
+
 use super::work_order_exchange_host::{WorkOrderHost, named_to_the_other_side};
 use crate::work_order_exchange::{CarriedRow, DisclosedField};
 
@@ -328,21 +332,11 @@ const CARRIER_PRINCIPAL: &str = "work-order-carrier";
 
 /// How many hand-overs of one receiving half the carrier follows. A longer
 /// chain is not followed, and the pass says so.
-const HAND_OVERS_FOLLOWED: usize = 64;
-
-/// Whether `order` ended by a hand-over: its holder handed the item on,
-/// and a successor order holds it.
-fn was_handed_over(order: &WorkOrderRead) -> bool {
-    order.state == WorkOrderState::Closed
-        && order
-            .closure
-            .as_ref()
-            .is_some_and(|closure| closure.outcome == WorkOrderCloseOutcome::HandedOver)
-}
+const HAND_OVERS_FOLLOWED: u64 = 64;
 
 /// Which way something the carrier did not carry was to go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NotCarriedDirection {
+enum NotCarriedDirection {
     /// An offer: the sending half is offered and the accepting mob's graph
     /// holds no receiving half of it.
     Offer,
@@ -363,8 +357,8 @@ impl NotCarriedDirection {
 }
 
 /// Why a pass did not carry something.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NotCarriedCause {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotCarriedCause {
     /// The offering mob is not loaded, or is loaded with no WorkGraph: a
     /// pass writes only where both mobs of a row are loaded.
     OfferingMobNotLoaded,
@@ -372,15 +366,15 @@ pub(super) enum NotCarriedCause {
     AcceptingMobNotLoaded,
     /// The accepting mob is loaded and has no WorkGraph.
     AcceptingMobHasNoWorkGraph,
-    /// Core refused the carrier's input, with this code.
-    Refused(&'static str),
+    /// Keep Core's typed refusal until the presentation boundary.
+    Refused(meerkat::WorkOrderRefusal),
     /// A read or a store failed; the host's log holds what it said.
     Failed,
 }
 
 impl NotCarriedCause {
     /// The name on the wire.
-    const fn as_str(self) -> &'static str {
+    const fn as_str(&self) -> &'static str {
         match self {
             Self::OfferingMobNotLoaded => "offering_mob_not_loaded",
             Self::AcceptingMobNotLoaded => "accepting_mob_not_loaded",
@@ -391,36 +385,69 @@ impl NotCarriedCause {
     }
 }
 
-/// One thing a pass left not carried under a row: an order of the offering
-/// mob (the sending half), which way, and why. The orders are the record
-/// of what waits; this is what the last pass saw of it, and only the pass
-/// knows the cause.
-#[derive(Clone)]
-pub(super) struct NotCarried {
+/// What a pass could not carry for one sending half.
+#[derive(PartialEq, Eq)]
+struct NotCarried {
     direction: NotCarriedDirection,
-    /// The sending half.
-    order: WorkOrderId,
     cause: NotCarriedCause,
 }
 
-/// What a pass that did not fail at it made of one sending half.
-#[derive(Default)]
+/// One relay result. An outstanding decision can coexist with an offer
+/// the pass saw on both sides.
 struct HalfPassed {
-    /// What it left not carried of the half: a refusal of Core's.
     left: Option<NotCarried>,
-    /// The half is offered and the pass read it with its receiving half:
-    /// its offer is carried.
     offer_carried: bool,
 }
 
-/// What one pass saw of the sending halves of a row.
 #[derive(Default)]
 struct RowPassed {
-    /// What it left not carried.
-    left: Vec<NotCarried>,
-    /// The offered sending halves it read with their receiving half, by
-    /// order id: the offers it saw carried.
-    offers_carried: BTreeSet<String>,
+    // Keep the iteration order of the pass for the operator. Look up an
+    // individual answer or a previous refusal by the same typed key.
+    halves: indexmap::IndexMap<WorkOrderId, HalfPassed>,
+}
+
+impl RowPassed {
+    fn outstanding(&self) -> impl Iterator<Item = (&WorkOrderId, &NotCarried)> {
+        self.halves
+            .iter()
+            .filter_map(|(id, half)| Some((id, half.left.as_ref()?)))
+    }
+}
+
+/// The wake instruction is consumed by this pass alone. Only its
+/// observation can be retained for later readers.
+#[derive(Default)]
+struct RelayResult<T> {
+    observation: T,
+    await_roster: bool,
+    failure: Option<String>,
+}
+
+/// A reader can examine a whole page from the same observation without
+/// holding the carrier lock. Each pass is immutable once published.
+pub(crate) struct PassedOffers(Vec<Arc<RowPassed>>);
+
+impl PassedOffers {
+    fn read(&self, order: &WorkOrderId) -> WorkOrderCarried {
+        let mut answer = WorkOrderCarried::NotKnown;
+        for half in self.0.iter().filter_map(|row| row.halves.get(order)) {
+            if half
+                .left
+                .as_ref()
+                .is_some_and(|left| left.direction == NotCarriedDirection::Offer)
+            {
+                return WorkOrderCarried::NotYet;
+            }
+            if half.offer_carried {
+                answer = WorkOrderCarried::Carried;
+            }
+        }
+        answer
+    }
+
+    pub(crate) fn not_yet_carried(&self, order: &WorkOrderId) -> bool {
+        self.read(order) == WorkOrderCarried::NotYet
+    }
 }
 
 /// What the mob `mob` publishes from now on: its change signal, for which
@@ -436,11 +463,6 @@ fn followed_from_now(mob: &MobHandle) -> MobMachineStateChanges {
     changes
 }
 
-/// Whether `left` is something Core told the carrier to ask again for.
-fn told_to_ask_again(left: &NotCarried) -> bool {
-    left.cause == NotCarriedCause::Refused(meerkat::WorkOrderRefusal::AuthorityNotKnown.code())
-}
-
 /// The receiving side of one sending half, as a pass reads it: the
 /// accepting mob's service bound as the offering member's counterpart, the
 /// sending half's id as that side names it, and the receiving half where
@@ -449,6 +471,99 @@ struct ReceivingSide {
     outbox: WorkGraphService,
     theirs: WorkCounterpartOrderRef,
     received: Option<WorkOrderRead>,
+    // The counterpart id remains the replay key even after a hand-over.
+    original: Option<WorkOrderId>,
+}
+
+#[derive(Clone, Copy)]
+enum Route<'a> {
+    Loaded {
+        sending: &'a LoadedGraph,
+        receiving: &'a LoadedGraph,
+    },
+    Stored {
+        offering: &'a MobId,
+        accepting: &'a MobId,
+        receiving: &'a WorkGraphService,
+    },
+}
+
+impl Route<'_> {
+    fn service(&self) -> &WorkGraphService {
+        match self {
+            Self::Loaded { receiving, .. } => &receiving.service,
+            Self::Stored { receiving, .. } => receiving,
+        }
+    }
+}
+
+fn relay_command(
+    owner: &mut OrderRelayMachineAuthority,
+    input: RelayInput,
+) -> Result<RelayEffect, String> {
+    let mut effects = owner
+        .apply(input)
+        .map_err(|error| format!("work order relay rejected an observation: {error:?}"))?
+        .into_effects()
+        .into_iter();
+    match (effects.next(), effects.next()) {
+        (Some(effect), None) => Ok(effect),
+        _ => Err("the work order relay did not issue exactly one instruction".into()),
+    }
+}
+
+// Read one order at a time. No adapter compares the states of two orders.
+fn sending_observation(sent: &WorkOrderRead) -> Result<RelayInput, String> {
+    Ok(match sent.state {
+        WorkOrderState::Offered => RelayInput::Offer {
+            recall: sent.take_back_requested(),
+            expired: sent
+                .terms
+                .offer_expires_at
+                .is_some_and(|at| at <= chrono::Utc::now()),
+        },
+        WorkOrderState::Accepted => RelayInput::Acceptance {
+            handovers: HAND_OVERS_FOLLOWED,
+        },
+        _ => {
+            return Err(format!(
+                "unexpected sending order in the open set: {}",
+                sent.id.as_str()
+            ));
+        }
+    })
+}
+
+fn receiving_observation(order: &WorkOrderRead) -> Result<RelayInput, String> {
+    Ok(match order.state {
+        WorkOrderState::Offered => RelayInput::Offered,
+        WorkOrderState::Accepted => RelayInput::Accepted,
+        WorkOrderState::Declined => RelayInput::Declined,
+        WorkOrderState::Withdrawn => RelayInput::Withdrawn,
+        WorkOrderState::Expired => RelayInput::Expired,
+        WorkOrderState::Closed => RelayInput::Closed {
+            handed_on: order
+                .closure
+                .as_ref()
+                .ok_or_else(|| "closed receiving order has no closure".to_owned())?
+                .outcome
+                == WorkOrderCloseOutcome::HandedOver,
+        },
+        WorkOrderState::Lapsed => RelayInput::Lapsed,
+        WorkOrderState::Severed => RelayInput::Severed {
+            seat: order.decisions.last().and_then(|step| step.sever_cause)
+                == Some(WorkOrderSeverCause::PartySeatEnded),
+            accepted: order
+                .decision(WorkOrderStep::Decision)
+                .is_some_and(|step| step.input == meerkat::WorkOrderInputKind::Accept),
+        },
+        _ => {
+            return Err(format!(
+                "unsupported receiving order state for {}",
+                order.id.as_str()
+            ));
+        }
+    })
 }
 
 /// What the host keeps of its carrier between passes: whether a pass runs
@@ -462,19 +577,10 @@ pub(super) struct CarrierState {
     passing: tokio::sync::Mutex<()>,
     /// A pass was asked for and has not started.
     owed: AtomicBool,
-    /// What the last pass of each row left not carried, by the row's pair
-    /// id and generation. Memory only, written by a pass and by nothing
-    /// else, replaced whole for a row by that row's next pass.
-    not_carried: std::sync::Mutex<BTreeMap<(String, u64), Vec<NotCarried>>>,
-    /// The offered sending halves the last pass of each row read with
-    /// their receiving half, by the row's pair id and generation and by
-    /// order id. Memory only, written by a pass and by nothing else,
-    /// replaced whole for a row by that row's next pass, together with
-    /// what that pass left not carried. An order a pass read as offered
-    /// with its receiving half stays in it until that row's next pass,
-    /// also where the same pass went on to move the order: Core asks only
-    /// about an order that is still offered.
-    offers_carried: std::sync::Mutex<BTreeMap<(String, u64), BTreeSet<String>>>,
+    /// One immutable observation per pair and generation. An offer may
+    /// already have crossed while a decision still needs to come back.
+    /// Both views are replaced and retired as one, never stored on disk.
+    last_pass: std::sync::Mutex<BTreeMap<(String, u64), Arc<RowPassed>>>,
     /// The mobs, by id, whose next published change a pass waits for: one
     /// wait for a mob at a time.
     awaiting: std::sync::Mutex<BTreeSet<String>>,
@@ -583,13 +689,13 @@ impl WorkOrderHost {
     /// refused by Core are all an end of this pass's try (a refusal waits
     /// for what it stands on: a mark, a seat, the pair) and the refusal is
     /// logged; anything else is a failure the next pass tries again. The
-    /// answer is Core's code where Core refused, for the pass to keep as
+    /// answer is Core's refusal where it refused, for the pass to keep as
     /// the cause of what it did not carry.
     fn tried<T>(
         &self,
         what: &str,
         outcome: Result<T, WorkOrderError>,
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
         match outcome {
             Ok(_) => Ok(None),
             Err(WorkOrderError::Refused(refusal)) => {
@@ -599,7 +705,7 @@ impl WorkOrderHost {
                     "Core refused an input of the carrier of work orders between two mobs"
                 );
                 self.note(|| format!("{what}: refused: {refusal}"));
-                Ok(Some(refusal.code()))
+                Ok(Some(refusal))
             }
             Err(error) => Err(format!("{what}: {error}")),
         }
@@ -611,40 +717,42 @@ impl WorkOrderHost {
     /// refused, Core's code as `order_refusal` (the member is left out for
     /// every other cause).
     pub(crate) fn not_carried_json(&self, pair: &str, generation: u64) -> Vec<serde_json::Value> {
-        self.carrier
-            .not_carried
+        let last = self
+            .carrier
+            .last_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(pair.to_string(), generation))
-            .into_iter()
-            .flatten()
-            .map(|left| {
+            .cloned();
+        last.iter()
+            .flat_map(|pass| pass.outstanding())
+            .map(|(order, left)| {
                 let mut entry = serde_json::Map::new();
-                entry.insert("order_id".to_string(), left.order.as_str().into());
+                entry.insert("order_id".to_string(), order.as_str().into());
                 entry.insert("direction".to_string(), left.direction.as_str().into());
                 entry.insert("cause".to_string(), left.cause.as_str().into());
-                if let NotCarriedCause::Refused(refusal) = left.cause {
-                    entry.insert("order_refusal".to_string(), refusal.into());
+                if let NotCarriedCause::Refused(refusal) = &left.cause {
+                    entry.insert("order_refusal".to_string(), refusal.code().into());
                 }
                 serde_json::Value::Object(entry)
             })
             .collect()
     }
 
-    /// The sending halves under the pair `pair` whose offer the last pass
-    /// left not carried, by order id, for a follower's read: that an offer
-    /// is not yet carried, and nothing of why.
-    pub(crate) fn offers_not_carried(&self, pair: &str) -> Vec<String> {
-        self.carrier
-            .not_carried
+    /// Read all generations of the pair together, as the offering member does.
+    pub(crate) fn passed_offers(&self, pair: &str) -> PassedOffers {
+        let passes = self
+            .carrier
+            .last_pass
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|((of_pair, _), _)| of_pair == pair)
-            .flat_map(|(_, left)| left)
-            .filter(|left| left.direction == NotCarriedDirection::Offer)
-            .map(|left| left.order.as_str().to_string())
-            .collect()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PassedOffers(
+            passes
+                .range((pair.to_owned(), 0)..)
+                .take_while(|((of_pair, _), _)| of_pair == pair)
+                .map(|(_, row)| Arc::clone(row))
+                .collect(),
+        )
     }
 
     /// Whether the offer of the sending half `order` under the pair `pair`
@@ -657,36 +765,12 @@ impl WorkOrderHost {
     /// store is read, nothing is written and no pass is asked for. The
     /// pair's generation is not read: an order's id names one sending half
     /// under the pair, whatever generation its row is carried at.
-    pub(super) fn offer_as_last_passed(&self, pair: &str, order: &str) -> WorkOrderCarried {
-        // The guard of what is not carried first, as where a pass keeps
-        // what it saw: the two are read as one pass left them.
-        let kept = self
-            .carrier
-            .not_carried
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seen = self
-            .carrier
-            .offers_carried
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let not_yet = kept
-            .iter()
-            .filter(|((of_pair, _), _)| of_pair == pair)
-            .flat_map(|(_, left)| left)
-            .any(|left| {
-                left.direction == NotCarriedDirection::Offer && left.order.as_str() == order
-            });
-        let carried = seen
-            .iter()
-            .any(|((of_pair, _), orders)| of_pair == pair && orders.contains(order));
-        if not_yet {
-            WorkOrderCarried::NotYet
-        } else if carried {
-            WorkOrderCarried::Carried
-        } else {
-            WorkOrderCarried::NotKnown
-        }
+    pub(super) fn offer_as_last_passed(
+        &self,
+        pair: &WorkExchangeId,
+        order: &WorkOrderId,
+    ) -> WorkOrderCarried {
+        self.passed_offers(pair.as_str()).read(order)
     }
 
     /// Keep what this pass saw under `row`, in place of what the pass
@@ -696,49 +780,36 @@ impl WorkOrderHost {
     /// of the order or of who it was offered to, so the line is the same
     /// whatever the accepting name is.
     fn keep_what_the_pass_saw(&self, row: &CarriedRow, passed: RowPassed) {
-        let RowPassed {
-            left,
-            offers_carried,
-        } = passed;
         let key = (row.pair.clone(), row.generation);
-        let before = {
-            let mut kept = self
-                .carrier
-                .not_carried
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The offers seen carried are replaced under the guard of what
-            // is not carried, taken first here and where the two are read:
-            // no read finds the one replaced and not the other.
-            let mut seen = self
-                .carrier
-                .offers_carried
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if offers_carried.is_empty() {
-                seen.remove(&key);
-            } else {
-                seen.insert(key.clone(), offers_carried);
-            }
-            if left.is_empty() {
-                kept.remove(&key)
-            } else {
-                kept.insert(key, left.clone())
-            }
+        let mut kept = self
+            .carrier
+            .last_pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if passed.halves.is_empty() {
+            let removed = kept.remove(&key);
+            drop(kept);
+            drop(removed);
+            return;
         }
-        .unwrap_or_default();
-        for now in &left {
-            let NotCarriedCause::Refused(refusal) = now.cause else {
+        let next = Arc::new(passed);
+        let before = kept.insert(key, Arc::clone(&next));
+        drop(kept);
+
+        for (id, now) in next.outstanding() {
+            let NotCarriedCause::Refused(refusal) = &now.cause else {
                 continue;
             };
-            let told = before.iter().any(|was| {
-                was.order == now.order && was.direction == now.direction && was.cause == now.cause
-            });
+            let previous = before
+                .as_ref()
+                .and_then(|pass| pass.halves.get(id))
+                .and_then(|half| half.left.as_ref());
+            let told = previous == Some(now);
             if !told {
                 tracing::warn!(
                     pair = row.pair,
                     generation = row.generation,
-                    refusal,
+                    refusal = refusal.code(),
                     "Core refused an input of the carrier of work orders between two mobs; it is \
                      not carried"
                 );
@@ -998,14 +1069,18 @@ impl WorkOrderHost {
             // before it saw. A row whose orders could not be listed keeps
             // what was kept: nothing was read of it.
             match self.carry_row(row).await {
-                Ok((passed, failure)) => {
+                Ok(RelayResult {
+                    observation,
+                    await_roster,
+                    failure,
+                }) => {
                     // A pass of the row that was not told to ask again
                     // gives the row its wake by the rosters back.
-                    if !passed.left.iter().any(told_to_ask_again) {
+                    if !await_roster {
                         self.rows_whose_roster_wake_is_used()
                             .remove(&(row.pair.clone(), row.generation));
                     }
-                    self.keep_what_the_pass_saw(row, passed);
+                    self.keep_what_the_pass_saw(row, observation);
                     if let Some(detail) = failure {
                         tracing::warn!(
                             pair = row.pair,
@@ -1034,15 +1109,7 @@ impl WorkOrderHost {
                     .any(|row| row.pair == *pair && row.generation == *generation)
             });
         self.carrier
-            .not_carried
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(pair, generation), _| {
-                rows.iter()
-                    .any(|row| row.pair == *pair && row.generation == *generation)
-            });
-        self.carrier
-            .offers_carried
+            .last_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(pair, generation), _| {
@@ -1094,7 +1161,7 @@ impl WorkOrderHost {
         row: &CarriedRow,
         graph: &LoadedGraph,
         order: &WorkOrderId,
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
         let exchange = WorkExchangeId::new(row.pair.as_str()).map_err(text)?;
         let reference = WorkOrderSeverReference::new(format!("{}@{}", row.pair, row.generation))
             .map_err(text)?;
@@ -1182,7 +1249,7 @@ impl WorkOrderHost {
     /// One pass of the row `row`: what it saw (what it left not carried,
     /// and the offers it saw carried), and the first failure of a half, if
     /// one failed.
-    async fn carry_row(&self, row: &CarriedRow) -> Result<(RowPassed, Option<String>), String> {
+    async fn carry_row(&self, row: &CarriedRow) -> Result<RelayResult<RowPassed>, String> {
         let offering = MobId::from(row.offerer_mob.as_str());
         let accepting = MobId::from(row.acceptor_mob.as_str());
         // Both mobs loaded, or the row waits: the carrier loads no mob.
@@ -1195,7 +1262,7 @@ impl WorkOrderHost {
             // is said.
             if self.mob_is_gone(&offering).await || self.mob_is_gone(&accepting).await {
                 self.sever_the_halves_of(row).await?;
-                return Ok((RowPassed::default(), None));
+                return Ok(RelayResult::default());
             }
             return self
                 .seen_while_a_mob_is_not_loaded(row, &offering, &accepting)
@@ -1222,30 +1289,21 @@ impl WorkOrderHost {
             (offering, followed_from_now(&sending.mob)),
             (accepting, followed_from_now(&receiving.mob)),
         ];
-        let mut passed = RowPassed::default();
-        let mut first_failure = None;
-        for half in orders(&inbox, &open_halves(&exchange)).await? {
-            match self
-                .carry_half(row, &exchange, &inbox, &sending, &receiving, &half)
-                .await
-            {
-                Ok(of_the_half) => {
-                    passed.left.extend(of_the_half.left);
-                    if of_the_half.offer_carried {
-                        passed.offers_carried.insert(half.id.as_str().to_string());
-                    }
-                }
-                Err((not_carried, detail)) => {
-                    passed.left.push(not_carried);
-                    first_failure.get_or_insert(detail);
-                }
-            }
-        }
-        // Core told the carrier to ask again, and its code does not say
-        // why. Nothing of an order moves when the cause is over, so two
-        // events ask for one pass each: what the row's mobs publish next,
-        // and, once for the row, the rosters of its two mobs being free.
-        if passed.left.iter().any(told_to_ask_again) {
+        let result = self
+            .pass_over_orders(
+                row,
+                &exchange,
+                &inbox,
+                Route::Loaded {
+                    sending: &sending,
+                    receiving: &receiving,
+                },
+            )
+            .await?;
+
+        // Subscription began before this read, so a change during the pass
+        // is already visible to the waiter.
+        if result.await_roster {
             for (mob, mut changes) in published {
                 self.carry_after_the_next_change_of(&mob, async move {
                     changes.changed().await.is_ok()
@@ -1253,35 +1311,24 @@ impl WorkOrderHost {
             }
             self.carry_once_the_rosters_are_free(row, [&sending, &receiving]);
         }
-        Ok((passed, first_failure))
+        Ok(result)
     }
 
-    /// What a pass sees of a row whose two mobs are not both loaded. The
-    /// row's orders are read from the launch's one WorkGraph store, which
-    /// needs no loaded mob, and nothing is written: an offered sending
-    /// half with no receiving half is an offer not carried, an offered one
-    /// with its receiving half is an offer seen carried, and a sending
-    /// half whose receiving half stands otherwise than it does is a
-    /// decision not carried. Work an accepted half's holder handed on is
-    /// judged by the order it is held under now, read from the store as a
-    /// pass over two loaded mobs reads it: while that order is accepted
-    /// the work is held and waits for nothing, and once it ended that end
-    /// is a decision not carried. A launch with no WorkGraph has no order.
-    ///
-    /// With what it saw comes the first failure of a half, if the
-    /// hand-overs of one could not be followed: that half is kept as not
-    /// carried because a read failed, and the other halves are said.
+    /// Reconstruct the same relay from the stored graphs. The absence
+    /// of a live writer is feedback to the relay, including when both
+    /// halves are offered and a return was requested. A launch without a
+    /// WorkGraph has no orders. A failed read cannot clear a prior pass.
     async fn seen_while_a_mob_is_not_loaded(
         &self,
         row: &CarriedRow,
         offering: &MobId,
         accepting: &MobId,
-    ) -> Result<(RowPassed, Option<String>), String> {
+    ) -> Result<RelayResult<RowPassed>, String> {
         let (Some(sent_in), Some(received_in)) = (
-            self.graph_for_a_read(offering),
-            self.graph_for_a_read(accepting),
+            self.graph_for_a_read(offering).map_err(text)?,
+            self.graph_for_a_read(accepting).map_err(text)?,
         ) else {
-            return Ok((RowPassed::default(), None));
+            return Ok(RelayResult::default());
         };
         let exchange = WorkExchangeId::new(row.pair.as_str()).map_err(text)?;
         let acceptor = WorkCounterpartPartyRef::new(row.acceptor.as_str()).map_err(text)?;
@@ -1290,63 +1337,50 @@ impl WorkOrderHost {
             row.generation,
             acceptor,
         ));
-        let mut passed = RowPassed::default();
-        let mut first_failure = None;
-        for sent in orders(&inbox, &open_halves(&exchange)).await? {
-            let Some(offerer) = sent
-                .offerer
-                .owner_key()
-                .and_then(|key| named_to_the_other_side(key, row))
-            else {
-                continue;
-            };
-            let outbox = received_in.clone().bound_to(WorkActor::counterpart(
-                exchange.clone(),
-                row.generation,
-                WorkCounterpartPartyRef::new(offerer.as_str()).map_err(text)?,
-            ));
-            let mut half_of = WorkOrderFilter::default();
-            half_of.counterpart_order =
-                Some(WorkCounterpartOrderRef::new(sent.id.as_str()).map_err(text)?);
-            let received = orders(&outbox, &half_of).await?;
-            if sent.state == WorkOrderState::Offered && !received.is_empty() {
-                passed.offers_carried.insert(sent.id.as_str().to_string());
+        self.pass_over_orders(
+            row,
+            &exchange,
+            &inbox,
+            Route::Stored {
+                offering,
+                accepting,
+                receiving: &received_in,
+            },
+        )
+        .await
+    }
+
+    /// The same pass drives a live write and the read of what must wait.
+    /// Only a loaded route can realize the owner's write instructions.
+    async fn pass_over_orders(
+        &self,
+        row: &CarriedRow,
+        exchange: &WorkExchangeId,
+        inbox: &WorkGraphService,
+        route: Route<'_>,
+    ) -> Result<RelayResult<RowPassed>, String> {
+        let sending = orders(inbox, &open_halves(exchange)).await?;
+        let mut result = RelayResult::<RowPassed>::default();
+        result.observation.halves.reserve(sending.len());
+        for sent in sending {
+            let RelayResult {
+                observation: half,
+                await_roster,
+                failure,
+            } = self.carry_half(row, exchange, inbox, route, &sent).await?;
+            result.await_roster |= await_roster;
+            if (half.left.is_some() || half.offer_carried)
+                && result.observation.halves.insert(sent.id, half).is_some()
+            {
+                return Err("the pass observed the same sending half twice".to_owned());
             }
-            let direction = match received.first() {
-                None if sent.state == WorkOrderState::Offered => NotCarriedDirection::Offer,
-                // An accepted half whose holder handed the work on: what
-                // waits is what the order at the end of the hand-overs
-                // came to. While that order is accepted the work is held.
-                Some(received)
-                    if sent.state == WorkOrderState::Accepted && was_handed_over(received) =>
-                {
-                    match self.after_the_hand_overs(&received_in, received).await {
-                        Ok(held) if held.state == WorkOrderState::Accepted => continue,
-                        Ok(_) => NotCarriedDirection::Decision,
-                        Err(detail) => {
-                            passed.left.push(NotCarried {
-                                direction: NotCarriedDirection::Decision,
-                                order: sent.id.clone(),
-                                cause: NotCarriedCause::Failed,
-                            });
-                            first_failure.get_or_insert(detail);
-                            continue;
-                        }
-                    }
-                }
-                // Every other receiving half that stands otherwise than
-                // its sending half, one that was accepted and handed on
-                // before the accept came back included.
-                Some(received) if received.state != sent.state => NotCarriedDirection::Decision,
-                _ => continue,
-            };
-            passed.left.push(NotCarried {
-                direction,
-                order: sent.id.clone(),
-                cause: self.why_not_both_loaded(offering, accepting, direction),
-            });
+            if result.failure.is_none() {
+                result.failure = failure;
+            }
         }
-        Ok((passed, first_failure))
+        // A sparse receipt must not keep the capacity of the full open set.
+        result.observation.halves.shrink_to_fit();
+        Ok(result)
     }
 
     /// Which mob of a row is why a pass wrote nothing under it: for an
@@ -1382,7 +1416,7 @@ impl WorkOrderHost {
         &self,
         row: &CarriedRow,
         exchange: &WorkExchangeId,
-        receiving: &LoadedGraph,
+        route: Route<'_>,
         sent: &WorkOrderRead,
     ) -> Result<Option<ReceivingSide>, String> {
         // The offering member, by the name its mob holds it under, read
@@ -1394,165 +1428,125 @@ impl WorkOrderHost {
         else {
             return Ok(None);
         };
-        let outbox = receiving
-            .service
-            .clone()
-            .bound_to(WorkActor::counterpart(
-                exchange.clone(),
-                row.generation,
-                WorkCounterpartPartyRef::new(offerer.as_str()).map_err(text)?,
-            ))
-            .with_order_host_facts(self.carried_facts_of(receiving.mob.clone()));
+        let outbox = route.service().clone().bound_to(WorkActor::counterpart(
+            exchange.clone(),
+            row.generation,
+            WorkCounterpartPartyRef::new(offerer.as_str()).map_err(text)?,
+        ));
+        let outbox = match route {
+            Route::Loaded { receiving, .. } => {
+                outbox.with_order_host_facts(self.carried_facts_of(receiving.mob.clone()))
+            }
+            Route::Stored { .. } => outbox,
+        };
         let theirs = WorkCounterpartOrderRef::new(sent.id.as_str()).map_err(text)?;
         let mut half_of = WorkOrderFilter::default();
         half_of.counterpart_order = Some(theirs.clone());
-        let received = orders(&outbox, &half_of).await?.into_iter().next();
+        let mut matches = orders(&outbox, &half_of).await?.into_iter();
+        let received = matches.next();
+        if matches.next().is_some() {
+            return Err(format!(
+                "multiple counterparts for sending order {}",
+                sent.id.as_str()
+            ));
+        }
         Ok(Some(ReceivingSide {
             outbox,
             theirs,
+            original: received.as_ref().map(|order| order.id.clone()),
             received,
         }))
     }
 
-    /// Carry one sending half `sent`: offer its receiving half where it has
-    /// none, or bring the receiving half's decision back. The answer is
-    /// what this pass made of it: what it left not carried (nothing, or a
-    /// refusal of Core's) and whether it read the half, still offered,
-    /// with its receiving half; or (with what failed) a failure the next
-    /// pass tries again.
+    /// One instruction at a time. Neither a refusal nor a failed read
+    /// completes a write. The relay decides whether a re-read is due
+    /// (notably a refused take-back) and what the row can report.
     async fn carry_half(
         &self,
         row: &CarriedRow,
         exchange: &WorkExchangeId,
         inbox: &WorkGraphService,
-        sending: &LoadedGraph,
-        receiving: &LoadedGraph,
+        route: Route<'_>,
         sent: &WorkOrderRead,
-    ) -> Result<HalfPassed, (NotCarried, String)> {
-        let not_carried = |direction, cause| NotCarried {
-            direction,
-            order: sent.id.clone(),
-            cause,
+    ) -> Result<RelayResult<HalfPassed>, String> {
+        let start = sending_observation(sent)?;
+        let mut owner = OrderRelayMachineAuthority::new();
+        let mut effect = relay_command(&mut owner, start)?;
+        let mut io = RelayIo {
+            host: self,
+            route,
+            row,
+            exchange,
+            inbox,
+            sent,
+            side: None,
+            refusal: None,
         };
-        let offered = sent.state == WorkOrderState::Offered;
-        let as_it_stands = if offered {
-            NotCarriedDirection::Offer
-        } else {
-            NotCarriedDirection::Decision
-        };
-        let side = match self.receiving_side_of(row, exchange, receiving, sent).await {
-            Ok(Some(side)) => side,
-            Ok(None) => return Ok(HalfPassed::default()),
-            Err(detail) => {
-                return Err((not_carried(as_it_stands, NotCarriedCause::Failed), detail));
-            }
-        };
-        // An offered half read with its receiving half: its offer is
-        // carried, whatever is brought back of the other side's decision.
-        let offer_carried = offered && side.received.is_some();
-        // An offer is what an offered half with no receiving half waits
-        // for; everything else is the other side's decision, or the
-        // host's own end of the half, on its way back.
-        let direction = if offered && side.received.is_none() {
-            NotCarriedDirection::Offer
-        } else {
-            NotCarriedDirection::Decision
-        };
-        let tried = match &side.received {
-            None => {
-                self.carry_a_half_with_no_receiving_half(
-                    row,
-                    inbox,
-                    sending,
-                    &side.outbox,
-                    sent,
-                    side.theirs,
-                )
-                .await
-            }
-            Some(received) => {
-                self.bring_back(sending, receiving, inbox, &side.outbox, sent, received)
-                    .await
-            }
-        };
-        match tried {
-            Ok(refusal) => Ok(HalfPassed {
-                left: refusal
-                    .map(|refusal| not_carried(direction, NotCarriedCause::Refused(refusal))),
-                offer_carried,
-            }),
-            Err(detail) => Err((not_carried(direction, NotCarriedCause::Failed), detail)),
+        let mut failure = None;
+        loop {
+            let feedback = match effect {
+                RelayEffect::Complete { carried } => {
+                    return Ok(RelayResult {
+                        observation: HalfPassed {
+                            left: None,
+                            offer_carried: carried,
+                        },
+                        await_roster: false,
+                        failure: None,
+                    });
+                }
+                RelayEffect::Backlog {
+                    offer,
+                    carried,
+                    chain_exhausted,
+                    await_roster,
+                } => {
+                    if chain_exhausted {
+                        failure = Some(format!(
+                            "the receiving half of {} was handed on more than {HAND_OVERS_FOLLOWED} times: a longer chain is not followed",
+                            sent.id.as_str()
+                        ));
+                    }
+                    let direction = if offer {
+                        NotCarriedDirection::Offer
+                    } else {
+                        NotCarriedDirection::Decision
+                    };
+                    let cause = match (failure.is_some(), route) {
+                        (true, _) => NotCarriedCause::Failed,
+                        (
+                            false,
+                            Route::Stored {
+                                offering,
+                                accepting,
+                                ..
+                            },
+                        ) => self.why_not_both_loaded(offering, accepting, direction),
+                        (false, Route::Loaded { .. }) => NotCarriedCause::Refused(
+                            io.refusal.ok_or("work order backlog has no cause")?,
+                        ),
+                    };
+                    return Ok(RelayResult {
+                        observation: HalfPassed {
+                            left: Some(NotCarried { direction, cause }),
+                            offer_carried: carried,
+                        },
+                        await_roster,
+                        failure,
+                    });
+                }
+                instruction => io.perform(instruction).await,
+            };
+            // A malformed pair is a failure of this half. Keep the others
+            // moving, and let the next pass read the orders afresh.
+            effect = match feedback.and_then(|input| relay_command(&mut owner, input)) {
+                Ok(next) => next,
+                Err(detail) => {
+                    failure = Some(detail);
+                    relay_command(&mut owner, RelayInput::Blocked)?
+                }
+            };
         }
-    }
-
-    /// The sending half `sent` has no receiving half in the accepting
-    /// mob's graph: end it where it cannot be carried any more, or offer
-    /// its receiving half.
-    async fn carry_a_half_with_no_receiving_half(
-        &self,
-        row: &CarriedRow,
-        inbox: &WorkGraphService,
-        sending: &LoadedGraph,
-        outbox: &WorkGraphService,
-        sent: &WorkOrderRead,
-        theirs: WorkCounterpartOrderRef,
-    ) -> Result<Option<&'static str>, String> {
-        // An accepted half whose receiving half is not in the accepting
-        // mob's graph: a graph that no longer holds the half. Nothing
-        // this host does takes an order out of a graph (a destroy of
-        // the mob leaves its realm of the WorkGraph as it is, and a
-        // mob made again under the id reads it), so this is a graph
-        // that lost the half, and the sending half is severed. An
-        // offered one is offered there.
-        // A sever Core refused is kept as what was not carried.
-        if sent.state == WorkOrderState::Accepted {
-            return self.sever_the_half(row, sending, &sent.id).await;
-        }
-        // An offer its offerer asked to take back before it was carried
-        // at all is offered to nobody: the request is honoured at once,
-        // by the other side's own withdraw of the sending half at the
-        // version read. It is recorded as what it is, a withdrawal,
-        // also where the offer's time has run out since.
-        if sent.take_back_requested() {
-            let request = WorkOrderInputRequest::new(
-                sent.id.clone(),
-                sent.version,
-                WorkOrderInput::withdraw(),
-            );
-            let key =
-                WorkAdmissionKey::new(format!("carried-unsent-taken-back-{}", sent.id.as_str()))
-                    .map_err(text)?;
-            return self.tried(
-                "the honouring of a request to take back an offer that was not carried yet",
-                inbox.order_input(request, key).await,
-            );
-        }
-        // An offer whose time ran out before it was carried is offered
-        // to nobody. A sending half is decided on the other side, its
-        // time included, and Core ends none by itself: it reads
-        // declined, and the reason says why.
-        if sent
-            .terms
-            .offer_expires_at
-            .is_some_and(|at| at <= chrono::Utc::now())
-        {
-            let request = WorkOrderInputRequest::new(
-                sent.id.clone(),
-                sent.version,
-                WorkOrderInput::decline(
-                    WorkOrderReason::new(WorkOrderReasonCode::OfferExpired)
-                        .with_note("the offer's time ran out before it reached the other side"),
-                ),
-            );
-            let key = WorkAdmissionKey::new(format!("carried-unsent-{}", sent.id.as_str()))
-                .map_err(text)?;
-            return self.tried(
-                "the decline of a sending half whose time ran out unsent",
-                inbox.order_input(request, key).await,
-            );
-        }
-        self.offer_the_receiving_half(row, outbox, sent, theirs)
-            .await
     }
 
     /// Whether this host knows that the seat the party `party` of an order
@@ -1574,14 +1568,11 @@ impl WorkOrderHost {
         outbox: &WorkGraphService,
         sent: &WorkOrderRead,
         theirs: WorkCounterpartOrderRef,
-    ) -> Result<Option<&'static str>, String> {
-        if sent.state != WorkOrderState::Offered {
-            return Ok(None);
-        }
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
         // An order between mobs is an assign: it names an item its
         // acceptance creates, in the accepting mob's graph.
         let WorkOrderSubject::Proposed(item) = &sent.subject else {
-            return Ok(None);
+            return Err("the sending order has no proposed item to carry".into());
         };
         let acceptor = meerkat_mob::lower_agent_identity_owner_key(
             &MobId::from(row.acceptor_mob.as_str()),
@@ -1617,311 +1608,6 @@ impl WorkOrderHost {
             "the offer of a receiving half",
             outbox.offer_order(request, key).await,
         )
-    }
-
-    /// Bring the state of the receiving half `received` back to the
-    /// sending half `sent`, each input under a key made from the receiving
-    /// order's id.
-    async fn bring_back(
-        &self,
-        sending: &LoadedGraph,
-        receiving: &LoadedGraph,
-        inbox: &WorkGraphService,
-        outbox: &WorkGraphService,
-        sent: &WorkOrderRead,
-        half: &WorkOrderRead,
-    ) -> Result<Option<&'static str>, String> {
-        // Every input brought back is keyed by the receiving half's id,
-        // also where the work was handed on.
-        let half_id = half.id.clone();
-        // A half its holder handed on: the work is held under the order
-        // at the end of the hand-overs, and what that order comes to is
-        // what the sending half is told.
-        let handed_on;
-        let received = if sent.state == WorkOrderState::Accepted && was_handed_over(half) {
-            handed_on = self.after_the_hand_overs(&receiving.service, half).await?;
-            &handed_on
-        } else {
-            half
-        };
-        // An accepted half whose holder's seat this host KNOWS to have
-        // ended, where the work was not handed on (the order judged is the
-        // half itself, of which the other side is the offerer): the
-        // carrier ends the ORDER by the other side's own sever of it. For
-        // an input of the other side Core ends the order alone: the item,
-        // its claim and its attention in the accepting mob are not
-        // touched. Where the host cannot say that the seat ended (it
-        // stands, as while a retirement is under way; the record does not
-        // say; or it could not be read now), nothing is written.
-        let ended;
-        let received = if sent.state == WorkOrderState::Accepted
-            && received.state == WorkOrderState::Accepted
-            && received.id == half_id
-            && self.seat_ended(receiving, &received.acceptor).await
-        {
-            let request = WorkOrderInputRequest::new(
-                received.id.clone(),
-                received.version,
-                WorkOrderInput::sever(),
-            );
-            let key =
-                WorkAdmissionKey::new(format!("carried-holder-seat-ended-{}", half_id.as_str()))
-                    .map_err(text)?;
-            if let Err(error) = outbox.order_input(request, key).await {
-                return self.tried::<()>(
-                    "the sever of a receiving half whose holder's seat ended",
-                    Err(error),
-                );
-            }
-            // Ended, now or by an earlier pass under this key. What the
-            // half BECAME is what is brought back, below: severed with the
-            // cause that its party's seat ended, or lapsed where its
-            // holder held the item no longer. The sending half is told
-            // nothing the receiving half does not read.
-            ended = outbox.get_order(&half_id).await.map_err(text)?;
-            &ended
-        } else {
-            received
-        };
-        // A sending half its offerer asked to take back, whose receiving
-        // half is still offered: the request is carried to the other side
-        // as the withdrawal of the receiving half by its offerer, which the
-        // carrier is there. It states the typed cause of the request where
-        // the request states one, and never its note: the carrier read the
-        // sending half as the other side reads it, and Core shows that
-        // reader no note; only the code is taken from what was read.
-        // Whatever the withdrawal came to (admitted; refused because the
-        // half's time had run out, which Core records as its expiry;
-        // refused because the accepting member decided in between), the
-        // half is read again, and what it BECAME is what is brought back,
-        // below. Where it reads offered still and nothing else is done,
-        // Core's refusal of the withdrawal is what this pass did not
-        // carry.
-        let mut take_back_refused = None;
-        let taken_back;
-        let received = if sent.state == WorkOrderState::Offered
-            && sent.take_back_requested()
-            && received.state == WorkOrderState::Offered
-        {
-            let input = match sent
-                .decision(WorkOrderStep::TakeBack)
-                .and_then(|asked| asked.reason.as_ref())
-            {
-                Some(reason) => WorkOrderInput::withdraw_because(WorkOrderReason::new(reason.code)),
-                None => WorkOrderInput::withdraw(),
-            };
-            let request = WorkOrderInputRequest::new(received.id.clone(), received.version, input);
-            let key = WorkAdmissionKey::new(format!("carried-take-back-{}", half_id.as_str()))
-                .map_err(text)?;
-            take_back_refused = self.tried(
-                "the taking back of a receiving half its offerer asked back",
-                outbox.order_input(request, key).await,
-            )?;
-            taken_back = outbox.get_order(&half_id).await.map_err(text)?;
-            &taken_back
-        } else {
-            received
-        };
-        // The order judged is the receiving half itself or, where the work
-        // was handed on, the order at the end of the hand-overs: an order
-        // between two members of the accepting mob, which has another id.
-        let of_a_successor = received.id != half_id;
-        let last_reason = || {
-            received
-                .decisions
-                .iter()
-                .rev()
-                .find_map(|decision| decision.reason.clone())
-        };
-        let on_sent = |input: WorkOrderInput, what: &str| {
-            let request = WorkOrderInputRequest::new(sent.id.clone(), sent.version, input);
-            let key = WorkAdmissionKey::new(format!("carried-{what}-{}", half_id.as_str()));
-            let what = format!("the {what} brought back to a sending half");
-            async move {
-                let key = key.map_err(text)?;
-                self.tried(&what, inbox.order_input(request, key).await)
-            }
-        };
-        match (received.state, sent.state) {
-            // A half is bound to the two seats it was written for. One
-            // that is still offered when this host knows that the seat it
-            // was offered to, or the seat that offered it, has ended is
-            // nobody's to accept: it is taken back, and that is brought
-            // back as a decline at once.
-            (WorkOrderState::Offered, WorkOrderState::Offered) => {
-                let note = if self.seat_ended(receiving, &received.acceptor).await {
-                    "the seat this work was offered to has ended"
-                } else if self.seat_ended(sending, &sent.offerer).await {
-                    "the seat that offered this work has ended"
-                } else {
-                    return Ok(take_back_refused);
-                };
-                let reason = WorkOrderReason::default().with_note(note);
-                let request = WorkOrderInputRequest::new(
-                    received.id.clone(),
-                    received.version,
-                    WorkOrderInput::withdraw_because(reason.clone()),
-                );
-                let key =
-                    WorkAdmissionKey::new(format!("carried-seat-ended-{}", received.id.as_str()))
-                        .map_err(text)?;
-                match outbox.order_input(request, key).await {
-                    // Taken back, now or by an earlier pass under this key.
-                    Ok(_) => on_sent(WorkOrderInput::decline(reason), "taken-back").await,
-                    refused_or_failed => self.tried(
-                        "the taking back of a receiving half whose seat ended",
-                        refused_or_failed,
-                    ),
-                }
-            }
-            (WorkOrderState::Accepted | WorkOrderState::Closed, WorkOrderState::Offered) => {
-                // A closure is brought back by the pass the accept's own
-                // commit asks for.
-                on_sent(WorkOrderInput::accept(), "accept").await
-            }
-            (WorkOrderState::Declined, WorkOrderState::Offered) => {
-                on_sent(
-                    WorkOrderInput::decline(last_reason().unwrap_or_default()),
-                    "decline",
-                )
-                .await
-            }
-            // The receiving half was withdrawn, and the offering member
-            // had asked to take the offer back: the sending half is ended
-            // by the other side's own withdraw of it, which honours the
-            // request, and reads withdrawn.
-            (WorkOrderState::Withdrawn, WorkOrderState::Offered) if sent.take_back_requested() => {
-                on_sent(WorkOrderInput::withdraw(), "honoured").await
-            }
-            // Withdrawn with no request of the offering member: the half
-            // was taken back for a seat that ended, and the sending half
-            // reads declined.
-            (WorkOrderState::Withdrawn, WorkOrderState::Offered) => {
-                on_sent(
-                    WorkOrderInput::decline(last_reason().unwrap_or_default()),
-                    "taken-back",
-                )
-                .await
-            }
-            // The receiving offer's time ran out. A sending half is decided
-            // on the other side, its time included: it reads declined, and
-            // the reason's code says why.
-            (WorkOrderState::Expired, WorkOrderState::Offered) => {
-                on_sent(
-                    WorkOrderInput::decline(
-                        WorkOrderReason::new(WorkOrderReasonCode::OfferExpired)
-                            .with_note("the offer's time ran out before the other side accepted"),
-                    ),
-                    "expired",
-                )
-                .await
-            }
-            (WorkOrderState::Closed, WorkOrderState::Accepted) => {
-                let Some(closure) = &received.closure else {
-                    return Ok(None);
-                };
-                // The order at the end of the hand-overs is never one
-                // that was handed over itself.
-                if closure.outcome == WorkOrderCloseOutcome::HandedOver {
-                    return Ok(None);
-                }
-                let evidence = self.digests_of(receiving, received).await?;
-                // What the holder said to the other side with its closure:
-                // the reason of the closure itself (no earlier step's)
-                // and its result text, which Core keeps on a completed
-                // closure only. What was stated on a successor was said
-                // by a member of the accepting mob to a colleague of its
-                // own mob. It is not the other side's to read, neither a
-                // reason's note nor its code nor a result: the outcome
-                // and the digests are what comes back.
-                let (stated, result) = if of_a_successor {
-                    (None, None)
-                } else {
-                    (
-                        received
-                            .decision(WorkOrderStep::Closure)
-                            .and_then(|closed| closed.reason.clone()),
-                        closure.result.clone(),
-                    )
-                };
-                on_sent(
-                    WorkOrderInput::close_with(closure.outcome, evidence, stated, result),
-                    "close",
-                )
-                .await
-            }
-            // The receiving half was severed because its holder's seat
-            // ended: by the carrier's own sever above, in this pass or an
-            // earlier one; by an operator of the holder's mob, whose sever
-            // released the item there; or as the end of a successor. The
-            // sending half ends the same way, by the other side's own
-            // sever of it, and reads the same cause.
-            (WorkOrderState::Severed, WorkOrderState::Accepted)
-                if received
-                    .decisions
-                    .last()
-                    .and_then(|decision| decision.sever_cause)
-                    == Some(WorkOrderSeverCause::PartySeatEnded) =>
-            {
-                on_sent(WorkOrderInput::sever(), "seat-ended-sever").await
-            }
-            // The receiving half ended otherwise with its holder gone: the
-            // work was not done, and the sending half says so.
-            (WorkOrderState::Lapsed | WorkOrderState::Severed, WorkOrderState::Accepted) => {
-                on_sent(
-                    WorkOrderInput::close_because(
-                        WorkOrderCloseOutcome::Failed,
-                        Vec::new(),
-                        WorkOrderReason::default()
-                            .with_note("the other side's order ended with its holder gone"),
-                    ),
-                    "holder-gone",
-                )
-                .await
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// The order the work of the handed-over receiving half `half` is held
-    /// under now: the order at the end of the successors that it and they
-    /// name. Each successor is an order between two parties of the
-    /// accepting mob, of which the other side is no party, so it is read
-    /// by its id as a host principal of the carrier's own with the
-    /// operator's mark: that read gives one order and lists nothing.
-    /// `receiving` is the accepting mob's WorkGraph, of the loaded mob or
-    /// for a read of the store while the mob is not loaded: the orders are
-    /// read and nothing else is.
-    async fn after_the_hand_overs(
-        &self,
-        receiving: &WorkGraphService,
-        half: &WorkOrderRead,
-    ) -> Result<WorkOrderRead, String> {
-        let carrier =
-            WorkActor::host_principal(WorkOwnerKey::principal(CARRIER_PRINCIPAL).map_err(text)?)
-                .map_err(text)?;
-        let reader = receiving.clone().bound_to(carrier).as_order_operator();
-        let mut order = half.clone();
-        for _ in 0..HAND_OVERS_FOLLOWED {
-            if !was_handed_over(&order) {
-                return Ok(order);
-            }
-            let Some(successor) = order
-                .closure
-                .as_ref()
-                .and_then(|closure| closure.successor.clone())
-            else {
-                return Err(format!(
-                    "the handed-over order {} names no successor",
-                    order.id.as_str()
-                ));
-            };
-            order = reader.get_order(&successor).await.map_err(text)?;
-        }
-        Err(format!(
-            "the receiving half {} was handed on more than {HAND_OVERS_FOLLOWED} times: a longer chain is not followed",
-            half.id.as_str()
-        ))
     }
 
     /// A digest for each piece of evidence the closure of `received` is
@@ -1967,5 +1653,326 @@ impl WorkOrderHost {
             ));
         }
         Ok(digests)
+    }
+}
+
+/// Borrowed endpoints and values of this pass. The replay key always
+/// names the original counterpart. A successor replaces only the order
+/// being read, and a reread replaces only its observed contents.
+struct RelayIo<'a> {
+    host: &'a WorkOrderHost,
+    route: Route<'a>,
+    row: &'a CarriedRow,
+    exchange: &'a WorkExchangeId,
+    inbox: &'a WorkGraphService,
+    sent: &'a WorkOrderRead,
+    side: Option<ReceivingSide>,
+    refusal: Option<meerkat::WorkOrderRefusal>,
+}
+
+impl RelayIo<'_> {
+    fn side(&self) -> Result<&ReceivingSide, String> {
+        self.side
+            .as_ref()
+            .ok_or_else(|| "relay requested a missing receiving side".to_owned())
+    }
+
+    fn received(&self) -> Result<&WorkOrderRead, String> {
+        self.side()?
+            .received
+            .as_ref()
+            .ok_or_else(|| "relay requested an absent order".to_owned())
+    }
+
+    async fn perform(&mut self, command: RelayEffect) -> Result<RelayInput, String> {
+        match command {
+            RelayEffect::Find => {
+                self.side = self
+                    .host
+                    .receiving_side_of(self.row, self.exchange, self.route, self.sent)
+                    .await?;
+                Ok(match &self.side {
+                    None => RelayInput::Outside,
+                    Some(side) if side.received.is_some() => RelayInput::Present,
+                    Some(_) => RelayInput::Missing,
+                })
+            }
+            RelayEffect::Inspect => receiving_observation(self.received()?),
+            RelayEffect::Refresh => {
+                let side = self.side()?;
+                let id = side.original.as_ref().ok_or("no receiving id to refresh")?;
+                let order = side.outbox.get_order(id).await.map_err(text)?;
+                self.observe(order)
+            }
+            RelayEffect::Follow => {
+                let hand = self.received()?;
+                let successor = hand
+                    .closure
+                    .as_ref()
+                    .and_then(|closure| closure.successor.as_ref())
+                    .ok_or_else(|| {
+                        format!(
+                            "the handed-over order {} names no successor",
+                            hand.id.as_str()
+                        )
+                    })?;
+                let carrier = WorkActor::host_principal(
+                    WorkOwnerKey::principal(CARRIER_PRINCIPAL).map_err(text)?,
+                )
+                .map_err(text)?;
+                let reader = self
+                    .route
+                    .service()
+                    .clone()
+                    .bound_to(carrier)
+                    .as_order_operator();
+                let order = reader.get_order(successor).await.map_err(text)?;
+                self.observe(order)
+            }
+            RelayEffect::ReadSeats => {
+                let Route::Loaded { sending, receiving } = self.route else {
+                    return Ok(RelayInput::NoRoster);
+                };
+                let receiving_ended = self
+                    .host
+                    .seat_ended(receiving, &self.received()?.acceptor)
+                    .await;
+                let sending_ended =
+                    !receiving_ended && self.host.seat_ended(sending, &self.sent.offerer).await;
+                Ok(RelayInput::Seats {
+                    receiving_ended,
+                    sending_ended,
+                })
+            }
+            RelayEffect::ReadHolder => {
+                let Route::Loaded { receiving, .. } = self.route else {
+                    return Ok(RelayInput::NoRoster);
+                };
+                Ok(RelayInput::Holder {
+                    ended: self
+                        .host
+                        .seat_ended(receiving, &self.received()?.acceptor)
+                        .await,
+                })
+            }
+            write => {
+                // Stored reads have no write endpoints. Return that fact
+                // to the very instruction a live pass would execute.
+                let Route::Loaded { sending, receiving } = self.route else {
+                    return Ok(RelayInput::Blocked);
+                };
+                self.refusal = self.write(write, sending, receiving).await?;
+                Ok(match &self.refusal {
+                    Some(reason) => RelayInput::Refused {
+                        facts_unavailable: matches!(
+                            reason,
+                            meerkat::WorkOrderRefusal::AuthorityNotKnown
+                        ),
+                    },
+                    None => RelayInput::Written,
+                })
+            }
+        }
+    }
+
+    fn observe(&mut self, order: WorkOrderRead) -> Result<RelayInput, String> {
+        let input = receiving_observation(&order)?;
+        self.side
+            .as_mut()
+            .ok_or("no receiving side for the relay observation")?
+            .received = Some(order);
+        Ok(input)
+    }
+
+    async fn write(
+        &self,
+        command: RelayEffect,
+        sending: &LoadedGraph,
+        receiving: &LoadedGraph,
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
+        let side = self.side()?;
+        let sent = self.sent;
+        let seat_reason = |receiving: bool| {
+            WorkOrderReason::default().with_note(if receiving {
+                "the seat this work was offered to has ended"
+            } else {
+                "the seat that offered this work has ended"
+            })
+        };
+        let last_reason = || -> Result<WorkOrderReason, String> {
+            Ok(self
+                .received()?
+                .decisions
+                .iter()
+                .rev()
+                .find_map(|decision| decision.reason.clone())
+                .unwrap_or_default())
+        };
+
+        // Keep the durable admission keys byte-for-byte, including the
+        // different keys for a withdrawal and a decline after a withdrawal.
+        let (input, what) =
+            match command {
+                RelayEffect::Publish => {
+                    return self
+                        .host
+                        .offer_the_receiving_half(self.row, &side.outbox, sent, side.theirs.clone())
+                        .await;
+                }
+                RelayEffect::SeverLost => {
+                    return self.host.sever_the_half(self.row, sending, &sent.id).await;
+                }
+                RelayEffect::HonorUnsent => return self
+                    .on_unsent(
+                        WorkOrderInput::withdraw(),
+                        "unsent-taken-back",
+                        "the honouring of a request to take back an offer that was not carried yet",
+                    )
+                    .await,
+                RelayEffect::ExpireUnsent => {
+                    return self
+                        .on_unsent(
+                            WorkOrderInput::decline(
+                                WorkOrderReason::new(WorkOrderReasonCode::OfferExpired).with_note(
+                                    "the offer's time ran out before it reached the other side",
+                                ),
+                            ),
+                            "unsent",
+                            "the decline of a sending half whose time ran out unsent",
+                        )
+                        .await;
+                }
+                RelayEffect::TakeBack => {
+                    let input = match sent
+                        .decision(WorkOrderStep::TakeBack)
+                        .and_then(|asked| asked.reason.as_ref())
+                    {
+                        Some(reason) => {
+                            WorkOrderInput::withdraw_because(WorkOrderReason::new(reason.code))
+                        }
+                        None => WorkOrderInput::withdraw(),
+                    };
+                    return self
+                        .on_received(
+                            input,
+                            "take-back",
+                            "the taking back of a receiving half its offerer asked back",
+                        )
+                        .await;
+                }
+                RelayEffect::SeverHolder => {
+                    return self
+                        .on_received(
+                            WorkOrderInput::sever(),
+                            "holder-seat-ended",
+                            "the sever of a receiving half whose holder's seat ended",
+                        )
+                        .await;
+                }
+                RelayEffect::WithdrawSeat { receiving } => {
+                    return self
+                        .on_received(
+                            WorkOrderInput::withdraw_because(seat_reason(receiving)),
+                            "seat-ended",
+                            "the taking back of a receiving half whose seat ended",
+                        )
+                        .await;
+                }
+                RelayEffect::DeclineSeat { receiving } => (
+                    WorkOrderInput::decline(seat_reason(receiving)),
+                    "taken-back",
+                ),
+                RelayEffect::Accept => (WorkOrderInput::accept(), "accept"),
+                RelayEffect::Decline => (WorkOrderInput::decline(last_reason()?), "decline"),
+                RelayEffect::Honor => (WorkOrderInput::withdraw(), "honoured"),
+                RelayEffect::DeclineWithdrawal => {
+                    (WorkOrderInput::decline(last_reason()?), "taken-back")
+                }
+                RelayEffect::DeclineExpired => (
+                    WorkOrderInput::decline(
+                        WorkOrderReason::new(WorkOrderReasonCode::OfferExpired)
+                            .with_note("the offer's time ran out before the other side accepted"),
+                    ),
+                    "expired",
+                ),
+                RelayEffect::Close { successor } => {
+                    let received = self.received()?;
+                    let closure = received.closure.as_ref().ok_or("no closure to carry")?;
+                    let evidence = self.host.digests_of(receiving, received).await?;
+                    // Only the outcome and digests travel from a successor.
+                    let (stated, result) = if successor {
+                        (None, None)
+                    } else {
+                        (
+                            received
+                                .decision(WorkOrderStep::Closure)
+                                .and_then(|closed| closed.reason.clone()),
+                            closure.result.clone(),
+                        )
+                    };
+                    (
+                        WorkOrderInput::close_with(closure.outcome, evidence, stated, result),
+                        "close",
+                    )
+                }
+                RelayEffect::Sever => (WorkOrderInput::sever(), "seat-ended-sever"),
+                RelayEffect::HolderGone => (
+                    WorkOrderInput::close_because(
+                        WorkOrderCloseOutcome::Failed,
+                        Vec::new(),
+                        WorkOrderReason::default()
+                            .with_note("the other side's order ended with its holder gone"),
+                    ),
+                    "holder-gone",
+                ),
+                RelayEffect::Find
+                | RelayEffect::Inspect
+                | RelayEffect::Refresh
+                | RelayEffect::Follow
+                | RelayEffect::ReadSeats
+                | RelayEffect::ReadHolder
+                | RelayEffect::Complete { .. }
+                | RelayEffect::Backlog { .. } => {
+                    return Err("non-write relay instruction at the write endpoint".into());
+                }
+            };
+        let original = side
+            .original
+            .as_ref()
+            .ok_or("no receiving order for a mirrored input")?;
+        let request = WorkOrderInputRequest::new(sent.id.clone(), sent.version, input);
+        let key =
+            WorkAdmissionKey::new(format!("carried-{what}-{}", original.as_str())).map_err(text)?;
+        self.host.tried(
+            &format!("the {what} brought back to a sending half"),
+            self.inbox.order_input(request, key).await,
+        )
+    }
+
+    async fn on_received(
+        &self,
+        input: WorkOrderInput,
+        key: &str,
+        what: &str,
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
+        let order = self.received()?;
+        let request = WorkOrderInputRequest::new(order.id.clone(), order.version, input);
+        let key =
+            WorkAdmissionKey::new(format!("carried-{key}-{}", order.id.as_str())).map_err(text)?;
+        self.host
+            .tried(what, self.side()?.outbox.order_input(request, key).await)
+    }
+
+    async fn on_unsent(
+        &self,
+        input: WorkOrderInput,
+        key: &str,
+        what: &str,
+    ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
+        let request = WorkOrderInputRequest::new(self.sent.id.clone(), self.sent.version, input);
+        let key = WorkAdmissionKey::new(format!("carried-{key}-{}", self.sent.id.as_str()))
+            .map_err(text)?;
+        self.host
+            .tried(what, self.inbox.order_input(request, key).await)
     }
 }

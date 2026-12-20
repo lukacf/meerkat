@@ -594,21 +594,19 @@ fn offer_an_unseen_member_as_nobody(
 /// carried to the other side. A caller that follows the pair is told that
 /// much of an order it reads, and nothing of why ([`following`] says who
 /// is told): the cause is on the exchange's read, at the host's own door.
-fn not_yet_carried_among(host: Option<&WorkOrderHost>, pair: &str, orders: &Value) -> Vec<Value> {
+fn not_yet_carried_among(
+    host: Option<&WorkOrderHost>,
+    pair: &str,
+    orders: &[meerkat::WorkOrderRead],
+) -> Vec<Value> {
     let Some(host) = host else {
         return Vec::new();
     };
-    let waiting = host.offers_not_carried(pair);
+    let offers = host.passed_offers(pair);
     orders
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|order| order.get("id"))
-        .filter(|id| {
-            id.as_str()
-                .is_some_and(|id| waiting.iter().any(|waits| waits == id))
-        })
-        .cloned()
+        .iter()
+        .filter(|order| offers.not_yet_carried(&order.id))
+        .map(|order| to_result_value(&order.id))
         .collect()
 }
 
@@ -828,10 +826,7 @@ pub(crate) async fn handle_work_order_method(
             // order as without the pair.
             if told
                 && let (Some(pair), Some(host)) = (followed.as_deref(), host)
-                && host
-                    .offers_not_carried(pair)
-                    .iter()
-                    .any(|waits| waits == order_id.as_str())
+                && host.passed_offers(pair).not_yet_carried(&order.id)
                 && let Some(read) = read.as_object_mut()
             {
                 read.insert("not_yet_carried".to_string(), json!(true));
@@ -916,7 +911,6 @@ pub(crate) async fn handle_work_order_method(
                 service.orders_page(filter).await
             };
             let (orders, next_cursor) = page.map_err(order_error_to_rpc)?;
-            let orders = to_result_value(&orders);
             // To a caller that follows the pair the list names (one the
             // door marked as an observer of it, and the host door's own
             // principal), the list names, beside its orders, those among
@@ -928,6 +922,7 @@ pub(crate) async fn handle_work_order_method(
                 .filter(|_| told)
                 .map(|pair| not_yet_carried_among(host, pair, &orders))
                 .unwrap_or_default();
+            let orders = to_result_value(&orders);
             let mut answer = json!({ "orders": orders, "next_cursor": next_cursor });
             if !not_yet_carried.is_empty()
                 && let Some(answer) = answer.as_object_mut()

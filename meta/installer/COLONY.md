@@ -51,10 +51,15 @@ desktop computer.
 
 This prepares the Python environment and web UI, builds the Guide gateway,
 colony host and Connect CLI, and installs **Meerkat Forge** in the Linux
-applications menu or in `~/Applications` on macOS. Keep the checkout,
-its Python environment and the private Forge home in place. The shortcut
-checks the original Git revision and native programs each time it starts
-Forge. Install it again after changing the checkout or moving Git.
+applications menu or in `~/Applications` on macOS. The first build can
+take tens of minutes. A single `Compiling` line can stay on screen for
+several minutes while Rust works. Wait for the installer to print
+`Open Meerkat Forge from your applications` and the shortcut path.
+
+Keep the checkout, its Python environment and the private Forge home in
+place. The shortcut checks the original Git revision and native programs
+each time it starts Forge. Install it again after changing the checkout or
+moving Git.
 
 Set your desktop to open local HTML files in your browser. On Linux, Forge
 uses `xdg-open` or, when it is missing, `gio open`. If the file opens in

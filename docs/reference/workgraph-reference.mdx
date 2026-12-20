@@ -3815,6 +3815,30 @@ reference. Even two approvals with identical wording make the choice
 ambiguous. A host can still verify a particular ruling by ID. An absent
 reference gives the agent no permission to proceed.
 
+### Check the original message as an operator
+
+A Rust host can use the same action lookup for an authenticated principal
+with access to the source. No proposal or ruling ID is needed.
+
+```rust
+let (citation, original) = register
+    .cite_current_operator_instruction_for_action_with_origin(
+        &session_id, &slot, &work, &topic,
+    )
+    .await?;
+let decision = citation.approval();
+let speaker = original.as_ref().map(|message| &message.speaker);
+```
+
+Show the authorized operator the exact `citation.words()`, the ruling ID
+and the decider. Only `original` supplies the speaker, channel, message
+revision and author time. A proposal filed without an original returns
+`None` for that evidence. If a committed original is missing or access
+has ended, the read fails. Never substitute the proposer or decider.
+
+Keep this evidence with the operator. Use the request-only reference
+above for the model. Neither read grants permission to act.
+
 ### Mob host answers
 
 A mob runtime (`meerkat-mob`) can give the register's host answers for its

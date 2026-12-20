@@ -33,7 +33,9 @@ use super::escalations::{
     MemberHandlingRead, MemberRead, QuietEvidence, SUSPENDED_ESCALATION_MS, StatusCounts,
     health_body, health_key, health_status, health_topic, is_stale,
 };
-use super::handling::{BatchHandling, HandlingRead, HandlingState, MAX_REDELIVERIES};
+use super::handling::{
+    BatchHandling, HandlingRead, HandlingState, ItemDisposition, ItemEvidence, OutstandingItems,
+};
 use super::owner::AnnouncementError;
 use super::sources::{
     AdvanceSource, AnnouncementSource, AudienceGrant, AuditAction, AuditQuery, AuditReason,
@@ -3379,42 +3381,29 @@ fn record_handling_in(
     let batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
     let current = load_handling(db, id)?
         .ok_or_else(|| AnnouncementStoreError::Invalid(format!("batch {id} was never admitted")))?;
-    if current.state.is_final() {
+    let Some(change) = current.decide(read, now_ms, |cause, items| {
+        act_on_unhandled(db, &batch, cause, items, plain, now_ms)
+    })?
+    else {
         return Ok(current);
-    }
-    let mut next = current.after_read(read, now_ms)?;
-    let next_read_at_ms = match read {
-        HandlingRead::Again { next_read_at_ms } => Some(*next_read_at_ms),
-        _ => None,
     };
-    if let HandlingRead::Unhandled { cause, held } = read {
-        let (redelivered, held) = act_on_unhandled(db, &batch, cause, *held, plain, now_ms)?;
-        next.redelivered = redelivered;
-        next.held = held;
-    }
-    write_handling(db, id, &next, next_read_at_ms, now_ms)?;
-    Ok(next)
+    write_handling(db, id, &change.record, change.next_read_at_ms, now_ms)?;
+    Ok(change.record)
 }
 
-/// What an unhandled turn's items come to, each owed row the batch
-/// delivered on its own. A source item follows its source's
-/// `delivery.on_unhandled`, a plain announcement `plain`. Report changes
-/// nothing. Redeliver reopens the row with a redelivery mark, so the
-/// member's next batch carries it first, under the notice. Past
-/// [`MAX_REDELIVERIES`], with hold, or for a cause a replay could mislead
-/// on (`held_cause`), the row reopens held for an operator, with its mark
-/// naming this batch for the notice of an operator's redelivery. A row
-/// whose subscription is no longer live takes nothing again, and content
-/// no longer retained reaches the member as a gap line. Returns how many
-/// announcements were redelivered and how many held.
+/// Project generated item dispositions onto the rows of this batch.
+/// Persist a mark for a replay or an operator hold. Count distinct
+/// announcements, even when several subscriptions carried them.
 fn act_on_unhandled(
     db: &Connection,
     batch: &Batch,
     cause: &str,
-    held_cause: bool,
+    mut items: OutstandingItems<'_>,
     plain: UnhandledPolicy,
     now_ms: u64,
 ) -> Result<(u32, u32)> {
+    let inconsistent_handling =
+        || AnnouncementStoreError::Invalid("inconsistent announcement item effect".into());
     let mut redelivered = BTreeSet::new();
     let mut held = BTreeSet::new();
     let mut not_retained = BTreeSet::new();
@@ -3435,19 +3424,19 @@ fn act_on_unhandled(
                 |row| row.get(0),
             )
             .map_err(storage)?;
-        if delivered == 0 {
-            continue;
-        }
-        let live = load_subscription(db, &item.subscription_id)?.is_some_and(|subscription| {
-            matches!(
-                subscription.state,
-                SubscriptionState::Active | SubscriptionState::Paused
-            )
-        });
-        if !live {
+        if delivered == 0
+            || !load_subscription(db, &item.subscription_id)?
+                .is_some_and(|subscription| subscription.state.is_live())
+        {
+            if items.decide(ItemEvidence::NoLongerOwed)? != ItemDisposition::Leave {
+                return Err(inconsistent_handling());
+            }
             continue;
         }
         let Some(announcement) = announcement_retained(db, &item.mob_id, item.sequence)? else {
+            if items.decide(ItemEvidence::NotRetained)? != ItemDisposition::RecordGap {
+                return Err(inconsistent_handling());
+            }
             not_retained.insert(key);
             continue;
         };
@@ -3456,10 +3445,10 @@ fn act_on_unhandled(
                 let policy = match policies.get(source_id) {
                     Some(policy) => *policy,
                     None => {
-                        let policy = load_source(db, &announcement.mob_id, source_id)?
-                            .map_or(UnhandledPolicy::Redeliver, |source| {
-                                source.delivery.on_unhandled
-                            });
+                        let policy = load_source(db, &announcement.mob_id, source_id)?.map_or_else(
+                            || super::sources::SourceDelivery::default().on_unhandled,
+                            |source| source.delivery.on_unhandled,
+                        );
                         policies.insert(source_id.clone(), policy);
                         policy
                     }
@@ -3470,11 +3459,16 @@ fn act_on_unhandled(
             }
             _ => (plain, None),
         };
-        if policy == UnhandledPolicy::Report {
-            continue;
-        }
         let count = load_mark(db, &item.subscription_id, &key)?.map_or(0, |mark| mark.count);
-        let hold = held_cause || policy == UnhandledPolicy::Hold || count >= MAX_REDELIVERIES;
+        let hold = match items.decide(ItemEvidence::Retained {
+            policy,
+            redeliveries: count,
+        })? {
+            ItemDisposition::Leave => continue,
+            ItemDisposition::Requeue => false,
+            ItemDisposition::Hold => true,
+            ItemDisposition::RecordGap => return Err(inconsistent_handling()),
+        };
         db.execute(
             "UPDATE owed_announcements SET settlement = NULL, batch_id = NULL
              WHERE subscription_id = ?1 AND mob_id = ?2 AND sequence = ?3

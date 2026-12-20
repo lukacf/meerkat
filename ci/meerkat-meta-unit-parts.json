@@ -103,7 +103,7 @@
       "memory::sqlite_store::verdict_settle_tests",
       "memory::verdicts::tests",
       "mob_activation_retry::tests",
-      "mob_announcements::native::reading_tests",
+      "mob_announcements::handling::reading::reading_tests",
       "mob_handle_runtime::runtime_delivery::tests",
       "peer_files::tests",
       "private_owners::tests",

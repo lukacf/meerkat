@@ -234,7 +234,12 @@ impl CompletionWaitError {
 /// A class is a lifecycle fact. It carries nothing that scoped disclosure
 /// withholds: no run result, no tool name, call id or arguments, and not how
 /// many callbacks are pending.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// A class serializes as the corresponding completion type. Both
+/// callback outcomes are still valid inputs. The class always emits
+/// the single body-free tag for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CompletionClass {
     /// The input was consumed and produced a result
@@ -246,6 +251,7 @@ pub enum CompletionClass {
     /// The run waits on external callback fulfillment: one call or several
     /// ([`CompletionOutcome::CallbackPending`],
     /// [`CompletionOutcome::CallbackBatchPending`]).
+    #[serde(alias = "callback_batch_pending")]
     CallbackPending,
     /// The input reached the cancellation terminal
     /// ([`CompletionOutcome::Cancelled`]).

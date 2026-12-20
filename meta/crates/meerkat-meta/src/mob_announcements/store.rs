@@ -409,6 +409,10 @@ pub trait AnnouncementStore: Send + Sync {
         Ok(None)
     }
 
+    /// Commit through [`BatchHandling::decide`] in one transaction. Supply
+    /// the item facts to [`super::handling::OutstandingItems::decide`]
+    /// inside its callback. Roll back on any read or write failure.
+    ///
     /// Record one handling read of the admitted batch `id`. A final read
     /// settles the handling, and one that finds the turn unhandled decides
     /// in the same transaction what happens to each item the batch

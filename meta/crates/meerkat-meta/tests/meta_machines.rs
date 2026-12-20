@@ -9,6 +9,10 @@ mod approval;
 mod attempt;
 #[path = "../src/mob_announcements/batch_machine.rs"]
 mod batch;
+#[path = "../src/mob_announcements/handling/machine.rs"]
+mod batch_handling;
+#[path = "meta_machines/handling_cases.rs"]
+mod batch_handling_cases;
 #[path = "../src/runtime/delivery/machine.rs"]
 mod calls;
 #[path = "../src/runtime/gating/notice.rs"]
@@ -261,6 +265,7 @@ fn current_machine_artifacts() {
         chain,
         notice::ApprovalNoticeMachineState::schema(),
         send,
+        batch_handling::AnnouncementHandlingMachineState::schema(),
         batch::AnnouncementBatchMachineState::schema(),
         relay::OrderRelayMachineState::schema(),
         transaction::TopologyTransactionMachineState::schema(),

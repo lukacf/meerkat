@@ -13,8 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::handling::InputReading;
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::availability::{
     BlockCause, EvidenceClass, MemberDeparture, NotServedHereCause, SuspendCause,
@@ -562,7 +563,7 @@ pub trait NativeDelivery: Send + Sync {
         batch: &Batch,
         session_id: &str,
         input_id: &str,
-    ) -> Result<Option<Value>, NativeUnavailable>;
+    ) -> Result<Option<InputReading>, NativeUnavailable>;
 
     /// The current cursor of the event log of a mob a member created: a
     /// subscription made now is made at it.
@@ -1940,81 +1941,37 @@ impl MobNativeDelivery {
             })
     }
 
-    /// The runtime's own state of an admitted input.
+    /// Body-free projection used by the peer status protocol.
     pub async fn input_state(
         &self,
         session_id: &str,
         input_id: &str,
     ) -> Result<Option<Value>, NativeUnavailable> {
-        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        self.admitted_input(session_id, input_id)
+            .await
+            .map(|reading| reading.map(InputReading::into_frame))
+    }
+
+    async fn admitted_input(
+        &self,
+        session_id: &str,
+        input_id: &str,
+    ) -> Result<Option<InputReading>, NativeUnavailable> {
+        use meerkat_runtime::terminal_status::InteractionSelector;
         let session = meerkat_core::types::SessionId::parse(session_id)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
         let input = uuid::Uuid::parse_str(input_id)
             .map(meerkat_core::lifecycle::InputId)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
-        let Some(state) = self
+        // A single Core observation binds the input terminal and receipt.
+        // Reading them separately can pair an earlier phase with a later result.
+        let observed = self
             .runtime
-            .input_state(&session, &input)
+            .input_terminal_receipt_observation(&session, InteractionSelector::InputId(input))
             .await
-            .map_err(|error| NativeUnavailable::new(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let completion = self
-            .runtime
-            .input_terminal_completion(&session, &input)
-            .await;
-        Ok(Some(input_reading(
-            state.seed.phase,
-            state.seed.terminal_outcome,
-            completion,
-        )))
+            .map_err(|error| NativeUnavailable::new(error.to_string()))?;
+        Ok(observed.map(|read| InputReading::from_runtime(read.report)))
     }
-}
-
-/// An admitted input's reading, `{phase, terminal_outcome, completion}`,
-/// from its stored state and Meerkat's exact completion read of it.
-///
-/// `completion` is a final receipt's completion type. It is null when there
-/// is no receipt to wait for, and the terminal outcome or the phase decides:
-/// the input has not ended yet, or it ended in a way that never carries a
-/// receipt (superseded, coalesced, consumed on accept, or abandoned without
-/// one). An input that has ended but whose receipt is not final yet is read
-/// again, never as one without a receipt: the receipt follows the end of its
-/// run by a moment and says how the turn ended. A failed read is read again
-/// too.
-fn input_reading(
-    phase: meerkat_runtime::InputLifecycleState,
-    terminal_outcome: Option<meerkat_runtime::InputTerminalOutcome>,
-    completion: Result<
-        Option<meerkat_runtime::CompletionOutcome>,
-        meerkat_runtime::RuntimeDriverError,
-    >,
-) -> Value {
-    use meerkat_runtime::InputLifecycleState as Phase;
-    let ended = terminal_outcome.is_some()
-        || matches!(
-            phase,
-            Phase::Consumed | Phase::Superseded | Phase::Coalesced | Phase::Abandoned
-        );
-    let completion = match completion {
-        Ok(Some(outcome)) => serde_json::to_value(outcome)
-            .ok()
-            .and_then(|value| value.get("completion_type").cloned())
-            .unwrap_or(Value::Null),
-        Ok(None) if ended => {
-            json!({ "unavailable": "the input has ended and its receipt is not final yet" })
-        }
-        Ok(None) | Err(meerkat_runtime::RuntimeDriverError::InputTerminalWithoutReceipt { .. }) => {
-            Value::Null
-        }
-        Err(error) => json!({ "unavailable": error.to_string() }),
-    };
-    json!({
-        "phase": serde_json::to_value(phase).unwrap_or(Value::Null),
-        "terminal_outcome": serde_json::to_value(terminal_outcome).unwrap_or(Value::Null),
-        "completion": completion,
-    })
 }
 
 /// Whether an identity of this gateway's mob is registered, and whether this
@@ -2203,7 +2160,7 @@ impl NativeDelivery for MobNativeDelivery {
         _batch: &'life1 Batch,
         session_id: &'life2 str,
         input_id: &'life3 str,
-    ) -> boxed_send!('async_trait, Result<Option<Value>, NativeUnavailable>)
+    ) -> boxed_send!('async_trait, Result<Option<InputReading>, NativeUnavailable>)
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -2418,8 +2375,8 @@ impl MobNativeDelivery {
         _batch: &'a Batch,
         session_id: &'a str,
         input_id: &'a str,
-    ) -> boxed_send!('a, Result<Option<Value>, NativeUnavailable>) {
-        Box::pin(async move { self.input_state(session_id, input_id).await })
+    ) -> boxed_send!('a, Result<Option<InputReading>, NativeUnavailable>) {
+        Box::pin(async move { self.admitted_input(session_id, input_id).await })
     }
 
     fn member_mob_cursor_boxed<'a>(
@@ -2638,7 +2595,7 @@ impl NativeDelivery for AnnouncementNativeDelivery {
         batch: &'life1 Batch,
         session_id: &'life2 str,
         input_id: &'life3 str,
-    ) -> boxed_send!('async_trait, Result<Option<Value>, NativeUnavailable>)
+    ) -> boxed_send!('async_trait, Result<Option<InputReading>, NativeUnavailable>)
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -2850,18 +2807,18 @@ impl AnnouncementNativeDelivery {
         batch: &'a Batch,
         session_id: &'a str,
         input_id: &'a str,
-    ) -> boxed_send!('a, Result<Option<Value>, NativeUnavailable>) {
+    ) -> boxed_send!('a, Result<Option<InputReading>, NativeUnavailable>) {
         Box::pin(async move {
             match batch.route {
                 MemberRoute::Local | MemberRoute::Child => {
-                    self.local.input_state(session_id, input_id).await
+                    self.local.admitted_input(session_id, input_id).await
                 }
-                MemberRoute::Peer => {
-                    self.remote()
-                        .map_err(NativeUnavailable::new)?
-                        .input(batch)
-                        .await
-                }
+                MemberRoute::Peer => self
+                    .remote()
+                    .map_err(NativeUnavailable::new)?
+                    .input(batch)
+                    .await
+                    .map(|wire| wire.map(InputReading::from_peer)),
             }
         })
     }
@@ -2888,95 +2845,5 @@ impl AnnouncementNativeDelivery {
         after: u64,
     ) -> boxed_send!('a, Result<MemberMobScan, NativeUnavailable>) {
         Box::pin(async move { self.local.member_mob_end(mob_id, incarnation, after).await })
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
-#[allow(clippy::unwrap_used)]
-mod reading_tests {
-    use meerkat_core::lifecycle::InputId;
-    use meerkat_runtime::{
-        CompletionOutcome, InputAbandonReason, InputLifecycleState, InputTerminalOutcome,
-        RuntimeDriverError,
-    };
-
-    use super::input_reading;
-    use crate::mob_announcements::handling::{Classified, classify};
-
-    /// An input that has ended is read again until its receipt is final: a
-    /// run's end commits a moment before its receipt does, and a read in
-    /// between is not a turn that ended without a receipt.
-    #[test]
-    fn an_ended_input_is_read_again_until_its_receipt_is_final() {
-        let consumed = Some(InputTerminalOutcome::Consumed);
-        let between = input_reading(InputLifecycleState::Consumed, consumed.clone(), Ok(None));
-        assert_eq!(classify(&between), Classified::Unreadable, "{between}");
-        let receipted = input_reading(
-            InputLifecycleState::Consumed,
-            consumed,
-            Ok(Some(CompletionOutcome::CompletedWithoutResult)),
-        );
-        assert_eq!(classify(&receipted), Classified::Handled, "{receipted}");
-        let running = input_reading(InputLifecycleState::Staged, None, Ok(None));
-        assert_eq!(classify(&running), Classified::Pending, "{running}");
-    }
-
-    /// An end that never carries a receipt is read by its outcome: consumed
-    /// on accept is handled_unverified, a superseded input follows the one
-    /// that absorbed it, and a turn a stop kept past its requeue max age is
-    /// unhandled. Any other failed read is read again.
-    #[test]
-    fn an_end_without_a_receipt_is_read_by_its_outcome() {
-        let read = |phase, terminal: InputTerminalOutcome| {
-            let error = RuntimeDriverError::InputTerminalWithoutReceipt {
-                input_id: InputId(uuid::Uuid::nil()),
-                terminal: terminal.clone(),
-            };
-            classify(&input_reading(phase, Some(terminal), Err(error)))
-        };
-        assert_eq!(
-            read(
-                InputLifecycleState::Consumed,
-                InputTerminalOutcome::Consumed
-            ),
-            Classified::HandledUnverified
-        );
-        let absorber = InputId(uuid::Uuid::from_u128(7));
-        assert_eq!(
-            read(
-                InputLifecycleState::Superseded,
-                InputTerminalOutcome::Superseded {
-                    superseded_by: absorber.clone()
-                }
-            ),
-            Classified::Follow {
-                input_id: serde_json::to_value(&absorber)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            }
-        );
-        assert_eq!(
-            read(
-                InputLifecycleState::Abandoned,
-                InputTerminalOutcome::Abandoned {
-                    reason: InputAbandonReason::RequeueExpired
-                }
-            ),
-            Classified::Unhandled {
-                cause: "requeue_expired".into(),
-                held: false
-            }
-        );
-        let failed = input_reading(
-            InputLifecycleState::Consumed,
-            Some(InputTerminalOutcome::Consumed),
-            Err(RuntimeDriverError::RecoveryBackoff {
-                reason: "the store is busy".into(),
-            }),
-        );
-        assert_eq!(classify(&failed), Classified::Unreadable, "{failed}");
     }
 }

@@ -131,6 +131,32 @@ within per-member limits.
   operator instead.
 - An operator redelivers or dismisses what a batch holds.
 
+### Reading an admitted turn
+
+Core owns the turn outcome. The announcement handling machine uses its
+receipt and terminal evidence to decide whether to read again, follow a
+local input that absorbed this one, or record the result. It can follow
+up to four local hops. A peer lookup stays on the original batch.
+Unrecognized terminal evidence cannot certify success.
+
+Rust hosts implementing `NativeDelivery::input` return an `InputReading`.
+Pass the report from Core's `input_terminal_receipt_observation` to
+`InputReading::from_runtime`. One read distinguishes a pending receipt,
+a finalized one and an input that ended without one. Results and callback
+bodies stay out of the observation. The peer adapter
+`InputReading::from_peer` also accepts both older callback tags. Current
+senders report `callback_pending` for one or more callbacks.
+
+A peer proves an end without a receipt by providing a typed
+`terminal_outcome` and an explicit `null` completion. A phase alone
+cannot settle a batch. Meta asks again until the retention deadline
+and reports `unknown` if the answer is still incomplete.
+
+In `record_handling`, call
+`BatchHandling::decide` on the current record in the item transaction.
+Only its callback can obtain the item decisions. A duplicate final
+read makes no changes. A failed item write rolls back the entire read.
+
 ## When a subscription ends
 
 A subscription ends, with a typed reason, only on a final fact:

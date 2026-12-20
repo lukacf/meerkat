@@ -91,7 +91,7 @@ pub use escalations::{
     Escalation, EscalationCause, EscalationEvent, EscalationEventKind, EscalationSubject,
     HEALTH_TOPIC, MemberBacklogRead, MemberHandlingRead, MemberRead, QuietEvidence,
 };
-pub use handling::{BatchHandling, HandlingRead, HandlingState, MAX_REDELIVERIES};
+pub use handling::{BatchHandling, HandlingRead, HandlingState, InputReading, MAX_REDELIVERIES};
 pub use native::{
     ANNOUNCEMENT_CONTINUATION_NAMESPACE, AnnouncementNativeDelivery, IdentityService, MemberMobEnd,
     MemberMobScan, MemberProblem, MemberRoute, MobNativeDelivery, MobPresence, NativeDelivery,

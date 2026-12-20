@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-20
+
 ### Breaking
 
 - Rust embedders constructing `meerkat_core::model_profile::capabilities::ModelCapabilities`
@@ -64339,7 +64341,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.28...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.29...HEAD
+[0.9.29]: https://github.com/lukacf/meerkat/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/lukacf/meerkat/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/lukacf/meerkat/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26

@@ -104,7 +104,7 @@
   },
   "peerDependencies": {
     "@rkat/meta-sdk": ">=0.9.28 <0.10.0",
-    "@rkat/sdk": ">=0.9.28 <0.10.0"
+    "@rkat/sdk": ">=0.9.29 <0.10.0"
   },
   "peerDependenciesMeta": {
     "@rkat/sdk": {

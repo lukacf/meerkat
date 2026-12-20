@@ -573,7 +573,9 @@ function RevisionForm({ build, disabled, perform }) {
   const command = revisionCommand(build, feedback);
   const discardRevision = () => setFeedback(null);
   return <>
-    <p>Save this build privately first. The host will check the file and show you the source before you decide.</p>
+    <p>If you already saved this build, choose <strong>Check delivery</strong> to verify the file.
+      Otherwise choose <strong>Review private save</strong>. When you review a revision, the host
+      checks the saved file and shows you the source before you decide.</p>
     <RevisionNotice />
     <label className="deployment-use-field">Revision feedback
       <textarea aria-label="Revision feedback" ref={field} rows={4} autoComplete="off" spellCheck={false}

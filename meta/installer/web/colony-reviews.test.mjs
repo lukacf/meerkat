@@ -1485,6 +1485,9 @@ test("saving privately preserves unsent feedback only for the same listed build 
   }
   await save(revisionControls);
   assert.equal(document.querySelector(revisionField).value, revisionFeedback);
+  const row = document.querySelector(revisionField).closest("li");
+  assert.doesNotMatch(row.textContent, /Save this build privately first/);
+  assert.match(row.textContent, /If you already saved this build, choose Check delivery/);
   assert.equal(button("Review revision").disabled, false);
   await render("other-deployment");
   assert.ok(button("Revise build") && !document.querySelector(revisionField));

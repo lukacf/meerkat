@@ -144,6 +144,53 @@ impl MetaRuntimeHandle {
         modules: Vec<String>,
         timeout: Duration,
     ) -> Result<usize, RuntimeMutationError> {
+        self.module_edits()?.reconcile(modules, timeout)
+    }
+
+    pub fn spawn_member(
+        &mut self,
+        module_id: &str,
+        timeout: Duration,
+    ) -> Result<(), RuntimeMutationError> {
+        self.module_edits()?.spawn(module_id, timeout)
+    }
+
+    // Only the runtime can admit a new installation. The exclusive borrow
+    // spans discovery edits, every attempt and publication. Shutdown cannot
+    // interleave, and a waiter arriving after shutdown cannot reopen intake.
+    fn module_edits(&mut self) -> Result<ModuleEdits<'_>, RuntimeMutationError> {
+        if !self.running {
+            return Err(RuntimeMutationError::Stopped);
+        }
+        Ok(ModuleEdits {
+            config: &mut self.config,
+            options: &self.runtime_options,
+            events: &mut self.merged_events,
+            slots: ModuleSlots {
+                loaded: &mut self.loaded_modules,
+                live: &mut self.live_children,
+                retained: &mut self.retained_cleanup,
+                transitions: &mut self.supervisor_report.transitions,
+            },
+        })
+    }
+}
+
+/// A borrow from a running host. Bootstrap constructs its initial slots
+/// before there is a runtime handle to borrow.
+struct ModuleEdits<'a> {
+    config: &'a mut MetaConfig,
+    options: &'a RuntimeOptions,
+    events: &'a mut Vec<EventEnvelope<UnifiedEvent>>,
+    slots: ModuleSlots<'a>,
+}
+
+impl ModuleEdits<'_> {
+    fn reconcile(
+        &mut self,
+        modules: Vec<String>,
+        timeout: Duration,
+    ) -> Result<usize, RuntimeMutationError> {
         for module_id in &modules {
             if self
                 .config
@@ -160,20 +207,16 @@ impl MetaRuntimeHandle {
         self.config.discovery.modules = modules.clone();
         let mut added = 0_usize;
         for module_id in modules {
-            if self.loaded_modules.contains(&module_id) {
+            if self.slots.loaded.contains(&module_id) {
                 continue;
             }
-            self.spawn_member(&module_id, timeout)?;
+            self.spawn(&module_id, timeout)?;
             added += 1;
         }
         Ok(added)
     }
 
-    pub fn spawn_member(
-        &mut self,
-        module_id: &str,
-        timeout: Duration,
-    ) -> Result<(), RuntimeMutationError> {
+    fn spawn(&mut self, module_id: &str, timeout: Duration) -> Result<(), RuntimeMutationError> {
         let module = self
             .config
             .modules
@@ -191,15 +234,11 @@ impl MetaRuntimeHandle {
             .iter()
             .find(|data| data.module_id == module_id);
 
-        let start = ModuleSlots {
-            loaded: &mut self.loaded_modules,
-            live: &mut self.live_children,
-            retained: &mut self.retained_cleanup,
-            transitions: &mut self.supervisor_report.transitions,
-        }
-        .supervise_module_start(module, pre_spawn, timeout, &self.runtime_options);
+        let start = self
+            .slots
+            .supervise_module_start(module, pre_spawn, timeout, self.options);
         let event = start.map_err(|refused| {
-            insert_event_sorted(&mut self.merged_events, refused.warning);
+            insert_event_sorted(self.events, refused.warning);
             RuntimeMutationError::Runtime(refused.error)
         })?;
         if !self
@@ -211,7 +250,7 @@ impl MetaRuntimeHandle {
         {
             self.config.discovery.modules.push(module_id.to_string());
         }
-        insert_event_sorted(&mut self.merged_events, event);
+        insert_event_sorted(self.events, event);
         Ok(())
     }
 }
@@ -282,7 +321,7 @@ fn start_request(
 
 impl ModuleSlots<'_> {
     pub(super) fn supervise_module_start(
-        mut self,
+        &mut self,
         module: &ModuleConfig,
         pre_spawn: Option<&PreSpawnData>,
         timeout: Duration,

@@ -103,6 +103,8 @@ Scheduling is owned by Meerkat's `ScheduleService`. See [Scheduling](/concepts/s
 
 Each `ModuleHealthTransition` records `module_id`, optional `from` state, `to` state, and attempt number. Read these transitions in `SupervisorReport`. A `Starting` entry has attempt zero. The first call is attempt one.
 
+After shutdown, `spawn_member` and `reconcile_modules` return `RuntimeMutationError::Stopped` before changing discovery, probing tools or launching a process. Cleanup can still progress. Use a new runtime to start modules again.
+
 An attempt with unconfirmed cleanup ends that start, even with retries left. An explicit spawn or reconciliation for the same module checks the retained process owner before starting again. While the child remains there the call returns `ProcessBoundaryError::CleanupUnconfirmed` and records a warning without logging a new attempt. Call `progress_module_cleanup()` until that child has been reaped. Other modules can start independently.
 
 An `Always` restart that cannot confirm its previous attempt stopped discards the candidate. A ready event from before that stop cannot prove the process survived it.

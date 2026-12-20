@@ -1958,6 +1958,8 @@ impl std::error::Error for RpcRouteError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeMutationError {
+    /// A shutdown runtime can finish cleanup but cannot install modules.
+    Stopped,
     Config(ConfigResolutionError),
     Runtime(RuntimeBoundaryError),
 }
@@ -1965,6 +1967,7 @@ pub enum RuntimeMutationError {
 impl std::fmt::Display for RuntimeMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stopped => write!(f, "module runtime has shut down"),
             Self::Config(err) => write!(f, "config resolution: {err}"),
             Self::Runtime(err) => write!(f, "runtime boundary: {err}"),
         }
@@ -1974,6 +1977,7 @@ impl std::fmt::Display for RuntimeMutationError {
 impl std::error::Error for RuntimeMutationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Stopped => None,
             Self::Config(err) => Some(err),
             Self::Runtime(err) => Some(err),
         }

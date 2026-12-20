@@ -724,6 +724,41 @@ fn a_start_with_cleanup_outstanding_cannot_consume_the_retry_budget() {
 }
 
 #[test]
+fn a_stopped_host_cannot_admit_another_module_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let attempts = temp.path().join("attempts");
+    let script = respawn_probe_script(&attempts);
+    let timeout = Duration::from_secs(5);
+    let mut runtime = start_meta_runtime_with_options(
+        respawn_probe_config(&script),
+        vec![],
+        timeout,
+        RuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(runtime.shutdown().orphan_processes, 0);
+    assert!(!runtime.is_running());
+    let events = runtime.merged_events().len();
+    let steps = runtime.supervisor_report().transitions.len();
+    let refused = Err(RuntimeMutationError::Stopped);
+    assert_eq!(runtime.spawn_member("respawn-probe", timeout), refused);
+    for modules in [vec!["respawn-probe".into()], vec![]] {
+        assert_eq!(
+            runtime.reconcile_modules(modules, timeout),
+            Err(RuntimeMutationError::Stopped)
+        );
+    }
+    assert!(runtime.loaded_modules().is_empty());
+    assert_eq!(runtime.merged_events().len(), events);
+    assert_eq!(runtime.supervisor_report().transitions.len(), steps);
+    assert_eq!(std::fs::read_to_string(attempts).unwrap().trim(), "1");
+    assert_eq!(
+        runtime.module_cleanup_observation().phase,
+        ModuleCleanupPhase::Settled
+    );
+}
+
+#[test]
 fn new_starts_cannot_outrun_the_same_modules_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let starts = dir.path().join("starts");

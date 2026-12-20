@@ -717,6 +717,9 @@ export function GuidedSetup({
     [pendingMessage, setPendingMessage] = useState(null);
   // A product-launched Forge offers no agent team package: Build application is its path.
   const browserColony = config?.local_team_browser === true;
+  const hasSavedToolsGuide = typeof state?.id === "string" && state.id.trim().length > 0;
+  const acceptedTeam = state?.status === "ready" && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
+    state.proposal == null && !!state.blueprint;
   const agentTeamAvailable = config?.capabilities?.agent_team?.available !== false;
   const [runtime, setRuntime] = useState(config?.architect ?? null),
     [mobilePanel, setMobilePanel] = useState("chat");
@@ -1264,11 +1267,12 @@ export function GuidedSetup({
   }, [config?.architect]);
   useEffect(() => {
     const available = runtime?.available ?? state?.capabilities?.available ?? config?.architect?.available;
-    // A fresh idea comes first. Existing conversations can still recover access.
-    // Once opened, settings stay mounted through save/start observations.
+    // Opening an accepted local team needs only the destination host.
+    // The operator can still open settings or send an edit to reconnect the Guide.
+    if (browserColony && acceptedTeam && !manualNote) return;
     if (state && !loadingSetup && !isForgeOpening(state, proposalPlan(manualNote, state), { pending: !!manualNote }) &&
         !providerDismissed && available === false && !runtime?.available) setProviderOpen(true);
-  }, [providerDismissed, runtime?.available, state, manualNote, loadingSetup, config?.architect?.available]);
+  }, [browserColony, acceptedTeam, providerDismissed, runtime?.available, state, manualNote, loadingSetup, config?.architect?.available]);
   const wasBusy = useRef(false);
   useEffect(() => {
     const finished = wasBusy.current && !busy;
@@ -2332,9 +2336,6 @@ export function GuidedSetup({
   const toolsPlan = nativeTeamPackagePlan(state);
   const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
   const reviewableTeam = canReviewPortableTeam(toolsPlan);
-  const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
-  const acceptedTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
-    state.proposal == null && !!state.blueprint;
   const canOpenLocalTeam = acceptedTeam && !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
   const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
   const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
@@ -2838,6 +2839,7 @@ export function GuidedSetup({
               state={state}
               snapshot={timeline}
               pendingMessage={pendingMessage}
+              savedColonyPlan={!!colonyPrimary && acceptedTeam}
               activityStatusExternal={journeyChat}
               signInNoticeExternal
               Icon={Icon}

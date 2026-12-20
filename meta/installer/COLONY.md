@@ -51,10 +51,15 @@ desktop computer.
 
 This prepares the Python environment and web UI, builds the Guide gateway,
 colony host and Connect CLI, and installs **Meerkat Forge** in the Linux
-applications menu or in `~/Applications` on macOS. Keep the checkout,
-its Python environment and the private Forge home in place. The shortcut
-checks the original Git revision and native programs each time it starts
-Forge. Install it again after changing the checkout or moving Git.
+applications menu or in `~/Applications` on macOS. The first build can
+take tens of minutes. A single `Compiling` line can stay on screen for
+several minutes while Rust works. Wait for the installer to print
+`Open Meerkat Forge from your applications` and the shortcut path.
+
+Keep the checkout, its Python environment and the private Forge home in
+place. The shortcut checks the original Git revision and native programs
+each time it starts Forge. Install it again after changing the checkout or
+moving Git.
 
 Set your desktop to open local HTML files in your browser. On Linux, Forge
 uses `xdg-open` or, when it is missing, `gio open`. If the file opens in
@@ -67,12 +72,13 @@ home. A bookmark of the local address does not grant access to colony controls.
 
 1. **Describe** the outcome you want. For example, “Each day, have a
    researcher draft a briefing from a project update and an editor check
-   the facts.” When prompted, choose a provider and a Guide model
-   your account can use. Enter your API key in the key field and select
-   **Save locally**. The list comes from the installed host. Saving does
-   not check access or send your idea. **Start guide** fixes the model
-   for this setup team. A host-managed model may already be selected.
-   You’ll review the colony’s own model access separately.
+   the facts.” If you see **Connect your guide**, select it. Choose a
+   provider and a Guide model your account can use from the host’s list.
+   Enter your API key in the key field and choose **Save locally**, then
+   **Continue**. Your draft stays unsent. If the host already provides
+   a model, you can skip setup. Review your idea and choose **Send to guide**.
+   The first message checks provider access. The model is fixed when the
+   Guide starts. You’ll review the colony’s own model access separately.
 2. **Refine** the plan. Check the members, instructions, workflows and
    shared data. Check which reads are required at startup. To let a team start
    without one, choose **Ask Guide to make optional** beside that read.
@@ -88,6 +94,13 @@ home. A bookmark of the local address does not grant access to colony controls.
    authorizes the host to start the colony in the background. Wait for
    Forge to confirm that the colony is running.
 5. **Open in Meta Console** to talk to the team and follow its work.
+
+If you close the tab while the Guide is working, open **Meerkat Forge**
+again. If you see the welcome screen, choose **Your setups** and select
+the conversation. Check for a reply before sending anything again.
+If Forge shows **Retry saved answer**, review the saved text first.
+Retrying can incur another model charge. Unsent drafts stay in your
+browser and may be unavailable in another profile.
 
 In Forge, use **My deployments** and **Manage colony** to review access
 or set a daily schedule. Closing the tab leaves the colony running. **Stop colony** asks for confirmation.
@@ -473,6 +486,12 @@ word with an ASCII letter or digit. You can also use dots, underscores,
 plus signs and hyphens within a word. Separate words with single spaces.
 For optional reads, the member still needs a separate access grant.
 
+A successful public MCP read tells the member which operation and
+arguments the host sent in `public_call`. For a search with multiple
+approved phrases, this identifies the selected phrase. The service's
+own text is separate and untrusted. Members can quote these public
+arguments in their replies, so keep private data out of them.
+
 For a public read, **Result text limit per read** starts at 16 KiB. Choose
 64 KiB before approval if the member needs longer results. More text may
 increase model costs. The host tells the member when it returns only a
@@ -535,6 +554,19 @@ stop and restart review in the same window.
 
 Keeping a result does not contact the server, download code, install
 software or grant access.
+
+When the running host offers **Check available tools before stopping**,
+you can check whether a public server has the operation you need while
+the colony keeps working. Verify the publisher and address independently.
+Type the requested hostname confirmation to list tools without an account.
+Select one operation and choose **Preview tool definition** to see its
+description and inputs. Treat them as untrusted. No tool runs.
+
+The colony shares eight listing attempts per 15 minutes, separate from
+registry searches. Each listing allows one preview within five minutes,
+or until the registry search window resets, whichever comes first.
+Only the address carries over to setup. After stopping, list the tools
+again and check the current definition before approving a source.
 
 Choose **Refresh** before reviewing a stop. Reopen **View results** for
 the same run to see a kept result again. **Hide results** discards the
@@ -682,11 +714,17 @@ a workflow. Private revisions have a separate review and cannot be copied.
 If the result describes missing access without a recognized request,
 open **Missing a service?** under the step that needs it. Check configured
 and planned reads first. For a new read, enter the operation, resource
-and purpose. Choose **Review stop for new read**.
+and purpose. Once the names are valid, you can choose **Find a public
+server or package before stopping**. Review the keyword before searching.
+You can keep a result and check a public server’s tools as described above.
+Changing any name or closing the results clears this draft’s selection.
+
+Choose **Review stop for new read** when you are ready.
 Check the member and any active work before stopping. Stay in the same
 window for **Review restart** and **Copy to new read**. You can edit
-the draft before the host checks it. Grant access separately after
-deployment.
+the draft before the host checks it. A kept result appears only for the
+same member, operation, resource and purpose at the same host revision.
+Review the source before deploying. Grant access separately after deployment.
 
 If the member described a need in chat or you have no suggestion to copy,
 enter the read yourself.
@@ -910,3 +948,33 @@ their recipients, then supply only the data each member needs. Use
 For a restart, reopen the same export under the same account and check
 `/handover` before submitting more work. See the [operator guide](../../connect/crates/meerkat-connect/examples/portable_team/README.md#restart-and-change-control)
 for changed exports, destination files and existing state.
+
+## Check the first Guide turn in a Linux download
+
+This optional developer check runs against an unpacked companion on a Linux
+x86-64 test environment with `/usr/bin/gio` and no `/usr/bin/xdg-open`.
+Forge prefers xdg-open when installed, so this check exits early on those
+desktops to keep the browser handoff inside the test environment.
+[Verify the download](release/colony/README.md#verify-and-unpack)
+before running it. Use the matching source checkout, CPython 3.12 and the
+Console’s Playwright installation with Chromium. Set `CHROME` to an absolute
+Chromium executable path to use an existing browser.
+
+The check opens two temporary Forge homes. In the first, it saves a dummy
+setting and checks that the draft stays unsent. In the second, it uses the
+supplied native Guide binding to send a sample briefing idea. **This makes
+billable model requests.** The check closes the tab while the Guide is
+working, reopens Forge and waits for a follow-up question. It then restarts
+Forge, opens **Your setups** in a fresh browser profile and checks for the
+same question and request ID without another submission. It quits Forge
+without deploying a colony.
+
+Run from the repository root. Set `BUNDLE` to the unpacked directory containing
+`meta-forge` and `GUIDE_CONFIG` to the absolute path of the native host
+configuration. Use a binding that works in an isolated home without shell
+credentials. Replace the model, provider and binding names as needed.
+
+```sh
+node meta/installer/tests/colony_guide_live.cjs "$BUNDLE/meta-forge" \
+  --guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide
+```

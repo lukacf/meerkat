@@ -1030,7 +1030,7 @@ function ServiceEditor({ services, project, request, busy, onReady, requestedRea
       {authorized && !adding && creating && <NewRead members={services.extend_members ?? []}
         initial={copied ? requestedRead : undefined} cancel={() => startRead(null)}
         choose={scope => run({ action: "extend_read", ...scope }, () =>
-          setChosenProposal(copied && requestedRead.proposal && sameRead(requestedRead, scope) ? newRead : null))} />}
+          setChosenProposal(copied && (requestedRead.proposal || lead) && sameRead(requestedRead, scope) ? newRead : null))} />}
       {authorized && !adding && !creating && <>
         <h3>Service setup</h3>
         {destination_sha256 && <p>Approved destination SHA-256 <code>{destination_sha256}</code></p>}

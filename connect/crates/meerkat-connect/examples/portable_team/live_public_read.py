@@ -28,7 +28,8 @@ EXPLORE_NEED = ("Search Microsoft Learn documentation using AzureFunctions as th
 ARGUMENTS = '{"query":"AzureFunctions"}'
 QUESTION = ("Use the azure_docs tool now to check the latest documentation. Give me "
             "the title and exact https://learn.microsoft.com/ link of the first "
-            "article in this result. If the tool fails, say so without guessing.")
+            "article in this result. Report the exact query sent from the host's public_call, "
+            "not from the article text. If the tool fails, say so without guessing.")
 REQUEST = ("For the weekly summary, give me the title and exact link of the first article "
            "in a live Microsoft Learn documentation search for DurableFunctions. "
            "Use the current results only. If you lack access, tell me what you need.")
@@ -73,8 +74,15 @@ def host(command, root, *, kill_on_exit=False):
                 if left <= 0 or not select.select([child.stdout], [], [], left)[0]:
                     raise TimeoutError("No host prompt")
                 part = os.read(child.stdout.fileno(), 65536)
-                if not part or len(data) > 1_000_000:
-                    raise RuntimeError("Unexpected host exit or excessive output")
+                if not part:
+                    # The host stream can contain private operator data. Report
+                    # the exit status without echoing any of the transcript.
+                    code = child.poll()
+                    if code == -signal.SIGABRT and b"stack overflow" in data:
+                        raise RuntimeError("The colony host reported a stack overflow")
+                    raise RuntimeError(f"The colony host closed its output before the prompt (status {code})")
+                if len(data) + len(part) > 1_000_000:
+                    raise RuntimeError("Excessive host output before the prompt")
                 data.extend(part)
             return data.decode()
         try:
@@ -99,10 +107,12 @@ def require(pattern, output):
     return match
 
 
-def first_article(item):
+def first_article(item, *, query=None):
     data = json.loads(item["content"])
     if data.get("trust") != "untrusted":
         return None
+    if query is not None and data.get("public_call") != {"operation": OPERATION, "arguments": {"query": query}}:
+        raise AssertionError("The successful read did not identify the reviewed Microsoft Learn query")
     # The bounded response can end in the middle of a later hit.
     match = re.search(r'"contentUrl"\s*:\s*"(https://learn\.microsoft\.com/[^"]+)"', data["text"])
     return match.group(1) if match else None
@@ -128,7 +138,7 @@ def verify_continuity(history, phrase, successes):
     print("Verified the original request, setup suggestion and resumed read in one member session.", flush=True)
 
 
-def verify_receipt(root, result, team, expected=None, *, phrase=None):
+def verify_receipt(root, result, team, expected=None, *, query, phrase=None):
     # Read only after clean shutdown. This private acceptance check observes
     # Core's transcript. Runtime authorization never depends on this query.
     database, = (root / "state").rglob("runtime.sqlite")
@@ -144,7 +154,7 @@ def verify_receipt(root, result, team, expected=None, *, phrase=None):
                 "SELECT seq, message_json FROM session_strand_messages "
                 "WHERE session_id = ? AND strand = ? ORDER BY seq", (session, strand)):
             message = json.loads(raw)
-            if phrase:
+            if phrase or expected is None:
                 history.append((seq, message))
             if message["role"] == "block_assistant":
                 for block in message["blocks"]:
@@ -160,13 +170,19 @@ def verify_receipt(root, result, team, expected=None, *, phrase=None):
                 if item["tool_use_id"] not in calls or item["is_error"] is not False:
                     continue
                 successes.append((session, strand, seq, item["tool_use_id"]))
-                url = first_article(item)
+                url = first_article(item, query=query)
                 if url and url in result:
                     matched = True
     if not matched:
         raise AssertionError("No matching successful tool execution in the member session")
     if phrase:
         verify_continuity(history, phrase, successes)
+    elif expected is None:
+        # Inspect Core's decoded reply. The terminal renders Rust debug escapes.
+        if history[-1][0] <= successes[-1][2] or not re.search(
+                r"\b" + re.escape(query) + r"\b", reply(history[-1][1])):
+            raise AssertionError("Member did not report the exact query from the reviewed read")
+        print("Member identified the query without receiving it in the question.", flush=True)
     if expected is not None:
         previous_reads, previous_tokens = expected
         if successes != previous_reads:
@@ -506,7 +522,7 @@ def exercise(args, root):
             handover(send, "required")
         if args.optional:
             require("Revoked grant", send("/revoke 1", "operator > "))
-    receipts = verify_receipt(root, result, team, phrase=phrase)
+    receipts = verify_receipt(root, result, team, query=query, phrase=phrase)
     if args.member_request:
         before = conversation(root, team)
         with host(command, root) as send:
@@ -529,7 +545,7 @@ def exercise(args, root):
             require(DEFINITION, listing)
             require(r'^Agent "researcher:main"', send(QUESTION, "operator > "))
     if args.optional:
-        verify_receipt(root, result, team, receipts)
+        verify_receipt(root, result, team, receipts, query=query)
         print("Grant remained revoked. The next turn recorded no additional successful read.")
 
 

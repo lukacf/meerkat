@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { WorkbookExport } from "./colony-workbook.jsx";
-import { publicResultLimit, validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
+import { endpointHost, publicResultLimit, slackAddress, validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { RegistryPackage } from "./colony-package.jsx";
 import { ReadNames, Registry } from "./colony-services.jsx";
-import { CopyableText, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { visibleJson } from "./colony-finder.jsx";
+import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
   checkedInstallation, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, nextRunAt, publicationOptions,
   readConflict, replacementAvailable, replacementDraft, revisionCommand, runOnceReview, validManualRead, workflowInputDraft } from "./colony-reviews.mjs";
@@ -160,17 +161,91 @@ function SetupNotice({ canPrepare }) {
     {canPrepare && " The next step opens the stop review only."}</p>;
 }
 
+// A preview belongs only to the open listing. The stopped host checks the
+// source again. Neither this definition nor the confirmation cross the stop.
+function PublicPreview({ url, run }) {
+  const { inventoryId } = React.useContext(RunningRegistry);
+  const [permission, setPermission] = useState("");
+  const [listing, setListing] = useState(null);
+  const [operation, setOperation] = useState("");
+  const [definition, setDefinition] = useState(null);
+  const domain = endpointHost(url);
+  if (!domain) return null;
+  if (slackAddress(url)) return <p>Use Slack channel history during setup. Slack needs a registered account.</p>;
+  const confirm = `inspect ${domain}`;
+  function discover() {
+    setPermission("");
+    setListing(null);
+    setOperation("");
+    setDefinition(null);
+    run({ action: "discover", url, confirm }, reply => {
+      const names = reply?.operations;
+      if (reply?.url !== url || typeof reply.inventory_id !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(reply.inventory_id) ||
+          !Array.isArray(names) || !names.length || names.length > 128 ||
+          !names.every(name => typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(name)) ||
+          new Set(names).size !== names.length) throw new Error();
+      setListing({ id: reply.inventory_id, operations: names });
+    });
+  }
+  function inspect() {
+    setListing(null);
+    run({ action: "inspect", url, operation, inventory_id: listing.id }, reply => {
+      if (reply?.url !== url || reply.operation !== operation ||
+          typeof reply.definition_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(reply.definition_sha256) ||
+          typeof reply.description !== "string" || !reply.input_schema ||
+          typeof reply.input_schema !== "object" || Array.isArray(reply.input_schema)) throw new Error();
+      setDefinition(reply);
+    });
+  }
+  return <details aria-label="Preview public tools">
+    <summary>Check available tools before stopping</summary>
+    <p>Verify the publisher and address independently. Connect will contact <code>{url}</code> without
+      an account to list tools. No tool will run. The colony can make eight listing attempts per 15 minutes.</p>
+    <Field label={`Type ${confirm} to allow this connection`} value={permission} onChange={setPermission} />
+    <Action disabled={permission !== confirm} onClick={discover}>List tools at {domain}</Action>
+    {listing && listing.id === inventoryId && <>
+      <Field label="Operation reported by the server" value={operation} onChange={setOperation}>
+        <option value="">Choose an operation…</option>
+        {listing.operations.map(name => <option key={name} value={name}>{name}</option>)}
+      </Field>
+      <Action disabled={!listing.operations.includes(operation)} onClick={inspect}>Preview tool definition</Action>
+    </>}
+    {definition && <>
+      <p>Untrusted service description and inputs for <bdi>{operation}</bdi></p>
+      <pre>{visibleJson(JSON.stringify({ description: definition.description, input_schema: definition.input_schema }, null, 2))}</pre>
+      <p>Definition SHA-256 <code>{definition.definition_sha256}</code></p>
+      <p>Only the address carries over. After stopping, list the tools again and review the current definition before adding a read.</p>
+    </>}
+  </details>;
+}
+
+const contactLimit = "This colony has reached its limit of 8 public service contacts in 15 minutes.";
 const RunningRegistry = React.createContext(null);
 
 function registryCount(n) {
   return Number.isInteger(n) && n >= 0 && n <= 8;
 }
 
-function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
-  const lookup = React.useContext(RunningRegistry);
+function RunningSource({ scope, disabled, lookup, lead, keep }) {
   const [search, setSearch] = useState({});
-  const supported = !!lookup;
-  useEffect(() => { if (!supported) setSearch({}); }, [supported]);
+  return <fieldset disabled={disabled} className="colony-running-registry">
+    {lead?.archive_url ? <>
+      <p>Kept for setup · Unverified MCPB package</p>
+      <RegistryPackage item={lead} />
+      <button type="button" className="setup-action" onClick={() => keep(null)}>Remove package</button>
+    </> : lead ? <>
+      <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
+      {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} run={lookup.run} />}
+      <button type="button" className="setup-action" onClick={() => keep(null)}>Remove address</button>
+    </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
+      update={registry => setSearch({ scope, registry })} select={keep}
+      run={lookup.run} remaining={lookup.remaining} />}
+  </fieldset>;
+}
+
+function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, repeated = false }) {
+  const lookup = React.useContext(RunningRegistry);
   const { identity, operation, resource, purpose, public_search } = scope;
   const key = JSON.stringify([kind, origin, identity, operation, resource, purpose, public_search]);
   const lead = lookup?.kept.get(key)?.item;
@@ -185,21 +260,13 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin }) {
       <p>Check for private details before sharing. Nothing has been sent to Finder.</p>
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
-    {onPrepareRead && lookup && <fieldset disabled={disabled} className="colony-running-registry">
-      {lead?.archive_url ? <>
-        <p>Kept for setup · Unverified MCPB package</p>
-        <RegistryPackage item={lead} />
-        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove package</button>
-      </> : lead ? <>
-        <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
-        <button type="button" className="setup-action" onClick={() => lookup.keep(key, null)}>Remove address</button>
-      </> : <Registry running registry={search.scope === scope ? search.registry : undefined}
-        update={registry => setSearch({ scope, registry })} select={item => lookup.keep(key, item, origin?.[0])}
-        run={lookup.run} remaining={lookup.remaining} />}
-    </fieldset>}
+    {onPrepareRead && lookup && <RunningSource key={key} scope={scope} disabled={disabled} lookup={lookup}
+      lead={lead} keep={item => lookup.keep(key, item, origin?.[0])} />}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
+      aria-label={proposed ? `Review stop for proposed read · ${identity} · ${origin[1]}` : undefined}
       onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && { registryLead: lead }) })}>
       {proposed ? "Review stop for proposed read" : suggested ? "Review stop for suggested read" : "Review stop for setup"}
+      {repeated && <> · <bdi>{identity}</bdi></>}
     </button>}
   </>;
 }
@@ -390,22 +457,62 @@ function MemberServices({ identity, origin, controls, disabled, onPrepareRead, s
 
 function ManualRead({ identity, controls, disabled, onPrepareRead }) {
   const [names, setNames] = useState({ operation: "", resource: "", purpose: "" });
+  const lookup = React.useContext(RunningRegistry);
+  const [lead, keep] = useState(null);
   const draft = { manual: true, identity, ...names };
   const conflict = readConflict(draft, controls.reads, controls.missing_reads);
+  const valid = !conflict && validManualRead(draft);
+  // The operator can edit this scope. Discard the selection even if they
+  // later restore the old names. The draft itself lasts only while open.
+  function change(next) {
+    keep(null);
+    setNames(next);
+  }
   return <>
     <p>Add a new optional read for <strong><bdi>{identity}</bdi></strong> on this computer.
       The host must check the scope after stopping.</p>
     <fieldset disabled={disabled}>
-      <ReadNames names={names} change={setNames} />
+      <ReadNames names={names} change={change} />
       {conflict && <p role="alert">{conflict}</p>}
+      {valid && lookup && <RunningSource key={JSON.stringify(names)} scope={names} disabled={disabled}
+        lookup={lookup} lead={lead} keep={keep} />}
       <SetupNotice canPrepare />
-      <button type="button" className="setup-action" disabled={disabled || !!conflict || !validManualRead(draft)}
-        onClick={() => onPrepareRead(draft)}>Review stop for new read</button>
+      <button type="button" className="setup-action" disabled={disabled || !valid}
+        onClick={() => onPrepareRead(lookup && lead ? { ...draft, registryLead: lead } : draft)}>Review stop for new read</button>
     </fieldset>
   </>;
 }
 
-function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess }) {
+function ProposedRead({ runId, output, inputs, proposals, disabled, onPrepareRead }) {
+  const scope = output.proposed_read;
+  // The host attributes a proposal to the step that returned it. The request
+  // line itself has no member name. Compare only checked direct inputs from
+  // this run, never the model's prose or the optional public search phrase.
+  const matches = inputs.filter(source => source.member !== output.member &&
+    source.proposed_read?.operation === scope.operation && source.proposed_read.resource === scope.resource &&
+    source.proposed_read.purpose === scope.purpose);
+  return <section aria-label="Proposed service read" className="colony-proposed-read" tabIndex={-1} ref={node => {
+    if (node) proposals.current.set(output, node);
+    else proposals.current.delete(output);
+  }}>
+    <h4>Untrusted member proposal · New optional read</h4>
+    {matches.length > 0 && <div className="colony-read-attribution" role="note">
+      <strong>Check who needs access</strong>
+      <p><bdi>{output.member}</bdi> received the same read request from an earlier step and may be quoting it.
+        Check whether <bdi>{output.member}</bdi> needs its own access before setting up this read.</p>
+      {matches.map(source => <button key={source.step} type="button" className="setup-action" disabled={disabled}
+        onClick={() => proposals.current.get(source)?.focus()}>
+        Show request from <bdi>{source.member}</bdi> · <bdi>{source.step}</bdi>
+      </button>)}
+    </div>}
+    <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
+      The host must check the proposed scope.</p>
+    <ReadSetup origin={[runId, output.step]} scope={scope} disabled={disabled} onPrepareRead={onPrepareRead}
+      kind="proposal" repeated={matches.length > 0} />
+  </section>;
+}
+
+function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, controls, showAccess, proposals }) {
   const access = accessRequestRead(controls, output.member, output.access_request);
   return <div>
     <h4>{output.step} · {output.member}</h4>
@@ -427,12 +534,8 @@ function RunOutput({ runId, output, disabled, onPrepareRead, history, inputs, co
       <h4>Member suggestion · Unconfigured optional read</h4>
       <ReadSetup origin={[runId, output.step]} scope={output.missing_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="missing" />
     </section>}
-    {output.proposed_read && <section aria-label="Proposed service read">
-      <h4>Untrusted member proposal · New optional read</h4>
-      <p>This read is outside the team’s plan. Adding it would change only this deployment on this computer.
-        The host must check the proposed scope.</p>
-      <ReadSetup origin={[runId, output.step]} scope={output.proposed_read} disabled={disabled} onPrepareRead={onPrepareRead} kind="proposal" />
-    </section>}
+    {output.proposed_read && <ProposedRead runId={runId} output={output} inputs={inputs}
+      proposals={proposals} disabled={disabled} onPrepareRead={onPrepareRead} />}
     {!output.access_request && !output.proposed_read && !output.missing_read &&
       <MemberServices identity={output.member} origin={[runId, output.step]} controls={controls} disabled={disabled} onPrepareRead={onPrepareRead}
         showAccess={showAccess} />}
@@ -445,6 +548,7 @@ function RunTime({ value }) {
 
 function RecentRuns({ controls, disabled, perform, results, hide, found, clear, onPrepareRead, copy, showAccess }) {
   const [query, setQuery] = useState("");
+  const proposals = useRef(new Map());
   const id = query.trim().toLowerCase();
   const valid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
   if (!Object.keys(controls.workflows).length) return null;
@@ -483,7 +587,7 @@ function RecentRuns({ controls, disabled, perform, results, hide, found, clear, 
         const step = controls.workflows[run.flow]?.steps.find(s => s.step === output.step && s.member === output.member);
         const inputs = results.outputs.filter(source => step?.receives_outputs_from.includes(source.step));
         return <RunOutput runId={run.run_id} key={JSON.stringify([run.run_id, output.step, output.member])} output={output}
-          inputs={inputs} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
+          inputs={inputs} proposals={proposals} history={history} disabled={disabled} controls={controls} showAccess={row => showAccess(row, source)}
           onPrepareRead={onPrepareRead && (scope => onPrepareRead(scope, source))} />;
       })}
     </li>;
@@ -573,7 +677,9 @@ function RevisionForm({ build, disabled, perform }) {
   const command = revisionCommand(build, feedback);
   const discardRevision = () => setFeedback(null);
   return <>
-    <p>Save this build privately first. The host will check the file and show you the source before you decide.</p>
+    <p>If you already saved this build, choose <strong>Check delivery</strong> to verify the file.
+      Otherwise choose <strong>Review private save</strong>. When you review a revision, the host
+      checks the saved file and shows you the source before you decide.</p>
     <RevisionNotice />
     <label className="deployment-use-field">Revision feedback
       <textarea aria-label="Revision feedback" ref={field} rows={4} autoComplete="off" spellCheck={false}
@@ -764,6 +870,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // Refresh closes the results. Keep only chosen listings in this deployment,
   // keyed to the same validated read and (for suggestions) run and step.
   const [kept, setKept] = useState(() => new Map());
+  // The host keeps one unconsumed operation list across all requests.
+  const [inventoryId, setInventoryId] = useState(null);
   function keep(key, item, runId) {
     setKept(current => {
       const next = new Map(current);
@@ -816,7 +924,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     // a run found by ID) and return only the validated receipt projection.
     const comparing = action === "public_read_fingerprints";
     const checkingInstallation = action === "check_installation";
-    if (!comparing && !checkingInstallation && action !== "registry") {
+    const previewing = action === "discover" || action === "inspect";
+    if (!comparing && !checkingInstallation && !previewing && action !== "registry") {
       if (!["controls", "run_results", "run_status"].includes(action)) setKept(new Map());
       if (action === "run_results") {
         setKept(current => new Map([...current].filter(([, row]) => !row.runId || row.runId === command.run_id)));
@@ -833,6 +942,17 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setProgress("Checking the installation with the host…");
         const reply = await request(command);
         if (panel.current) setInstallation({ row: selection, verified: checkedInstallation(reply, selection) });
+        return;
+      }
+      if (previewing) {
+        if (controls?.preview_public !== true) return;
+        setInventoryId(null);
+        setProgress(action === "discover" ? "Listing public tools…" : "Checking the selected definition…");
+        const reply = await request(command);
+        if (!panel.current) return;
+        if (reply?.error === contactLimit) throw new Error(contactLimit);
+        selection(reply);
+        if (action === "discover") setInventoryId(reply.inventory_id);
         return;
       }
       if (action === "registry") {
@@ -964,6 +1084,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     } catch (failure) {
       if (checkingInstallation) {
         if (panel.current) setInstallation({ row: selection, verified: null });
+        return;
+      }
+      if (previewing) {
+        setError(failure?.message === contactLimit
+          ? "This colony has made eight listing attempts. Wait up to 15 minutes before trying again. A new search cannot reset the limit."
+          : "Could not verify the public preview. Check the address and list the tools again. If the listing expired, repeat the registry search.");
         return;
       }
       if (action === "registry") {
@@ -1115,7 +1241,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // Use the same observation in the stop review. Opening it must not
   // refresh the controls, dismiss the result or submit a service request.
   const registry = registryCount(controls?.registry_remaining)
-    ? { remaining: controls.registry_remaining, run: perform, kept, keep } : null;
+    ? { remaining: controls.registry_remaining, preview: controls.preview_public === true, inventoryId, run: perform, kept, keep } : null;
   return <RunningRegistry.Provider value={registry}>
     {reviews}{renderBackground?.(controls)}
   </RunningRegistry.Provider>;

@@ -337,8 +337,11 @@ After shutdown it checks the current researcher session for the selected
 provider and model and positive input and output token counts. This
 verifies what Core recorded. It cannot establish which service a proxy
 contacted. In that session alone the check pairs
-the member's tool call with its successful result and requires the first
-Microsoft Learn article URL to appear in the reply. It then reopens the
+the member's tool call with its successful result. The host's `public_call`
+must match the operation and arguments the operator reviewed. The check
+also requires the first Microsoft Learn article URL in the reply. Except
+in the continuation exercise (`--member-request`), the question omits the
+search term and the member must report it from the read. It then reopens the
 team without Finder. Add `--optional` to exercise a missing tool on a
 running team. This variant checks the proposal, the separate ten-minute
 grant, revocation, and a new turn after restart with more recorded model

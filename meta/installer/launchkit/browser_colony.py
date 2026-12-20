@@ -41,6 +41,10 @@ _PACKAGE_REVIEWS = {
     "select_package_tool": {"review_id", "review_sha256", "operation"},
     "install_package": {"review_id", "review_sha256", "confirm"},
 }
+_PUBLIC_DISCOVERY = {
+    "registry": {"keyword", "confirm"},
+    "discover": {"url", "confirm"},
+}
 _BUILD_SELECTION = {"run_id", "step", "resource", "member", "purpose"}
 _COMMANDS = {
     "setup": {
@@ -52,10 +56,9 @@ _COMMANDS = {
         "finder_draft": {"url", "operation", "definition_sha256", "model", "need"},
         "finder_installed_draft": {"tool", "receipt_sha256", "model", "need"},
         "finder_query": {"review_id", "confirm"},
-        "registry": {"keyword", "confirm"},
-        "discover": {"url", "confirm"},
-        "lookup_account": {"url", "confirm"},
+        **_PUBLIC_DISCOVERY,
         "inspect": {"url", "operation"},
+        "lookup_account": {"url", "confirm"},
         "extend_read": {"member", "operation", "resource", "purpose"},
         "prepare": {"bindings"},
         "skip": set(),
@@ -65,7 +68,8 @@ _COMMANDS = {
     },
     "control": {
         "controls": set(),
-        "registry": {"keyword", "confirm"},
+        **_PUBLIC_DISCOVERY,
+        "inspect": {"url", "operation", "inventory_id"},
         "check_installation": {"identity", "tool"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
@@ -120,6 +124,10 @@ def _command(action, command, origin):
         raise ValueError
     for key in fields:
         if not isinstance(command[key], list if key in ("bindings", "package_ids") else str):
+            raise ValueError
+    if "inventory_id" in fields:
+        inventory = UUID(command["inventory_id"])
+        if inventory.version != 4 or str(inventory) != command["inventory_id"]:
             raise ValueError
     if name in _PACKAGE_PREVIEWS and not all(
         re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")

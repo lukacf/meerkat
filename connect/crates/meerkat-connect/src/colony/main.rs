@@ -45,6 +45,7 @@ use meerkat_connect::{
         selection::{ContentDigest, TeamSelection},
     },
 };
+use meerkat_runtime::stack_relief::box_in_own_frame;
 #[cfg(test)]
 use serde_json::Value;
 use std::{fs, num::NonZeroU64, path::PathBuf, sync::Arc};
@@ -505,19 +506,23 @@ async fn run_team(
         }
         Ok(resolver)
     };
-    let result = match (options.apply_reads_at, expected) {
+    // In debug builds the construction slots for every startup branch stay
+    // in the poll frame while the operator sends a turn through Meta. Build
+    // them in separate frames so dispatch fits the host stack budget.
+    let preparation = match (options.apply_reads_at, expected) {
         #[cfg(unix)]
         (None, choice) if matches!(mode, Mode::Browser(_)) => {
-            Box::pin(inputs.open_reviewed(root, choice, resolver)).await
+            box_in_own_frame(|| inputs.open_reviewed(root, choice, resolver))
         }
         (None, Some(selection)) => {
-            Box::pin(inputs.resume_selected(root, selection, resolver)).await
+            box_in_own_frame(|| inputs.resume_selected(root, selection, resolver))
         }
         (Some(epoch), _) => {
-            Box::pin(inputs.prepare(root, Start::Append { epoch, expected }, resolver)).await
+            box_in_own_frame(|| inputs.prepare(root, Start::Append { epoch, expected }, resolver))
         }
-        (None, None) => Box::pin(inputs.prepare(root, Start::Open, resolver)).await,
+        (None, None) => box_in_own_frame(|| inputs.prepare(root, Start::Open, resolver)),
     };
+    let result = preparation.await;
     let local = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
         match error.downcast_ref::<DeclarationError>() {
             Some(DeclarationError::Review { fields, epoch }) => format!(
@@ -713,7 +718,7 @@ async fn serve(
     } else {
         builder
     };
-    let runtime = Arc::new(Box::pin(builder.build()).await?);
+    let runtime = Arc::new(box_in_own_frame(|| builder.build()).await?);
     let result = loop {
         let change = match Box::pin(stdio::serve(
             &runtime,

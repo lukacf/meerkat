@@ -99,6 +99,33 @@ pub(super) async fn recent(host: &Host<'_>, identity: &str, fingerprints: bool) 
     .map_err(|_| UNAVAILABLE)?
 }
 
+// The largest public call has a 192-byte operation and 16 fields with
+// 64-byte names and 192-byte values. The permitted characters need no
+// JSON escapes. A selected search phrase occupies one of those fields.
+const MAX_PUBLIC_CALL_BYTES: usize = 5 * 1024;
+
+// Older transcripts omit this field. Newer ones keep it for the member,
+// but browser receipts expose only counts and optional service text hashes.
+fn discard_public_call<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Call {
+        #[serde(rename = "operation")]
+        _operation: crate::Id,
+        #[serde(rename = "arguments")]
+        _arguments: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?.get();
+    if raw.len() > MAX_PUBLIC_CALL_BYTES || !raw.starts_with('{') {
+        return Err(serde::de::Error::custom("invalid public call"));
+    }
+    serde_json::from_str::<Call>(raw).map_err(serde::de::Error::custom)?;
+    Ok(())
+}
+
 // Decode only the outer envelope produced by PublicResultLimit::project.
 // Text from the service, including any nested JSON, is never interpreted.
 #[derive(Deserialize)]
@@ -106,6 +133,12 @@ pub(super) async fn recent(host: &Host<'_>, identity: &str, fingerprints: bool) 
 struct Envelope {
     trust: String,
     guidance: String,
+    #[serde(
+        default,
+        rename = "public_call",
+        deserialize_with = "discard_public_call"
+    )]
+    _public_call: (),
     text: String,
     truncated: bool,
     returned_bytes: usize,
@@ -122,7 +155,7 @@ fn receipt(
         return Err(UNAVAILABLE);
     };
     let limit = usize::from(u8::from(limit)) * 1024;
-    if text.len() > limit * 6 + 1024 || !text.starts_with('{') {
+    if text.len() > limit * 6 + 1024 + MAX_PUBLIC_CALL_BYTES || !text.starts_with('{') {
         return Err(UNAVAILABLE);
     }
     let row: Envelope = serde_json::from_str(text).map_err(|_| UNAVAILABLE)?;
@@ -250,6 +283,60 @@ mod tests {
                  "text_sha256":"231c19ab50b764b8540c0fdbc2eacf55db493cad3b72ad8fd2376f1dacc36e3e"}
             ])
         );
+    }
+
+    #[test]
+    fn public_call_preserves_legacy_receipts_without_disclosing_inputs() {
+        let selected = BTreeMap::from([("docs", PublicResultLimit::Standard)]);
+        let read = |value| {
+            observations(
+                &[call("x", "docs"), batch("x", value, false)],
+                &selected,
+                true,
+            )
+        };
+        let legacy = envelope("å", 2);
+        let mut current = legacy.clone();
+        current["public_call"] = json!({
+            "operation":"search", "arguments":{"query":"Azure Functions","limit":7,"recent":true}
+        });
+        assert_eq!(read(current).unwrap(), read(legacy.clone()).unwrap());
+        for bad in [
+            Value::Null,
+            json!({"operation":"search"}),
+            json!({"operation":"search","arguments":[]}),
+            json!({"operation":"search","arguments":{},"extra":true}),
+            json!({"operation":"search","arguments":{"query":"a".repeat(MAX_PUBLIC_CALL_BYTES)}}),
+        ] {
+            let mut row = legacy.clone();
+            row["public_call"] = bad;
+            assert_eq!(read(row), Err(UNAVAILABLE));
+        }
+    }
+
+    #[test]
+    fn public_call_fits_alongside_worst_case_escaped_result_text() {
+        let arguments: serde_json::Map<_, _> = (0..16)
+            .map(|i| (format!("q{i:063}"), json!("a".repeat(192))))
+            .collect();
+        for (limit, size) in [
+            (PublicResultLimit::Standard, 16384),
+            (PublicResultLimit::Expanded, 65536),
+        ] {
+            let selected = BTreeMap::from([("docs", limit)]);
+            let text = "\0".repeat(size);
+            let mut row = envelope(&text, size);
+            row["public_call"] = json!({"operation":"s".repeat(192), "arguments":arguments});
+            let messages = [call("x", "docs"), batch("x", row, false)];
+            let reads = observations(&messages, &selected, true).unwrap();
+            assert_eq!(
+                reads,
+                vec![json!({
+                    "tool":"docs","returned_bytes":size,"total_bytes":size,"truncated":false,
+                    "text_sha256":ContentDigest::of_bytes(text.as_bytes())
+                })]
+            );
+        }
     }
 
     #[test]

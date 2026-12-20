@@ -74,8 +74,15 @@ def host(command, root, *, kill_on_exit=False):
                 if left <= 0 or not select.select([child.stdout], [], [], left)[0]:
                     raise TimeoutError("No host prompt")
                 part = os.read(child.stdout.fileno(), 65536)
-                if not part or len(data) > 1_000_000:
-                    raise RuntimeError("Unexpected host exit or excessive output")
+                if not part:
+                    # The host stream can contain private operator data. Report
+                    # the exit status without echoing any of the transcript.
+                    code = child.poll()
+                    if code == -signal.SIGABRT and b"stack overflow" in data:
+                        raise RuntimeError("The colony host reported a stack overflow")
+                    raise RuntimeError(f"The colony host closed its output before the prompt (status {code})")
+                if len(data) + len(part) > 1_000_000:
+                    raise RuntimeError("Excessive host output before the prompt")
                 data.extend(part)
             return data.decode()
         try:

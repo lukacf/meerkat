@@ -1814,7 +1814,7 @@ async fn retiring_a_late_live_attachment_unblocks_a_busy_tool_edit() {
     let (before, session) = working_desk(&mob).await;
     let desk = id("desk");
     let bindings = adapter
-        .prepare_bindings(session.clone())
+        .prepare_local_session_bindings(session.clone())
         .await
         .expect("current bindings");
     let surface = bindings.external_tool_surface();

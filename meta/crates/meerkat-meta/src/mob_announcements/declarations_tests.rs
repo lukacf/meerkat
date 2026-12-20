@@ -529,6 +529,13 @@ async fn a_template_pause_resume_and_cancel_cascade_to_its_children() {
             Some("paused")
         );
     }
+    // A distinct request at the latest revision, not an operation replay.
+    // The parent issued no cascade. No child revision or pause changes.
+    let again = template_change(service, "pause", "reviewers", 2).await;
+    assert_eq!(again["template"], paused["template"]);
+    assert_eq!(again["children"].as_array().unwrap().len(), children.len());
+    assert_eq!(again["children"], paused["children"]);
+
     host_announces(service, "deploy-2", &["deploy.done"]).await;
 
     let resumed = template_change(service, "resume", "reviewers", 2).await;
@@ -867,6 +874,64 @@ async fn a_template_resume_leaves_a_child_its_operator_paused() {
         subscription_state(service, &child_of("agent:c"))
             .await
             .as_deref(),
+        Some("active")
+    );
+}
+
+/// A direct resume consumes the template's pause. An operator's later
+/// pause on the same child survives both a restart and a template resume.
+#[tokio::test]
+async fn a_template_cannot_resume_a_new_operator_pause_after_restart() {
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+    try_apply(
+        service,
+        1,
+        serde_json::json!([]),
+        serde_json::json!([declared_template("reviewers", "reviewer", &["deploy.done"])]),
+    )
+    .await
+    .unwrap();
+    host_announces(service, "deploy-1", &["deploy.done"]).await;
+    let child =
+        super::super::declarations::role_child_id(&sid("reviewers"), &member("agent:b")).unwrap();
+    let id = child.as_str();
+    template_change(service, "pause", "reviewers", 1).await;
+    template_change(service, "resume", id, 2).await;
+    template_change(service, "pause", id, 3).await;
+
+    let path = harness_db(&harness);
+    let config = service.config().clone();
+    drop(harness.service);
+    drop(harness.store);
+    let clock = harness.clock;
+    let restarted = AnnouncementService::with_clock(
+        Arc::new(SqliteAnnouncementStore::open(&path).unwrap()),
+        harness.native,
+        config,
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    template_change(&restarted, "resume", "reviewers", 2).await;
+    assert_eq!(
+        subscription_state(&restarted, id).await.as_deref(),
+        Some("paused"),
+        "the current pause belongs to the operator"
+    );
+
+    // The template can still release its next pause. Replaying an earlier
+    // direct resume cannot clear that new pause's provenance.
+    template_change(&restarted, "resume", id, 4).await;
+    template_change(&restarted, "pause", "reviewers", 3).await;
+    template_change(&restarted, "resume", id, 4).await;
+    assert_eq!(
+        subscription_state(&restarted, id).await.as_deref(),
+        Some("paused")
+    );
+    template_change(&restarted, "resume", "reviewers", 4).await;
+    assert_eq!(
+        subscription_state(&restarted, id).await.as_deref(),
         Some("active")
     );
 }
@@ -2173,9 +2238,9 @@ async fn an_apply_behind_a_read_wedged_on_a_store_call_waits_at_most_the_bound()
     );
     assert!(
         refused.code == -32000
-            && refused
-                .message
-                .contains("an earlier call of AnnouncementStore::role_children is still running"),
+            && refused.message.contains(
+                "an earlier call of AnnouncementStore::role_child_registrations is still running"
+            ),
         "the apply's read of its result meets the call still running there: {refused:?}"
     );
     let read = within("the read ends", reading).await.unwrap().unwrap_err();
@@ -2493,6 +2558,41 @@ async fn a_subscription_and_a_role_template_never_share_an_id() {
         reverse.data,
         Some(serde_json::json!({ "kind": "subscription_id_taken", "subscription_id": "plain" }))
     );
+}
+
+/// A proposed child has to pass the same shared-id check as a direct
+/// subscription. The template already using that id stays addressable.
+#[tokio::test]
+async fn a_role_child_cannot_take_an_existing_templates_id() {
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    let child =
+        super::super::declarations::role_child_id(&sid("reviewers"), &member("agent:b")).unwrap();
+    let id = child.as_str();
+    try_apply(
+        service,
+        1,
+        serde_json::json!([]),
+        serde_json::json!([
+            declared_template(id, "observer", &["ops.personal"]),
+            declared_template("reviewers", "reviewer", &["deploy.done"]),
+        ]),
+    )
+    .await
+    .unwrap();
+    harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+    host_announces(service, "deploy-1", &["deploy.done"]).await;
+    let view = declared(service).await;
+    let proposal = record(&view, "role_child", id).unwrap();
+    assert_eq!(proposal["status"], "pending", "{view}");
+    assert_eq!(
+        proposal["refusal"]["kind"], "subscription_id_taken",
+        "{view}"
+    );
+    assert!(harness.store.subscription(&child).await.unwrap().is_none());
+    assert_eq!(owed(&harness).await.get("agent:b"), None);
+    let paused = template_change(service, "pause", id, 1).await;
+    assert_eq!(paused["template"]["state"], "paused", "{paused}");
 }
 
 /// Two declared sources reading one scope of one principal are refused
@@ -3030,4 +3130,712 @@ async fn a_role_child_takes_nothing_of_a_private_members_announcement() {
         Some(&1),
         "the child captures the host's announcement"
     );
+}
+
+/// A managed installation and its retirement outlive the physical row.
+/// Retention can run on either side of declaration reconciliation.
+#[tokio::test]
+async fn pruning_a_cancelled_registration_does_not_issue_a_new_installation() {
+    for already_observed in [false, true] {
+        let harness = harness_with(native_serving(&["agent:b"]));
+        let service = &harness.service;
+        let declarations = |topic: &str| {
+            serde_json::json!([declared_subscription("declared-a", "agent:a", &[topic])])
+        };
+        try_apply(service, 1, serde_json::json!([]), declarations("ops.one"))
+            .await
+            .unwrap();
+        operator_changes(service, "cancel", "declared-a").await;
+        if already_observed {
+            service.reconcile_mobs().await.unwrap();
+        }
+
+        harness.clock.store(2_000, Ordering::SeqCst);
+        let pruned = harness.store.prune(2_000, 0, 100).await.unwrap();
+        assert_eq!(pruned.subscriptions, 1);
+        assert!(subscription_state(service, "declared-a").await.is_none());
+        // A higher overall revision does not change this declaration.
+        try_apply(service, 2, serde_json::json!([]), declarations("ops.one"))
+            .await
+            .unwrap();
+        service.reconcile_mobs().await.unwrap();
+        let view = declared(service).await;
+        assert_eq!(
+            record(&view, "subscription", "declared-a").unwrap()["status"],
+            "suppressed",
+            "previously reconciled {already_observed}: {view}"
+        );
+        assert!(subscription_state(service, "declared-a").await.is_none());
+
+        // Replacing this declaration gives the empty slot new work.
+        try_apply(service, 3, serde_json::json!([]), declarations("ops.two"))
+            .await
+            .unwrap();
+        assert_eq!(
+            subscription_state(service, "declared-a").await.as_deref(),
+            Some("active")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_role_capture_cannot_recreate_a_pruned_child_before_the_template_changes() {
+    for capture_before_change in [false, true] {
+        let harness = harness_with(native_serving(&["agent:b"]));
+        let service = &harness.service;
+        harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+        let template =
+            |topic: &str| serde_json::json!([declared_template("reviewers", "reviewer", &[topic])]);
+        try_apply(service, 1, serde_json::json!([]), template("deploy.done"))
+            .await
+            .unwrap();
+        host_announces(service, "first", &["deploy.done"]).await;
+        let children = role_children(&declared(service).await, "reviewers");
+        assert_eq!(children.len(), 1);
+        let id = children[0]["id"].as_str().unwrap();
+        operator_changes(service, "cancel", id).await;
+        harness.clock.store(2_000, Ordering::SeqCst);
+        assert_eq!(
+            harness
+                .store
+                .prune(2_000, 0, 100)
+                .await
+                .unwrap()
+                .subscriptions,
+            1
+        );
+
+        if capture_before_change {
+            // Take the live capture path ahead of any periodic reconciliation.
+            host_announces(service, "second", &["deploy.done"]).await;
+            assert!(subscription_state(service, id).await.is_none());
+            let view = declared(service).await;
+            assert_eq!(
+                record(&view, "role_child", id).unwrap()["status"],
+                "suppressed",
+                "{view}"
+            );
+        }
+
+        // Replacing the template can arrive on either side of that capture.
+        try_apply(service, 2, serde_json::json!([]), template("deploy.again"))
+            .await
+            .unwrap();
+        host_announces(service, "third", &["deploy.again"]).await;
+        assert_eq!(
+            subscription_state(service, id).await.as_deref(),
+            Some("active"),
+            "capture before change {capture_before_change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_role_sweep_cannot_suppress_a_child_on_an_unconfirmed_end() {
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+    try_apply(
+        service,
+        1,
+        serde_json::json!([]),
+        serde_json::json!([declared_template("reviewers", "reviewer", &["deploy.done"])]),
+    )
+    .await
+    .unwrap();
+    host_announces(service, "first", &["deploy.done"]).await;
+    let id = sid("reviewers");
+    let children = harness
+        .store
+        .role_template_children(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    let child = &children.children[0].0;
+    let mut row = harness
+        .store
+        .subscription(&child.subscription_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(harness_db(&harness)).unwrap();
+    let store_row = |row: &Subscription| {
+        assert_eq!(
+            db.execute(
+                "UPDATE member_subscriptions SET state = ?3, record = ?1 WHERE id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(row).unwrap(),
+                    child.subscription_id.as_str(),
+                    row.state.as_str()
+                ]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    // A readable phase with no end evidence. A roster read and the sweep
+    // must both refuse it and preserve the original installation.
+    row.state = SubscriptionState::Ended;
+    store_row(&row);
+    assert!(matches!(
+        harness.store.role_template_children(&id).await,
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+    assert!(matches!(
+        harness
+            .store
+            .reconcile_role_children(&Default::default(), &Default::default(), 99)
+            .await,
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+    row.state = SubscriptionState::Active;
+    store_row(&row);
+    assert_eq!(
+        harness
+            .store
+            .role_template_children(&id)
+            .await
+            .unwrap()
+            .unwrap(),
+        children
+    );
+
+    // A real member's record attached to a different link cannot answer
+    // for the original installation either.
+    row.id = sid("another");
+    store_row(&row);
+    assert!(matches!(
+        harness.store.role_template_children(&id).await,
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_retention_index_cannot_retire_a_live_registration() {
+    let (directory, store) = temp_store();
+    let member = store
+        .put_subscription(
+            &op("live"),
+            put("live", "agent:a", &["ios"], StartFrontier::Now),
+            1,
+        )
+        .await
+        .unwrap();
+    // An obsolete index entry can nominate a candidate but cannot prove retirement.
+    let db =
+        rusqlite::Connection::open(directory.path().join("mob_announcements.sqlite3")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE member_subscriptions SET state = 'cancelled' WHERE id = 'live'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    assert!(matches!(
+        store.prune(100, 0, 100).await,
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+    assert_eq!(
+        db.execute(
+            "UPDATE member_subscriptions SET state = 'active' WHERE id = 'live'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(store.subscription(&member.id).await.unwrap(), Some(member));
+}
+
+#[tokio::test]
+async fn a_cascade_can_only_address_children_of_the_issuing_template() {
+    use super::super::registration::{InstallationBy, Row};
+
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+    try_apply(
+        service,
+        1,
+        serde_json::json!([]),
+        serde_json::json!([
+            declared_template("first", "reviewer", &["deploy.one"]),
+            declared_template("second", "reviewer", &["deploy.two"]),
+        ]),
+    )
+    .await
+    .unwrap();
+    host_announces(service, "both", &["deploy.one", "deploy.two"]).await;
+    let first = harness
+        .store
+        .role_template_children(&sid("first"))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = harness
+        .store
+        .role_template_children(&sid("second"))
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = Row::Template(Some(&first.template))
+        .change(first.template.revision, SubscriptionChange::Pause)
+        .unwrap()
+        .into_cascade()
+        .unwrap();
+    assert_eq!(grant.template(), &first.template.id);
+    let link = &first.children[0].0;
+    let other = &second.children[0].0;
+    let member = harness
+        .store
+        .subscription(&link.subscription_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let neighbour = harness
+        .store
+        .subscription(&other.subscription_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let creation = || Row::Member(None).put(None, false).unwrap();
+    // Declare and Collect also emit Created. Neither grants a member install.
+    for non_member in [Row::Template(None), Row::Source(None)] {
+        assert!(
+            non_member
+                .put(None, false)
+                .unwrap()
+                .install(member.clone(), InstallationBy::Independent)
+                .is_err()
+        );
+    }
+    // A previous-format declaration can occupy a proposed child id.
+    // Observing a refusal while clearing a pause must not rewrite the
+    // declaration as an independent runtime registration.
+    use super::super::registration::{LegacyBinding, MemberRecord};
+    let legacy: MemberRecord =
+        serde_json::from_value(serde_json::to_value(&member).unwrap()).unwrap();
+    let mut held = link.clone();
+    held.paused_by_template = true;
+    assert!(
+        !legacy
+            .pause_belongs_to(&held, || Ok(LegacyBinding::Independent))
+            .unwrap()
+    );
+    assert!(legacy.check_declaration().is_ok());
+    assert!(
+        legacy
+            .pause_belongs_to(&held, || Ok(LegacyBinding::RoleLink))
+            .unwrap()
+    );
+    let declared = creation()
+        .install(member.clone(), InstallationBy::Declared)
+        .unwrap();
+    assert!(declared.check_declaration().is_ok());
+    assert!(grant.child(link, Some(&declared)).is_err());
+    let independent = creation()
+        .install(member.clone(), InstallationBy::Independent)
+        .unwrap();
+    assert!(grant.child(link, Some(&independent)).is_err());
+    assert!(independent.check_declaration().is_err());
+    let member = creation()
+        .install(member, InstallationBy::Template(&first.template))
+        .unwrap();
+    let neighbour = creation()
+        .install(neighbour, InstallationBy::Template(&second.template))
+        .unwrap();
+    assert_eq!(
+        grant.child(link, Some(&member)).unwrap().change(),
+        Some(SubscriptionChange::Pause)
+    );
+    assert!(grant.child(other, Some(&neighbour)).is_err());
+    assert!(grant.child(link, Some(&neighbour)).is_err());
+    let mut other_member = member;
+    other_member.subscription.member = super::member("agent:a");
+    assert!(grant.child(link, Some(&other_member)).is_err());
+}
+
+#[test]
+fn the_registration_index_preserves_the_checkpoint_vocabulary() {
+    use super::super::registration::Index;
+    use super::super::sources::SourceState;
+    use super::super::types::SubscriptionState as S;
+
+    // Storage and machine projections are joined by the typed adapter.
+    // These are also the labels on databases opened from earlier releases.
+    for state in [S::Active, S::Paused, S::Cancelled, S::Ended] {
+        let label = state.as_str();
+        assert_eq!(Index::Retained.labels().contains(&label), state.is_live());
+        assert_eq!(Index::Retired.labels().contains(&label), !state.is_live());
+        assert_eq!(Index::Ready.labels().contains(&label), state == S::Active);
+        assert_eq!(Index::Paused.labels().contains(&label), state == S::Paused);
+        assert_eq!(
+            Index::RetiredTemplates.labels().contains(&label),
+            state == S::Cancelled
+        );
+    }
+    for state in [SourceState::Active, SourceState::Paused, SourceState::Ended] {
+        assert_eq!(
+            Index::RetiredSources.labels().contains(&state.as_str()),
+            state == SourceState::Ended
+        );
+    }
+}
+
+async fn leave_independent_subscription_alone(holder: &str, pruned: bool) {
+    let harness = harness_with(native_serving(&["agent:a", "agent:b"]));
+    let service = &harness.service;
+    harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+    let template = sid("reviewers");
+    let child = super::super::declarations::role_child_id(&template, &member("agent:b")).unwrap();
+    let declaration =
+        |topic: &str| serde_json::json!([declared_template("reviewers", "reviewer", &[topic])]);
+    if pruned {
+        try_apply(
+            service,
+            1,
+            serde_json::json!([]),
+            declaration("deploy.done"),
+        )
+        .await
+        .unwrap();
+        host_announces(service, "first", &["deploy.done"]).await;
+        operator_changes(service, "cancel", child.as_str()).await;
+        harness.clock.store(2_000, Ordering::SeqCst);
+        assert_eq!(
+            harness
+                .store
+                .prune(2_000, 0, 100)
+                .await
+                .unwrap()
+                .subscriptions,
+            1
+        );
+    }
+
+    try_subscribe(service, child.as_str(), holder, &["ops.personal"])
+        .await
+        .unwrap();
+    let independent = harness.store.subscription(&child).await.unwrap().unwrap();
+    if !pruned {
+        try_apply(
+            service,
+            1,
+            serde_json::json!([]),
+            declaration("deploy.done"),
+        )
+        .await
+        .unwrap();
+    }
+    host_announces(service, "personal-one", &["ops.personal", "deploy.done"]).await;
+    assert_eq!(
+        owed(&harness).await.get(holder),
+        Some(&1),
+        "a role link alone cannot silence an independent subscription"
+    );
+    let snapshot = harness
+        .store
+        .role_template_children(&template)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.children.len(), 1);
+    assert_eq!(snapshot.children[0].0.member, member("agent:b"));
+    assert_eq!(snapshot.children[0].1, None);
+    assert_eq!(
+        harness.store.role_child_registrations().await.unwrap(),
+        snapshot.children,
+        "the bulk and single-template projections agree on the installation"
+    );
+    assert_eq!(
+        snapshot.children[0].0.status.as_str(),
+        if pruned { "suppressed" } else { "pending" }
+    );
+    service.reconcile_mobs().await.unwrap();
+    assert_eq!(
+        harness.store.subscription(&child).await.unwrap().as_ref(),
+        Some(&independent)
+    );
+
+    for (verb, revision) in [("pause", 1), ("pause", 2), ("resume", 2)] {
+        let response = template_change(service, verb, template.as_str(), revision).await;
+        assert_eq!(response["children"], serde_json::json!([]));
+        assert_eq!(
+            harness.store.subscription(&child).await.unwrap().as_ref(),
+            Some(&independent)
+        );
+        if revision == 1 {
+            host_announces(service, "personal-two", &["ops.personal"]).await;
+            assert_eq!(owed(&harness).await.get(holder), Some(&2));
+        }
+    }
+
+    try_apply(
+        service,
+        2,
+        serde_json::json!([]),
+        declaration("deploy.renamed"),
+    )
+    .await
+    .unwrap();
+    host_announces(service, "template-only", &["deploy.renamed"]).await;
+    assert_eq!(owed(&harness).await.get(holder), Some(&2));
+    let snapshot = harness
+        .store
+        .role_template_children(&template)
+        .await
+        .unwrap()
+        .unwrap();
+    let response =
+        template_change(service, "cancel", "reviewers", snapshot.template.revision).await;
+    assert_eq!(response["children"], serde_json::json!([]));
+    assert_eq!(
+        harness.store.subscription(&child).await.unwrap(),
+        Some(independent)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_role_child_respects_another_members_occupation_of_the_id() {
+    leave_independent_subscription_alone("agent:a", false).await;
+}
+
+#[tokio::test]
+async fn a_matching_member_and_id_do_not_issue_a_template_binding() {
+    leave_independent_subscription_alone("agent:b", false).await;
+}
+
+#[tokio::test]
+async fn a_template_does_not_inherit_the_replacement_of_a_pruned_child() {
+    leave_independent_subscription_alone("agent:b", true).await;
+}
+
+#[tokio::test]
+async fn role_issuance_survives_member_edits_and_reopening_an_older_store() {
+    for independent in [false, true] {
+        let harness = harness_with(native_serving(&["agent:b"]));
+        let service = &harness.service;
+        harness.native.set_roster_facts("agent:b", "reviewer", &[]);
+        let template = sid("reviewers");
+        let child =
+            super::super::declarations::role_child_id(&template, &member("agent:b")).unwrap();
+        if independent {
+            try_subscribe(service, child.as_str(), "agent:b", &["ops.personal"])
+                .await
+                .unwrap();
+        }
+        try_apply(
+            service,
+            1,
+            serde_json::json!([]),
+            serde_json::json!([declared_template("reviewers", "reviewer", &["deploy.done"])]),
+        )
+        .await
+        .unwrap();
+        host_announces(service, "first", &["deploy.done"]).await;
+        operator_changes(service, "pause", child.as_str()).await;
+
+        let path = harness_db(&harness);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let checkpoint: String = db
+            .query_row(
+                "SELECT record FROM member_subscriptions WHERE id = ?1",
+                [child.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&checkpoint).unwrap();
+        let public =
+            serde_json::to_value(harness.store.subscription(&child).await.unwrap().unwrap())
+                .unwrap();
+        assert!(stored.get("issued_by").is_some());
+        assert!(public.get("issued_by").is_none());
+        let expected = (!independent).then_some(SubscriptionState::Paused);
+        for older in [false, true] {
+            if older {
+                // Earlier versions stored just the public subscription.
+                db.execute(
+                    "UPDATE member_subscriptions SET record = ?1 WHERE id = ?2",
+                    rusqlite::params![public.to_string(), child.as_str()],
+                )
+                .unwrap();
+            }
+            let reopened = SqliteAnnouncementStore::open(&path).unwrap();
+            let read = reopened
+                .role_template_children(&template)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.children.len(), 1);
+            assert_eq!(
+                read.children[0].1, expected,
+                "independent {independent}, older {older}"
+            );
+            if older {
+                use super::super::declarations::DeclarationRefusal;
+                use super::super::store::{RoleExpansion, RoleExpansions, RoleMember};
+
+                // A failed attempt can change the pending reason. It cannot
+                // rewrite the installation that the old record witnessed.
+                let refused = RoleMember::Refused(DeclarationRefusal {
+                    kind: "member_offline".into(),
+                    message: "member is unavailable".into(),
+                });
+                let mut roles = RoleExpansions::default();
+                roles.templates.insert(
+                    template.clone(),
+                    RoleExpansion {
+                        revision: read.template.revision,
+                        members: BTreeMap::from([(member("agent:b"), refused)]),
+                    },
+                );
+                reopened
+                    .reconcile_role_children(&roles, &Default::default(), 99)
+                    .await
+                    .unwrap();
+                let after = reopened
+                    .role_template_children(&template)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (link, state) = &after.children[0];
+                assert_eq!(link.refusal.as_ref().unwrap().kind, "member_offline");
+                assert_eq!(*state, expected);
+                let migrated: String = db
+                    .query_row(
+                        "SELECT record FROM member_subscriptions WHERE id = ?1",
+                        [child.as_str()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&migrated).unwrap(),
+                    stored
+                );
+            }
+        }
+
+        // A present, unreadable receipt is not a pre-receipt row.
+        db.execute(
+            "UPDATE member_subscriptions SET record = json_set(record, '$.issued_by', 'unknown') WHERE id = ?1",
+            [child.as_str()],
+        ).unwrap();
+        let reopened = SqliteAnnouncementStore::open(&path).unwrap();
+        assert!(matches!(
+            reopened.role_template_children(&template).await,
+            Err(AnnouncementStoreError::Storage(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn changing_delivery_state_keeps_the_existing_selector_index_until_retirement() {
+    let harness = harness_with(native_serving(&["agent:b"]));
+    let service = &harness.service;
+    try_subscribe(service, "mail", "agent:b", &["deploy.a", "deploy.b"])
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(harness_db(&harness)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE selector_removals (subscription_id TEXT);
+         CREATE TRIGGER watch_topics AFTER DELETE ON member_subscription_topics
+           BEGIN INSERT INTO selector_removals VALUES (old.subscription_id); END;
+         CREATE TRIGGER watch_mobs AFTER DELETE ON member_subscription_mobs
+           BEGIN INSERT INTO selector_removals VALUES (old.subscription_id); END;",
+    )
+    .unwrap();
+    let counts = || -> (u64, u64, u64) {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM member_subscription_topics WHERE subscription_id = 'mail'),
+                    (SELECT count(*) FROM member_subscription_mobs WHERE subscription_id = 'mail'),
+                    (SELECT count(*) FROM selector_removals WHERE subscription_id = 'mail')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(counts(), (2, 1, 0));
+    operator_changes(service, "pause", "mail").await;
+    assert_eq!(counts(), (2, 1, 0));
+    host_announces(service, "held", &["deploy.b"]).await;
+    assert!(owed(&harness).await.is_empty(), "held until resume");
+    operator_changes(service, "resume", "mail").await;
+    assert_eq!(owed(&harness).await.get("agent:b"), Some(&1));
+    assert_eq!(counts(), (2, 1, 0));
+    operator_changes(service, "cancel", "mail").await;
+    assert_eq!(counts(), (0, 0, 3));
+}
+
+/// The declaration mark outlives a retired installation. Even the same
+/// member can independently occupy that id after retention.
+async fn reused_declared_subscription() -> Harness {
+    let harness = harness_with(native_serving(&[]));
+    let service = &harness.service;
+    try_apply(
+        service,
+        1,
+        serde_json::json!([]),
+        serde_json::json!([declared_subscription("mail", "agent:a", &["ops.one"])]),
+    )
+    .await
+    .unwrap();
+    operator_changes(service, "cancel", "mail").await;
+    harness.clock.store(2_000, Ordering::SeqCst);
+    let pruned = harness.store.prune(2_000, 0, 100).await.unwrap();
+    assert_eq!(pruned.subscriptions, 1);
+    try_subscribe(service, "mail", "agent:a", &["ops.runtime"])
+        .await
+        .unwrap();
+    harness
+}
+
+#[tokio::test]
+async fn dropping_a_declaration_cannot_cancel_the_new_occupant_of_its_id() {
+    let harness = reused_declared_subscription().await;
+    let service = &harness.service;
+    let independent = harness
+        .store
+        .subscription(&sid("mail"))
+        .await
+        .unwrap()
+        .unwrap();
+    try_apply(service, 2, serde_json::json!([]), serde_json::json!([]))
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.store.subscription(&sid("mail")).await.unwrap(),
+        Some(independent)
+    );
+    let view = declared(service).await;
+    assert!(record(&view, "subscription", "mail").is_none(), "{view}");
+}
+
+#[tokio::test]
+async fn changing_a_declaration_cannot_edit_the_new_occupant_of_its_id() {
+    let harness = reused_declared_subscription().await;
+    let service = &harness.service;
+    let independent = harness
+        .store
+        .subscription(&sid("mail"))
+        .await
+        .unwrap()
+        .unwrap();
+    try_apply(
+        service,
+        2,
+        serde_json::json!([]),
+        serde_json::json!([declared_subscription("mail", "agent:a", &["ops.two"])]),
+    )
+    .await
+    .unwrap();
+    service.reconcile_mobs().await.unwrap();
+    assert_eq!(
+        harness.store.subscription(&sid("mail")).await.unwrap(),
+        Some(independent)
+    );
+    let view = declared(service).await;
+    let held = record(&view, "subscription", "mail").unwrap();
+    assert_eq!(held["status"], "pending", "{view}");
+    assert_eq!(held["refusal"]["kind"], "unmanaged_record", "{view}");
 }

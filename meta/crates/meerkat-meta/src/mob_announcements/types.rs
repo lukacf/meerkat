@@ -822,7 +822,7 @@ impl SubscriptionState {
 
     /// Active or paused: the subscription still captures.
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Active | Self::Paused)
+        super::registration::retains_subscription(self)
     }
 }
 
@@ -976,16 +976,9 @@ impl SubscriptionDelivery {
 impl Subscription {
     /// The refusal a change to a terminal subscription gets.
     pub fn terminal_refusal(&self) -> Option<AnnouncementStoreError> {
-        match self.state {
-            SubscriptionState::Cancelled => Some(AnnouncementStoreError::SubscriptionCancelled),
-            SubscriptionState::Ended => Some(match &self.ended {
-                Some(end) => AnnouncementStoreError::SubscriptionEnded { end: end.clone() },
-                None => AnnouncementStoreError::Storage(format!(
-                    "subscription {} is ended without its end",
-                    self.id
-                )),
-            }),
-            SubscriptionState::Active | SubscriptionState::Paused => None,
+        match super::registration::retirement(self) {
+            Ok(end) => end.map(super::registration::Retirement::refusal),
+            Err(error) => Some(error),
         }
     }
 }

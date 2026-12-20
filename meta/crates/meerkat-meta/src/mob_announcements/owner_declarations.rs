@@ -28,9 +28,10 @@ use crate::mob_announcements::declarations::{
 };
 use crate::mob_announcements::declarations::{PutRoleTemplate, RoleSelector, RoleTemplate};
 use crate::mob_announcements::native::{MemberProblem, MemberRoute, NativeUnavailable};
+use crate::mob_announcements::registration::{self, Retirement, Row as Registration};
 use crate::mob_announcements::sources::RosterFacts;
 use crate::mob_announcements::sources::{
-    AnnouncementSource, SourceChange, SourceConfig, SourceHealthStatus, SourceState,
+    AnnouncementSource, SourceChange, SourceConfig, SourceHealthStatus,
 };
 use crate::mob_announcements::store::{
     AnnouncementStore, AppliedDeclarations, DeclarationMark, MobRelease, RoleChildStatus,
@@ -139,20 +140,6 @@ fn declared_digests(
         digests.insert(key, subscription.digest(own)?);
     }
     Ok(digests)
-}
-
-/// Whether the reconciler made the record of `before` and applied, or held,
-/// the declaration of `digest`: only then does an operator's cancel or end
-/// hold. A pending mark of the digest is a refused attempt, tried again.
-fn held_at(before: Option<&DeclarationMark>, digest: &str) -> bool {
-    before.is_some_and(|mark| {
-        mark.managed
-            && mark.digest == digest
-            && matches!(
-                mark.status,
-                DeclarationStatus::Applied | DeclarationStatus::Suppressed
-            )
-    })
 }
 
 /// A call a holder of the declarations gate waits on, as a stop names it.
@@ -979,9 +966,8 @@ impl AnnouncementService {
         }
     }
 
-    /// Mark a create as `mark_put` does, except that a refusal because a
-    /// record of the other kind holds the id makes the declared one
-    /// unmanaged: the reconciler never made that record.
+    /// An occupied slot can hold a record of the other kind or a new
+    /// installation. Neither belongs to this declaration.
     async fn mark_created<T, F>(
         &self,
         before: Option<&DeclarationMark>,
@@ -1088,20 +1074,17 @@ impl AnnouncementService {
         &self,
         before: Option<&DeclarationMark>,
         base: DeclarationMark,
-        error: AnnouncementStoreError,
+        end: Retirement<'_>,
     ) -> Result<(), AnnouncementError> {
         let managed = before.is_some_and(|mark| mark.managed);
-        if held_at(before, &base.digest) {
+        if registration::Installation::declared(before, &base.digest).held() {
             return self
                 .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                 .await;
         }
-        let state = match &error {
-            AnnouncementStoreError::SubscriptionEnded { .. } => "ended",
-            _ => "cancelled",
-        };
+        let state = end.state().as_str();
         let refusal = DeclarationRefusal {
-            kind: refusal_from(&AnnouncementError::Store(error)).kind,
+            kind: refusal_from(&AnnouncementError::Store(end.refusal())).kind,
             message: format!(
                 "{} {} is {state} and is never made live again: declare it under a new \
                  subscription_id to take effect now, or it is made again under this id once \
@@ -1175,7 +1158,7 @@ impl AnnouncementService {
                 .await;
             return self.mark_put(before, base, put, managed, after_put).await;
         };
-        if source.state != SourceState::Ended {
+        if Registration::Source(Some(&source)).is_live()? {
             if !managed {
                 // Made at runtime and live: never touched.
                 let operation = step_operation("create-source", &id, &digest, None)?;
@@ -1203,7 +1186,7 @@ impl AnnouncementService {
             return self.mark_put(before, base, put, managed, after_put).await;
         }
         // Ended by an operator: held while its declaration is unchanged.
-        if held_at(before, &digest) {
+        if registration::Installation::declared(before, &digest).held() {
             return self
                 .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                 .await;
@@ -1214,6 +1197,17 @@ impl AnnouncementService {
             .put_source_record(&operation, declared.put(own, None))
             .await;
         self.mark_put(before, base, put, managed, after_put).await
+    }
+
+    async fn subscription_for_declaration(
+        &self,
+        id: &SubscriptionId,
+    ) -> Result<Option<Subscription>, AnnouncementStoreError> {
+        let id = id.clone();
+        self.stored("subscription_for_declaration", move |store| async move {
+            store.subscription_for_declaration(&id).await
+        })
+        .await
     }
 
     async fn reconcile_subscription(
@@ -1247,17 +1241,42 @@ impl AnnouncementService {
         let after_put = move |(_, mobs): (Subscription, BTreeSet<MobId>)| {
             Some(async move { self.after_subscription_put(&mobs).await })
         };
-        let Some(found) = self.subscription(&declared.subscription_id).await? else {
+        let found = match self
+            .subscription_for_declaration(&declared.subscription_id)
+            .await
+        {
+            Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => {
+                let refusal = unmanaged_record(base.kind, &base.id);
+                return self
+                    .mark_record(
+                        before,
+                        base,
+                        DeclarationStatus::Pending,
+                        Some(refusal),
+                        false,
+                    )
+                    .await;
+            }
+            other => other?,
+        };
+        let Some(found) = found else {
+            if registration::Installation::declared(before, &digest).keep_absent()? {
+                return self
+                    .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
+                    .await;
+            }
             let Some(request) = declared.put(own, None) else {
                 return Ok(());
             };
             let operation = step_operation("create-subscription", &id, &digest, None)?;
-            let put = self.put_subscription_record(&operation, request).await;
+            let put = self
+                .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+                .await;
             return self
                 .mark_created(before, base, put, managed, after_put)
                 .await;
         };
-        if let Some(terminal) = found.terminal_refusal() {
+        if let Some(terminal) = registration::retirement(&found)? {
             return self.mark_terminal(before, base, terminal).await;
         }
         if !managed {
@@ -1266,7 +1285,9 @@ impl AnnouncementService {
                 return Ok(());
             };
             let operation = step_operation("create-subscription", &id, &digest, None)?;
-            let put = self.put_subscription_record(&operation, request).await;
+            let put = self
+                .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+                .await;
             return self.mark_replayed(before, base, put, after_put).await;
         }
         if applied {
@@ -1286,8 +1307,12 @@ impl AnnouncementService {
             return Ok(());
         };
         let operation = step_operation("replace-subscription", &id, &digest, expected)?;
-        let put = self.put_subscription_record(&operation, request).await;
-        self.mark_put(before, base, put, managed, after_put).await
+        let put = self
+            .put_subscription_record(&operation, request, registration::DirectPut::Declaration)
+            .await;
+        // An independent installation may also have arrived since the read.
+        self.mark_created(before, base, put, managed, after_put)
+            .await
     }
 
     async fn reconcile_template(
@@ -1334,10 +1359,10 @@ impl AnnouncementService {
                 .mark_created(before, base, put, managed, after_put)
                 .await;
         };
-        if template.state == SubscriptionState::Cancelled {
+        if !Registration::Template(Some(&template)).is_live()? {
             // Cancelled: held while its declaration is unchanged; declared
             // anew or changed, it starts again at its next revision.
-            if held_at(before, &digest) {
+            if registration::Installation::declared(before, &digest).held() {
                 return self
                     .mark_record(before, base, DeclarationStatus::Suppressed, None, true)
                     .await;
@@ -1387,7 +1412,7 @@ impl AnnouncementService {
         let Some(source) = found else {
             return Ok(());
         };
-        if source.state == SourceState::Ended {
+        if !Registration::Source(Some(&source)).is_live()? {
             // An earlier end may have stopped before the reconcile of its
             // runner: the schedule follows the ended record now. A stop
             // here keeps the mark, which stays owed until a retry gets past
@@ -1493,10 +1518,12 @@ impl AnnouncementService {
         mark: &DeclarationMark,
     ) -> Result<(), AnnouncementError> {
         let id = crate::mob_announcements::types::SubscriptionId::new(mark.id.clone())?;
-        let Some(subscription) = self.subscription(&id).await? else {
-            return Ok(());
+        let subscription = match self.subscription_for_declaration(&id).await {
+            Ok(None) | Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => return Ok(()),
+            Ok(Some(found)) => found,
+            Err(error) => return Err(error.into()),
         };
-        if !subscription.state.is_live() {
+        if !Registration::Member(Some(&subscription)).is_live()? {
             return Ok(());
         }
         let operation = step_operation(
@@ -1505,13 +1532,20 @@ impl AnnouncementService {
             &mark.digest,
             Some(subscription.revision),
         )?;
-        self.change_subscription(
-            &operation,
-            &id,
-            subscription.revision,
-            SubscriptionChange::Cancel,
-        )
-        .await?;
+        self.ensure_authoritative()?;
+        let now = self.now();
+        let result = self
+            .stored("cancel_declared_subscription", move |store| async move {
+                store
+                    .cancel_declared_subscription(&operation, &id, subscription.revision, now)
+                    .await
+            })
+            .await;
+        match result {
+            Ok(()) => self.wake(),
+            Err(AnnouncementStoreError::SubscriptionIdTaken { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
@@ -1529,7 +1563,7 @@ impl AnnouncementService {
         let Some(template) = found else {
             return Ok(());
         };
-        if template.state == SubscriptionState::Cancelled {
+        if !Registration::Template(Some(&template)).is_live()? {
             return Ok(());
         }
         let operation = step_operation(
@@ -1857,10 +1891,12 @@ impl AnnouncementService {
         hidden: Option<HiddenMember<'_>>,
     ) -> Result<DeclarationsView, AnnouncementError> {
         self.under_gate(move || async move {
-            let mut view = self.declared_view_held().await?;
+            let mut children = BTreeMap::new();
+            let mut view = self
+                .declared_view_held(hidden.is_some().then_some(&mut children))
+                .await?;
             if let Some(hidden) = hidden {
                 let declared = self.declared_members().await?;
-                let children = self.role_child_members().await?;
                 let mut shown = Vec::with_capacity(view.records.len());
                 for mut record in view.records {
                     let of_hidden_member = match record.kind {
@@ -1900,7 +1936,10 @@ impl AnnouncementService {
 
     /// [`Self::declared_view`] for a caller that holds the declarations
     /// gate, inside [`Self::gated`].
-    async fn declared_view_held(&self) -> Result<DeclarationsView, AnnouncementError> {
+    async fn declared_view_held(
+        &self,
+        mut child_members: Option<&mut BTreeMap<String, Member>>,
+    ) -> Result<DeclarationsView, AnnouncementError> {
         let own = self.declaring_mob()?;
         let applied = self
             .stored("applied_declarations", |store| async move {
@@ -1929,7 +1968,7 @@ impl AnnouncementService {
             other => crate::mob_announcements::rpc::refusal_kind(&other),
         });
         let delivery = |state: Option<SubscriptionState>| match (&deliverable, state) {
-            (_, Some(state)) if state != SubscriptionState::Active => None,
+            (_, Some(state)) if !registration::delivery_ready(state) => None,
             (None, Some(_)) => Some(DeclaredDelivery::Ready),
             (Some(cause), Some(_)) => Some(DeclaredDelivery::Refused {
                 cause: cause.clone(),
@@ -1969,14 +2008,20 @@ impl AnnouncementService {
             }
             records.push(record);
         }
+        // One bounded store call obtains the state and the member for
+        // each link together. A proposal can name an occupied id.
         let children = self
-            .stored("role_children", |store| async move {
-                store.role_children().await
+            .stored("role_child_registrations", |store| async move {
+                store.role_child_registrations().await
             })
             .await?;
-        for child in children {
+        for (child, state) in children {
             if !templates.contains(child.template_id.as_str()) {
                 continue;
+            }
+            let id = child.subscription_id.to_string();
+            if let Some(members) = child_members.as_deref_mut() {
+                members.insert(id.clone(), child.member);
             }
             let status = match child.status {
                 RoleChildStatus::Applied => DeclarationStatus::Applied,
@@ -1985,17 +2030,13 @@ impl AnnouncementService {
                 RoleChildStatus::Suppressed => DeclarationStatus::Suppressed,
             };
             let delivery = if status == DeclarationStatus::Applied {
-                let state = self
-                    .subscription(&child.subscription_id)
-                    .await?
-                    .map(|found| found.state);
                 delivery(state)
             } else {
                 None
             };
             records.push(DeclarationRecordView {
                 kind: DeclarationRecordKind::RoleChild,
-                id: child.subscription_id.to_string(),
+                id,
                 status,
                 refusal: child.refusal,
                 collection: None,

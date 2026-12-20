@@ -28,6 +28,11 @@ mod send;
 #[path = "../src/topology_control/transaction_machine.rs"]
 mod transaction;
 
+#[path = "../src/mob_announcements/registration/machine.rs"]
+mod registration;
+#[path = "meta_machines/registration_cases.rs"]
+mod registration_cases;
+
 use meerkat_machine_codegen::{
     machine_exclusivity_transition_names, render_machine_ci_cfg,
     render_machine_verification_artifacts,
@@ -270,6 +275,7 @@ fn current_machine_artifacts() {
         relay::OrderRelayMachineState::schema(),
         transaction::TopologyTransactionMachineState::schema(),
         lifecycle_schema(),
+        registration_cases::schema(),
     ]
     .iter()
     .map(verify)

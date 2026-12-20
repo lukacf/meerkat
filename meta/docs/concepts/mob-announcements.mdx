@@ -296,6 +296,51 @@ subscription at the first announcement the template matches, so members
 spawned later are covered, and a member that loses the role stops
 capturing at once and still receives what it was owed.
 
+### Registration changes
+
+Subscriptions, role templates and sources use the same registration
+machine for lifecycle changes. Each store transaction begins at the
+record it read. A stale change cannot install a new revision. A repeated
+pause does no work. Resuming a template wakes only the children it paused.
+Changing a child’s selector and delivery settings together advances the
+revision once and moves the frontier only when the selector changes.
+
+A role template controls only the subscriptions it installed. An
+independent subscription can already occupy the proposed child ID, even
+for the same member. The proposal stays pending and the independent
+subscription keeps capturing under its own selector. Pausing, resuming,
+replacing or cancelling the template leaves that subscription alone.
+
+The subscription checkpoint records its issuer at creation. Reusing the
+ID after retention creates a new checkpoint with its own issuer. Older
+stores use their recorded role link and member, including any refusal
+that identified an independent occupant. The public subscription response
+keeps its existing shape. If a pending request gets a new refusal, the
+store first preserves the original installation.
+
+The declaration view reads role links and their installed states together.
+Custom Rust stores that keep role children must implement
+`AnnouncementStore::role_child_registrations` with that same guarantee.
+Stores without children keep the empty default. Pausing and resuming a
+subscription keep the selector indexed, so matching announcements are
+still captured during a pause.
+
+Declaration reconciliation distinguishes a cancelled subscription from a
+subscription that ended when its member or mobs left. A missing end reason
+is a storage fault. The reconciler leaves the declaration available for a
+retry after repair.
+
+Retention may remove a retired subscription once all of its work is settled.
+The installation mark stays with the declaration or role template. Replaying
+the same declaration, including at a higher overall revision, leaves a cancelled
+subscription suppressed. Changing that record or its template permits a new
+installation. A pending declaration can still retry after retention.
+
+When a mob ends, a subscription that still names other mobs keeps its
+outstanding work. Losing its last mob ends the subscription. A template
+losing its host cancels its children. Starting a source again after it
+ended creates a fresh generation.
+
 ## Health and escalations
 
 A source or member that needs a person's attention raises an escalation. An

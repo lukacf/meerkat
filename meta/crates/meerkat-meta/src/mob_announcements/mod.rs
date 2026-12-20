@@ -47,6 +47,7 @@ pub mod handling;
 pub(crate) mod host_store;
 pub mod native;
 pub mod owner;
+mod registration;
 pub mod remote;
 pub mod rpc;
 pub mod sources;

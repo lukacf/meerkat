@@ -85,6 +85,10 @@ pub trait AnnouncementStore: Send + Sync {
         now_ms: u64,
     ) -> Result<SubscriptionChangeOutcome>;
 
+    /// A failed read is an error. A previously installed subscription
+    /// may be reported absent only after confirmed retirement and pruning.
+    /// The installation mark survives physical removal. A reconciler can
+    /// then distinguish that absence from an unfulfilled request.
     async fn subscription(&self, id: &SubscriptionId) -> Result<Option<Subscription>>;
 
     /// End every live subscription of `member` for `end`, a final fact the
@@ -1002,9 +1006,70 @@ pub trait AnnouncementStore: Send + Sync {
         Ok(())
     }
 
-    /// Every role child, in template and member order.
+    /// Every role child and the current state of the subscription it
+    /// installed, from one read in template and member order. A store
+    /// with children must resolve the link at the store boundary.
+    async fn role_child_registrations(&self) -> Result<Vec<RoleChildRegistration>> {
+        if self.role_children().await?.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(AnnouncementStoreError::Storage(
+                "this announcement store cannot read role children with their registrations".into(),
+            ))
+        }
+    }
+
+    /// The role links alone, in template and member order. Use this to
+    /// look up the member named by a proposal, regardless of occupancy.
     async fn role_children(&self) -> Result<Vec<RoleChild>> {
         Ok(Vec::new())
+    }
+
+    /// Read a direct declaration's registration. An independent occupant
+    /// or role child returns `SubscriptionIdTaken`, even when the id and
+    /// member match. The defaults for this and the two writes below are
+    /// for stores where a retained mark cannot outlive its installation
+    /// and meet a new occupant. Stores permitting id reuse must implement
+    /// all three together.
+    async fn subscription_for_declaration(
+        &self,
+        id: &SubscriptionId,
+    ) -> Result<Option<Subscription>> {
+        self.subscription(id).await
+    }
+
+    /// As [`Self::put_subscription_with_roster`], recording the declaration
+    /// as issuer on creation. Recheck the issuer before replacement and
+    /// before replay in the same transaction.
+    async fn put_declared_subscription(
+        &self,
+        operation: &OperationId,
+        request: PutSubscription,
+        facts: &RosterFacts,
+        now_ms: u64,
+    ) -> Result<Subscription> {
+        self.put_subscription_with_roster(operation, request, facts, now_ms)
+            .await
+    }
+
+    /// Cancel only a declaration's own installation. Recheck the issuer
+    /// in the write transaction, including when replaying an operation.
+    async fn cancel_declared_subscription(
+        &self,
+        operation: &OperationId,
+        id: &SubscriptionId,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.change_subscription(
+            operation,
+            id,
+            expected_revision,
+            SubscriptionChange::Cancel,
+            now_ms,
+        )
+        .await?;
+        Ok(())
     }
 
     /// The declarations last applied, if any.
@@ -1240,12 +1305,16 @@ pub enum SubscriptionVerbOutcome {
     Template(TemplateChangeOutcome),
 }
 
-/// A role template with its children, each with its subscription's state
-/// now (`None`: no subscription has its id).
+/// One link and its installed subscription state. A proposal has no
+/// subscription until its template installs it. An independent row
+/// occupying the proposed id still gives `None` here.
+pub type RoleChildRegistration = (RoleChild, Option<SubscriptionState>);
+
+/// A role template with its children and their registrations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateChildren {
     pub template: RoleTemplate,
-    pub children: Vec<(RoleChild, Option<SubscriptionState>)>,
+    pub children: Vec<RoleChildRegistration>,
 }
 
 /// What the owner found for one member that has a template's role now.

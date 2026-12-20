@@ -7,6 +7,7 @@
  * experience read's `identity_changes` section and each agent's two
  * affordances.
  */
+import { submitAgentEdit } from "../../fixtures/submit-agent-edit";
 import React from "react";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -527,10 +528,11 @@ describe("long-term agents in the console", () => {
     const digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
     setField(edit, "identity-field:display_name", "Chief scout");
     setField(edit, "identity-field:instructions:0", "Scout the vault.");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     notice = await find(view, "identity-notice");
     expect(noticeWords(notice)).toContain("is updated");
     expect(noticeWords(notice)).toContain("reach the agent at its next run");
+    expect(within(edit).getByTestId("identity-open-details")).toBeTruthy();
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
       name: "scout",
@@ -910,7 +912,7 @@ describe("long-term agents in the console", () => {
     const edit = await find(view, "identity-edit:helper");
     await within(edit).findByTestId("identity-field:display_name", undefined, { timeout: 5_000 });
     setField(edit, "identity-field:display_name", "Chief helper");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const refused = await find(view, "identity-notice");
     expect(refused.querySelector("[data-outcome='refused']")?.textContent)
       .toBe("This agent is set up in the host's configuration and cannot be changed here. Change it in the configuration.");
@@ -926,7 +928,7 @@ describe("long-term agents in the console", () => {
     await within(wardenEdit).findByTestId("identity-field:display_name", undefined, { timeout: 5_000 });
     family.scriptNext("meta/identity/update", { refuse: { kind: "profile_unknown", field: "set.profile", profile: "reviewer" } });
     fireEvent.click(within(wardenEdit).getByTestId("identity-profile:reviewer"));
-    fireEvent.submit(wardenEdit);
+    submitAgentEdit(wardenEdit);
     expect((await find(view, "identity-field-error:profile")).textContent)
       .toBe("This team has no such profile. Pick one of the team's profiles.");
     expect(detailsOf(wardenEdit.querySelector("[data-field='profile']")))
@@ -1020,7 +1022,7 @@ describe("long-term agents in the console", () => {
     await waitFor(() => expect(view.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"), { timeout: 5_000 });
     expect(family.agents.get("warden").profile).toBe("worker");
     expect(family.decisionStatuses()).toEqual([]);
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await find(view, "identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     const updates = calls(family, "meta/identity/update");
@@ -1128,7 +1130,7 @@ describe("long-term agents in the console", () => {
     const moved = digestNow();
     expect(moved).not.toBe(opened);
     setField(edit, "identity-field:display_name", "Chief warden");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     let notice = await find(view, "identity-notice");
     // The refusal is shown with Read it again, and nothing else: no Try
     // again, and no second request with the digest the refusal names.
@@ -1153,7 +1155,7 @@ describe("long-term agents in the console", () => {
     expect(calls(family, "meta/identity/update")).toHaveLength(1);
     // The next Save is another request: the record's digest, a new id.
     setField(edit, "identity-field:display_name", "Chief warden");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("is updated"), { timeout: 5_000 });
     updates = calls(family, "meta/identity/update");
     expect(updates).toHaveLength(2);
@@ -1233,7 +1235,7 @@ describe("long-term agents in the console", () => {
     fireEvent.click(helper);
     expect(helper.checked).toBe(false);
     expect(helper.disabled).toBe(true);
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("is updated"), { timeout: 5_000 });
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
@@ -1268,7 +1270,7 @@ describe("long-term agents in the console", () => {
     setField(edit, "identity-label-key:1", "floor");
     setField(edit, "identity-label-value:1", "2");
     fireEvent.click(within(edit).getByTestId("identity-peer:helper"));
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await find(view, "identity-notice");
     expect(noticeWords(notice)).toContain("at its next new conversation: the team holds as many instruction records as it can.");
     expect(noticeWords(notice)).not.toContain("slot_limit_exceeded");
@@ -1865,7 +1867,7 @@ describe("long-term agents in the console", () => {
     // that choice is not offered for an agent whose record names a way.
     expect(within(edit).queryByTestId("identity-runtime-mode:profile") === null).toBe(true);
     fireEvent.click(within(edit).getByTestId("identity-runtime-mode:autonomous_host"));
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     expect(noticeWords(await find(view, "identity-notice"))).toContain("is updated");
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
@@ -1881,7 +1883,7 @@ describe("long-term agents in the console", () => {
     expect(picked(edit, "runtime_mode")).toEqual(["autonomous_host"]);
     fireEvent.click(within(edit).getByTestId("identity-addressability:addressable"));
     family.scriptNext("meta/identity/update", { refuse: { kind: "change_denied", field: "set.addressability" } });
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const error = await find(view, "identity-field-error:addressability");
     expect(error.textContent).toBe("The host's rules do not allow you this change. It was not made, and asking again changes nothing.");
     expect(error.closest("[data-field]")?.getAttribute("data-field")).toBe("addressability");
@@ -2822,7 +2824,7 @@ describe("long-term agents in the console", () => {
     expect(within(edit).getByDisplayValue("Legacy")).toBeTruthy();
     let digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
     setField(edit, "identity-field:group", "Coordinators");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await find(view, "identity-notice");
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
@@ -2840,7 +2842,7 @@ describe("long-term agents in the console", () => {
     await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
     digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
     setField(edit, "identity-field:group", "   ");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await find(view, "identity-notice");
     expect(calls(family, "meta/identity/update")[1]).toEqual({
       request_id: expect.stringMatching(/\S/),

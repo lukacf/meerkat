@@ -239,6 +239,12 @@ export interface AgentRecord extends AgentSummary {
   /** Configuration, not a report of a running session. */
   model?: string;
   modelOverride?: string;
+  profileModel?: string;
+  /** The prior runtime may still be attached. Absence or false proves no activation. */
+  buildReleaseOwed?: boolean;
+  /** Missing means this host offers no edit. An empty list permits
+   * handing back an existing override without selecting a new one. */
+  modelChoices?: readonly string[];
   instructions: string[];
   context?: unknown;
   labels: Record<string, string>;
@@ -321,6 +327,10 @@ export function parseAgentRecord(value: unknown): AgentRecord | null {
     ...(raw.instruction_status != null ? { instructionStatus: raw.instruction_status } : {}),
     ...(isModelId(raw.model) ? { model: raw.model } : {}),
     ...(isModelId(raw.model_override) ? { modelOverride: raw.model_override } : {}),
+    ...(typeof raw.build_release_owed === "boolean" ? { buildReleaseOwed: raw.build_release_owed } : {}),
+    ...(isModelId(raw.profile_model) ? { profileModel: raw.profile_model } : {}),
+    ...(Array.isArray(raw.model_choices) && raw.model_choices.every(isModelId)
+      ? { modelChoices: [...new Set(raw.model_choices)] } : {}),
     instructions: textsOf(raw.instructions),
     ...(raw.context !== undefined && raw.context !== null ? { context: raw.context } : {}),
     labels,
@@ -395,6 +405,7 @@ export interface AgentOutcome {
   /** `seated` or `owed`, on a create. */
   seat?: string;
   instructions?: InstructionOutcome;
+  buildRelease?: "deferred" | "blocked";
   schedules?: SchedulesFollowed;
 }
 
@@ -475,6 +486,8 @@ function agentOutcomeOf(value: unknown): AgentOutcome | null {
     ...(specDigest ? { specDigest } : {}),
     ...(specRevision !== undefined ? { specRevision } : {}),
     ...(seat ? { seat } : {}),
+    ...(raw.build_release === "deferred" || raw.build_release === "blocked"
+      ? { buildRelease: raw.build_release } : {}),
     ...(instructionKind ? { instructions: { kind: instructionKind, ...(reason ? { reason } : {}) } } : {}),
     ...(schedules ? { schedules } : {}),
   };
@@ -652,6 +665,8 @@ export interface AgentLabelDraft {
 }
 
 export interface AgentEditDraft {
+  /** Omit to keep the choice, use an empty string to follow the profile. */
+  model?: string;
   displayName: string;
   /** One text area per section of the agent's instructions. */
   instructions: string[];
@@ -673,6 +688,7 @@ export interface AgentEditDraft {
  * display name opens with an empty one. */
 export function editDraftOf(record: AgentRecord): AgentEditDraft {
   return {
+    ...(record.modelChoices !== undefined ? { model: record.modelOverride ?? "" } : {}),
     displayName: record.displayName ?? "",
     instructions: record.instructions.length ? [...record.instructions] : [""],
     context: record.context === undefined ? "" : JSON.stringify(record.context, null, 2),
@@ -697,7 +713,8 @@ export type UpdateAgentRequest =
   | { request: Raw; changed: boolean }
   /** The context is no JSON value, so no request can carry it. */
   | { contextError: string }
-  | { labelsError: string };
+  | { labelsError: string }
+  | { modelError: string };
 
 /** The update request of an agent: only what the form changed, against the
  * record it was opened on, at that record's spec digest. */
@@ -706,8 +723,13 @@ export function updateAgentRequest(record: AgentRecord, draft: AgentEditDraft): 
   // A display name the form emptied is sent as it is: the gateway says
   // what is wrong with it, at its field.
   const displayName = draft.displayName.trim();
-  if (displayName !== (record.displayName ?? "")) set.display_name = displayName;
-  const instructions = draft.instructions.filter((section) => section.trim().length > 0);
+  if (draft.displayName !== (record.displayName ?? "") && displayName !== (record.displayName ?? "")) {
+    set.display_name = displayName;
+  }
+  // Preserve untouched sections byte for byte. Only an explicit edit that
+  // empties a section should drop it from the replacement list.
+  const instructions = draft.instructions.filter((section, index) =>
+    section === record.instructions[index] || section.trim().length > 0);
   if (!sameJson(instructions, record.instructions)) set.instructions = instructions;
   const contextText = draft.context.trim();
   if (contextText) {
@@ -743,6 +765,14 @@ export function updateAgentRequest(record: AgentRecord, draft: AgentEditDraft): 
   if (Object.keys(labelsSet).length) set.labels = labelsSet;
   if (labelsRemove.length) set.labels_remove = labelsRemove;
   if (draft.profile && draft.profile !== record.profile) set.profile = draft.profile;
+  if (draft.model !== undefined && draft.model !== (record.modelOverride ?? "")) {
+    if (set.profile) return { modelError: "Change the profile and model separately." };
+    if (!record.modelChoices || (draft.model !== "" && !record.modelChoices.includes(draft.model))) {
+      return { modelError: "This model choice is unavailable. Check the agent’s current settings." };
+    }
+    if (draft.model === "") set.clear_model = true;
+    else set.model = draft.model;
+  }
   if (draft.addressability && draft.addressability !== (record.addressability ?? "addressable")) set.addressability = draft.addressability;
   // An update's absent way of running is unchanged, so no request hands it
   // back to the profile: a form that names none sets none.
@@ -836,6 +866,8 @@ const UPDATE_FIELDS: Readonly<Record<string, IdentityFormField>> = {
   "set.labels": "labels",
   "set.labels_remove": "labels",
   "set.profile": "profile",
+  "set.model": "model",
+  "set.clear_model": "model",
   "set.addressability": "addressability",
   "set.runtime_mode_override": "runtime_mode",
   peers_add: "peers",
@@ -1127,7 +1159,13 @@ export function outcomeWords(change: IdentityChangeKind, outcome: IdentityOutcom
   lines.push(...schedulesWords(agent?.schedules));
   const instructions = instructionOutcomeWords(agent?.instructions);
   if (instructions) lines.push(instructions);
-  return { tone: schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
+  const release = change === "update" && state === "committed" && agent?.buildRelease;
+  if (release === "deferred") {
+    lines.push("Settings saved. The host deferred the switch. Check Details again after the current work finishes.");
+  } else if (release === "blocked") {
+    lines.push("Settings saved. The host could not release the previous runtime. Check Details before relying on the changes.");
+  }
+  return { tone: release || schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
 }
 
 /**

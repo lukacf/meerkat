@@ -439,13 +439,27 @@ const ANSWER_MEMBER_FIELDS = ["identity", "agent_identity", "member_id", "side_c
  * An answer of a door other than the launch mob's, handed on under the
  * console's keys: the members it names at its top level (its own member, a
  * fork's new member and its source) are keyed as the roster keys them
- * ({@link memberRowKey}). Anything else is left as it came: an answer that
- * is no object, a member that is not a string, a name with no row.
+ * ({@link memberRowKey}). For an identity receipt, receiptMember is
+ * the exact name at the door for the requested agent.
  */
-export function answerUnderRowKeys<T>(answer: T, doorMobId: string, table: MobDoorTable, memberWord?: string | null): T {
+export function answerUnderRowKeys<T>(
+  answer: T, doorMobId: string, table: MobDoorTable, memberWord?: string | null, receiptMember?: string,
+): T {
   const fields = Array.isArray(answer) ? null : record(answer);
   if (!fields) return answer;
   let keyed: Record<string, unknown> | null = null;
+  // Only a single-member identity change binds agents[0].name. A raw
+  // name can itself spell a row key, so verify it before adding the door.
+  if (receiptMember !== undefined && (fields.outcome === "done" || fields.outcome === "pending_preparation")) {
+    const item = Array.isArray(fields.agents) && fields.agents.length === 1 ? record(fields.agents[0]) : null;
+    const key = table.doors.get(doorMobId) === doorMobId ? nestedMemberIdentity(doorMobId, receiptMember) : null;
+    if (!item || item.name !== receiptMember || !key ||
+        (fields.mob_id !== undefined && fields.mob_id !== doorMobId) ||
+        (item.mob_id !== undefined && item.mob_id !== doorMobId)) {
+      throw new Error("The change receipt could not be matched to this agent.");
+    }
+    keyed = { ...fields, agents: [{ ...item, name: key }] };
+  }
   // The word the request named its member by names it in the answer too.
   for (const field of memberWord && !ANSWER_MEMBER_FIELDS.includes(memberWord as never) ? [...ANSWER_MEMBER_FIELDS, memberWord] : ANSWER_MEMBER_FIELDS) {
     const named = fields[field];

@@ -229,6 +229,30 @@ describe.each(COPIES)("a command sent for the row a person acted on, through %s"
     expect(gateway.calls("meta/identity/get")[0].params).not.toHaveProperty("only_if_loaded");
   });
 
+  it("returns the targeted agent’s row key on an update and on a later approval receipt", async () => {
+    const gateway = createTwoRootGateway({ agentRecords: true });
+    const transport = await connected(gateway, create);
+    const name = "support/reviewer";
+    const update = async (request_id: string, set: Record<string, unknown>) => {
+      const read = await run(transport, CONSOLE_COMMAND_NAMES.getAgentRecord, { name }, name);
+      const { spec_digest } = read.result as { spec_digest: string };
+      return run(transport, CONSOLE_COMMAND_NAMES.updateAgent, { request_id, name, expected_spec_digest: spec_digest, set }, name);
+    };
+    const edited = await update("edit", { instructions: ["Check twice."] });
+    expect(edited.result).toMatchObject({ outcome: "done", agents: [{ name, state: "committed" }] });
+    const { hosted, launch } = gateway.families!;
+    hosted.setProfileChange("reviewer", "require_approval");
+    const held = await update("move", { profile: "reviewer" });
+    expect(held.result).toMatchObject({ outcome: "pending_decision" });
+    const { decision_id, operation_id } = held.result as { decision_id: string; operation_id: string };
+    expect(hosted.decide(decision_id)).toBe(true);
+    const read = await run(transport, CONSOLE_COMMAND_NAMES.getAgentChange, { request_id: "move" }, name, { automatic: true });
+    expect(read.result).toMatchObject({ outcome: "done", operation_id, agents: [{ name, state: "committed" }] });
+    expect(gateway.calls("meta/identity/update").map(call => call.params?.name)).toEqual(["reviewer", "reviewer"]);
+    expect(gateway.calls("meta/identity/operation")[0].params).toMatchObject({ mob_id: HOSTED_MOB, request_id: "move" });
+    expect(launch.agents.get("reviewer").instructions).toEqual(["Review the work."]);
+  });
+
   it("goes to that row's door with the bare name an answer gave, and with the console's key for the row alike", async () => {
     const gateway = createTwoRootGateway();
     const transport = await connected(gateway, create);

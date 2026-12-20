@@ -639,6 +639,9 @@ export function RosterPanel({
         controls={agentChange.controls}
         waiting={agentChange.waiting}
         archived={agentChange.archived}
+        onDetails={actionVisibility?.inspect !== false && active && (active.agent.identity || active.agent.member_id) === agentChange.name
+          ? () => openDetails(active.agent)
+          : undefined}
         onClose={() => setAgentChange(null)}
         onSwitch={(change) => setAgentChange({ ...agentChange, change })}
       />

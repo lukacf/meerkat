@@ -175,6 +175,9 @@ export interface IdentityChangesApi {
    * again. A request that ended in a change, or of which the gateway says
    * nothing more, is not among them. */
   ended: EndedIdentityRequest[];
+  /** A committed edit found while refreshing this exact pending
+   * request. No further read, including on a sleeping team. */
+  editReceipt?(entry: PendingIdentityRequest): IdentityOutcome | undefined;
   /** Read each waiting request again: a decided or ended one leaves the
    * list. */
   refreshPending(): Promise<void>;
@@ -274,6 +277,12 @@ export function useIdentityChanges({
       // a change built from it names that agent, whatever the answer calls it.
       return record.name === name ? record : { ...record, name };
     };
+    // Keep the receipt only while the original form holds this request.
+    // Neither a later request for the same name nor a re-opened form can
+    // inherit it. The submitted settings stay in the form.
+    const pendingEdits = new WeakMap<PendingIdentityRequest, {
+      operation: string; agent: string; receipt?: IdentityOutcome;
+    }>();
     const makeChange = (send: typeof ask): IdentityChangesApi["change"] => async (kind, request, requestId, name) => {
       let answer: unknown;
       const about = agentOf(request);
@@ -281,10 +290,11 @@ export function useIdentityChanges({
       const sentAgain = sentRef.current.has(requestId);
       if (!sentAgain) sentRef.current.set(requestId, "sent");
       const waits = (outcome: Extract<IdentityOutcome, { outcome: "pending_decision" }>): IdentityChangeResult => {
-        setPending((current) => [
-          ...current.filter((entry) => entry.requestId !== requestId),
-          { requestId, decisionId: outcome.decisionId, change: kind, name, deadlineMs: outcome.deadlineMs },
-        ]);
+        const entry = { requestId, decisionId: outcome.decisionId, change: kind, name, deadlineMs: outcome.deadlineMs };
+        if (kind === "update" && about && outcome.operationId.trim()) {
+          pendingEdits.set(entry, { operation: outcome.operationId, agent: about });
+        }
+        setPending((current) => [...current.filter((row) => row.requestId !== requestId), entry]);
         return { kind: "outcome", outcome };
       };
       // The change was made (or is committed with its host's preparation
@@ -435,6 +445,7 @@ export function useIdentityChanges({
         setPending((current) => current.filter((entry) => entry.requestId !== requestId));
         return { kind: "withdrawn" };
       },
+      editReceipt: (entry: PendingIdentityRequest) => pendingEdits.get(entry)?.receipt,
       refreshPending: async (): Promise<void> => {
         const settled: string[] = [];
         const refused: EndedIdentityRequest[] = [];
@@ -453,6 +464,12 @@ export function useIdentityChanges({
             continue;
           }
           if (!outcome || outcome.outcome === "pending_decision") continue;
+          const edit = pendingEdits.get(entry);
+          if (edit && outcome.outcome === "done" && outcome.operationId === edit.operation
+              && outcome.agents.length === 1 && outcome.agents[0].name === edit.agent
+              && outcome.agents[0].state === "committed") {
+            edit.receipt = outcome;
+          }
           settled.push(entry.requestId);
           if (outcome.outcome === "done" || outcome.outcome === "pending_preparation") committed = true;
           // A request that ended refused: the refusal is kept, so that what

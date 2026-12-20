@@ -1,5 +1,6 @@
 import React from "react";
 import type { ConsoleAgent } from "../types";
+import { AgentChangeReview, type ReviewedEdit } from "./AgentChangeReview";
 import { InstructionFacts } from "./InstructionVerification";
 import { AGENT_BUCKET_ORDER } from "../lib/agent-buckets";
 
@@ -12,6 +13,7 @@ import {
   agentShownName,
   archivedAgentControls,
   consentWords,
+  canonicalJson,
   createAgentsRequest,
   editDraftOf,
   labelNeedsDecisionWords,
@@ -35,6 +37,7 @@ import {
   type AgentEditDraft,
   type AgentIdentityControls,
   type AgentRecord,
+  type AgentOutcome,
   type AgentSummary,
   type DirectoryVerdict,
   type IdentityChangeKind,
@@ -86,9 +89,9 @@ import {
   Button,
   Countdown,
   KeyValueList,
+  KitGlyph,
   LoadingState,
   Notice,
-  StatusMark,
   StatusPill,
   TechnicalDetails,
   cx,
@@ -147,6 +150,8 @@ function useFieldErrorFocus(errors: FieldErrors, toolsError: ToolsFieldError | n
     if (activeElement && activeElement !== body && !form.contains(activeElement)) return;
     const field = form.querySelector<HTMLElement>('.identity-form__field[data-invalid="true"]');
     if (!field) return;
+    const disclosure = field.closest("details");
+    if (disclosure) disclosure.open = true;
     // Tools can have a more specific error on a family or individual entry.
     const error = field.querySelector(".identity-form__error");
     const target = error?.closest<HTMLElement>('[data-invalid="true"]') ?? field;
@@ -169,6 +174,24 @@ type ShownResult =
    * longer, where it ended refused. */
   | { kind: "settled"; refusal?: IdentityRefusal }
   | { kind: "note"; message: string; detail?: string; alert?: boolean };
+
+/** The actions stay within reach even on a very long form. Bring feedback
+ * into view without stealing focus if the operator moved to another pane. */
+function useFormFeedback(
+  formRef: React.RefObject<HTMLFormElement | null>,
+  result: ShownResult | null,
+  preview?: IdentityPlanResult | "loading" | null,
+) {
+  React.useLayoutEffect(() => {
+    const form = formRef.current;
+    if (!form || (!result && !preview)) return;
+    const { activeElement, body } = form.ownerDocument;
+    if (activeElement && activeElement !== body && !form.contains(activeElement)) return;
+    const feedback = form.querySelector<HTMLElement>(preview ? ".identity-form__plan" : ".identity-notice");
+    feedback?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    if (result && !keepsForm(result)) form.querySelector<HTMLElement>(".identity-form__actions button:last-child")?.focus({ preventScroll: true });
+  }, [formRef, preview, result]);
+}
 
 /** A field of a form: its label, its control, a hint, and the refusal that
  * names it. */
@@ -606,21 +629,67 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
   // that it does.
   const waiting = result?.kind === "outcome" && result.outcome.outcome === "pending_decision";
   const requestId = slot.current?.requestId;
-  const listed = api.pending.some((entry) => entry.requestId === requestId);
+  const listed = api.pending.find((entry) => entry.requestId === requestId);
   // Where the request ended refused, the refusal the gateway answered.
   const endedAs = api.ended.find((entry) => entry.requestId === requestId)?.refusal;
-  const wasListed = React.useRef(false);
+  const wasListed = React.useRef<typeof listed>(undefined);
   React.useEffect(() => {
-    if (!waiting) {
-      wasListed.current = false;
-    } else if (listed) {
-      wasListed.current = true;
-    } else if (wasListed.current) {
-      wasListed.current = false;
-      setResult(endedAs ? { kind: "settled", refusal: endedAs } : { kind: "settled" });
+    if (!waiting || listed) {
+      wasListed.current = waiting ? listed : undefined;
+    } else if (wasListed.current && wasListed.current.requestId === requestId) {
+      const receipt = api.editReceipt?.(wasListed.current);
+      wasListed.current = undefined;
+      setResult(endedAs ? { kind: "settled", refusal: endedAs }
+        : receipt ? { kind: "outcome", outcome: receipt } : { kind: "settled" });
     }
-  }, [waiting, listed, endedAs]);
+  }, [waiting, listed, requestId, endedAs, api.editReceipt]);
   return { busy, result, setResult, send, withdraw };
+}
+
+/** Both forms keep the exact ID, including an explicit choice of the
+ * profile's default. A formerly offered override is shown but never added
+ * to the choices the host supplies. */
+function ModelField({ choices, profileModel, value, saved, onChange, error, hint }: {
+  choices?: readonly string[];
+  profileModel?: string;
+  value: string;
+  saved?: string;
+  onChange: (model: string) => void;
+  error?: Said;
+  hint?: string;
+}) {
+  const editable = choices && (choices.length > 0 || saved);
+  const unlisted = saved && !choices?.includes(saved);
+  return (
+    <Field field="model" label="Model" error={error} hint={hint}>
+      {(ids) => editable ? (
+        <select
+          className="cc-input"
+          id={ids.inputId}
+          data-testid="identity-field:model"
+          aria-describedby={ids.describedBy}
+          aria-invalid={ids.invalid || undefined}
+          value={value}
+          onChange={(event) => {
+            const id = event.currentTarget.value;
+            if (!id || choices.includes(id) || id === saved) onChange(id);
+          }}
+        >
+          <option value="">{profileModel ? `Use profile default (${profileModel})` : "Use profile default"}</option>
+          {unlisted && <option value={saved}>Keep saved model ({saved})</option>}
+          {choices.map((id) => <option key={id} value={id}>{id}</option>)}
+        </select>
+      ) : (
+        <output id={ids.inputId} aria-describedby={ids.describedBy}>
+          {saved || (profileModel ? `Profile default · ${profileModel}` : "Uses the profile default")}
+        </output>
+      )}
+    </Field>
+  );
+}
+
+function SectionTitle({ children }: { children: React.ReactNode }) {
+  return <h3 className="identity-form__heading">{children}</h3>;
 }
 
 /** The agent's optional display group, kept separate from its labels. */
@@ -638,7 +707,7 @@ function GroupField({ value, onChange, error, hostGroup }: {
       label="Group"
       hint={hostGroup
         ? `The host's console_group label ("${hostGroup}") takes precedence. This display setting leaves labels and permissions unchanged.`
-        : "Choose a section, type a name, or leave blank for the default. Host grouping rules take precedence. This display setting leaves labels and permissions unchanged."}
+        : "Choose or type a roster group. Host grouping rules take precedence."}
       error={error}
     >
       {(ids) => (
@@ -883,10 +952,11 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
   };
   const planned = preview && preview !== "loading" && preview.kind === "plan" ? planWords(preview.plan) : null;
   const formRef = useFieldErrorFocus(errors, toolsError);
+  useFormFeedback(formRef, sender.result, preview);
   return (
     <form
       ref={formRef}
-      className="identity-form"
+      className="identity-form identity-form--agent"
       data-testid="identity-new-agent"
       aria-label="New agent"
       onSubmit={(event) => {
@@ -905,40 +975,71 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
           <LoadingState label="Loading the team's profiles" rows={3} />
         ) : (
           <fieldset className="identity-form__inputs" disabled={sender.busy}>
+            <SectionTitle>Identity</SectionTitle>
+            <div className="identity-form__grid">
+              <Field field="name" label="Name" required hint="Permanent address. This name stays reserved even after removal." error={errors.name}>
+                {(ids) => (
+                  <input
+                    className="cc-input"
+                    id={ids.inputId}
+                    value={draft.name}
+                    onChange={(event) => set("name", "name", event.target.value)}
+                    aria-label="Name"
+                    required
+                    aria-describedby={ids.describedBy}
+                    aria-invalid={ids.invalid || undefined}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="identity-field:name"
+                  />
+                )}
+              </Field>
+              <Field field="display_name" label="Display name" hint="What people see. You can change this later." error={errors.display_name}>
+                {(ids) => (
+                  <input
+                    className="cc-input"
+                    id={ids.inputId}
+                    value={draft.displayName}
+                    onChange={(event) => set("displayName", "display_name", event.target.value)}
+                    aria-label="Display name"
+                    aria-describedby={ids.describedBy}
+                    aria-invalid={ids.invalid || undefined}
+                    data-testid="identity-field:display_name"
+                  />
+                )}
+              </Field>
+              <GroupField value={draft.group ?? ""} onChange={(value) => set("group", "group", value)} error={errors.group} />
+            </div>
+            <SectionTitle>Profile and behavior</SectionTitle>
             <NoPickableProfileNotice directory={directory} />
             <Field field="profile" label="Profile" required hint="The profile gives the agent its default model, tools and skills." error={errors.profile}>
               {(ids) => <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} {...ids} />}
             </Field>
-            {selected ? (
-              <Field
-                field="model"
-                label="Model"
+            {selected && (
+              <ModelField
+                choices={choices}
+                profileModel={selected.model}
+                value={draft.model ?? ""}
+                onChange={(model) => set("model", "model", model)}
                 error={errors.model}
                 hint={choices.length ? "Applies only to this agent. Choosing another profile resets the model." : undefined}
-              >
-                {(ids) => choices.length ? (
-                  <select
-                    className="cc-input"
-                    id={ids.inputId}
-                    data-testid="identity-field:model"
-                    aria-describedby={ids.describedBy}
-                    aria-invalid={ids.invalid || undefined}
-                    value={draft.model ?? ""}
-                    onChange={(event) => {
-                      const id = event.currentTarget.value;
-                      if (id === "" || choices.includes(id)) set("model", "model", id);
-                    }}
-                  >
-                    <option value="">{selected.model ? `Use profile default (${selected.model})` : "Use profile default"}</option>
-                    {choices.map((id) => <option key={id} value={id}>{id}</option>)}
-                  </select>
-                ) : (
-                  <output id={ids.inputId} aria-describedby={ids.describedBy}>
-                    {selected.model ? `Profile default: ${selected.model}` : "Uses the profile default"}
-                  </output>
-                )}
-              </Field>
-            ) : null}
+              />
+            )}
+            <Field field="instructions" label="Standing instructions" hint="The agent’s charter. Describe its responsibilities and limits." error={errors.instructions}>
+              {(ids) => (
+                <textarea
+                  className="cc-input"
+                  rows={5}
+                  id={ids.inputId}
+                  value={draft.instructions}
+                  onChange={(event) => set("instructions", "instructions", event.target.value)}
+                  aria-label="Standing instructions"
+                  aria-describedby={ids.describedBy}
+                  aria-invalid={ids.invalid || undefined}
+                  data-testid="identity-field:instructions:0"
+                />
+              )}
+            </Field>
             {/* What the chosen profile gives a new agent, where the gateway serves that read; and the new agent's own choices, where the gateway lets the caller. */}
             {api.loadTools ? (
               <AgentToolsField
@@ -959,53 +1060,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 handle={toolsField}
               />
             ) : null}
-            <Field field="name" label="Name" required hint="How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again." error={errors.name}>
-              {(ids) => (
-                <input
-                  className="cc-input"
-                  id={ids.inputId}
-                  value={draft.name}
-                  onChange={(event) => set("name", "name", event.target.value)}
-                  aria-label="Name"
-                  required
-                  aria-describedby={ids.describedBy}
-                  aria-invalid={ids.invalid || undefined}
-                  autoComplete="off"
-                  spellCheck={false}
-                  data-testid="identity-field:name"
-                />
-              )}
-            </Field>
-            <Field field="display_name" label="Display name" hint="Optional. What people see; you can change it later." error={errors.display_name}>
-              {(ids) => (
-                <input
-                  className="cc-input"
-                  id={ids.inputId}
-                  value={draft.displayName}
-                  onChange={(event) => set("displayName", "display_name", event.target.value)}
-                  aria-label="Display name"
-                  aria-describedby={ids.describedBy}
-                  aria-invalid={ids.invalid || undefined}
-                  data-testid="identity-field:display_name"
-                />
-              )}
-            </Field>
-            <GroupField value={draft.group ?? ""} onChange={(value) => set("group", "group", value)} error={errors.group} />
-            <Field field="instructions" label="Instructions" hint="Optional. The agent's standing brief." error={errors.instructions}>
-              {(ids) => (
-                <textarea
-                  className="cc-input"
-                  rows={5}
-                  id={ids.inputId}
-                  value={draft.instructions}
-                  onChange={(event) => set("instructions", "instructions", event.target.value)}
-                  aria-label="Instructions"
-                  aria-describedby={ids.describedBy}
-                  aria-invalid={ids.invalid || undefined}
-                  data-testid="identity-field:instructions:0"
-                />
-              )}
-            </Field>
+            <SectionTitle>Connections and startup</SectionTitle>
             <Field field="peers" label="Peers" hint="Optional. The agents it can message. Nothing else is connected to it." error={errors.peers}>
               {(ids) => <PeerPicker directory={directory} value={draft.peers} onChange={(peers) => set("peers", "peers", peers)} describedBy={ids.describedBy} />}
             </Field>
@@ -1033,7 +1088,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 />
               )}
             </Field>
-            <Field field="first_message" label="First message" hint="Optional. The agent is given it once, when it starts; what an agent does at its start follows from how it runs, which its profile decides unless you choose above." error={errors.first_message}>
+            <Field field="first_message" label="First message" hint="Delivered once at startup. The profile decides how the agent starts unless you choose otherwise." error={errors.first_message}>
               {(ids) => (
                 <textarea
                   className="cc-input"
@@ -1143,17 +1198,23 @@ function useProfilePlan(
  */
 export function EditAgentForm({
   api,
+  onSaved,
+  onDetails,
   name,
   displayName,
   onClose,
 }: {
   api: IdentityChangesApi;
+  onSaved?: (outcome: AgentOutcome) => void;
+  onDetails?: () => void;
   /** The agent's name: what the change names. */
   name: string;
   /** The agent as people know it. */
   displayName: string;
   onClose: () => void;
 }): React.JSX.Element {
+  const [review, setReview] = React.useState<ReviewedEdit | null>(null);
+  const [modelDropped, setModelDropped] = React.useState(false);
   const [record, setRecord] = React.useState<AgentRecord | null>(null);
   const [draft, setDraft] = React.useState<AgentEditDraft | null>(null);
   const [loadError, setLoadError] = React.useState<Said | null>(null);
@@ -1199,6 +1260,8 @@ export function EditAgentForm({
       (value) => {
         if (!active) return;
         setRecord(value);
+        setReview(null);
+        setModelDropped(false);
         setDraft(editDraftOf(value));
         // Another record: the choices made against the one before are gone
         // with it, and so is the section they were judged in.
@@ -1214,6 +1277,7 @@ export function EditAgentForm({
   React.useEffect(() => read(), [read]);
 
   const set = <K extends keyof AgentEditDraft>(key: K, field: IdentityFormField, value: AgentEditDraft[K]) => {
+    if (sender.busy || review) return;
     setDraft((current) => (current ? { ...current, [key]: value } : current));
     setErrors((current) => (current[field] ? { ...current, [field]: undefined } : current));
   };
@@ -1222,7 +1286,12 @@ export function EditAgentForm({
   // on it): choices that are the form's alone are not carried over a
   // change of the profile, and that is said. The section is another one.
   const chooseProfile = (profile: string) => {
+    if (sender.busy || review) return;
     if (record && draft && profile !== draft.profile) {
+      if (draft.model !== undefined && draft.model !== (record.modelOverride ?? "")) {
+        setModelDropped(true);
+        set("model", "model", record.modelOverride ?? "");
+      }
       if (toolChoicesDifferFromStored(record.toolOverrides, toolsDraft)) setToolsDropped(true);
       setToolsDraft(null);
       setToolsError(null);
@@ -1232,13 +1301,17 @@ export function EditAgentForm({
     set("profile", "profile", profile);
   };
   const submit = async () => {
-    if (!record || !draft) return;
+    if (!record || !draft || sender.busy) return;
     setErrors({});
     setToolsError(null);
     setToolsSaid({ saved: null, reading: false, refusedAs: null });
     const built = updateAgentRequest(record, draft);
     if ("contextError" in built) {
       setErrors({ context: { sentence: built.contextError } });
+      return;
+    }
+    if ("modelError" in built) {
+      setErrors({ model: { sentence: built.modelError } });
       return;
     }
     if ("labelsError" in built) {
@@ -1264,6 +1337,7 @@ export function EditAgentForm({
     // A choice that cannot be saved is said, and nothing of the form is
     // sent without it.
     if (tools.kind === "blocked") {
+      setReview(null);
       sender.setResult({ kind: "note", message: tools.why, alert: true });
       return;
     }
@@ -1281,10 +1355,18 @@ export function EditAgentForm({
     // Whether the save changes the agent's labels: sets one, or takes one off.
     const relabels = set.labels !== undefined || set.labels_remove !== undefined;
     if (!built.changed && !carriesTools) {
+      setReview(null);
       sender.setResult({ kind: "note", message: tools.kind === "restates_profile" ? TOOL_CHOICES_ONLY_RESTATE : "Nothing is changed yet." });
       return;
     }
     const request = carriesTools ? { ...built.request, set: { ...set, tool_overrides: tools.value } } : built.request;
+    // Revalidate the full request on the second click. Reads can finish
+    // during review. Never send a different patch from the one shown.
+    if (!review || canonicalJson(request) !== canonicalJson(review.request)) {
+      sender.setResult(null);
+      setReview({ request, tools: carriesTools ? toolsDraft : null, titleOf: toolTitlesOf(told) });
+      return;
+    }
     const onlyTools = carriesTools && !built.changed;
     // Whether the tool choices the save carries are a reset: no choice of the agent's own is left.
     const reset = carriesTools && toolsDraft !== null && !hasToolOverrides(toolsDraft);
@@ -1294,6 +1376,7 @@ export function EditAgentForm({
     // host lists an admin.
     const access = told?.tools.accessConfigured;
     const answer = await sender.send(request);
+    if (answer.kind === "refused" && !answer.refusal.retryable) setReview(null);
     if (carriesTools && answer.kind === "outcome" && answer.outcome.outcome === "done") {
       // What the form says of the tool choices is said of what the agent's
       // record holds after the save, never of what the form sent: the
@@ -1353,6 +1436,7 @@ export function EditAgentForm({
           ...(target.unit ? { family: target.unit.id } : {}),
           ...(target.tool?.name ? { tool: target.tool.name } : {}),
         });
+        setReview(null);
         sender.setResult(null);
         return;
       }
@@ -1367,6 +1451,7 @@ export function EditAgentForm({
           sentence: toolsRefusalWords(answer.refusal, { onlyTools, reset, access }) ?? refusalSentence(answer.refusal),
           ...(detail ? { detail } : {}),
         });
+        setReview(null);
         sender.setResult(null);
         return;
       }
@@ -1398,6 +1483,7 @@ export function EditAgentForm({
         ?? (deniedMove ? { profile: saidOf(answer.refusal) } : deniedLabels ? { labels: labelsSaid } : null);
       if (fieldError) {
         setErrors(fieldError);
+        setReview(null);
         sender.setResult(null);
       } else if (carriesTools) {
         // A refusal of the tool choices that names no field of them is the
@@ -1415,11 +1501,23 @@ export function EditAgentForm({
     }
   };
   const reload = () => {
+    setReview(null);
     sender.setResult(null);
     read();
   };
   const open = keepsForm(sender.result);
   const formRef = useFieldErrorFocus(errors, toolsError);
+  useFormFeedback(formRef, sender.result);
+  const lastField = React.useRef<HTMLElement | null>(null);
+  const returning = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (review || !returning.current) return;
+    returning.current = false;
+    const field = lastField.current;
+    const target = field?.isConnected && !field.matches(":disabled") ? field : formRef.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [review, formRef]);
   const ready = record && draft && directory;
   const failed = loadError ?? directoryError;
   // A profile change is its own change under its own rules: the gateway
@@ -1468,12 +1566,30 @@ export function EditAgentForm({
   React.useEffect(() => {
     if (planRefusal && toolsReadOutdatedBy(planRefusal)) toolsField.current?.readAgain();
   }, [planRefusal]);
+  // A receipt identifies a saved choice. The active session is verified
+  // separately in Details, and a pending decision carries no receipt.
+  const receipt = sender.result?.kind === "outcome" && sender.result.outcome.outcome === "done"
+    && sender.result.outcome.agents.length === 1 ? sender.result.outcome.agents[0] : undefined;
+  const committed = receipt?.name === name && receipt.state === "committed" ? receipt : undefined;
+  const onSavedRef = React.useRef(onSaved);
+  onSavedRef.current = onSaved;
+  React.useEffect(() => {
+    if (committed) onSavedRef.current?.(committed);
+  }, [committed]);
+  const saved = committed ? review?.request.set as Record<string, unknown> | undefined : undefined;
+  const modelReceipt = typeof saved?.model === "string" ? `Saved model choice · ${saved.model}`
+    : saved?.clear_model || (saved?.profile && record?.modelOverride) ? "Saved model choice · Profile default" : null;
+  // Approval can arrive on an automatic refresh. Do not wake a team to
+  // check which requested tool choices the host kept.
+  const toolReceipt = saved?.tool_overrides && !toolsSaid.reading && !toolsSaid.saved
+    ? ["Check Details for saved tool choices and current availability."] : toolsSaid.saved;
   const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
   return (
     <form
       ref={formRef}
-      className="identity-form"
+      className="identity-form identity-form--agent"
       data-testid={`identity-edit:${name}`}
+      tabIndex={-1}
       aria-label={`Edit ${displayName}`}
       onSubmit={(event) => {
         event.preventDefault();
@@ -1489,69 +1605,88 @@ export function EditAgentForm({
         ) : !ready ? (
           <LoadingState label="Loading the agent's record" rows={3} />
         ) : (
-          <>
-            <Field field="display_name" label="Display name" error={errors.display_name}>
-              {(ids) => (
-                <input
-                  className="cc-input"
-                  id={ids.inputId}
-                  value={draft.displayName}
-                  onChange={(event) => set("displayName", "display_name", event.target.value)}
-                  aria-label="Display name"
-                  aria-describedby={ids.describedBy}
-                  aria-invalid={ids.invalid || undefined}
-                  data-testid="identity-field:display_name"
+          <fieldset
+            className="identity-form__inputs"
+            hidden={Boolean(review)}
+            disabled={sender.busy || Boolean(review)}
+            onFocusCapture={(event) => { lastField.current = event.target; }}
+          >
+            <details className="identity-form__profile">
+              <summary>
+                <span>Profile</span>
+                <strong>{humanizeEnum(draft.profile)}</strong>
+                <span className="identity-form__profile-action">Change <KitGlyph name="chevron" /></span>
+              </summary>
+              <Field field="profile" label="Profile" hint="Changing profile also changes model and tool defaults." error={profileError}>
+                {(ids) => (
+                  <>
+                    <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} verdicts={false} {...ids} />
+                    {planned && profilePlan?.kind === "plan" ? (
+                      <span className="identity-form__plan" role="status" data-testid="identity-profile-plan" data-plan={profilePlan.plan.outcome}>
+                        <StatusPill tone={VERDICT_TONE[planned.tone]} variant="quiet">{planned.label}</StatusPill>
+                        <span>{planned.line}</span>
+                        {plannedTools ? (
+                          <span data-testid="identity-profile-plan-covers">
+                            {plannedReset
+                              ? "Asked for the move together with the reset of this agent's own tool choices."
+                              : "Asked for the move together with the tool choices this form holds."}
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </>
+                )}
+              </Field>
+            </details>
+            {record.modelChoices !== undefined || record.model || record.modelOverride ? (
+              draft.profile === record.profile ? (
+                <ModelField
+                  choices={record.modelChoices}
+                  profileModel={record.profileModel ?? (!record.modelOverride ? record.model : undefined)}
+                  value={draft.model ?? ""}
+                  saved={record.modelOverride}
+                  onChange={(model) => {
+                    setModelDropped(false);
+                    set("model", "model", model);
+                  }}
+                  error={errors.model}
+                  hint={record.modelChoices === undefined
+                    ? "This host does not offer model changes for this agent."
+                    : "Only this agent changes. A turn already underway keeps its model."}
                 />
-              )}
-            </Field>
-            <GroupField
-              value={draft.group ?? ""}
-              onChange={(value) => set("group", "group", value)}
-              error={errors.group}
-              hostGroup={record.labels.console_group?.trim() || null}
-            />
+              ) : (
+                <span className="identity-form__hint">
+                  {record.modelOverride
+                    ? `Saving clears the model choice (${record.modelOverride}). You can choose another model after the move.`
+                    : "Save the profile change before choosing a model for this agent."}
+                </span>
+              )
+            ) : null}
+            {modelDropped && <span className="identity-form__hint" role="status">Changing the profile cleared your unsaved model choice.</span>}
             <Field
               field="instructions"
-              label="Instructions"
-              hint="The result says when new instructions reach the agent. Earlier instructions are never rewritten."
+              label="Standing instructions"
+              hint="The agent’s charter. New runs can use the changes after delivery. Earlier turns stay intact."
               error={errors.instructions}
             >
               {(ids) => (
                 <>
                   {draft.instructions.map((section, index) => (
-                    <textarea
-                      key={index}
-                      className="cc-input"
-                      rows={5}
-                      id={index === 0 ? ids.inputId : undefined}
-                      value={section}
-                      onChange={(event) => set("instructions", "instructions", draft.instructions.map((entry, at) => (at === index ? event.target.value : entry)))}
-                      aria-label={draft.instructions.length > 1 ? `Instructions, section ${index + 1}` : "Instructions"}
-                      aria-describedby={ids.describedBy}
-                      aria-invalid={ids.invalid || undefined}
-                      data-testid={`identity-field:instructions:${index}`}
-                    />
+                    <label key={index} className="identity-form__instruction">
+                      {draft.instructions.length > 1 && <span>Section {index + 1}</span>}
+                      <textarea
+                        className="cc-input"
+                        rows={draft.instructions.length > 1 ? 3 : 5}
+                        id={index === 0 ? ids.inputId : undefined}
+                        value={section}
+                        onChange={(event) => set("instructions", "instructions", draft.instructions.map((entry, at) => (at === index ? event.target.value : entry)))}
+                        aria-label={draft.instructions.length > 1 ? `Standing instructions, section ${index + 1}` : "Standing instructions"}
+                        aria-describedby={ids.describedBy}
+                        aria-invalid={ids.invalid || undefined}
+                        data-testid={`identity-field:instructions:${index}`}
+                      />
+                    </label>
                   ))}
-                </>
-              )}
-            </Field>
-            <Field field="profile" label="Profile" hint="A new profile moves the agent to that profile's model and tools, on the same conversation." error={profileError}>
-              {(ids) => (
-                <>
-                  <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} verdicts={false} {...ids} />
-                  {planned && profilePlan?.kind === "plan" ? (
-                    <span className="identity-form__plan" role="status" data-testid="identity-profile-plan" data-plan={profilePlan.plan.outcome}>
-                      <StatusPill tone={VERDICT_TONE[planned.tone]} variant="quiet">{planned.label}</StatusPill>
-                      <span>{planned.line}</span>
-                      {plannedTools ? (
-                        <span data-testid="identity-profile-plan-covers">
-                          {plannedReset
-                            ? "Asked for the move together with the reset of this agent's own tool choices."
-                            : "Asked for the move together with the tool choices this form holds."}
-                        </span>
-                      ) : null}
-                    </span>
-                  ) : null}
                 </>
               )}
             </Field>
@@ -1564,6 +1699,7 @@ export function EditAgentForm({
                 error={toolsError ?? planToolsError ?? undefined}
                 dropped={toolsDropped}
                 onDraft={(next) => {
+                  if (sender.busy || review) return;
                   setToolsDraft(next);
                   // A refusal shown here was of the save before this choice.
                   setToolsError(null);
@@ -1574,6 +1710,30 @@ export function EditAgentForm({
                 handle={toolsField}
               />
             ) : null}
+            <SectionTitle>Identity</SectionTitle>
+            <div className="identity-form__grid">
+              <Field field="display_name" label="Display name" error={errors.display_name}>
+                {(ids) => (
+                  <input
+                    className="cc-input"
+                    id={ids.inputId}
+                    value={draft.displayName}
+                    onChange={(event) => set("displayName", "display_name", event.target.value)}
+                    aria-label="Display name"
+                    aria-describedby={ids.describedBy}
+                    aria-invalid={ids.invalid || undefined}
+                    data-testid="identity-field:display_name"
+                  />
+                )}
+              </Field>
+              <GroupField
+                value={draft.group ?? ""}
+                onChange={(value) => set("group", "group", value)}
+                error={errors.group}
+                hostGroup={record.labels.console_group?.trim() || null}
+              />
+            </div>
+            <SectionTitle>Connections and startup</SectionTitle>
             <Field field="peers" label="Peers" hint="The agents it can message." error={errors.peers}>
               {(ids) => <PeerPicker directory={directory} value={draft.peers} exclude={name} onChange={(peers) => set("peers", "peers", peers)} describedBy={ids.describedBy} />}
             </Field>
@@ -1609,78 +1769,106 @@ export function EditAgentForm({
                 />
               )}
             </Field>
-            <Field field="labels" label="Labels" error={errors.labels}>
-              {(ids) => (
-                <div className="identity-form__labels" aria-describedby={ids.describedBy}>
-                  {draft.labels.map((label, index) => (
-                    <div className="identity-form__label-row" key={index}>
-                      <input
-                        className="cc-input"
-                        value={label.key}
-                        placeholder="Key"
-                        aria-label={`Label ${index + 1} key`}
-                        onChange={(event) => set("labels", "labels", draft.labels.map((entry, at) => (at === index ? { ...entry, key: event.target.value } : entry)))}
-                        data-testid={`identity-label-key:${index}`}
-                      />
-                      <input
-                        className="cc-input"
-                        value={label.value}
-                        placeholder="Value"
-                        aria-label={`Label ${index + 1} value`}
-                        onChange={(event) => set("labels", "labels", draft.labels.map((entry, at) => (at === index ? { ...entry, value: event.target.value } : entry)))}
-                        data-testid={`identity-label-value:${index}`}
-                      />
-                      <Button size="sm" variant="ghost" onClick={() => set("labels", "labels", draft.labels.filter((_, at) => at !== index))} data-testid={`identity-label-remove:${index}`}>
-                        Remove
-                      </Button>
-                    </div>
-                  ))}
-                  <Button size="sm" onClick={() => set("labels", "labels", [...draft.labels, { key: "", value: "" }])} data-testid="identity-label-add">
-                    Add a label
-                  </Button>
-                </div>
-              )}
-            </Field>
-            <Field field="context" label="Context" hint="Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission." error={errors.context}>
-              {(ids) => (
-                <textarea
-                  className="cc-input identity-form__code"
-                  rows={4}
-                  id={ids.inputId}
-                  value={draft.context}
-                  onChange={(event) => set("context", "context", event.target.value)}
-                  aria-label="Context"
-                  aria-describedby={ids.describedBy}
-                  aria-invalid={ids.invalid || undefined}
-                  spellCheck={false}
-                  data-testid="identity-field:context"
-                />
-              )}
-            </Field>
-          </>
+            <details className="identity-form__advanced">
+              <summary>Labels and context</summary>
+              <Field field="labels" label="Labels" error={errors.labels}>
+                {(ids) => (
+                  <div className="identity-form__labels" aria-describedby={ids.describedBy}>
+                    {draft.labels.map((label, index) => (
+                      <div className="identity-form__label-row" key={index}>
+                        <input
+                          className="cc-input"
+                          value={label.key}
+                          placeholder="Key"
+                          aria-label={`Label ${index + 1} key`}
+                          onChange={(event) => set("labels", "labels", draft.labels.map((entry, at) => (at === index ? { ...entry, key: event.target.value } : entry)))}
+                          data-testid={`identity-label-key:${index}`}
+                        />
+                        <input
+                          className="cc-input"
+                          value={label.value}
+                          placeholder="Value"
+                          aria-label={`Label ${index + 1} value`}
+                          onChange={(event) => set("labels", "labels", draft.labels.map((entry, at) => (at === index ? { ...entry, value: event.target.value } : entry)))}
+                          data-testid={`identity-label-value:${index}`}
+                        />
+                        <Button size="sm" variant="ghost" onClick={() => set("labels", "labels", draft.labels.filter((_, at) => at !== index))} data-testid={`identity-label-remove:${index}`}>
+                          Remove
+                        </Button>
+                      </div>
+                    ))}
+                    <Button size="sm" onClick={() => set("labels", "labels", [...draft.labels, { key: "", value: "" }])} data-testid="identity-label-add">
+                      Add a label
+                    </Button>
+                  </div>
+                )}
+              </Field>
+              <Field field="context" label="Context" hint="Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission." error={errors.context}>
+                {(ids) => (
+                  <textarea
+                    className="cc-input identity-form__code"
+                    rows={4}
+                    id={ids.inputId}
+                    value={draft.context}
+                    onChange={(event) => set("context", "context", event.target.value)}
+                    aria-label="Context"
+                    aria-describedby={ids.describedBy}
+                    aria-invalid={ids.invalid || undefined}
+                    spellCheck={false}
+                    data-testid="identity-field:context"
+                  />
+                )}
+              </Field>
+            </details>
+          </fieldset>
         )
       ) : null}
+      {open && review && record && (
+        <AgentChangeReview
+          record={record}
+          review={review}
+          plan={api.plan}
+          destinationModel={directory?.profiles.find((profile) => profile.profile === draft?.profile)?.model}
+        />
+      )}
       {sender.result ? (
         <IdentityResultNotice
           change="update"
           result={sender.result}
           name={displayName}
           busy={sender.busy}
-          onRetry={() => void submit()}
+          onRetry={review ? () => void submit() : undefined}
           onWithdraw={() => void sender.withdraw()}
           onReload={reload}
           refusedAs={toolsSaid.refusedAs}
-          savedLines={toolsSaid.saved}
+          savedLines={modelReceipt
+            ? [`${modelReceipt}. Check Details for the model in use.`, ...(toolReceipt ?? [])]
+            : toolReceipt}
           savedReading={toolsSaid.reading ? TOOL_CHOICES_SAVED_READING : null}
         />
       ) : null}
       <div className="cc-btn-row identity-form__actions">
         {open && !failed ? (
-          <Button type="submit" variant="primary" disabled={!ready || sender.busy} data-testid="identity-submit">
-            {sender.busy ? "Saving" : "Save changes"}
-          </Button>
+          review ? (
+            <>
+              <Button type="submit" variant="primary" disabled={sender.busy} data-testid="identity-submit">
+                {sender.busy ? "Saving…" : "Save changes"}
+              </Button>
+              <Button disabled={sender.busy} onClick={() => {
+                returning.current = true;
+                setReview(null);
+              }} data-testid="identity-back">Back to edit</Button>
+            </>
+          ) : (
+            <Button type="submit" variant="primary" disabled={!ready || sender.busy} data-testid="identity-review">
+              Review changes
+            </Button>
+          )
         ) : null}
-        <Button variant="ghost" onClick={onClose} data-testid="identity-cancel">{open ? "Cancel" : "Close"}</Button>
+        {committed && onDetails && (
+          <Button icon={<KitGlyph name="open" />} onClick={onDetails} data-testid="identity-open-details">Open Details</Button>
+        )}
+        <Button variant="ghost" disabled={sender.busy} onClick={onClose} data-testid="identity-cancel">{open ? "Cancel" : "Close"}</Button>
       </div>
     </form>
   );
@@ -1832,7 +2020,7 @@ export function AgentChangeConfirm({
       {open ? (
         <>
           <p className="lifecycle-confirm__question" id={questionId}>
-            <StatusMark tone={change === "remove" ? "crit" : "warn"} />
+            <KitGlyph name={change === "remove" ? "warning" : change === "archive" ? "clock" : "refresh"} />
             {words.question}
           </p>
           <p className="lifecycle-confirm__consequence" id={consequenceId}>
@@ -1857,14 +2045,14 @@ export function AgentChangeConfirm({
       ) : null}
       <div className="cc-btn-row lifecycle-confirm__actions">
         {open ? (
-          <Button variant={change === "remove" ? "danger" : "primary"} size="sm" disabled={busy} onClick={() => void confirm()} data-testid="identity-confirm-yes">
+          <Button variant={change === "remove" ? "danger" : "primary"} disabled={busy} onClick={() => void confirm()} data-testid="identity-confirm-yes">
             {words.confirm}
           </Button>
         ) : null}
         {open && change === "remove" && onArchiveInstead ? (
-          <Button size="sm" disabled={busy} onClick={onArchiveInstead} data-testid="identity-confirm-archive-instead">Archive instead</Button>
+          <Button disabled={busy} onClick={onArchiveInstead} data-testid="identity-confirm-archive-instead">Archive instead</Button>
         ) : null}
-        <Button ref={cancelRef} size="sm" variant={open ? "default" : "ghost"} onClick={onClose} data-testid="identity-confirm-cancel">{open ? "Cancel" : "Close"}</Button>
+        <Button ref={cancelRef} disabled={busy} variant={open ? "default" : "ghost"} onClick={onClose} data-testid="identity-confirm-cancel">{open ? "Cancel" : "Close"}</Button>
       </div>
     </div>
   );
@@ -1876,6 +2064,8 @@ export type OpenAgentChange = "edit" | "archive" | "unarchive" | "remove";
 /** The form or confirmation of the change a panel has open. */
 export function AgentChangePanel({
   api,
+  onSaved,
+  onDetails,
   change,
   name,
   displayName,
@@ -1887,6 +2077,8 @@ export function AgentChangePanel({
 }: {
   api: IdentityChangesApi;
   change: OpenAgentChange;
+  onSaved?: (outcome: AgentOutcome) => void;
+  onDetails?: () => void;
   name: string;
   displayName: string;
   controls: Pick<AgentIdentityControls, "archive">;
@@ -1897,7 +2089,7 @@ export function AgentChangePanel({
   onClose: () => void;
   onSwitch: (change: OpenAgentChange) => void;
 }): React.JSX.Element {
-  if (change === "edit") return <EditAgentForm api={api} name={name} displayName={displayName} onClose={onClose} />;
+  if (change === "edit") return <EditAgentForm api={api} onSaved={onSaved} onDetails={onDetails} name={name} displayName={displayName} onClose={onClose} />;
   return (
     <AgentChangeConfirm
       // A switch from Remove to Archive is another action: a new request.
@@ -1929,9 +2121,9 @@ export function AgentChangeButtons({
 }): React.JSX.Element | null {
   if (!controls.edit && !controls.archive && !controls.remove) return null;
   return (
-    <div className="cc-btn-row" role="group" aria-label="Agent record">
+    <div className="cc-btn-row identity-record-actions" role="group" aria-label="Agent record">
       {controls.edit ? (
-        <Button size="sm" aria-expanded={open === "edit"} onClick={() => onOpen("edit")} data-testid={`${testIdPrefix}:edit`}>Edit</Button>
+        <Button size="sm" icon={<KitGlyph name="lanes" />} aria-expanded={open === "edit"} onClick={() => onOpen("edit")} data-testid={`${testIdPrefix}:edit`}>Edit</Button>
       ) : null}
       {controls.archive ? (
         <Button size="sm" aria-expanded={open === "archive"} onClick={() => onOpen("archive")} data-testid={`${testIdPrefix}:archive`}>Archive</Button>
@@ -1999,7 +2191,7 @@ export function ArchivedAgents({
   return (
     <div className="identity-archived">
       <Button size="sm" variant="ghost" aria-expanded={open} aria-controls={open ? listId : undefined} onClick={toggle} data-testid="roster-archived-open">
-        Archived and waiting agents
+        <KitGlyph name="chevron" />Archived and waiting agents
       </Button>
       {open ? (
         <section className="identity-archived__section" id={listId} aria-label="Archived and waiting agents" data-testid="roster-archived">

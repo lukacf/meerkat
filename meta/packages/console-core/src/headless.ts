@@ -1052,11 +1052,15 @@ export function createHttpConsoleTransport({
           throw new Error("The session observation belongs to another member.");
         }
       }
+      // Updates name the member on the wire. A later operation read
+      // carries only its request id, so use the original row's door.
+      const receiptMember = spec.method === CONSOLE_RPC_METHODS.identityUpdate && typeof params.name === "string"
+        ? params.name : spec.method === CONSOLE_RPC_METHODS.identityOperation ? aboutDoor?.identity : undefined;
       return {
         command: input.command,
         accepted: true,
         // The door answered with its members as it knows them.
-        result: doorMobId ? answerUnderRowKeys(result, doorMobId, mobs.table, memberParam) : result,
+        result: doorMobId ? answerUnderRowKeys(result, doorMobId, mobs.table, memberParam, receiptMember) : result,
       };
     },
     upload: async (input) => uploadConsoleBlobMultipart(baseUrl, input, timeout(), await callerScope(input.expectedCallerScope)),

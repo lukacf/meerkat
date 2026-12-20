@@ -190,6 +190,35 @@ describe("an answer of a door other than the launch mob's", () => {
     expect(answerUnderRowKeys({ name: "Weekly report" }, "support", TABLE)).toEqual({ name: "Weekly report" });
   });
 
+  it("keys only a targeted identity receipt and leaves unrelated names opaque", () => {
+    const agent = { name: "lab/tester", state: "committed", schedules: [{ name: "reviewer" }] };
+    const receipt = { outcome: "done", operation_id: "op", agents: [agent] };
+    expect(answerUnderRowKeys(receipt, "support", TABLE, "name")).toBe(receipt);
+    expect(answerUnderRowKeys(receipt, "support", TABLE, null, "lab/tester"))
+      .toEqual({ ...receipt, agents: [{ ...agent, name: "support/lab/tester" }] });
+    expect(agent.name).toBe("lab/tester");
+    const pending = { outcome: "pending_decision", operation_id: "op" };
+    expect(answerUnderRowKeys(pending, "support", TABLE, "name", "reviewer")).toBe(pending);
+  });
+
+  it("rejects a receipt for a different member or team even if its raw name spells the requested row key", () => {
+    const agent = { name: "reviewer", state: "committed" };
+    for (const other of [
+      { agents: [{ ...agent, name: "triage" }] },
+      { agents: [{ ...agent, name: "support/reviewer" }] },
+      { agents: [{ ...agent, mob_id: "ops" }] },
+      { agents: [agent], mob_id: "ops" },
+      { agents: [agent, agent] },
+      { agents: [] },
+    ]) {
+      const receipt = { outcome: "done", operation_id: "op", ...other };
+      expect(() => answerUnderRowKeys(receipt, "support", TABLE, null, "reviewer")).toThrow(/receipt/);
+    }
+    const receipt = { outcome: "done", operation_id: "op", agents: [agent] };
+    expect(() => answerUnderRowKeys(receipt, "support", NO_MOB_DOORS, null, "reviewer")).toThrow(/receipt/);
+    expect(() => answerUnderRowKeys(receipt, "lab", TABLE, null, "reviewer")).toThrow(/receipt/);
+  });
+
   it("is left as it came when it names no member in words, or is no object", () => {
     const inspect = { identity: { name: "reviewer" }, state: "active" };
     expect(answerUnderRowKeys(inspect, "support", TABLE)).toBe(inspect);

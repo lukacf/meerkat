@@ -46,13 +46,9 @@
 // decision; the gateway in this tree acts each of them
 // out, and its document says them. The console repeats them and decides
 // none:
-//   (a) When a saved choice reaches an agent: at its next build. An agent
-//       that is running keeps what it has mounted until then, working or
-//       idle, and nothing is revoked at its next call. Said by the standing
-//       note of the section (TOOL_CHOICE_IS_NO_REVOCATION), by the line of a
-//       stored disable on a running agent and by the two choice hints "Its
-//       next build ...". The gateway's outcome of a change carries no
-//       member about tools, so the model reads none.
+//   (a) A saved choice can reach an idle member at its next run, when
+//       the runtime can release its build. A busy member may keep the
+//       previous set. The outcome alone never verifies a live change.
 //   (b) Who may enable shared work items and team management: nobody, for
 //       one agent. The gateway refuses it and says so in the read; the two
 //       "It cannot be enabled here" sentences say why in the console's
@@ -388,6 +384,9 @@ export interface ToolEntry {
   /** What is stored for the agent: `add` (the tool was added for it),
    * `none`, or `not_known` where the answer says something else. */
   stored: "add" | "none" | "not_known";
+  /** Evidence about this particular tool. Never applies to another
+   * tool in the family or to another session. */
+  live?: { reached: boolean; usable: "yes" | "no" | "not_known"; reason?: string };
   /** Whether this caller may add the tool for this agent. */
   add: ToolEntryVerdict;
   /** Whether this caller may hand the tool back. */
@@ -403,6 +402,9 @@ export interface AgentTools {
   /** The spec digest of the agent's record the stored choices were read
    * at. Absent on a read for a profile alone. */
   specDigest?: string;
+  /** Absent on older reads. A malformed binding must never look absent. */
+  specRevision?: number | null;
+  sessionId?: string | null;
   /** Whether the answer says, in so many words, that this caller may
    * change this agent's tool choices. */
   canChange: boolean;
@@ -443,17 +445,35 @@ function verdictOf(value: unknown): ToolEntryVerdict {
   return { allowed: raw?.allowed === true && !present(raw.reason), ...(reason ? { reason } : {}) };
 }
 
+function entryObservation(raw: Raw): ToolEntry["live"] {
+  const active = rawOf(raw.active);
+  if (active?.source !== "live" || (active.state !== "on" && active.state !== "off")
+      || active.as_of_ms !== undefined) return;
+  const usable = rawOf(raw.usable);
+  const reason = textOf(usable?.reason);
+  if (usable?.reason !== undefined && !reason) return;
+  const reached = active.state === "on";
+  if (usable?.state === "yes" && (!reached || reason)) return;
+  return {
+    reached,
+    usable: usable?.state === "yes" || usable?.state === "no" ? usable.state : "not_known",
+    ...(reason ? { reason } : {}),
+  };
+}
+
 function entryOf(value: unknown): ToolEntry | null {
   const raw = rawOf(value);
   const name = textOf(raw?.name);
   if (!raw || !name) return null;
   const description = textOf(raw.description);
+  const live = entryObservation(raw);
   return {
     name,
     title: textOf(raw.title) ?? name,
     ...(description ? { description } : {}),
     profile: textOf(raw.profile) ?? "not_known",
     stored: raw.stored === "add" ? "add" : present(raw.stored) ? "not_known" : "none",
+    ...(live ? { live } : {}),
     add: verdictOf(raw.add),
     handBack: verdictOf(raw.hand_back),
   };
@@ -529,6 +549,7 @@ export function parseAgentTools(value: unknown, asked: { name?: string }): Agent
   // A name that is there and is no name asks for no profile.
   if (call.name !== undefined && !agent) return null;
   const specDigest = textOf(raw.spec_digest);
+  const revision = numberOf(raw.spec_revision);
   const changeRefusal = textOf(rawOf(raw.change_refusal)?.kind);
   const changeRefusalFeature = textOf(rawOf(raw.change_refusal)?.feature);
   const units: ToolUnit[] = [];
@@ -562,6 +583,10 @@ export function parseAgentTools(value: unknown, asked: { name?: string }): Agent
     profile: textOf(raw.profile) ?? "",
     ...(agent ? { agent } : {}),
     ...(specDigest ? { specDigest } : {}),
+    ...(raw.spec_revision === undefined ? {} : {
+      specRevision: revision && Number.isSafeInteger(revision) && revision > 0 ? revision : null,
+    }),
+    ...(raw.session_id === undefined ? {} : { sessionId: textOf(raw.session_id) ?? null }),
     // Only `true` offers a change.
     canChange: raw.can_change === true,
     ...(changeRefusal ? { changeRefusal } : {}),
@@ -1333,10 +1358,10 @@ export function toolEntryShown(section: ToolsSection, draft: ToolOverrides, entr
       unsaved = `The change made in this form cannot be ${agent ? "saved" : "sent with the create"}. ${state.why}`;
     } else if (now) {
       unsaved = agent
-        ? "Not saved yet. It is added when you save; the agent's next build then takes it."
+        ? "Not saved yet. Save to add this tool, then check its availability after the agent runs."
         : "Not created yet. It is added when you create the agent.";
     } else {
-      unsaved = "Not saved yet. It is handed back when you save; until its next build the agent keeps the tools it has.";
+      unsaved = "Not saved yet. Save to hand this tool back. Tool changes alone leave current work running.";
     }
   }
   return {
@@ -1559,17 +1584,10 @@ function judgedSave(section: ToolsSection, draft: ToolOverrides, lead: string): 
   return sameAsHeld ? { kind: "restates_profile", value: member.value } : { kind: "member", value: member.value };
 }
 
-/** What holds between a save and the agent's next build, said wherever a
- * sentence says what that build does: a saved choice rebuilds no running
- * agent. */
-const UNTIL_NEXT_BUILD = "until then it keeps the tools it has, and nothing it is doing now is stopped.";
-
-/** What a form says after a save that carried tool choices was committed:
- * one fixed sentence. The gateway's outcome of a change says nothing of
- * tools; this is its documented rule (a stored choice takes effect at the
- * agent's next build, and a running agent keeps what it has mounted until
- * then). It says of no tool that it is on or off now. */
-export const TOOL_CHOICES_SAVED = `Saved. The agent's next build takes these choices; ${UNTIL_NEXT_BUILD}`;
+/** An idle member can reload before its next run, but a save cannot attest
+ * that it did so. Earlier hosts may keep the previous set until a rebuild. */
+const TOOL_TIMING = "Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.";
+export const TOOL_CHOICES_SAVED = `Saved. ${TOOL_TIMING} Check its live tools to confirm.`;
 
 /** What a form says between a committed save that carried tool choices and
  * the answer of the read of the agent's record that follows it. */
@@ -1671,7 +1689,7 @@ export function toolChoicesSavedWords(
   const dropped = families.filter((family) => !kept.has(family));
   if (dropped.length === 0 && leftOut.length === 0) return [TOOL_CHOICES_SAVED];
   const lines = stored.length
-    ? [`The agent's next build takes the ${stored.length === 1 ? "choice" : "choices"} for ${listed(stored.map(title))}; ${UNTIL_NEXT_BUILD}`]
+    ? [`The agent's next build takes the ${stored.length === 1 ? "choice" : "choices"} for ${listed(stored.map(title))}. ${TOOL_TIMING}`]
     : [];
   // What the save took back: a family the record held a choice for, and
   // holds none for now.
@@ -1686,16 +1704,18 @@ export function toolChoicesSavedWords(
     const sentWords = !now ? "" : now === held
       ? " It is what the profile gives now, and is no longer stored."
       : ` The choice made now (${choiceWords(now)}) is what the profile already gives, and is not stored.`;
-    lines.push(`${title(family)}: the stored choice (${choiceWords(held)}) is taken back, so the agent's next build follows its profile for it; ${UNTIL_NEXT_BUILD}${sentWords}`);
+    lines.push(`${title(family)}: the stored choice (${choiceWords(held)}) is taken back, so the agent's next build follows its profile for it.${lines.length ? "" : " " + TOOL_TIMING}${sentWords}`);
   }
+  const timedFamily = lines.length > 0;
   for (const family of dropped) {
     if (!was.has(family)) lines.push(`${title(family)}: not stored, because it is what the profile already gives; the agent keeps following its profile for it.`);
   }
   // The tools one by one, where the save changed them: said of the record.
   if (stableJson(tools) !== stableJson(sortedNames(addedTools(before.overrides)))) {
+    const timing = timedFamily ? "" : " " + TOOL_TIMING;
     lines.push(tools.length
-      ? `The record holds the added ${tools.length === 1 ? "tool" : "tools"} ${listed(tools.map(titleOf))}; the agent's next build takes ${tools.length === 1 ? "it" : "them"}, and ${UNTIL_NEXT_BUILD}`
-      : `The record holds no added tool now; ${UNTIL_NEXT_BUILD}`);
+      ? `The record holds the added ${tools.length === 1 ? "tool" : "tools"} ${listed(tools.map(titleOf))}.${timing}`
+      : `The record holds no added tool now.${timing}`);
   }
   // A tool the save carried that the record does not hold: what the read
   // after the save says of it, in that reason's own sentence. One the
@@ -2286,11 +2306,9 @@ function nextBuildLine(unit: ToolUnit): string | null {
   const added = state === "on" ? addedAlone(unit) : null;
   const notSaid = state === "on" && !added && nextBuildNotSaid(unit);
   if (live && unit.active.state === state && !notSaid && (!added || hasAddedAlone(unit) === added.length)) return null;
-  const line = state === "off" ? "Its next build does not include it."
+  return state === "off" ? "Its next build does not include it."
     : added ? `Its next build includes ${addedToolsWords(added.length)} only.`
     : notSaid ? NEXT_BUILD_OF_IT_NOT_KNOWN : "Its next build includes it.";
-  // A running agent keeps its set until it is built again.
-  return live && (unit.active.state === "on" || unit.active.state === "off") ? `${line} Until then it keeps what it has now.` : line;
 }
 
 /** What a new agent's first build includes, as the profile stands. */
@@ -2303,9 +2321,9 @@ function firstBuildLine(unit: ToolUnit): string {
 }
 
 /** A saved choice is a setting of the agent's record. It is no revoked
- * grant, and it does not reach an agent that is running. */
+ * grant, and it cannot stop work in progress. */
 export const TOOL_CHOICE_IS_NO_REVOCATION =
-  "A saved choice is a setting for the agent's next build: it takes no grant back and stops nothing the agent is doing now.";
+  "Changing tools alone does not revoke grants or stop work in progress.";
 
 /**
  * What a unit's row shows: one mark and the lines under it. `formatTime`
@@ -2577,17 +2595,8 @@ export function toolUnitControl(section: ToolsSection, unit: ToolUnit): ToolUnit
 // Words: the section
 // ---------------------------------------------------------------------------
 
-/** When an agent is built anew, said once in the section of an agent: the
- * rows and the sentences after a save say "next build" and no more. The
- * occasions are the gateway's reference's: an operator builds a member
- * anew by archiving and unarchiving the agent (it is built the next time
- * it runs) and by restarting the gateway; the runtime does on occasions of
- * its own, among them a wake from dormancy, a respawn or a resume, and a
- * run after a move to another profile, and a reload that has to rebuild a
- * member. The reference names them "among" the occasions, so the sentence
- * opens as an example and does not read as the whole list. It names
- * occasions and promises no moment. */
-export const TOOLS_NEXT_BUILD_OCCASIONS = "For example, an agent is built anew when it next wakes or is resumed, when it next runs after a move to another profile or after it is archived and unarchived, and when its gateway restarts. Until then a running agent keeps the tools it has.";
+/** Runtime support and current work can delay a rebuild. */
+export const TOOLS_NEXT_BUILD_OCCASIONS = "An idle agent can pick up saved choices on its next run. Otherwise, choices wait for a later build. For example, the agent can reload when it wakes or is resumed, when it runs after a move to another profile or after being archived and unarchived, or when its gateway restarts.";
 
 /** Said at the head of the section, always. */
 export function toolsSectionNotes(section: ToolsSection): string[] {

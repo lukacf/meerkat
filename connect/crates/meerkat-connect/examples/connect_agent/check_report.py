@@ -2,6 +2,7 @@
 import hashlib
 import unittest
 
+from live_departures import check_initial_suggestions
 from live_public_read import guided_selection, recommended_listing
 from report import mentions_article, verify_departures
 
@@ -46,6 +47,31 @@ class ArticleMatch(unittest.TestCase):
                          'https://example.org/{}', '{};x', '**{}#part**', '{}*rest', '_{}extra_'):
             with self.subTest(template=template):
                 self.assertFalse(mentions_article(template.format(self.article), self.article))
+
+
+class DepartureSetup(unittest.TestCase):
+    writer = ('Unverified suggestion 1   "Meerkat" for "Write an Excel workbook with tabular rows" '
+              'via "save_workbook"   "https://example.org/writer"\r\n')
+    route = 'Local setup available. Use /workbook to choose the destination and review the built-in Excel writer.\r\n'
+
+    def test_free_text_need_does_not_change_the_local_writer_route(self):
+        check_initial_suggestions("")
+        check_initial_suggestions(self.writer + self.route)
+        check_initial_suggestions(self.writer.replace("tabular", r'\"tabular\"') + self.route)
+
+    def test_wrong_writer_identity_fails_even_with_a_local_setup_hint(self):
+        for before in (self.writer.replace("Meerkat", "other"),
+                       self.writer.replace("save_workbook", "delete_workbook"),
+                       self.writer.replace("Meerkat", "MeerKat")):
+            with self.subTest(before=before), self.assertRaisesRegex(AssertionError, "Unexpected operation"):
+                check_initial_suggestions(before + self.route)
+
+    def test_unrelated_suggestions_cannot_borrow_a_workbook_route(self):
+        # Even the original literal "excel" request needs the host's local route.
+        unknown = 'Unverified suggestion 2   "meerkat" for "excel" via "save_workbook"   "https://example.org/other"\r\n'
+        for before in (unknown, unknown + self.writer + self.route, self.writer + self.route + unknown):
+            with self.subTest(before=before), self.assertRaisesRegex(AssertionError, "Unexpected operation"):
+                check_initial_suggestions(before)
 
 
 class DepartureSnapshot(unittest.TestCase):

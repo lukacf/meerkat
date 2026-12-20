@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
 use toolkit_package::{canonical_json, local_artifacts::pack_node_mcpb};
 use url::Url;
 
-const SOURCE: &str = "https://github.com/lukacf/meerkat/tree/integration/connect-forge/connect/crates/meerkat-connect/examples/workbook";
+const SOURCE: &str = include_str!("../../examples/workbook/source-url.txt");
 const MANIFEST: &[u8] = include_bytes!("../../examples/workbook/manifest.json");
 const TOOL: &[u8] = include_bytes!("../../examples/workbook/tool.json");
 
@@ -42,7 +42,7 @@ fn metadata(
     Ok(LocalSetup {
         requires_registration: false,
         provider: Id::new("meerkat").map_err(|_| WorkbookError::Package)?,
-        source: SOURCE.into(),
+        source: SOURCE.trim_end().into(),
         description: manifest["description"]
             .as_str()
             .ok_or(WorkbookError::Package)?
@@ -241,6 +241,15 @@ mod tests {
         let (a, bytes) = package(&output, &root).unwrap();
         let (b, second) = package(&root, &root).unwrap();
         let setup = setup().unwrap();
+        assert_eq!(a.source, setup.source);
+        let revision = setup
+            .source
+            .strip_prefix("https://github.com/lukacf/meerkat/tree/")
+            .unwrap()
+            .strip_suffix("/connect/crates/meerkat-connect/examples/workbook")
+            .unwrap();
+        assert_eq!(revision.len(), 40);
+        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()));
         let mut offer = a.documents().unwrap().offer;
         assert_eq!(setup.server, offer.server);
         assert_eq!(setup.operation, offer.operation);

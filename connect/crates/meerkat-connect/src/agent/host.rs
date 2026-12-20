@@ -168,6 +168,9 @@ struct Session<'a> {
     agent: DynAgent,
     inbox: Arc<Inbox>,
     catalog: Arc<RwLock<Catalog>>,
+    // Candidates are append-only. A preparation turn can inspect a package or
+    // draft a read, but it cannot request access on behalf of the task.
+    catalog_at_last_task: usize,
     candidates: Vec<Candidate>,
     writer: LocalSetup,
     public_source: Option<PublicSource>,
@@ -375,6 +378,7 @@ impl<'a> Session<'a> {
             agent,
             inbox,
             catalog,
+            catalog_at_last_task: candidates.len(),
             candidates,
             writer,
             public_source: None,
@@ -573,12 +577,22 @@ impl<'a> Session<'a> {
         match action {
             prepare::AfterAcceptance::Wait => Ok(()),
             prepare::AfterAcceptance::Request => {
-                // Each accepted offer appends exactly one candidate before returning here.
-                let added = self.candidates.last().ok_or("Missing accepted connector")?;
-                self.turn(prepare::catalog_update(added.offer()), terminal)
-                    .await
+                if self.catalog_at_last_task >= self.candidates.len() {
+                    return Err("Missing accepted connector".into());
+                }
+                self.continue_task(terminal).await
             }
         }
+    }
+
+    // The operator can also publish a second offer while the first
+    // request awaits review, then continue by approving the first.
+    async fn continue_task(&mut self, terminal: &Terminal) -> Result<()> {
+        let message = prepare::continuation(
+            self.candidates.iter().map(Candidate::offer),
+            self.catalog_at_last_task,
+        )?;
+        self.task_turn(message, terminal).await
     }
 
     async fn install(&mut self, index: usize, terminal: &Terminal) -> Result<()> {
@@ -760,7 +774,7 @@ impl<'a> Session<'a> {
         if matches!(after_attachment, prepare::AfterAcceptance::Request)
             && self.grants.outstanding()? == 0
         {
-            self.turn("Continue the original request using the tools now available. Respect any denials and do not repeat completed work.".to_owned(),terminal).await?;
+            self.continue_task(terminal).await?;
         }
         Ok(())
     }
@@ -871,9 +885,15 @@ impl<'a> Session<'a> {
                     "Type a task. /setup guides you through discovery results. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N accepts a reviewed app registration and one channel read. /profile N reviews a matching built-in public read. /explore asks the agent to select a read from a verified public server. /explore N reviews registry lead N. /package inspects a verified Node MCPB and offers a one-time launch to list operations. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N inspects a proposed bundle or asks for verified release details for a citation. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
-                _ => self.turn(line, terminal).await?,
+                _ => self.task_turn(line, terminal).await?,
             }
         }
+    }
+
+    async fn task_turn(&mut self, line: String, terminal: &Terminal) -> Result<()> {
+        self.turn(line, terminal).await?;
+        self.catalog_at_last_task = self.candidates.len();
+        Ok(())
     }
 
     async fn turn(&mut self, line: String, terminal: &Terminal) -> Result<()> {

@@ -89,14 +89,20 @@ def review_channel(send, number, writer=None, registration=None):
             raise AssertionError("Stale setup or connector execution before grants")
         if not re.search(r"^Open access request\. Use /review 2\b", task, re.M):
             raise AssertionError("Missing Excel request from the model")
+        if not re.search(r"^Open access request[.] Use /review 1\b", task, re.M):
+            raise AssertionError("Missing Slack request alongside the Excel request")
         review = send("/review 2", b"Type approve excel or deny excel > ")
         if writer.archive not in review or str(writer.output.parent) not in review:
             raise AssertionError("Wrong workbook review")
         if "Access denied." not in send("deny excel") or writer.output.exists():
             raise AssertionError("Writer denial did not stop the write")
+        task = send("/list")
+        if re.search(r"^Open access request[.] Use /review 2\b", task, re.M):
+            raise AssertionError("Writer denial left its request open")
+    if not re.search(r"^Open access request[.] Use /review 1\b", task, re.M):
+        raise AssertionError("No pending Slack access request")
+    if writer is not None:
         print("Denied the writer while the separate Slack request was pending.", flush=True)
-    if not re.search(r"^Open access request[.] Use /review 1", task, re.M):
-        raise AssertionError("No access request from the model")
     prompt = b"Type approve slack or deny slack > "
     send("/review 1", prompt)
     send("approve slack", b"Type login slack > ")

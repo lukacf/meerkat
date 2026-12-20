@@ -95,7 +95,8 @@ def test_browser_host_reports_only_the_rejected_launch_phase(tmp_path):
     team = _team()
     path = home / "private-team.json"
     state = home / "state"
-    receipt = {"launch": str(uuid4()), "team": team.digest, "inputs": "0" * 64, "destination": None}
+    receipt = {"launch": str(uuid4()), "team": team.digest, "inputs": "0" * 64, "destination": None,
+               "live_revision": 0}
     args = [os.environ["MEERKAT_TEST_COLONY_HOST"], "browser-host", "--project", team.project,
             "--team", path, "--approved-sha256", team.digest, "--state-dir", state]
 
@@ -107,6 +108,7 @@ def test_browser_host_reports_only_the_rejected_launch_phase(tmp_path):
         assert not result.stdout and str(home) not in result.stderr
 
     reject({"unexpected": "invalid"}, 41)
+    reject({k: v for k, v in receipt.items() if k != "live_revision"}, 41)
     reject(receipt, 42)  # The reviewed file is no longer available.
     path.write_bytes(team.content)
     path.chmod(0o600)

@@ -505,7 +505,13 @@ mod tests {
         use super::super::{LocalDeployment, ReviewedFile, Start};
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let project = "observe-interrupted-service";
+        // The supervisor name is process-wide. Concurrent profiles must
+        // not share the same project even with independent stores.
+        let project = if mode == ReadMode::Fixed {
+            "observe-interrupted-service"
+        } else {
+            "observe-interrupted-live"
+        };
         let data = [
             include_str!("../../../tests/fixtures/portable/team.json"),
             include_str!("../../../examples/portable_team/launch-brief.history.json"),

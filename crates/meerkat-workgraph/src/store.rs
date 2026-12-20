@@ -6455,13 +6455,23 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
             );
         }
     }
+    // Only a live parent can become ready. Reuse the parent verdicts
+    // when looking for open work among the joined items below.
+    let mut open_parent = false;
+    let mut terminal_parents = BTreeSet::new();
     if previous.is_some() && matches!(event.kind, WorkGraphEventKind::Closed) {
         for edge in scoped_edges.iter().filter(|edge| {
             edge.kind == crate::types::WorkEdgeKind::Parent && edge.from_id == current.id
         }) {
-            if let Some(parent) = items.iter().find(|item| item.id == edge.to_id)
-                && item_ready_with_graph(parent, event.at, &items, scoped_edges)?
-            {
+            let Some(parent) = items.iter().find(|item| item.id == edge.to_id) else {
+                continue;
+            };
+            if WorkGraphMachine::classify_terminality(parent)? {
+                terminal_parents.insert(&parent.id);
+                continue;
+            }
+            open_parent = true;
+            if item_ready_with_graph(parent, event.at, &items, scoped_edges)? {
                 push_fact_once(
                     event,
                     WorkGraphFact::ItemReady {
@@ -6516,7 +6526,8 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
     // those the write is joined to already says that it is not, and the
     // rest of the namespace is then not asked.
     if newly_terminal
-        && !joined_to_an_open_item(&current.id, joined_items)
+        && !open_parent
+        && !joined_to_an_open_item(&current.id, joined_items, &terminal_parents)
         && every_other_item_is_terminal()?
     {
         push_fact_once(
@@ -6533,9 +6544,15 @@ pub(crate) fn enrich_item_transition_facts_from_joined(
 /// Whether an item of `joined_items` other than `written` is open: one the
 /// item machine classes as not terminal. An item the machine cannot class
 /// answers nothing here.
-fn joined_to_an_open_item(written: &WorkItemId, joined_items: &[WorkItem]) -> bool {
+fn joined_to_an_open_item(
+    written: &WorkItemId,
+    joined_items: &[WorkItem],
+    terminal_parents: &BTreeSet<&WorkItemId>,
+) -> bool {
     joined_items.iter().any(|item| {
-        item.id != *written && matches!(WorkGraphMachine::classify_terminality(item), Ok(false))
+        item.id != *written
+            && !terminal_parents.contains(&item.id)
+            && matches!(WorkGraphMachine::classify_terminality(item), Ok(false))
     })
 }
 
@@ -12285,17 +12302,20 @@ fn list_sqlite_item_rows<R>(
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), read)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    // A limit bounds retained rows. When membership depends on the
+    // lifecycle, a refused candidate beyond the limit still fails the
+    // selection, just as in memory. Otherwise the first matches suffice.
+    let limit = filter.limit.unwrap_or(usize::MAX);
+    let needs_lifecycle = !filter.include_terminal || !filter.statuses.is_empty();
     let mut items = Vec::new();
-    for row in rows {
+    while needs_lifecycle || items.len() < limit {
+        let Some(row) = rows.next() else { break };
         let row = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if item_matches_filter(item(&row), filter)? {
+        if item_matches_filter(item(&row), filter)? && items.len() < limit {
             items.push(row);
-            if filter.limit.is_some_and(|limit| items.len() >= limit) {
-                break;
-            }
         }
     }
     Ok(items)

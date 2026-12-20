@@ -337,7 +337,7 @@ function readScope({ member, operation, resource, purpose }) {
   return JSON.stringify([member, operation, resource, purpose]);
 }
 
-export function matchesOptionalReads({ addition, required, optional, authorized, extend_members = [] }) {
+export function matchesOptionalReads({ addition, required, optional, authorized, extend_members = [], live_reads = [] }) {
   if (!addition) return true;
   const { extension } = addition;
   if (authorized !== true || typeof addition.epoch !== "string" || !/^[1-9][0-9]*$/.test(addition.epoch) ||
@@ -348,7 +348,7 @@ export function matchesOptionalReads({ addition, required, optional, authorized,
       (Object.hasOwn(extension, "operator_reviewed") && extension.operator_reviewed !== true) ||
       ![extension.operation, extension.resource, extension.purpose, extension.tool, extension.server]
         .every(value => typeof value === "string" && value.trim()) ||
-      [...required, ...(optional ?? [])].some(row => row.member === extension.member &&
+      [...required, ...(optional ?? []), ...live_reads].some(row => row.member === extension.member &&
         row.operation === extension.operation && row.resource === extension.resource))) return false;
   const available = new Set((optional ?? []).map(readScope));
   return addition.missing.every(row => row?.tool && available.delete(readScope(row)));
@@ -404,10 +404,18 @@ function matchesSignIns({ servers, account_targets, addition }, required) {
 // An absent projection is a legacy host. A malformed or incomplete projection
 // must block deployment, even if the host independently reports readiness.
 export function savedSourceSummary(services) {
-  if (!Object.hasOwn(services, "saved_sources")) return undefined;
-  const { saved_sources: rows, required, optional = [], authorized } = services;
+  const { saved_sources: rows, required, optional = [], authorized, live_reads = [] } = services;
+  if (!Array.isArray(live_reads)) return null;
+  if (!Object.hasOwn(services, "saved_sources")) return live_reads.length ? null : undefined;
   if (!Array.isArray(rows)) return null;
-  if (!authorized) return rows.length ? null : undefined;
+  if (!authorized) return rows.length || live_reads.length ? null : undefined;
+  // Live-only scopes always have a saved tool. They cannot be skipped,
+  // applied as a stopped update or used to satisfy a missing plan slot.
+  const live = new Set();
+  for (const row of live_reads) {
+    if (!row || Object.keys(row).length !== 5 || live.has(scopeKey(row))) return null;
+    live.add(scopeKey(row));
+  }
   const startup = new Set(required.map(readScope));
   const remaining = new Map(optional.map(row => [readScope(row), row]));
   const tools = new Set();
@@ -415,13 +423,14 @@ export function savedSourceSummary(services) {
   for (const row of rows) {
     if (!validSavedSource(row) || tools.has(row.tool)) return null;
     const expected = row.operator_reviewed ? remaining : startup;
-    if (!expected.delete(readScope(row))) return null;
+    if (!expected.delete(readScope(row)) && !(row.operator_reviewed &&
+        ["account", "public", "installed"].includes(row.kind) && live.delete(scopeKey(row)))) return null;
     tools.add(row.tool);
     (row.operator_reviewed ? summary.optional : summary.required).push(row);
   }
-  if (startup.size || !matchesSignIns(services, summary.required)) return null;
+  if (live.size || startup.size || !matchesSignIns(services, summary.required)) return null;
   const pins = services.additions_sha256 ?? [];
-  if (!Array.isArray(pins) || pins.length > summary.optional.length ||
+  if (!Array.isArray(pins) || pins.length > summary.optional.length - live_reads.length ||
       (pins.length && remaining.size && !services.addition)) return null;
   // A stopped team can offer only the unconfigured optional scopes for
   // addition. Tool names can change when the host allocates these slots.

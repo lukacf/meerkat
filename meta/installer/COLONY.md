@@ -562,7 +562,10 @@ controls you need are missing or you want a fixed excerpt.
 While the colony runs, you can add **up to 16 reads per member** in total
 across public servers, installed packages and services with sign-in.
 These additions survive restart and leave the saved Guide plan and
-existing schedules unchanged.
+existing schedules unchanged. On restart, check **Saved sources** for
+the member, operation, resource, purpose and tool. A read added from a
+workflow result can appear here even if the original plan had no matching
+slot. Other unconfigured reads remain available for setup.
 Each addition permanently counts toward the limit. To change a public
 server or package read, [retire the read](#retire-a-read-without-stopping)
 and review a new addition. The new read remains optional. Account reads
@@ -643,6 +646,11 @@ not repeat the workflow.
    service with sign-in** and verify the HTTPS address. A kept registry
    address can prefill this form. For Slack, use **Slack channel history**
    if available. Only one Slack read is allowed per destination.
+   You can also type `slack` in **Public keyword** and choose **Use built-in
+   Slack channel history** without sending a search. Keeping the exact
+   `https://mcp.slack.com/mcp` listing opens the same blank registration
+   form when the host offers Slack. Check the app and client IDs, callback
+   URL and `channels:history` scope again in the host review.
 2. For a hosted service or MCP address, enter the read-only operation,
    verified account subject ID and fixed public arguments. If you need
    help finding them, leave the fields empty and use **Find my account

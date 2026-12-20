@@ -2,7 +2,8 @@
 //! receiving the private destination or fetching any of the underlying data.
 use super::{Id, PortableTeam, Result, Serialize};
 use crate::DestinationReads;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Serialize)]
 pub(super) struct SavedSource {
@@ -110,6 +111,33 @@ impl SavedSource {
     }
 }
 
+// Replay supplies only active, validated bindings in approval order. A live
+// binding can fill an existing optional read or introduce its own scope.
+// Only the latter needs a separate declaration alongside the committed plan.
+pub(super) fn additional_live_reads(
+    team: &PortableTeam,
+    live: &[SavedSource],
+) -> Result<Vec<Value>> {
+    if live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declared = team
+        .plan
+        .requirements()?
+        .map(|r| (r.member, &r.access.operation, &r.access.resource, r.purpose))
+        .collect::<BTreeSet<_>>();
+    Ok(live
+        .iter()
+        .filter(|r| !declared.contains(&(&r.member, &r.operation, &r.resource, &r.purpose)))
+        .map(|r| {
+            json!({
+                "member":r.member, "operation":r.operation, "resource":r.resource,
+                "purpose":r.purpose, "tool":r.tool,
+            })
+        })
+        .collect())
+}
+
 pub(super) fn inventory(
     team: &PortableTeam,
     records: &DestinationReads,
@@ -154,8 +182,6 @@ pub(super) fn inventory(
 #[cfg(test)]
 #[test]
 fn live_installation_shows_the_receipt_and_operation_without_call_arguments() -> Result<()> {
-    use serde_json::json;
-
     let receipt = super::ContentDigest::of_bytes(b"installed service");
     let mut row = json!({
         "member":"researcher:main", "operation":"documents.read",
@@ -187,8 +213,6 @@ fn live_installation_shows_the_receipt_and_operation_without_call_arguments() ->
 #[cfg(test)]
 #[test]
 fn live_account_inventory_discloses_only_the_approved_origin_and_read_scope() -> Result<()> {
-    use serde_json::json;
-
     let mut row = json!({
         "member":"researcher:main", "operation":"documents.read",
         "resource":"meeting-notes", "purpose":"research", "tool":"read_notes",

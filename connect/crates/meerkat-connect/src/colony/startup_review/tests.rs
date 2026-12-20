@@ -741,6 +741,8 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
     drop(runtime);
 
     let mut stale = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let original = stale.view(&team, &config)?;
+    assert!(original.get("live_reads").is_none());
     let prior = Box::pin(stale.checked_live_revision(project, &bytes, &config, root)).await?;
     assert_eq!(prior, 0);
     let mut stale_file = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
@@ -781,16 +783,24 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
         )?;
         live.commit(binding).await?;
     }
+    let new_read = live.rows()[1].clone();
     drop(live);
     assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
     drop(runtime);
 
     let stopped = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
     let view = stopped.view(&team, &config)?;
-    assert_eq!(
-        view["addition"]["epoch"],
-        stale.view(&team, &config)?["addition"]["epoch"]
-    );
+    assert_eq!(view["addition"]["epoch"], original["addition"]["epoch"]);
+    for field in ["required", "optional", "local_reads"] {
+        assert_eq!(view[field], original[field]);
+    }
+    // The project-documents binding fills a declared scope. Only the new
+    // scope needs a declaration, with the exact tool assigned by the host.
+    let extra = json!([{
+        "member":"researcher:main", "operation":"documents.read",
+        "resource":"new-live-scope", "purpose":"decision-context", "tool":new_read["tool"]
+    }]);
+    assert_eq!(view["live_reads"], extra);
     // The live inventory changed without altering the generation, epoch
     // or pinned files. Reject a stale planner and an already issued receipt.
     stale.verify_selection(Some(&local.selection), &[])?;
@@ -838,6 +848,7 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0]["resource"], "project-documents");
     assert_eq!(saved[1]["resource"], "new-live-scope");
+    assert_eq!(saved[1]["tool"], new_read["tool"]);
     assert_eq!(saved[0]["origin"], "https://docs.example.org");
     for private in ["private-path", "private-query", "public_arguments"] {
         assert!(!view["saved_sources"].to_string().contains(private));
@@ -913,6 +924,31 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
     let view = reopened.view(&team, &config)?;
     assert!(view["addition"].is_null());
     assert_eq!(view["saved_sources"].as_array().unwrap().len(), 3);
+    assert_eq!(view["live_reads"], extra);
+    assert_eq!(view["optional"], original["optional"]);
+
+    // Retiring the extra scope leaves the declared live binding active.
+    // Neither it nor the pinned file should require a live declaration.
+    {
+        let files = reopened.files(root)?;
+        let host = reopened.deployment(project, &bytes, &config, &files, None)?;
+        let resumed = Box::pin(
+            host.resume_selected(root, &local.selection, |_| panic!("unexpected account")),
+        )
+        .await?;
+        resumed.live_reads.unwrap().retire(new_read).await?;
+    }
+    let retired = Box::pin(Review::open(&team, &bytes, &config, root)).await?;
+    let view = retired.view(&team, &config)?;
+    assert!(view.get("live_reads").is_none());
+    let saved = view["saved_sources"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(
+        saved
+            .iter()
+            .any(|row| row["resource"] == "project-documents")
+    );
+    assert!(saved.iter().all(|row| row["resource"] != "new-live-scope"));
     Ok(())
 }
 
@@ -1212,6 +1248,7 @@ async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<(
     scope["sha256"] = next["destination_sha256"].clone();
     let status = saved.view(&team, &config)?;
     assert_eq!(status["local_reads"], json!([scope]));
+    assert!(status.get("live_reads").is_none());
     assert_eq!(status["optional"].as_array().unwrap().len(), 1);
     assert!(status["optional"][0].get("tool").is_none());
     assert!(status["addition"].is_null());

@@ -293,3 +293,27 @@ test("Quit waits for every pending write, including a slow response body and a f
   assert.equal(changesPending(), false);
   assert.deepEqual(changes, [true, true, true, false]);
 });
+
+test("restart checks new live reads against the roster and saved tool without changing declared or pinned scopes", () => {
+  const member = "reader:main";
+  const declared = { member, operation: "docs.read", resource: "release", purpose: "dates", effect: "read" };
+  const team = JSON.stringify({ roster: [{ identity: member }], requirements: { needs: [], may_request: [declared] } });
+  const file = { portable_team_sha256: "b".repeat(64), portable_team: team };
+  const pinned = { member, operation: "docs.read", resource: "local", purpose: "dates", sha256: "a".repeat(64) };
+  const live = { member, operation: "docs.read", resource: "announcements", purpose: "updates", tool: "slack_2" };
+  const source = { ...live, operator_reviewed: true, kind: "account", origin: "https://mcp.slack.com" };
+  const saved = { ...pinned, operator_reviewed: true, kind: "excerpt", tool: "local_data" };
+  const services = { authorized: true, required: [], optional: [declared, pinned], local_reads: [pinned],
+    live_reads: [live], additions_sha256: [pinned.sha256], saved_sources: [saved, source] };
+  const check = patch => checkColonyStatus({ version: 1, status: "review", review_id: "stopped",
+    sha256: file.portable_team_sha256, team, services: { ...services, ...patch } }, 1, file);
+  assert.ok(check({}));
+  assert.ok(check({ local_reads: [], additions_sha256: [], optional: [declared], saved_sources: [source] }));
+  for (const patch of [{ live_reads: null }, { live_reads: [null] }, { live_reads: [live, live] },
+    { authorized: false }, { optional: [declared, pinned, live] }, { saved_sources: [saved] },
+    { live_reads: [{ ...live, extra: true }] }, { live_reads: [{ ...live, tool: "other" }] },
+    { saved_sources: [saved, { ...source, purpose: "changed" }] },
+    { saved_sources: [saved, { ...source, operator_reviewed: false }] }]) assert.throws(() => check(patch));
+  for (const change of [{ member: "other:main" }, { resource: declared.resource }, { resource: pinned.resource }])
+    assert.throws(() => check({ live_reads: [{ ...live, ...change }], saved_sources: [saved, { ...source, ...change }] }));
+});

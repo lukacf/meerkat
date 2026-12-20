@@ -22,6 +22,7 @@ delete process.env.OPENAI_API_KEY;
 const runningAddition = process.env.COLONY_RUNNING_ADDITION === '1';
 // Opt into three more paid turns on hosts with running Finder support.
 const runningFinder = process.env.COLONY_RUNNING_FINDER === '1';
+const slackSetup = process.env.COLONY_RUNNING_SLACK_SETUP === '1';
 const config = process.platform === 'linux' && !process.env.GITHUB_ACTIONS && process.env.COLONY_LIVE_CONFIG;
 const provider = config ? 'anthropic' : 'openai';
 const model = config ? 'claude-opus-5-5' : 'gpt-6.1-sol';
@@ -319,6 +320,67 @@ async function addRunningRead(page, read, before) {
   return current;
 }
 
+// Exercise an additional scope from a real workflow result. This disposable
+// registration never receives a secret, opens a login or contacts Slack.
+async function checkNewSlackRead(page, prior) {
+  step('Configure a new Slack scope from the completed workflow without signing in');
+  check(prior.live_account_reads && prior.live_slack_available && prior.reads.length === 1);
+  const output = await action(page, 'View results', 'run_results', region(page, 'Recent workflow runs'));
+  // A structured request has its own review. Use a plain result for the
+  // operator's independent addition, without interpreting model prose.
+  const plain = output.outputs.find(row => !row.access_request && !row.proposed_read && !row.missing_read);
+  check(plain && plain.member);
+  const { member } = plain;
+  const panel = dialog(page).getByRole('group', { name: 'Services for ' + member, exact: true });
+  await panel.locator(':scope > summary').click();
+  await label(panel, 'Operation').fill('messages.read');
+  await label(panel, 'Resource').fill('release-updates');
+  await label(panel, 'Purpose').fill('check-dates');
+  await panel.locator("summary").filter({ hasText: /^Find a public server/ }).click();
+  await label(panel, 'Public keyword').fill('slack');
+  await click(panel, 'Use built-in Slack channel history');
+  const form = panel.locator('details[aria-label="Account service setup"]');
+  check(await dropdown(form, 'Source').inputValue() === 'slack');
+  for (const [name, value] of [
+    ['Registered callback port', '3118'], ['Slack app ID', 'AEXAMPLE'], ['Slack client ID', '123.456'],
+    ['Slack workspace ID', 'TWORK'], ['Your Slack member ID', 'UREADER'],
+    ['Public Slack channel ID', 'CNEWS'], ['Message limit (1–100)', '30'],
+  ]) await label(form, name).fill(value);
+  await form.getByRole('checkbox', { name: /I verified the app, account and callback URL/ }).check();
+  const { details } = await action(page, 'Review account read for ' + member, 'add_account_read', form);
+  check(details.member === member && details.url === 'https://mcp.slack.com/mcp' &&
+    details.raw_operation === 'slack_read_channel' && details.slack.browser_prompt &&
+    details.account === 'TWORK:UREADER' && details.arguments_json === '{"channel_id":"CNEWS","limit":30}');
+  const review = region(page, 'Host review');
+  await review.getByText('http://127.0.0.1:3118/mcp/oauth/callback', { exact: true }).waitFor();
+  await review.getByText('channels:history', { exact: true }).waitFor();
+  const saved = await action(page, 'Add account read', 'confirm', review);
+  check(saved.message.includes('Review Slack secret setup'));
+  async function signedOut() {
+    const state = await action(page, 'Refresh', 'controls', region(page, 'Workflows, schedules and access'));
+    const slack = state.reads.find(row => row.tool === details.tool);
+    check(state.reads.length === 2 && state.reads.every(row => !row.active.length) &&
+      slack.identity === member && slack.resource === 'release-updates' && slack.live_account &&
+      slack.account_phase === 'authorization_required' && slack.can_set_slack && slack.slack_prompt);
+    await button(page, 'Review Slack secret setup').waitFor();
+    return state.instance;
+  }
+  check(await signedOut() === prior.instance);
+  step('Restart with the additional scope and verify the protected setup is still pending');
+  await stop(page);
+  await click(page, 'Review restart');
+  const restart = await action(page, 'Review team and services', 'plan');
+  const [live] = restart.services.live_reads;
+  check(restart.sha256 === prior.sha256 && restart.services.ready && restart.services.live_reads.length === 1 &&
+    live.member === member && live.tool === details.tool && live.operation === 'messages.read' &&
+    live.resource === 'release-updates' && live.purpose === 'check-dates' &&
+    restart.services.optional.length === 1 && restart.services.optional[0].resource === 'microsoft-learn');
+  const launch = await action(page, 'Deploy', 'deploy');
+  check(launch.status === 'starting');
+  await button(page, 'Open in Meta Console').waitFor({ timeout: 180000 });
+  check(await signedOut() !== prior.instance);
+}
+
 async function observe(page) {
   const state = await action(page, 'Refresh', 'controls', region(page, 'Workflows, schedules and access'));
   check((runningAddition && state.reads.length === 0 && state.missing_reads?.length === 1) ||
@@ -517,6 +579,7 @@ async function exercise(browser, binary, root) {
     check(removal.details.id === saved.schedule.id);
     const removed = await confirm(page, 'Remove schedule');
     check(!removed.schedules.length && !removed.reads[0].active.length);
+    if (slackSetup) await checkNewSlackRead(page, removed);
     step('Stop the colony and close Forge');
     await stop(page);
     if (!config) {

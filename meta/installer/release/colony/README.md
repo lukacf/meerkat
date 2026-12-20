@@ -480,7 +480,9 @@ upgrade Forge. For a fixed excerpt, use that route too.
 You can add **16 reads per member** while the colony runs, shared across
 all three options below. Each addition permanently uses one name, even
 if you later retire the read. The team keeps its existing schedules and
-the host restores the additions on restart.
+the host restores the additions on restart. Check **Saved sources** for
+each member’s new tools, including reads added from workflow results
+outside the original plan.
 
 To search the public MCP Registry, choose **Find a public server or
 package** if offered. Check the keyword for private details. Each page
@@ -534,6 +536,12 @@ and choose **Add installed read**. Canceling the read leaves the
 installation on disk.
 
 **Service with sign-in**
+
+If the host offers Slack, type `slack` in **Public keyword** and choose
+**Use built-in Slack channel history** to skip the registry search.
+Keeping the exact `https://mcp.slack.com/mcp` address also opens the
+registration form. Verify the app and client IDs, callback URL and
+`channels:history` scope in the host review.
 
 Choose **Add a service with sign-in without stopping**. Select a hosted
 service, an HTTPS MCP service or Slack when offered. Verify the endpoint,

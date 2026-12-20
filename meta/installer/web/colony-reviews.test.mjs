@@ -4558,6 +4558,10 @@ test("live Slack setup offers only the protected prompt and rejects substituted 
   await verifyAccount(ui);
   await ui.click(accountButton);
   assert.ok(ui.button("Add account read"));
+  const registration = ui.document.querySelector('[aria-label="Host review"]').textContent;
+  assert.match(registration, /Slack account · T123:U456 · App A123 · Client 123.456/);
+  assert.ok(registration.includes("http://127.0.0.1:3118/mcp/oauth/callback"));
+  assert.ok(registration.includes("channels:history") && registration.includes("only Slack read"));
   const command = ui.calls.at(-1);
   assert.deepEqual(JSON.parse(command.binding_json), { kind: "slack", slack, account: details.account,
     channel: "C789", limit: 20, confirm: "read" });
@@ -4638,4 +4642,61 @@ test("canceling account setup discards the prior public inspection and its searc
   await ui.click("Cancel");
   assert.ok(!ui.button(liveButton) && !ui.button(addSearch) && ui.button(accountButton).disabled);
   assert.deepEqual(ui.calls.slice(-2), [{ action: "cancel", review_id: review.review_id }, { action: "controls" }]);
+});
+
+const slackListing = { name: "com.slack/slack", version: "1.0", endpoint: "https://mcp.slack.com/mcp" };
+const directSlack = "Use built-in Slack channel history";
+
+test("Slack can open the protected form without sharing a registry keyword or discarding another draft", async t => {
+  const ui = await mount(t, command => {
+    assert.equal(command.action, "controls");
+    return { ...accountSnapshot, registry_remaining: 8 };
+  });
+  const keyword = ".colony-running-registry input";
+  await ui.edit(keyword, "unrelated");
+  assert.ok(!ui.button(directSlack));
+  await ui.edit(keyword, "Slack");
+  await accountField(ui, "Source", "oauth");
+  await accountField(ui, "HTTPS MCP endpoint", accountUrl);
+  assert.ok(!ui.button(directSlack));
+  await accountField(ui, "Source", "");
+  await ui.click(directSlack);
+  assert.ok(ui.document.querySelector(accountSetup).open);
+  assert.equal(ui.document.querySelector(accountSetup + " select").value, "slack");
+  assert.doesNotMatch(ui.text(), /Absolute path to the client secret file/);
+  assert.ok(ui.button(accountButton).disabled);
+  assert.deepEqual(ui.calls.map(c => c.action), ["controls"]);
+});
+
+test("a running colony without stop permission can keep the exact Slack listing for registered setup", async t => {
+  const ui = await mount(t, command => {
+    if (command.action === "controls")
+      return { ...accountSnapshot, registry_remaining: 8, preview_public: true, live_public_reads: true };
+    assert.equal(command.action, "registry");
+    return { registry_remaining: 7, listings: [{ ...slackListing, endpoint: "https://mcp.slack.com/other" }, slackListing] };
+  });
+  await ui.edit(".colony-running-registry input", "slack");
+  await ui.click("Search public registry for “slack”");
+  assert.ok(!ui.text().includes("mcp.slack.com/other"));
+  await ui.click("Keep for setup");
+  const panel = ui.document.querySelector(accountSetup);
+  assert.ok(panel.open && !ui.button("List tools at mcp.slack.com"));
+  assert.equal(panel.querySelector("select").value, "slack");
+  assert.ok([...panel.querySelectorAll("input")].every(field => field.type === "checkbox" ? !field.checked : !field.value));
+  assert.doesNotMatch(ui.text(), /Use Slack channel history during setup/);
+  assert.ok(ui.button(accountButton).disabled);
+  await ui.click("Remove address");
+  assert.equal(ui.document.querySelector(accountSetup + " select").value, "");
+  assert.deepEqual(ui.calls.map(c => c.action), ["controls", "registry"]);
+});
+
+for (const canStop of [false, true]) test(`a reserved Slack slot hides the shortcut and Slack registry lead (stop ${canStop})`, async t => {
+  const ui = await mount(t, command => command.action === "controls"
+    ? { ...accountSnapshot, registry_remaining: 8, live_slack_available: false }
+    : { registry_remaining: 7, listings: [slackListing] }, false, canStop ? () => assert.fail() : undefined);
+  await ui.edit(".colony-running-registry input", "slack");
+  assert.ok(!ui.button(directSlack));
+  await ui.click("Search public registry for “slack”");
+  assert.ok(!ui.button("Keep for setup") && !ui.button(directSlack));
+  assert.ok(ui.document.querySelector(accountSetup + ' option[value="slack"]').disabled);
 });

@@ -517,10 +517,6 @@ fn sending_observation(sent: &WorkOrderRead) -> Result<RelayInput, String> {
     Ok(match sent.state {
         WorkOrderState::Offered => RelayInput::Offer {
             recall: sent.take_back_requested(),
-            expired: sent
-                .terms
-                .offer_expires_at
-                .is_some_and(|at| at <= chrono::Utc::now()),
         },
         WorkOrderState::Accepted => RelayInput::Acceptance {
             handovers: HAND_OVERS_FOLLOWED,
@@ -594,6 +590,9 @@ pub(super) struct CarrierState {
     /// that waits for the carrier to come to rest.
     #[cfg(test)]
     roster_waits_in_flight: std::sync::atomic::AtomicUsize,
+    /// The instant the receiving lookup finishes, for a deadline crossed during that read.
+    #[cfg(test)]
+    pub(super) lookup_finished_at: std::sync::OnceLock<chrono::DateTime<chrono::Utc>>,
     /// A row holds the carrier: a pass does nothing while it is held.
     #[cfg(test)]
     held: AtomicBool,
@@ -1694,7 +1693,22 @@ impl RelayIo<'_> {
                 Ok(match &self.side {
                     None => RelayInput::Outside,
                     Some(side) if side.received.is_some() => RelayInput::Present,
-                    Some(_) => RelayInput::Missing,
+                    Some(_) => {
+                        // The deadline can pass during the lookup. If the row
+                        // withholds terms, the receiving half has no deadline.
+                        let now = chrono::Utc::now();
+                        #[cfg(test)]
+                        let now = self
+                            .host
+                            .carrier
+                            .lookup_finished_at
+                            .get()
+                            .copied()
+                            .unwrap_or(now);
+                        RelayInput::Missing {
+                            expired: self.sent.terms.offer_expires_at.is_some_and(|at| at <= now),
+                        }
+                    }
                 })
             }
             RelayEffect::Inspect => receiving_observation(self.received()?),

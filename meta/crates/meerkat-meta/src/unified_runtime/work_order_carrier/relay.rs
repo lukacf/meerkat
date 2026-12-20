@@ -18,7 +18,6 @@ machine! {
             lifecycle_phase: RelayPhase,
             sending_offer: bool,
             recall: bool,
-            expired: bool,
             found: bool,
             recall_tried: bool,
             recall_refused: bool,
@@ -31,7 +30,6 @@ machine! {
         init(Start) {
             sending_offer = false,
             recall = false,
-            expired = false,
             found = false,
             recall_tried = false,
             recall_refused = false,
@@ -47,11 +45,11 @@ machine! {
             CheckingHolder, Severing, Writing, Settled,
         }
         input RelayInput {
-            Offer { recall: bool, expired: bool },
+            Offer { recall: bool },
             Acceptance { handovers: u64 },
             Outside,
             Present,
-            Missing,
+            Missing { expired: bool },
             Offered,
             Written,
             Refused { facts_unavailable: bool },
@@ -138,12 +136,11 @@ machine! {
         }
 
         transition BeginOffer {
-            on input Offer { recall, expired }
+            on input Offer { recall }
             guard { self.lifecycle_phase == Phase::Start }
             update {
                 self.sending_offer = true;
                 self.recall = recall;
-                self.expired = expired;
             }
             to Looking
             emit Find
@@ -173,26 +170,26 @@ machine! {
 
         // The same four choices apply when replaying a pass after restart.
         transition LostHalf {
-            on input Missing
+            on input Missing { expired }
             guard { self.lifecycle_phase == Phase::Looking && !self.sending_offer }
             to Writing
             emit SeverLost
         }
         transition RecalledBeforeSending {
-            on input Missing
+            on input Missing { expired }
             guard { self.lifecycle_phase == Phase::Looking && self.sending_offer && self.recall }
             to Writing
             emit HonorUnsent
         }
         transition ExpiredBeforeSending {
-            on input Missing
-            guard { self.lifecycle_phase == Phase::Looking && self.sending_offer && !self.recall && self.expired }
+            on input Missing { expired }
+            guard { self.lifecycle_phase == Phase::Looking && self.sending_offer && !self.recall && expired }
             to Writing
             emit ExpireUnsent
         }
         transition NewOffer {
-            on input Missing
-            guard { self.lifecycle_phase == Phase::Looking && self.sending_offer && !self.recall && !self.expired }
+            on input Missing { expired }
+            guard { self.lifecycle_phase == Phase::Looking && self.sending_offer && !self.recall && !expired }
             to Writing
             emit Publish
         }

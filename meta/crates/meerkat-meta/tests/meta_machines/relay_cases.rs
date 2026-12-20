@@ -7,9 +7,9 @@ fn step(owner: &mut OrderRelayMachineAuthority, input: I, expected: E) {
     assert_eq!(owner.apply(input).unwrap().into_effects(), vec![expected]);
 }
 
-fn offer(recall: bool, expired: bool) -> OrderRelayMachineAuthority {
+fn offer(recall: bool) -> OrderRelayMachineAuthority {
     let mut relay = OrderRelayMachineAuthority::new();
-    step(&mut relay, I::Offer { recall, expired }, E::Find);
+    step(&mut relay, I::Offer { recall }, E::Find);
     relay
 }
 
@@ -21,8 +21,8 @@ fn no_receiving_half_and_no_reply_never_attest_a_delivery() {
         (true, false, E::HonorUnsent),
         (true, true, E::HonorUnsent),
     ] {
-        let mut relay = offer(recall, expired);
-        step(&mut relay, I::Missing, effect);
+        let mut relay = offer(recall);
+        step(&mut relay, I::Missing { expired }, effect);
         step(
             &mut relay,
             I::Blocked,
@@ -35,11 +35,11 @@ fn no_receiving_half_and_no_reply_never_attest_a_delivery() {
         );
         assert!(relay.apply(I::Written).is_err());
     }
-    let mut relay = offer(false, false);
-    step(&mut relay, I::Missing, E::Publish);
+    let mut relay = offer(false);
+    step(&mut relay, I::Missing { expired: false }, E::Publish);
     // The pass did not observe a pair. Only a fresh read can report one.
     step(&mut relay, I::Written, E::Complete { carried: false });
-    let mut replay = offer(false, false);
+    let mut replay = offer(false);
     step(&mut replay, I::Present, E::Inspect);
     step(&mut replay, I::Offered, E::ReadSeats);
     step(&mut replay, I::NoRoster, E::Complete { carried: true });
@@ -47,7 +47,7 @@ fn no_receiving_half_and_no_reply_never_attest_a_delivery() {
 
 #[test]
 fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
-    let mut relay = offer(true, true);
+    let mut relay = offer(true);
     step(&mut relay, I::Present, E::Inspect);
     step(&mut relay, I::Offered, E::TakeBack);
     assert!(relay.apply(I::Withdrawn).is_err());
@@ -62,7 +62,7 @@ fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
     step(&mut relay, I::Written, E::Complete { carried: true });
     assert!(relay.apply(I::Written).is_err());
 
-    let mut replay = offer(true, false);
+    let mut replay = offer(true);
     step(&mut replay, I::Present, E::Inspect);
     step(&mut replay, I::Offered, E::TakeBack);
     step(
@@ -90,7 +90,7 @@ fn refusal_requires_a_read_and_cannot_erase_a_racing_accept() {
 
 #[test]
 fn a_seat_withdrawal_must_commit_before_the_decline_and_replay_observes_it() {
-    let mut before = offer(false, false);
+    let mut before = offer(false);
     step(&mut before, I::Present, E::Inspect);
     step(&mut before, I::Offered, E::ReadSeats);
     step(
@@ -103,7 +103,7 @@ fn a_seat_withdrawal_must_commit_before_the_decline_and_replay_observes_it() {
     );
     step(&mut before, I::Written, E::DeclineSeat { receiving: true });
     // The write on the receiving side committed, and the pass stopped.
-    let mut after = offer(false, false);
+    let mut after = offer(false);
     step(&mut after, I::Present, E::Inspect);
     step(&mut after, I::Withdrawn, E::DeclineWithdrawal);
     step(
@@ -120,7 +120,7 @@ fn a_seat_withdrawal_must_commit_before_the_decline_and_replay_observes_it() {
 
 #[test]
 fn a_chain_is_followed_only_after_acceptance_and_reported_from_its_end() {
-    let mut first = offer(false, false);
+    let mut first = offer(false);
     step(&mut first, I::Present, E::Inspect);
     step(&mut first, I::Closed { handed_on: true }, E::Accept);
     step(&mut first, I::Written, E::Complete { carried: true });
@@ -233,14 +233,14 @@ fn order_state_is_read_only_at_the_two_single_order_adapters() {
 
 #[test]
 fn the_pass_replays_a_lapse_in_order_and_never_promotes_a_decline() {
-    let mut outside = offer(false, false);
+    let mut outside = offer(false);
     step(&mut outside, I::Outside, E::Complete { carried: false });
     for (observed, next) in [
         (I::Declined, E::Decline),
         (I::Expired, E::DeclineExpired),
         (I::Lapsed, E::Accept),
     ] {
-        let mut relay = offer(false, false);
+        let mut relay = offer(false);
         step(&mut relay, I::Present, E::Inspect);
         step(&mut relay, observed, next);
         step(&mut relay, I::Written, E::Complete { carried: true });
@@ -292,8 +292,8 @@ fn only_a_completed_pass_or_a_backlog_may_end_the_relay() {
 #[test]
 fn a_roster_wake_belongs_to_the_outstanding_write_only() {
     for facts_unavailable in [true, false] {
-        let mut publish = offer(false, false);
-        step(&mut publish, I::Missing, E::Publish);
+        let mut publish = offer(false);
+        step(&mut publish, I::Missing { expired: false }, E::Publish);
         step(
             &mut publish,
             I::Refused { facts_unavailable },
@@ -306,7 +306,7 @@ fn a_roster_wake_belongs_to_the_outstanding_write_only() {
         );
 
         let refused_recall = || {
-            let mut recall = offer(true, false);
+            let mut recall = offer(true);
             step(&mut recall, I::Present, E::Inspect);
             step(&mut recall, I::Offered, E::TakeBack);
             step(&mut recall, I::Refused { facts_unavailable }, E::Refresh);

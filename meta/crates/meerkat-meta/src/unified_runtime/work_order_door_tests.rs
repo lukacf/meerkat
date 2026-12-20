@@ -4794,6 +4794,42 @@ async fn an_offer_across_whose_time_ran_out_unsent_reads_declined_and_is_offered
     );
 }
 
+/// The offer still has time when the pass begins. The counterpart lookup
+/// returns empty at the deadline. With only a title disclosed, publishing
+/// it then would create a receiving order that could never expire.
+#[tokio::test]
+async fn an_offer_that_expires_during_the_counterpart_lookup_never_crosses() {
+    let mut mobs = TwoMobs::seated().await;
+    mobs.declared.push_str("disclose = [\"title\"]\n");
+    mobs.apply().await;
+    let host = mobs.host.work_order_host();
+    host.hold_the_carrier(true);
+    let (offer, until) = offer_across_until("count the vault", "liaison-offers", 3600);
+    let offered = mobs
+        .at_the_desk("liaison", "liaison-offers", "workgraph_order_offer", offer)
+        .await;
+    assert!(offered.contains("committed"), "the offer across: {offered}");
+    assert_eq!(mobs.sent().await[0].state, meerkat::WorkOrderState::Offered);
+    assert!(chrono::Utc::now() < until);
+    host.carrier
+        .lookup_finished_at
+        .set(until)
+        .expect("first lookup");
+    host.hold_the_carrier(false);
+    host.carry().await;
+
+    let back = &mobs.sent().await[0];
+    assert_eq!(back.state, meerkat::WorkOrderState::Declined, "{back:?}");
+    assert_eq!(
+        last_reason_of(back).map(|reason| reason.code),
+        Some(meerkat::WorkOrderReasonCode::OfferExpired),
+    );
+    assert!(
+        mobs.received().await.is_empty(),
+        "no receiving half was written"
+    );
+}
+
 /// Two mobs whose pair is declared with the line `disclose`, applied; the
 /// liaison offers work across with a description and terms of its own, and
 /// the teller has it pending: the sending half and the receiving half.

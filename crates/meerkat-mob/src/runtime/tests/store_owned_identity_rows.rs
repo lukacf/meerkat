@@ -2811,6 +2811,7 @@ async fn selected_model_update_and_close_leave_nonterminal_operations_running() 
         |builder| builder,
     )
     .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
     let before = spec("alpha", "worker");
     committed(
         mob.create(create_with_spec("create-alpha", before.clone()), ALLOW)
@@ -2872,14 +2873,48 @@ async fn selected_model_update_and_close_leave_nonterminal_operations_running() 
             .fail_operation(&operation, "finished".into())
             .unwrap();
     }
-    mob.update(
-        "edit",
-        before.clone().with_model_override("gpt-5.4"),
-        &spec_digest(&before),
-    )
+    // The actor only tries the session mutation gate. A holder can
+    // outlive the last operation. A pending admission must leave the
+    // row and receipt untouched before retrying the same edit.
+    let edit = before.clone().with_model_override("gpt-5.4");
+    let digest = spec_digest(&before);
+    tokio::time::timeout(STEP, async {
+        loop {
+            match mob.update("edit", edit.clone(), &digest).await {
+                Ok(_) => break,
+                Err(MobError::LifecycleOperationPending { .. }) => {
+                    assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&before));
+                    assert!(
+                        mob.handle
+                            .identity_operation("edit")
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    drop(
+                        adapter
+                            .hold_session_mutation_gate_for_test(&session)
+                            .await
+                            .expect("the original session remains registered"),
+                    );
+                }
+                Err(error) => panic!("edit after operations ended: {error}"),
+            }
+        }
+    })
     .await
-    .unwrap();
-    assert!(mob.seated_dormant("alpha"));
+    .expect("the edit commits once the session gate is free");
+    assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&edit));
+    // A terminal notice accepted before the edit can still be draining.
+    // The committed edit owns the release without any further update.
+    let mut changes = mob.handle.machine_state_changes();
+    tokio::time::timeout(STEP, async {
+        while !mob.seated_dormant("alpha") {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the released member stays seated once prior work drains");
     assert_eq!(mob.session("alpha").await, session);
 }
 

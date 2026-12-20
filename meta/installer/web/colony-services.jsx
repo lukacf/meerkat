@@ -138,7 +138,7 @@ function RegistryListing({ item }) {
 export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false,
   running = false, live = false, livePackages = false, canStop = false, packageSearch = false }) {
   const publicOnly = running && !canStop && !livePackages;
-  const packagesOnly = running && !canStop && !live;
+  const packagesOnly = running && !canStop && !live && !signIn;
   const { keyword = "", listings, fromFinder, next, emptyPage } = registry;
   const [searchNumber, setSearchNumber] = useState(0);
   const finder = packageSearch && packageFinderAvailable(packageSearch.services);
@@ -181,9 +181,9 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
 
   return <details ref={details}>
     <summary>{packageSearch || packagesOnly ? "Find an MCPB package"
-      : running && !publicOnly ? "Find a public server or package" + (live || livePackages ? "" : " before stopping")
-      : signIn ? "Find a service with sign-in" : "Find a public server"}</summary>
-    {publicOnly ? <p>Keeping a result does not contact the server. Only public reads without an account are available here.</p>
+      : running && !publicOnly ? "Find a public server or package" + (live || livePackages || signIn ? "" : " before stopping")
+      : signIn && !live ? "Find a service with sign-in" : "Find a public server"}</summary>
+    {publicOnly ? !signIn && <p>Keeping a result does not contact the server. Only public reads without an account are available here.</p>
       : running && <p>Keeping a result does not contact a server, download a package or stop the colony.
         The host checks whether it can run Node MCPB packages during setup.</p>}
     {signIn && <p>The registry lists addresses. It does not verify sign-in support or your account.
@@ -398,7 +398,7 @@ function SlackAppSetup({ callback }) {
   </details>;
 }
 
-function SlackRead({ draft, change, optional, scope }) {
+function SlackRead({ draft, change, optional, scope, live }) {
   const callback = slackCallback(draft.callback_port);
   return <>
     <h4>Registered Slack app</h4>
@@ -420,15 +420,15 @@ function SlackRead({ draft, change, optional, scope }) {
       and paste the ID starting with U or W below.</p>
     <Field label="Your Slack member ID" value={draft.memberId} placeholder="U456"
       autoCapitalize="none" autoCorrect="off" onChange={memberId => change({ memberId })} />
-    <Field label="Slack client secret setup" value={draft.browser_prompt ? "browser" : "file"}
+    {!live && <Field label="Slack client secret setup" value={draft.browser_prompt ? "browser" : "file"}
       onChange={value => change({ browser_prompt: value === "browser" ? true : undefined, secret_file: undefined })}>
       <option value="browser">Protected browser window</option>
       <option value="file">Private file on the host</option>
-    </Field>
+    </Field>}
     {draft.browser_prompt ? <>
       <p>Choose the channel and message limit first. Review and approve the source before entering a secret.</p>
       {optional
-        ? <p>After deployment, open Service access and choose <strong>Review Slack secret setup</strong>.</p>
+        ? <p>{live ? "After approval" : "After deployment"}, open Service access and choose <strong>Review Slack secret setup</strong>.</p>
         : <p>After approval, set the secret and sign in before choosing <strong>Deploy</strong>.</p>}
       <SlackPrompt />
     </> : <>
@@ -441,7 +441,7 @@ function SlackRead({ draft, change, optional, scope }) {
     <p><code>{slackEndpoint}</code> · <code>{slackOperation}</code></p>
     <SlackScope />
     <p>Members and models can see the channel ID and message limit.
-      {" "}{optional ? "Sign in and grant access separately after deployment." : "Sign in separately after approval."}</p>
+      {" "}{live ? "Sign in and grant access separately." : optional ? "Sign in and grant access separately after deployment." : "Sign in separately after approval."}</p>
     <Field label="Public Slack channel ID" value={draft.channel} placeholder="C123"
       onChange={channel => change({ channel })} />
     <Field label="Message limit (1–100)" inputMode="numeric" value={draft.limit} placeholder="20"
@@ -453,13 +453,13 @@ function SlackRead({ draft, change, optional, scope }) {
   </>;
 }
 
-function Source({ scope, services, draft, replace, optional, selected, registryLead, ...actions }) {
+function Source({ scope, services, draft, replace, optional, selected, registryLead, live = false, ...actions }) {
   const { kind, hosted } = draft;
   const keptPackage = registryLead?.archive_url && packageAllowed(services, optional) ? registryLead : undefined;
   const stalePackage = draft.installed && !currentInstallation(services, scope.tool, draft.installed);
-  const savedSlack = hasSavedSlack(services);
+  const savedSlack = live ? !services.slack : hasSavedSlack(services);
   const lookupUrl = hosted ? draft.endpoint : draft.url;
-  const allowLookup = services.allow_public === true && !services.interrupted && !services.addition?.retry_sha256 &&
+  const allowLookup = (live || services.allow_public === true) && !services.interrupted && !services.addition?.retry_sha256 &&
     !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed;
   const change = patch => replace({ ...draft, confirmed: false, ...patch });
   const selectPublicUrl = (url, finderRequest) => replace({ kind: "public", source: "public", url, finderRequest,
@@ -498,7 +498,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
         : draft.url !== registryLead.endpoint && <p>Clear the current source or endpoint first to use this address.</p>}
     </div>}
     <Field label="Source" value={draft.source} onChange={choose}>
-      <option value="">{optional && !services.addition?.extension ? "Leave unconfigured" : "Choose a source…"}</option>
+      <option value="">{optional && !live && !services.addition?.extension ? "Leave unconfigured" : "Choose a source…"}</option>
       {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
         <option key={i} value={`hosted:${i}`}>{identity.publisher}/{identity.name} {identity.version} · {strategy}</option>)}
       <option value="oauth">MCP service with sign-in</option>
@@ -507,7 +507,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
         <option key={i} value={`profile:${i}`}>{operation} · {endpoint}</option>)}
       {services.allow_public && <option value="public">Public MCP service or registry</option>}
       {packageAllowed(services, optional) && <option value="installed">Local Node MCPB package</option>}
-      <option value="text">Fixed excerpt</option>
+      {!live && <option value="text">Fixed excerpt</option>}
       {!optional && services.allow_report && <option value="report">Local JSON report</option>}
     </Field>
     {kind === "installed" && packageAllowed(services, optional) && <PackageRead draft={draft} change={change} keptPackage={keptPackage}
@@ -531,7 +531,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
     {kind === "public" && <PublicRead {...actions} draft={draft} change={change} services={services} switchToSlack={switchToSlack}
       useSignIn={() => replace({ kind: "oauth", source: "oauth", url: draft.url })}
       selectUrl={selectPublicUrl} />}
-    {kind === "slack" && <SlackRead draft={draft} change={change} optional={optional} scope={scope} />}
+    {kind === "slack" && <SlackRead draft={draft} change={change} optional={optional} scope={scope} live={live} />}
     {(kind === "oauth" || kind === "hosted") && <>
       {hosted ? <p>Endpoint · <code>{draft.endpoint}</code><br />Library SHA-256 <code>{hosted.library_digest}</code></p> : <>
         {services.allow_public && !draft.operation && !draft.account && !draft.args?.length && !draft.confirmed &&
@@ -551,7 +551,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
         {hasPair && draft.args?.length > 0 &&
           <p>Changing the operation or account clears the arguments below.</p>}
         <Field label="Read-only operation on the server" value={draft.operation} onChange={operation => editPair({ operation })} />
-        <p>{optional ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
+        <p>{optional && !live ? "Sign in after deployment." : "Sign in after approval."} Never enter a password or token here.</p>
         <Field label="Verified account subject ID" value={draft.account} onChange={account => editPair({ account })} />
       </>}
     </>}
@@ -566,6 +566,33 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
       <ReadOnlyCheck resource={scope.resource} confirmed={draft.confirmed} change={confirmed => change({ confirmed })} />
     </>}
   </section>;
+}
+
+// Reuse the stopped host’s binding format without carrying over setup
+// privileges, search suggestions or any private sign-in state.
+export function LiveAccount({ scope, services, run, endpoint }) {
+  const { identity: member, operation, resource, purpose } = scope;
+  const read = { member, operation, resource, purpose };
+  const [draft, replace] = useState(() => endpoint && !slackAddress(endpoint)
+    ? { kind: "oauth", source: "oauth", url: endpoint } : {});
+  let binding, error;
+  if (draft.confirmed) {
+    try {
+      [binding] = prepareReads({ ...services, required: [], optional: [read] }, [draft]).bindings;
+    } catch (failure) { error = failure.message; }
+  }
+  return <details aria-label="Account service setup">
+    <summary>Add a service with sign-in without stopping</summary>
+    <p>Review the source first. Then sign in and grant access separately under Service access.
+      An existing member may need a rebuild before it can use the service.</p>
+    <Source live optional scope={read} services={services} draft={draft} replace={replace} run={run} />
+    {error && <p role="alert">{error}</p>}
+    <Action disabled={!binding} onClick={() => {
+      replace({ ...draft, confirmed: false });
+      run({ action: "add_account_read", member, read_operation: operation, resource, purpose,
+        binding_json: JSON.stringify(binding) });
+    }}>Review account read for <bdi>{member}</bdi></Action>
+  </details>;
 }
 
 function Review({ prepared, services, edit, run }) {

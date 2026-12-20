@@ -24,13 +24,24 @@ pub(crate) struct Addition {
 }
 
 fn read(row: &Value) -> Result<Read> {
+    let source = &row["source"];
+    let mcp_server = match (source.get("account"), source.get("server")) {
+        (None, None) => None,
+        (Some(Value::String(_)), Some(server))
+            if source.get("receipt_sha256").is_none()
+                && source.get("public_definition_sha256").is_none() =>
+        {
+            Some(serde_json::from_value(server.clone()).map_err(|_| STALE)?)
+        }
+        _ => return Err(STALE),
+    };
     Ok(Read {
         identity: serde_json::from_value(row["member"].clone()).map_err(|_| STALE)?,
         operation: serde_json::from_value(row["operation"].clone()).map_err(|_| STALE)?,
         resource: serde_json::from_value(row["resource"].clone()).map_err(|_| STALE)?,
         purpose: serde_json::from_value(row["purpose"].clone()).map_err(|_| STALE)?,
         name: serde_json::from_value(row["tool"].clone()).map_err(|_| STALE)?,
-        mcp_server: None,
+        mcp_server,
         public_arguments: serde_json::from_value(row["source"]["public_arguments"].clone())
             .map_err(|_| STALE)?,
     })
@@ -43,15 +54,32 @@ fn project(review: &mut Review, row: Value) -> Result<()> {
     if review.available.iter().any(|r| r.name == read.name) {
         return Err(STALE);
     }
-    let mut source = row["source"].clone();
-    if source.get("receipt_sha256").is_some() {
-        for key in ["member", "operation", "resource", "purpose", "tool"] {
-            source[key] = row[key].clone();
+    if let Some(server) = &read.mcp_server {
+        // Account subjects and client registrations never enter the public
+        // inventory. Status and login go back to the destination's owner.
+        if review
+            .available
+            .iter()
+            .any(|r| r.mcp_server.as_ref() == Some(server))
+        {
+            return Err(STALE);
         }
-        review.installed_reads.insert(read.name.to_string(), source);
     } else {
-        source["server"] = row["tool"].clone();
-        review.public_reads.insert(read.name.to_string(), source);
+        // Only these two kinds have a retirement effect. Keep the entire
+        // account descriptor out of the map used to prepare its review.
+        let mut source = row["source"].clone();
+        if source.get("receipt_sha256").is_some() {
+            for key in ["member", "operation", "resource", "purpose", "tool"] {
+                source[key] = row[key].clone();
+            }
+            review.installed_reads.insert(read.name.to_string(), source);
+        } else if source.get("public_definition_sha256").is_some() {
+            source["server"] = row["tool"].clone();
+            review.public_reads.insert(read.name.to_string(), source);
+        } else {
+            return Err(STALE);
+        }
+        review.live_rows.insert(read.name.to_string(), row);
     }
     review.missing.retain(|r| {
         !(r.identity == read.identity
@@ -59,7 +87,6 @@ fn project(review: &mut Review, row: Value) -> Result<()> {
             && r.resource == read.resource
             && r.purpose == read.purpose)
     });
-    review.live_rows.insert(read.name.to_string(), row);
     review.available.push(read);
     Ok(())
 }
@@ -91,13 +118,22 @@ pub(crate) fn refresh_reads(baseline: &Review, review: &mut Arc<Review>) -> Resu
     Ok(())
 }
 
+pub(super) fn retirable<'a>(review: &'a Review, read: &Read) -> Option<&'a Value> {
+    if !review.allow_public || read.mcp_server.is_some() {
+        return None;
+    }
+    let tool = read.name.as_str();
+    review.live_rows.get(tool).filter(|row| {
+        row["member"] == read.identity.as_str()
+            && row["tool"] == tool
+            && row["source"].get("account").is_none()
+            && row["source"].get("server").is_none()
+            && (review.public_reads.contains_key(tool) || review.installed_reads.contains_key(tool))
+    })
+}
+
 fn retirement_row<'a>(review: &'a Review, identity: &str, tool: &str) -> Result<&'a Value> {
-    selection(review, identity, tool)?;
-    review
-        .live_rows
-        .get(tool)
-        .filter(|row| review.allow_public && row["member"] == identity && row["tool"] == tool)
-        .ok_or(STALE)
+    retirable(review, selection(review, identity, tool)?).ok_or(STALE)
 }
 
 fn retirement_plan(row: &Value) -> Plan<'static> {
@@ -127,11 +163,18 @@ pub(super) async fn retirement(
 
 // A family grant can include the reserved name. Ask Core to interpret each
 // target, even when the operator normally issues single-tool grants.
-fn excludes_tool(grants: &Value, tool: &str) -> bool {
+fn covers(target: &meerkat_core::ToolGrantTarget, row: &Read) -> bool {
+    target.covers(
+        row.name.as_str(),
+        row.mcp_server.as_ref().map(crate::Id::as_str),
+    )
+}
+
+fn excludes_tool(grants: &Value, row: &Read) -> bool {
     grants.as_array().is_some_and(|items| {
         items.iter().all(|g| {
             meerkat_core::ToolGrantTarget::deserialize(&g["target"])
-                .is_ok_and(|target| !target.covers(tool, None))
+                .is_ok_and(|target| !covers(&target, row))
         })
     })
 }
@@ -139,15 +182,20 @@ fn excludes_tool(grants: &Value, tool: &str) -> bool {
 // A member's Core gate also honors grants issued to the serving session.
 // The identity list does not contain those. Ask the same Core owner and
 // reject a changed session instead of applying its answer to a replacement.
-async fn session_unused(host: &Host<'_>, candidate: &Read) -> Result<bool> {
+async fn session_unused(
+    host: &Host<'_>,
+    candidate: &Read,
+) -> Result<Option<meerkat_core::SessionId>> {
     let member =
         meerkat_mobkit::member_comms_id::roster_member_id_for_identity(candidate.identity.as_str());
     let handle = host.runtime.mob_handle();
     let Some(session) = handle.resolve_bridge_session_id(&member).await else {
-        return Ok(!matches!(
-            handle.member_lifecycle_status(&member),
-            Ok(meerkat_mob::MobMemberStatus::Active)
-        ));
+        return match handle.member_lifecycle_status(&member) {
+            Ok(meerkat_mob::MobMemberStatus::Unknown | meerkat_mob::MobMemberStatus::Completed) => {
+                Ok(None)
+            }
+            _ => Err(STALE),
+        };
     };
     let owner = host
         .runtime
@@ -159,39 +207,63 @@ async fn session_unused(host: &Host<'_>, candidate: &Read) -> Result<bool> {
         .ok_or(STALE)?;
     let subject = meerkat_core::ToolGrantSubject::session(session.clone());
     let list = owner
-        .list_tool_grants(&subject, None)
+        .list_tool_grants(&subject, Some(&session))
         .await
         .map_err(|_| STALE)?;
-    Ok(list.unreadable.is_empty()
-        && !list.grants.iter().any(|grant| {
+    // The identity RPC and session lookup can straddle a member rebuild.
+    // Recheck the exact server gate on the serving build, when one exists.
+    if let Some(server) = &candidate.mcp_server
+        && let Some(running) = owner.tool_grant_gate(&session).await
+        && !running.gate.gated_servers.contains(server.as_str())
+    {
+        return Err(STALE);
+    }
+    if !list.unreadable.is_empty()
+        || list.grants.iter().any(|grant| {
             matches!(
                 grant.status,
                 meerkat_runtime::tool_grant::ToolGrantStatus::Active
-            ) && grant.record.target.covers(candidate.name.as_str(), None)
+            ) && covers(&grant.record.target, candidate)
         })
-        && handle.resolve_bridge_session_id(&member).await.as_ref() == Some(&session))
+        || handle.resolve_bridge_session_id(&member).await.as_ref() != Some(&session)
+    {
+        return Err(STALE);
+    }
+    Ok(Some(session))
 }
 
-pub(super) async fn unused_gate(host: &Host<'_>, row: &Value) -> Result<()> {
+pub(super) async fn unused_gate(
+    host: &Host<'_>,
+    row: &Value,
+) -> Result<Option<meerkat_core::SessionId>> {
     let candidate = read(row)?;
     let list = host.grants(&candidate).await?;
+    check_unused(host, &candidate, &list).await
+}
+
+pub(super) async fn check_unused(
+    host: &Host<'_>,
+    candidate: &Read,
+    list: &Value,
+) -> Result<Option<meerkat_core::SessionId>> {
+    const UNAVAILABLE: &str = "The host could not verify an unused Core gate for this read. Refresh the colony and review again.";
     host.check()?;
-    let view = read_view(host.review, &candidate, &list, host.accounts);
+    let view = read_view(host.review, candidate, list, host.accounts);
     if view["gated"] != true
         || view["complete"] != true
-        || !excludes_tool(&list["grants"], candidate.name.as_str())
-        || !tokio::time::timeout(
-            Duration::from_secs(10),
-            Box::pin(session_unused(host, &candidate)),
-        )
-        .await
-        .map_err(|_| STALE)??
+        || !excludes_tool(&list["grants"], candidate)
     {
-        return Err(
-            "The host could not verify an unused Core gate for this read. Refresh the colony and review again.",
-        );
+        return Err(UNAVAILABLE);
     }
-    host.check()
+    let session = tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(session_unused(host, candidate)),
+    )
+    .await
+    .map_err(|_| UNAVAILABLE)?
+    .map_err(|_| UNAVAILABLE)?;
+    host.check()?;
+    Ok(session)
 }
 
 impl Addition {
@@ -321,6 +393,41 @@ mod tests {
     }
 
     #[test]
+    fn retiring_search_preserves_account_without_exposing_a_retirement_review() -> Result<()> {
+        let baseline = Review {
+            allow_public: true,
+            ..Default::default()
+        };
+        let mut search = binding();
+        search["source"]["public_arguments"] = json!({});
+        search["source"]["public_search"] =
+            json!({"parameter":"query","phrases":["Launch","Release notes"]});
+        let mut account = binding();
+        account["tool"] = json!("connect_account_reader_02");
+        account["resource"] = json!("notes");
+        account["source"] = json!({"url":"https://docs.example.org/private/mcp",
+            "server":"account_reader_02","account":"private-subject",
+            "raw_operation":"read","public_arguments":{"document":"brief"}});
+        let before = projection(&baseline, vec![search.clone(), account.clone()], 2)?;
+        assert_eq!(before.live_rows.len(), 1);
+        assert_eq!(
+            retirement_row(&before, "reader:main", "connect_live_reader_01")?,
+            &search
+        );
+        let after = projection(&baseline, vec![account], 3)?;
+        assert!(after.live_rows.is_empty());
+        assert!(after.public_reads.is_empty());
+        for review in [&before, &after] {
+            let read = selection(review, "reader:main", "connect_account_reader_02")?;
+            let view = read_view(review, read, &Value::Null, None);
+            assert!(view.get("can_retire").is_none());
+            assert!(!view.to_string().contains("private-subject"));
+            assert!(retirement_row(review, "reader:main", read.name.as_str()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retirement_review_binds_the_entire_source_and_consumes_the_decision() {
         let row = binding();
         let mut commands = Commands::default();
@@ -443,7 +550,12 @@ mod tests {
 
     #[test]
     fn live_binding_requires_known_targets_that_do_not_cover_the_tool() {
-        let unused = |target: Value| excludes_tool(&json!([{"target":target}]), "fixed_read");
+        let candidate = read(&json!({
+            "member":"research:main","operation":"docs.read","resource":"notes",
+            "purpose":"research","tool":"fixed_read","source":{"public_arguments":{}}
+        }))
+        .unwrap();
+        let unused = |target: Value| excludes_tool(&json!([{"target":target}]), &candidate);
         assert!(!unused(json!({"kind":"tool","name":"fixed_read"})));
         assert!(!unused(
             json!({"kind":"family","family":"builtin","names":["other","fixed_read"]})
@@ -452,7 +564,46 @@ mod tests {
         assert!(!unused(json!({"kind":"unknown"})));
         assert!(unused(json!({"kind":"tool","name":"other"})));
         assert!(unused(json!({"kind":"mcp_server","server":"elsewhere"})));
-        assert!(excludes_tool(&json!([]), "fixed_read"));
-        assert!(!excludes_tool(&Value::Null, "fixed_read"));
+        assert!(excludes_tool(&json!([]), &candidate));
+        assert!(!excludes_tool(&Value::Null, &candidate));
+    }
+
+    #[test]
+    fn identity_and_session_checks_include_whole_server_and_alias_grants() {
+        let candidate = read(&json!({
+            "member":"research:main","operation":"docs.read","resource":"notes",
+            "purpose":"research","tool":"alias",
+            "source":{"account":"subject","server":"documents","public_arguments":{}}
+        }))
+        .unwrap();
+        for (target, blocked) in [
+            (json!({"kind":"mcp_server","server":"documents"}), true),
+            (
+                json!({"kind":"mcp_server","server":"documents","tools":["other","alias"]}),
+                true,
+            ),
+            (
+                json!({"kind":"mcp_server","server":"documents","tools":["raw"]}),
+                false,
+            ),
+            (
+                json!({"kind":"mcp_server","server":"elsewhere","tools":["alias"]}),
+                false,
+            ),
+            (
+                json!({"kind":"family","family":"builtin","names":["alias"]}),
+                true,
+            ),
+            (json!({"kind":"tool","name":"alias"}), true),
+        ] {
+            assert_eq!(
+                covers(&serde_json::from_value(target.clone()).unwrap(), &candidate),
+                blocked
+            );
+            assert_eq!(
+                excludes_tool(&json!([{"target":target}]), &candidate),
+                !blocked
+            );
+        }
     }
 }

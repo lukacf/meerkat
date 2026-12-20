@@ -707,6 +707,120 @@ async def test_optional_account_refresh_reports_local_state_before_any_grant(tmp
         await plan.close()
 
 
+@skipUnless("MEERKAT_TEST_COLONY_HOST" in os.environ, "requires the native colony host")
+async def test_running_account_read_requires_separate_sign_in_and_grant(tmp_path):
+    home = tmp_path.resolve()
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]), None,
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    team = _team()
+    scope = {"member": "editor:main", "read_operation": "documents.read",
+             "resource": "release-calendar", "purpose": "check-dates"}
+    missing = {"identity": scope["member"], "operation": scope["read_operation"],
+               "resource": scope["resource"], "purpose": scope["purpose"]}
+    binding = {"kind": "oauth", "url": "https://calendar.invalid/private/mcp",
+               "account": "reviewed-account", "operation": "calendar_read",
+               "public_arguments": {"calendar": "release-week"}, "confirm": "read"}
+    addition = {**scope, "binding_json": json.dumps(binding)}
+    instance = exited = None
+
+    async def command(action, **fields):
+        return await client.control(team.digest, {"action": action, **fields}, instance)
+
+    async def stop():
+        nonlocal instance
+        assert (await command("stop"))["status"] == "stopped"
+        assert await asyncio.to_thread(exited.wait, 10)
+        instance = None
+
+    async def check_signed_out(details):
+        controls = await command("controls")
+        assert controls["missing_reads"] == [] and controls["public_read_tools"] == []
+        assert not controls["runs"] and not controls["schedules"]
+        row, = controls["reads"]
+        assert {key: row[key] for key in missing} == missing
+        assert row["live_account"] and row["account_phase"] == "authorization_required"
+        assert row["gated"] and row["complete"] and not row["active"]
+        assert row["origin"] == "https://calendar.invalid" and row["server"] == details["server"]
+        assert row["tool"] == details["tool"] and row["public_arguments"] == binding["public_arguments"]
+        assert row["target"] == {"kind": "mcp_server", "server": row["server"], "tools": [row["tool"]]}
+        assert "can_verify_inputs" not in row and "can_retire" not in row
+        assert binding["account"] not in json.dumps(controls) and "/private/mcp" not in json.dumps(controls)
+        read = {"identity": row["identity"], "tool": row["tool"]}
+        for wrong in ({"identity": "research:main"}, {"tool": row["server"]}):
+            assert "error" in await command("review", operation="account", **{**read, **wrong})
+        for operation in ("grant", "verify_inputs", "respawn"):
+            assert "error" in await command("review", operation=operation, **read)
+        # Review local readiness only. Never confirm a login or contact the service.
+        for operation in ("account", "login"):
+            offer = await command("review", operation=operation, **read)
+            assert offer["details"]["read"] == row
+            assert "message" in await command("cancel", review_id=offer["review_id"])
+        assert (await command("controls"))["reads"] == [row]
+        return row
+
+    plan = await client.plan(team)
+    try:
+        preview = (await plan.setup({"action": "prepare", "bindings": [
+            {"kind": "text", "text": "Launch on Friday."}, {"kind": "skip"}]}))["result"]
+        await plan.setup({"action": "authorize", "review_id": preview["review_id"],
+                          "destination_sha256": preview["destination_sha256"], "confirm": team.project})
+        base, = plan.services["saved_sources"]
+        exited = await plan.deploy(str(uuid4()))
+        original = await _running(client, team.digest, exited)
+        instance = original["instance"]
+        before = await command("controls")
+        assert before["live_account_reads"] is True and before["missing_reads"] == [missing]
+        assert before["reads"] == []
+        for wrong in ({"purpose": "other"}, {"binding_json": json.dumps({**binding, "confirm": "login"})}):
+            assert "error" in await command("add_account_read", **{**addition, **wrong})
+        cancelled = await command("add_account_read", **addition)
+        assert "message" in await command("cancel", review_id=cancelled["review_id"])
+        stale = await command("add_account_read", **addition)
+        assert stale["review_id"] != cancelled["review_id"]
+        assert "error" in await command("confirm", review_id=cancelled["review_id"])
+        assert "error" in await command("confirm", review_id=stale["review_id"])
+        review = await command("add_account_read", **addition)
+        details = review["details"]
+        assert details["deployment"] and details["server"] != details["tool"]
+        assert details == {**scope, "operation": "add_account_read", "deployment": details["deployment"],
+                           "tool": details["tool"], "server": details["server"], "session": details["session"],
+                           "url": binding["url"], "account": binding["account"], "raw_operation": binding["operation"],
+                           "arguments_json": '{"calendar":"release-week"}'}
+        pending = await command("controls")
+        assert pending["reads"] == [] and pending["missing_reads"] == [missing]
+        assert "message" in await command("confirm", review_id=review["review_id"])
+        assert "error" in await command("confirm", review_id=review["review_id"])
+        assert "error" in await command("add_account_read", **addition)
+        row = await check_signed_out(details)
+        assert (await client.control(team.digest, {"action": "status"}))["instance"] == original["instance"]
+        await stop()
+
+        restored = await client.plan(team)
+        try:
+            services = restored.services
+            assert services["ready"] and services["destination_sha256"] == preview["destination_sha256"]
+            assert not services["additions_sha256"] and services["addition"] is None
+            assert services["saved_sources"] == [base, {
+                "kind": "account", "operator_reviewed": True, "member": scope["member"], "tool": row["tool"],
+                "operation": scope["read_operation"], "resource": scope["resource"], "purpose": scope["purpose"],
+                "origin": row["origin"]}]
+            for private in (binding["account"], "/private/mcp", binding["operation"], "release-week"):
+                assert private not in json.dumps(services)
+            exited = await restored.deploy(str(uuid4()))
+            running = await _running(client, team.digest, exited)
+            instance = running["instance"]
+            assert instance != original["instance"] and running["generation"] == original["generation"]
+            restored_row = await check_signed_out(details)
+            assert _read_bindings([restored_row]) == _read_bindings([row])
+            assert "error" in await command("add_account_read", **addition)
+        finally:
+            await restored.close()
+    finally:
+        if instance is not None:
+            await stop()
+        await plan.close()
+
+
 @skipUnless("MEERKAT_TEST_COLONY_LIVE_CONFIG" in os.environ, "requires live model access")
 async def test_packaged_workflow_reaches_both_results(tmp_path):
     config = Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"])

@@ -3,6 +3,7 @@
 //! then rechecks it at confirmation. A private build additionally requires
 //! the original pending approval that Meta holds for its exact bytes.
 
+mod accounts;
 mod live;
 mod packages;
 pub(super) use live::refresh_reads;
@@ -52,6 +53,11 @@ pub(super) enum Request {
         operation: super::Id,
         inventory_id: Uuid,
     },
+    LookupAccount {
+        url: String,
+        confirm: String,
+    },
+    AddAccountRead(Box<accounts::Addition>),
     AddPublicRead(Box<live::Addition>),
     AddInstalledRead(Box<packages::Addition>),
     RetireLiveRead {
@@ -183,6 +189,8 @@ struct Pending {
     offered: Instant,
     request: Request,
     details: Value,
+    // Keep Meta's generation-specific rebuild target off the wire.
+    rebuild_target: Option<String>,
     // A changed account or pending sign-in must invalidate the decision.
     // Only its phase crosses the operator channel.
     account: Option<Box<meerkat::HostMcpAuthStatus>>,
@@ -194,7 +202,11 @@ impl Pending {
     }
 
     fn validate<'a>(self, plan: Plan<'a>) -> Result<Effect<'a>> {
-        if self.expired() || plan.details != self.details || plan.account != self.account {
+        if self.expired()
+            || plan.details != self.details
+            || plan.account != self.account
+            || plan.effect.rebuild_target() != self.rebuild_target.as_deref()
+        {
             return Err(STALE);
         }
         Ok(plan.effect)
@@ -209,12 +221,13 @@ struct Plan<'a> {
 }
 
 enum Effect<'a> {
+    AddAccountRead(Value),
     AddPublicRead(Value),
     AddInstalledRead(Value),
     RetireLiveRead(Value),
     Grant(&'a Read, GrantWindow),
     Revoke(&'a Read, ToolGrantId),
-    Respawn(&'a Read, String),
+    Respawn(&'a Read, String, String),
     Account(&'a super::Id, AccountAction),
     VerifyInputs(&'a super::Id),
     RunOnce(&'a ReviewedWorkflow, Value),
@@ -222,18 +235,29 @@ enum Effect<'a> {
     Remove(ScheduleId, ScheduleRevision),
 }
 
+impl Effect<'_> {
+    fn rebuild_target(&self) -> Option<&str> {
+        match self {
+            Self::Respawn(_, _, target) => Some(target),
+            _ => None,
+        }
+    }
+}
+
 impl Commands {
     // A directory lookup must never replace a review or withdraw a Meta hold.
     fn registry(&mut self, review: &Review) -> Option<&mut Window> {
         // An expired offer may still need cleanup on the decision path.
         // Leave it in place without blocking unrelated directory searches.
-        (review.allow_public
-            && self.pending.as_ref().is_none_or(Pending::expired)
+        (review.allow_public && self.review_available()).then_some(&mut self.registry)
+    }
+
+    fn review_available(&self) -> bool {
+        self.pending.as_ref().is_none_or(Pending::expired)
             && self
                 .publication
                 .as_deref()
-                .is_none_or(publication::Holding::expired))
-        .then_some(&mut self.registry)
+                .is_none_or(publication::Holding::expired)
     }
 
     pub(super) async fn execute_package(
@@ -273,6 +297,7 @@ impl Commands {
             id,
             offered: Instant::now(),
             request,
+            rebuild_target: plan.effect.rebuild_target().map(str::to_owned),
             details: plan.details,
             account: plan.account,
         });
@@ -355,7 +380,17 @@ impl Commands {
                 host.check()?;
                 let mut controls = host.controls().await?;
                 self.registry_controls(host.review, &mut controls);
+                if self.review_available() {
+                    accounts::controls(host, &mut controls);
+                }
                 Ok(controls)
+            }
+            Request::LookupAccount { url, confirm } => {
+                host.check()?;
+                if !self.review_available() {
+                    return Err(STALE);
+                }
+                Box::pin(accounts::lookup(host, &url, &confirm)).await
             }
             Request::Discover { url, confirm } => {
                 host.check()?;
@@ -396,6 +431,7 @@ impl Commands {
                     Effect::AddPublicRead(_)
                         | Effect::AddInstalledRead(_)
                         | Effect::RetireLiveRead(_)
+                        | Effect::AddAccountRead(_)
                 ) {
                     self.packages.clear();
                     self.registry.clear_live();
@@ -406,7 +442,8 @@ impl Commands {
             request => {
                 if matches!(
                     request,
-                    Request::AddPublicRead(_)
+                    Request::AddAccountRead(_)
+                        | Request::AddPublicRead(_)
                         | Request::AddInstalledRead(_)
                         | Request::RetireLiveRead { .. }
                 ) && self.registry(host.review).is_none()
@@ -492,13 +529,19 @@ fn read_view(review: &Review, row: &Read, list: &Value, accounts: Option<&Accoun
     let mut view = operator::report(row);
     view["tool"] = json!(row.name);
     view["server"] = json!(row.mcp_server);
-    if review.allow_public && review.live_rows.contains_key(row.name.as_str()) {
+    if live::retirable(review, row).is_some() {
         view["can_retire"] = json!(true);
     }
     if let (Some(accounts), Some(server)) = (accounts, row.mcp_server.as_ref())
         && let Ok(origin) = accounts.origin(server)
     {
         view["origin"] = json!(origin);
+    }
+    if let Some(server) = row.mcp_server.as_ref()
+        && let Some(live) = &review.live_reads
+        && live.http_read(server).is_some()
+    {
+        view["live_account"] = json!(true);
     }
     if let Some(installed) = review.installed_reads.get(row.name.as_str()) {
         view["installed_read"] = installed.clone();
@@ -776,6 +819,7 @@ impl<'a> Host<'a> {
         packages: &packages::Packages,
     ) -> Result<Plan<'a>> {
         let mut plan = match request {
+            Request::AddAccountRead(add) => Box::pin(add.review(self)).await?,
             Request::AddInstalledRead(add) => Box::pin(add.review(self, packages)).await?,
             Request::AddPublicRead(add) => Box::pin(add.review(self, registry)).await?,
             Request::RetireLiveRead { identity, tool } => {
@@ -853,6 +897,14 @@ impl<'a> Host<'a> {
         let (summary, effect) = match operation {
             Operation::Grant { grant_window } => {
                 check_grants(operation, &view)?;
+                if view["live_account"] == true {
+                    let status = self.accounts.ok_or(STALE)?.status(http()?).await?;
+                    if status.phase != meerkat::HostMcpAuthPhase::Authorized {
+                        return Err("Sign in to the reviewed account before granting access.");
+                    }
+                    account = Some(Box::new(status));
+                    view["session"] = json!(live::check_unused(self, row, &list).await?);
+                }
                 let summary = match grant_window {
                     GrantWindow::TenMinutes => {
                         "Grant this member ten minutes of access to the selected read."
@@ -879,15 +931,23 @@ impl<'a> Host<'a> {
             Operation::Respawn {} => {
                 check_grants(operation, &view)?;
                 http()?;
+                let identity = if view["live_account"] == true {
+                    Some(
+                        self.rpc("meta/status_identity", json!({"identity":row.identity}))
+                            .await?,
+                    )
+                } else {
+                    None
+                };
                 let status = self
                     .rpc("meta/member_status", json!({"member_id":row.identity}))
                     .await?;
-                let session =
-                    operator::idle_session(&status).ok_or("Wait until the member is idle.")?;
+                let (session, target) =
+                    accounts::rebuild(row.identity.as_str(), &status, identity.as_ref())?;
                 view["session"] = json!(session);
                 (
                     "Rebuild the idle member on its current session. This can interrupt new work.",
-                    Effect::Respawn(row, session.to_owned()),
+                    Effect::Respawn(row, session, target),
                 )
             }
             Operation::Login {}
@@ -957,6 +1017,11 @@ impl<'a> Host<'a> {
 
     async fn apply(&self, effect: Effect<'_>) -> Result<String> {
         let message = match effect {
+            Effect::AddAccountRead(row) => {
+                let live = self.review.live_reads.as_ref().ok_or(STALE)?;
+                Box::pin(live.commit(row)).await.map_err(|_| "The account read could not be confirmed. Refresh the colony before retrying.")?;
+                return Ok("Account read saved for the next member build. Sign in and review access separately. A running member may need a rebuild.".into());
+            }
             Effect::AddPublicRead(row) | Effect::AddInstalledRead(row) => {
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
                 Box::pin(live.commit(row)).await.map_err(|_| "The live addition could not be confirmed. Refresh the colony before retrying.")?;
@@ -974,7 +1039,24 @@ impl<'a> Host<'a> {
                         operator::grant_request_for(row, window),
                     )
                     .await?;
-                return grant_receipt(row, window, &result);
+                let mut receipt = grant_receipt(row, window, &result)?;
+                if let Some(server) = &row.mcp_server {
+                    // The grant has already committed. A slow or unavailable
+                    // observation must never turn it into a failed decision.
+                    let running = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        accounts::serving_gate(self, row),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(note) = accounts::attachment_note(server.as_str(), running.as_ref())
+                    {
+                        receipt.push(' ');
+                        receipt.push_str(note);
+                    }
+                }
+                return Ok(receipt);
             }
             Effect::Revoke(row, id) => {
                 let result = self
@@ -986,10 +1068,8 @@ impl<'a> Host<'a> {
                 check_revocation(row, &id, &result)?;
                 "Revoked this direct grant."
             }
-            Effect::Respawn(row, session) => {
-                let result = self
-                    .rpc("meta/respawn", json!({"identity":row.identity}))
-                    .await?;
+            Effect::Respawn(row, session, target) => {
+                let result = self.rpc("meta/respawn", json!({"identity":target})).await?;
                 if result["identity"] != row.identity.as_str()
                     || result["session_id"] != session
                     || !result["generation"].is_u64()
@@ -1073,6 +1153,9 @@ fn grant_receipt(row: &Read, window: GrantWindow, result: &Value) -> Result<Stri
         GrantWindow::TwentyFourHours => "24 hours",
     };
     let message = match result["applies"].as_str() {
+        // A grant can open an already installed gate while the reviewed
+        // server still needs to be mounted by the next member build.
+        Some("now") if row.mcp_server.is_some() => return Ok(format!("Granted for {duration}.")),
         Some("now") => "Ask again in a new turn.",
         Some("not_mounted") => "The member does not have this tool mounted.",
         Some("at_next_build") => "Access takes effect on the next member build.",

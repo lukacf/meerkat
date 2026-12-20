@@ -4180,3 +4180,192 @@ test("a local release sends only the chosen bytes and provenance for this runnin
   assert.ok(!JSON.stringify(calls).includes("private-name") && ui.text().includes("Local archive copy"));
   assert.ok(button("Launch once to list tools").disabled);
 });
+
+const hostedPin = { identity: { publisher: "example", name: "minutes", version: "1" },
+  strategy: "remote", library_digest: "a".repeat(64) };
+const accountUrl = "https://minutes.example/mcp";
+const accountSnapshot = { ...controls, reads: [], missing_reads: [missing], live_account_reads: true,
+  live_slack_available: true, hosted: [{ hosted: hostedPin, endpoint: accountUrl }] };
+const accountDetails = { deployment: "digest", operation: "add_account_read", ...packageScope, tool: "calendar",
+  server: "events", session: null, url: accountUrl, raw_operation: "get_minutes", arguments_json: "{}", account: "subject" };
+const accountSetup = '[aria-label="Account service setup"]';
+const accountButton = "Review account read for " + missing.identity;
+
+function accountField(ui, name, value) {
+  const label = [...ui.document.querySelectorAll(accountSetup + " label")].find(node => node.firstChild.textContent === name);
+  assert.ok(label, name);
+  return ui.edit(label.querySelector("input, select"), value);
+}
+
+function verifyAccount(ui) {
+  return act(async () => ui.document.querySelector(accountSetup + " input[type=checkbox]").click());
+}
+
+test("live account discovery, binding, sign-in and grant stay separate before a rebuild", async t => {
+  let current = accountSnapshot;
+  const source = { ...accountRead, ...missing, complete: true, gated: true, live_account: true, public_arguments: {} };
+  const saved = { ...source, account_phase: "authorization_required" };
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return current;
+    if (command.action === "lookup_account") return { url: accountUrl, account: "subject", operations: ["get_minutes"] };
+    if (command.action === "add_account_read") return { ...review, review_id: "binding", details: accountDetails };
+    if (command.action === "review") return { ...review, review_id: command.operation, details: {
+      ...review.details, operation: command.operation, read: command.operation === "grant"
+        ? { ...source, session: "member-session" } : saved,
+    } };
+    if (command.action === "confirm") {
+      const row = command.review_id === "binding" ? saved : { ...saved, account_phase: "authorized",
+        running_build: true, active: command.review_id === "grant" ? [grant] : [] };
+      current = { ...current, missing_reads: [], reads: [row] };
+      return { message: command.review_id === "grant" ? "Applies at next build." : "Saved." };
+    }
+    assert.fail(command.action);
+  });
+  const { calls, button, click, text } = ui;
+  await accountField(ui, "Source", "oauth");
+  await accountField(ui, "HTTPS MCP endpoint", accountUrl);
+  await accountField(ui, "Type “sign in minutes.example” to confirm", "sign in minutes.example");
+  await click("Sign in and list tools");
+  assert.deepEqual(calls.at(-1), { action: "lookup_account", url: accountUrl, confirm: "sign in minutes.example" });
+  await accountField(ui, "Available operations", "get_minutes");
+  await click("Fill account and operation");
+  assert.ok(button(accountButton).disabled && !button("Review 10-minute grant"));
+  await verifyAccount(ui);
+  await click(accountButton);
+  const { binding_json, ...command } = calls.at(-1);
+  assert.deepEqual(command, { action: "add_account_read", ...packageScope });
+  assert.deepEqual(JSON.parse(binding_json), { kind: "oauth", url: accountUrl, operation: "get_minutes",
+    account: "subject", public_arguments: {}, confirm: "read" });
+  assert.match(text(), /Account · subject/);
+  assert.ok(!button("Review sign-in"));
+  await click("Add account read");
+  assert.ok(button("Review sign-in") && !button("Review 10-minute grant"));
+  await click("Review sign-in");
+  await click("Sign in");
+  await click("Review 10-minute grant");
+  await click("Grant access");
+  assert.match(text(), /Applies at next build/);
+  assert.ok(button("Review member rebuild"));
+  assert.deepEqual(calls.filter(c => c.action === "confirm").map(c => c.review_id), ["binding", "login", "grant"]);
+});
+
+test("live hosted reads compare the exact pin, endpoint, scope and fixed inputs before offering approval", async t => {
+  const details = { ...accountDetails, hosted: hostedPin };
+  const ui = await mount(t, command => command.action === "controls" ? accountSnapshot : { ...review, details });
+  await accountField(ui, "Source", "hosted:0");
+  await accountField(ui, "Read-only operation on the server", details.raw_operation);
+  await accountField(ui, "Verified account subject ID", details.account);
+  await verifyAccount(ui);
+  await ui.click(accountButton);
+  const command = ui.calls.at(-1);
+  assert.deepEqual(JSON.parse(command.binding_json).hosted, hostedPin);
+  assert.ok(ui.button("Add account read"));
+  for (const change of [{ hosted: { ...hostedPin, strategy: "different" } }, { url: accountUrl + "/other" },
+    { member: "other" }, { raw_operation: "other" }, { arguments_json: '{"extra":true}' },
+    { account: "other" }, { secret: "extra" }, { session: {} }]) {
+    assert.throws(() => checkedReview({ ...review, details: { ...details, ...change } }, command, accountSnapshot));
+  }
+  assert.throws(() => checkedReview({ ...review, details }, command, { ...accountSnapshot, live_account_reads: false }));
+});
+
+test("live Slack setup offers only the protected prompt and rejects substituted registrations", async t => {
+  const slack = { app_id: "A123", client_id: "123.456", callback_port: 3118, browser_prompt: true };
+  const details = { ...accountDetails, url: "https://mcp.slack.com/mcp", raw_operation: "slack_read_channel",
+    account: "T123:U456", slack, arguments_json: '{"channel_id":"C789","limit":20}' };
+  let current = { ...accountSnapshot, live_account_reads: false };
+  const ui = await mount(t, command => command.action === "controls" ? current : { ...review, details });
+  assert.ok(!ui.button(accountButton));
+  current = { ...accountSnapshot, live_slack_available: false };
+  await ui.click("Refresh");
+  assert.ok(ui.document.querySelector(accountSetup + ' option[value="slack"]').disabled);
+  current = accountSnapshot;
+  await ui.click("Refresh");
+  await accountField(ui, "Source", "slack");
+  assert.doesNotMatch(ui.text(), /Private file on the host|Absolute path to the client secret file/);
+  for (const [label, value] of [["Registered callback port", "3118"], ["Slack app ID", "A123"],
+    ["Slack client ID", "123.456"], ["Slack workspace ID", "T123"], ["Your Slack member ID", "U456"],
+    ["Public Slack channel ID", "C789"], ["Message limit (1–100)", "20"]]) await accountField(ui, label, value);
+  await verifyAccount(ui);
+  await ui.click(accountButton);
+  assert.ok(ui.button("Add account read"));
+  const command = ui.calls.at(-1);
+  assert.deepEqual(JSON.parse(command.binding_json), { kind: "slack", slack, account: details.account,
+    channel: "C789", limit: 20, confirm: "read" });
+  for (const change of [{ client_id: "different" }, { secret_file: "/secret" }, { browser_prompt: false }]) {
+    assert.throws(() => checkedReview({ ...review, details: { ...details, slack: { ...slack, ...change } } },
+      command, accountSnapshot));
+  }
+});
+
+test("a stale live grant review clears account controls until the host confirms sign-in again", async t => {
+  const row = { ...signedIn, live_account: true };
+  const snapshot = { ...controls, reads: [row] };
+  const offer = { ...review, details: { ...review.details, read: { ...accountRead, complete: true, gated: true,
+    live_account: true, session: "member-session", account_phase: "reauth_required" } } };
+  const ui = await mount(t, command => command.action === "controls" ? snapshot : offer);
+  await ui.click("Review 10-minute grant");
+  assert.ok(!ui.button("Grant access") && !ui.button("Review 10-minute grant"));
+  assert.match(ui.text(), /Refresh to check the current account/);
+  await ui.click("Refresh");
+  assert.ok(ui.button("Review 10-minute grant"));
+  assert.deepEqual(ui.calls.map(command => command.action), ["controls", "review", "controls"]);
+});
+
+test("retirement checks the exact public search and never offers to retire an account route", async t => {
+  const source = { ...publicSource, public_search: routeSearch };
+  const row = { ...livePublic, public_read: { ...livePublic.public_read, public_search: routeSearch } };
+  const account = { ...accountRead, live_account: true, gated: true, complete: true, can_retire: true };
+  let reads = [account];
+  const { click, button, document, calls, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...accountSnapshot, reads };
+    if (command.action === "retire_live_read") return { ...retirement, details: { ...retirement.details, source } };
+    return { message: "Canceled." };
+  });
+  assert.ok(!button("Review retirement"));
+  assert.throws(() => checkedReview(retirement, retire, { ...accountSnapshot, reads }));
+  reads = [{ ...account, active: [grant] }];
+  await click("Refresh");
+  assert.doesNotMatch(text(), /before reviewing retirement/);
+  reads = [row];
+  await click("Refresh");
+  for (const changed of [publicSource, { ...source, public_search: { ...routeSearch, phrases: ["Changed"] } }]) {
+    assert.throws(() => checkedReview({ ...retirement, details: { ...retirement.details, source: changed } },
+      retire, { ...accountSnapshot, reads }));
+  }
+  await click("Review retirement");
+  assert.deepEqual([...document.querySelectorAll('[aria-label="Host review"] ol li')].map(li => li.textContent),
+    routeSearch.phrases);
+  await click("Cancel");
+  assert.deepEqual(calls.slice(-3), [retire, { action: "cancel", review_id: retirement.review_id }, { action: "controls" }]);
+});
+
+test("canceling account setup discards the prior public inspection and its search approval", async t => {
+  const ui = await mount(t, command => {
+    switch (command.action) {
+      case "controls": return { ...searchSnapshot, ...accountSnapshot };
+      case "registry": return { registry_remaining: 7, listings: [runningLead] };
+      case "discover": return mapListing;
+      case "inspect": return inspected;
+      case "add_account_read": return { ...review, details: { ...accountDetails, url: runningLead.endpoint } };
+      case "cancel": return { message: "Canceled." };
+      default: assert.fail(command.action);
+    }
+  });
+  await inspectLive(ui);
+  await ui.click(addSearch);
+  await ui.edit(searchName, "query");
+  await ui.edit(searchPhrases, routeSearch.phrases.join("\n"));
+  await verifyRead(ui);
+  assert.ok(!ui.button(liveButton).disabled);
+  await accountField(ui, "Read-only operation on the server", accountDetails.raw_operation);
+  await accountField(ui, "Verified account subject ID", accountDetails.account);
+  await verifyAccount(ui);
+  await ui.click(accountButton);
+  const command = ui.calls.at(-1);
+  assert.equal(command.action, "add_account_read");
+  assert.ok(!JSON.stringify(command).includes("Road works"));
+  assert.ok(ui.button("Add account read") && !ui.button("Add public read"));
+  await ui.click("Cancel");
+  assert.ok(!ui.button(liveButton) && !ui.button(addSearch) && ui.button(accountButton).disabled);
+  assert.deepEqual(ui.calls.slice(-2), [{ action: "cancel", review_id: review.review_id }, { action: "controls" }]);
+});

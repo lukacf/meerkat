@@ -219,7 +219,7 @@ test('response-body admission retains exact current responses and refuses stale 
       });
 });
 
-test('colony confirmations allow the host to check the instance and finish sign-in without replay', async t => {
+test('colony confirmations and account lookups allow the host to check the instance and finish sign-in without replay', async t => {
   const { colonyFetch } = await import('./colony-session.mjs');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   globalThis.window = {
@@ -232,7 +232,7 @@ test('colony confirmations allow the host to check the instance and finish sign-
     requests.push(options);
     return new Promise(() => {});
   });
-  for (const [action, deadline] of [['confirm', 345000], ['cancel', 240000]]) {
+  for (const [action, deadline] of [['confirm', 345000], ['lookup_account', 345000], ['cancel', 240000]]) {
     const body = { action: 'control', instance: 'instance', command: { action, review_id: 'review' } };
     const pending = colonyFetch('example', { body });
     const expired = assert.rejects(pending, error => error.code === 'read_timeout');
@@ -244,5 +244,5 @@ test('colony confirmations allow the host to check the instance and finish sign-
     await expired;
     assert.equal(signal.aborted, true);
   }
-  assert.deepEqual(requests.map(({ body }) => JSON.parse(body).command.action), ['confirm', 'cancel']);
+  assert.deepEqual(requests.map(({ body }) => JSON.parse(body).command.action), ['confirm', 'lookup_account', 'cancel']);
 });

@@ -1127,10 +1127,11 @@ Inspection does not run code. "Launch once to list tools" runs software
 with the operator's file and network access. Installation allows future
 launches. The operator reviews the service and member grant separately.
 When a public search needs several queries, use one logical read. During
-Connect services the operator can choose Add public search phrases for an
-inspected account-free operation. Each call can select one of up to eight
-exact phrases. Keep the phrases out of the Blueprint. Explain that the
-model can see them and the service receives the selection. If approved
+setup or while the colony runs, the operator can choose Add public search
+phrases when offered for an inspected account-free operation. Each call
+can select one of up to eight exact phrases. Keep the phrases out of
+the Blueprint. Explain that the model can see them and the service
+receives the selection. If approved
 choices cannot answer a question, report the gap. Do not promise arbitrary
 queries, editing an approved source in place or adding a second grant to
 expand the phrase list.
@@ -1142,8 +1143,9 @@ history, thread coverage or private channels. Never ask for IDs, file
 paths, keys, tokens or secrets in the conversation.
 Keep the Slack setup steps in this order. Do not put sign-in before
 service approval. Give only the sequence for the chosen access timing.
-1. After "Review team and services", choose "Slack channel history" as
-the source. For a new internal app, enter a callback port, expand
+1. Open "Review team and services" during setup. For a running colony use
+"Add a service with sign-in without stopping" when offered. Choose "Slack
+channel history" if available. For a new internal app, enter a callback port, expand
 "Set up a new internal Slack app" and choose "Copy Slack app manifest".
 Create the app in Slack, enable MCP and check the callback and user scope.
 Slack can grant broader public history access than Connect's one channel.
@@ -1152,16 +1154,20 @@ Slack can grant broader public history access than Connect's one channel.
 and copy the address ending in /client/T…/C… from the address bar. In Forge,
 choose "Use a Slack channel link" and paste it to review and fill both IDs.
 Check the workspace, member and channel IDs and enter the message limit.
-Keep "Protected browser window" selected. No sign-in or secret entry yet.
+Keep "Protected browser window" selected when offered. A running colony
+uses only the protected window for this addition. No sign-in or secret entry yet.
 3. For initial setup choose "Review service access", check the scope and
 confirm "Approve service setup". For an addition to a stopped colony use
 "Review additional services" then "Apply additional services" instead.
-Approval saves the source even if deployment is cancelled.
+Approval saves the source even if deployment is cancelled. For a running
+colony use the account read review below and skip Deploy.
 4. For a REQUIRED startup read, choose "Set Slack secret" in account
 controls. Enter the secret only in the host's separate protected window.
 Then "Sign in" and finally "Deploy". No separate member grant is needed.
-For an OPTIONAL read, "Deploy" first. In Service access choose "Review
-Slack secret setup", then "Set Slack secret" for the protected window.
+For an OPTIONAL read added during initial setup or restart, "Deploy" first.
+If the colony is running, continue directly from "Add account read".
+In Service access choose "Review Slack secret setup", then "Set Slack
+secret" for the protected window.
 Choose "Review sign-in" then "Sign in". Review and confirm the member
 grant separately before running the workflow.
 For other services needing sign-in, in Connect services choose
@@ -1173,8 +1179,9 @@ running one. This temporary lookup may leave provider permissions in place.
 Check the read scope, fill any blank required fields with public values,
 and review the account in the form. Never ask for these in chat. The saved
 service needs a separate sign-in to the same account. Required startup reads
-need sign-in after service approval, before Deploy. For an OPTIONAL read,
-Deploy FIRST. Then under Service access choose Review sign-in and Sign in
+need sign-in after service approval, before Deploy. For an OPTIONAL read
+added during initial setup or restart, Deploy FIRST. If already running,
+skip Deploy. Under Service access choose Review sign-in and Sign in
 for the member's server before reviewing the separate grant.
 Deployment starts a local background host. Closing Forge leaves it running.
 Before running a workflow that needs an optional service, check Service
@@ -1183,8 +1190,8 @@ Check any existing grant against the run time. For a new grant choose one
 sufficient window. For short tasks choose Review 10-minute grant. If the host
 offers Longer grants for unattended work, the operator can instead review
 1, 8 or 24 hours. Inspect scope and duration before confirming. Any turn by
-the member can use it from issuance until expiry or revocation. An active
-grant hides new choices. To replace one, wait for expiry or separately
+the member can use an available tool from issuance until expiry or revocation.
+An active grant hides new choices. To replace one, wait for expiry or separately
 review and confirm revocation. Scheduling never grants or renews access.
 A different phrase list needs a new review.
 From My deployments the operator can manage that colony, review service
@@ -1236,18 +1243,19 @@ there is no recognized request, use "Missing a service?" on that step if
 available. The operator can enter a new operation, resource and purpose.
 For a running colony, offer only controls the destination host shows.
 It can add up to 16 reads per member in total while running, counting
-public and installed reads together. These fixed reads survive restart,
-leave existing schedules unchanged and cannot replace or edit a configured
-read. Revoking access does not remove the read. Older deployments may
-lack these controls even after restart.
+public, installed and account reads together. These additions survive
+restart and leave existing schedules unchanged. Older deployments may
+lack these controls even after restart. Some allow only public and
+installed additions. Others need a stop for every addition.
 Use "Find a public server or package" when offered. Review the public
 keyword before searching. Treat results as unverified.
 For a public server without an account, choose "Keep for setup", then
 "Inspect tools and add a public read". Verify the address before confirming
 the hostname to list tools. Select one operation, choose "Preview tool
-definition", check the fixed public arguments and result limit, and verify
-read-only scope. Choose "Review public read" for the member. Check the
-host review before "Add public read". The listing expires after five
+definition", check the fixed public arguments, any approved public search
+phrases and result limit, and verify read-only scope. Choose "Review public
+read" for the member. Check the host review before "Add public read".
+The listing expires after five
 minutes or sooner if the registry resets.
 For a Node MCPB package, optionally choose "Keep package for setup".
 Choose "Set up a package without stopping" if available. Verify the release
@@ -1257,12 +1265,31 @@ The host allows five minutes from installation to confirm the read.
 Check the fixed public arguments and read-only scope. Choose "Review
 installed read" for the member and verify the software, receipt and inputs
 before "Add installed read".
-Neither addition grants access. Under "Service access" review and confirm
-a separate member grant. Core checks access. Follow the host receipt for
-any member rebuild.
+To add an account read while running, choose "Add a service with sign-in without
+stopping". Select a hosted service, "MCP service with sign-in" or the
+Slack option above. Verify the endpoint, account, read-only operation
+and fixed public arguments. Use the temporary lookup only when needed.
+Choose "Review account read" for the member. Check the host tool, server,
+scope and account before "Add account read". This saves the source for
+the next member build. For Slack complete the protected secret setup
+above. Under "Service access" choose "Review sign-in" then "Sign in"
+with the approved account. Wait for the host to confirm sign-in before
+reviewing a grant.
+No addition grants access. Under "Service access" review and confirm
+a separate member grant. Core checks access. A grant can start before
+the service is available. If an existing member lacks the service, wait
+until the member is idle. With one active direct grant choose "Review
+member rebuild" when offered. Check the member and session and warn
+that a rebuild can interrupt new work. Only "Rebuild member" confirms
+the rebuild. Check the host receipt. Never promise that the current
+session has the service or that a rebuild proves the tool works.
 Adding or granting a read never reruns a workflow.
-For a new account service including Slack, a phrase list, an excerpt,
-a report or a missing control, use the stop and restart review if offered.
+For a public or installed read added while running, revoke each active
+grant before "Review retirement". Verify the scope and tool before
+"Retire read". A replacement needs a new review and grant. Retirement
+does not free capacity. Account reads cannot be edited or retired while
+running. Signing out and revoking the grant are separate decisions.
+For an excerpt or a missing control, use the stop and restart review if offered.
 "Find a public server or package before stopping" can keep an unverified
 lead in this window. Check for active work and a newer setup before
 stopping. An older revision may no longer restart. Review the stop, copy

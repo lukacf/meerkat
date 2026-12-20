@@ -2,6 +2,7 @@
 //! Core gates on every build. A durable binding can only fill an unused name.
 //! Neither replay nor publication grants access to the member.
 
+mod guidance;
 mod store;
 
 use store::Event;
@@ -9,7 +10,8 @@ use store::Event;
 use super::{
     PortableTeam,
     destination::{
-        DestinationReads, InstalledReadSource, ReadPermits, live_adapter, validate_retired_source,
+        DestinationReads, HttpBinding, InstalledReadSource, ReadPermits, SlackSecretSource,
+        live_account, live_adapter, validate_retired_source,
     },
     local::Result,
     selection::ContentDigest,
@@ -18,6 +20,7 @@ use crate::embedded::{
     Id, LiveCatalog, ReadIntent, ReadPlan, ReadResolver, ServiceAccess, SnapshotCatalog,
     SnapshotScope,
 };
+use crate::provisioning::slack::{SlackRegistration, requires_registration};
 use meerkat_core::SessionId;
 use serde_json::{Value, json};
 use std::{
@@ -37,6 +40,26 @@ pub(super) fn names(member: &str) -> Vec<String> {
     (1..=16)
         .map(|i| format!("connect_live_{prefix}_{i:02}"))
         .collect()
+}
+
+// Server routes never occupy a tool slot. In particular, the alias must
+// not be gated both as a local tool and as a server operation.
+pub(super) fn account_names(member: &str) -> impl Iterator<Item = (String, String)> {
+    names(member).into_iter().map(|name| {
+        let suffix = &name["connect_live_".len()..];
+        (
+            format!("connect_account_{suffix}"),
+            format!("connect_remote_{suffix}"),
+        )
+    })
+}
+
+type Registration = SlackRegistration<SlackSecretSource>;
+
+struct Accounts {
+    routes: BTreeMap<Id, Arc<HttpBinding>>,
+    slack_reserved: bool,
+    slack: Option<Registration>,
 }
 
 fn declaration(member: &str, access: &ServiceAccess, purpose: &Id) -> Value {
@@ -74,7 +97,12 @@ struct CheckedScope {
 
 struct Binding {
     scope: CheckedScope,
-    adapter: Arc<SnapshotCatalog>,
+    route: Route,
+}
+
+enum Route {
+    Local(Arc<SnapshotCatalog>),
+    Account(Arc<HttpBinding>, Option<Registration>),
 }
 
 struct Registry {
@@ -84,20 +112,30 @@ struct Registry {
     members: BTreeMap<String, Member>,
     events: Vec<Event>,
     active: Vec<(Value, Binding)>,
+    accounts: Option<Accounts>,
 }
 
 impl Registry {
-    fn new(team: &PortableTeam, existing: &DestinationReads) -> Result<Self> {
+    fn new(team: &PortableTeam, existing: &DestinationReads, accounts: bool) -> Result<Self> {
         let project = existing.project().clone();
         if team.definition.id.as_str() != project.as_str() {
             return Err(INVALID.into());
         }
         let mut reserved = BTreeSet::new();
+        if accounts {
+            reserved.insert(guidance::NAME.to_owned());
+        }
         let mut members = BTreeMap::new();
         for spec in &team.roster {
             let member = spec.identity.as_str();
             let tools = names(member);
             if tools.iter().any(|name| !reserved.insert(name.clone())) {
+                return Err(CONFLICT.into());
+            }
+            if accounts
+                && account_names(member)
+                    .any(|(server, tool)| !reserved.insert(server) || !reserved.insert(tool))
+            {
                 return Err(CONFLICT.into());
             }
             members.insert(
@@ -160,6 +198,14 @@ impl Registry {
             members,
             events: Vec::new(),
             active: Vec::new(),
+            accounts: accounts.then(|| Accounts {
+                routes: BTreeMap::new(),
+                slack_reserved: existing
+                    .http_reads()
+                    .values()
+                    .any(|r| requires_registration(r.read.identity().server_url())),
+                slack: None,
+            }),
         })
     }
 
@@ -215,12 +261,28 @@ impl Registry {
 
     fn check(&self, row: &Value) -> Result<Binding> {
         let field = |key: &str| row[key].as_str().ok_or(INVALID);
-        let scope = self.check_scope(
+        let mut scope = self.check_scope(
             field("member")?,
             field("operation")?,
             field("resource")?,
             field("purpose")?,
         )?;
+        if row["source"].get("account").is_some() {
+            let accounts = self.accounts.as_ref().ok_or(INVALID)?;
+            let (server, tool) = self.next_account(scope.member.as_str())?;
+            if field("tool")? != tool || row["source"]["server"].as_str() != Some(server.as_str()) {
+                return Err(INVALID.into());
+            }
+            let (binding, registration) = live_account(row)?;
+            if registration.is_some() && accounts.slack_reserved {
+                return Err(CONFLICT.into());
+            }
+            scope.tool = tool;
+            return Ok(Binding {
+                scope,
+                route: Route::Account(Arc::new(binding), registration),
+            });
+        }
         if field("tool")? != scope.tool {
             return Err(INVALID.into());
         }
@@ -230,7 +292,10 @@ impl Registry {
             self.permits.clone(),
             self.installed_source.clone(),
         )?;
-        Ok(Binding { scope, adapter })
+        Ok(Binding {
+            scope,
+            route: Route::Local(adapter),
+        })
     }
 
     // A later stopped-file declaration may now fill the same scope. Check
@@ -269,26 +334,49 @@ impl Registry {
         Ok(())
     }
 
-    fn publish(&mut self, row: Value, binding: Binding) -> Result<()> {
+    fn next_account(&self, member: &str) -> Result<(String, String)> {
+        let used = self.members.get(member).ok_or(INVALID)?.used;
+        account_names(member)
+            .nth(used)
+            .ok_or_else(|| INVALID.into())
+    }
+
+    fn publish(&mut self, row: Value, mut binding: Binding) -> Result<()> {
         let scope = &binding.scope;
         let member = self.members.get_mut(scope.member.as_str()).ok_or(INVALID)?;
-        let project = self.project.clone();
-        let identity = scope.member.clone();
-        let access = scope.access.clone();
-        let purpose = scope.purpose.clone();
-        let adapter = binding.adapter.clone();
-        let resolve = Arc::new(move |session: &SessionId| {
-            adapter.operator_reviewed(ReadIntent {
-                project: &project,
-                member: &identity,
-                session,
-                access: &access,
-                purpose: &purpose,
-            })
-        });
-        member
-            .catalog
-            .append(&scope.tool, scope.access.clone(), resolve)?;
+        match &mut binding.route {
+            Route::Local(adapter) => {
+                let project = self.project.clone();
+                let identity = scope.member.clone();
+                let access = scope.access.clone();
+                let purpose = scope.purpose.clone();
+                let adapter = adapter.clone();
+                let resolve = Arc::new(move |session: &SessionId| {
+                    adapter.operator_reviewed(ReadIntent {
+                        project: &project,
+                        member: &identity,
+                        session,
+                        access: &access,
+                        purpose: &purpose,
+                    })
+                });
+                member
+                    .catalog
+                    .append(&scope.tool, scope.access.clone(), resolve)?;
+            }
+            Route::Account(route, registration) => {
+                let accounts = self.accounts.as_mut().ok_or(INVALID)?;
+                let server = route.read.request().server;
+                if accounts.routes.contains_key(&server) {
+                    return Err(CONFLICT.into());
+                }
+                if let Some(registration) = registration.take() {
+                    accounts.slack_reserved = true;
+                    accounts.slack = Some(registration);
+                }
+                accounts.routes.insert(server, route.clone());
+            }
+        }
         member.bound.insert(scope.access.clone());
         member.used += 1;
         if let Some(request) = &scope.declaration {
@@ -300,6 +388,9 @@ impl Registry {
 
     fn withdraw(&mut self, index: usize) -> Result<()> {
         let (_, binding) = self.active.get(index).ok_or(INVALID)?;
+        let Route::Local(adapter) = &binding.route else {
+            return Err(INVALID.into());
+        };
         let scope = &binding.scope;
         let member = self.members.get_mut(scope.member.as_str()).ok_or(INVALID)?;
         let snapshot = SnapshotScope {
@@ -309,9 +400,9 @@ impl Registry {
             purpose: scope.purpose.clone(),
             operator_reviewed: true,
         };
-        member.catalog.retire(&scope.tool, &scope.access, || {
-            binding.adapter.revoke(&snapshot)
-        })?;
+        member
+            .catalog
+            .retire(&scope.tool, &scope.access, || adapter.revoke(&snapshot))?;
         member.bound.remove(&scope.access);
         member
             .retired
@@ -344,7 +435,28 @@ impl LiveReads {
         team: &PortableTeam,
         existing: &DestinationReads,
     ) -> Result<Self> {
-        let mut registry = Registry::new(team, existing)?;
+        Self::restore(store, generation, team, existing, false).await
+    }
+
+    /// Open the account-capable generation. Only select this mode when
+    /// the complete reviewed profile includes the reserved MCP gates.
+    pub async fn open_with_accounts(
+        store: SqliteStore,
+        generation: Uuid,
+        team: &PortableTeam,
+        existing: &DestinationReads,
+    ) -> Result<Self> {
+        Self::restore(store, generation, team, existing, true).await
+    }
+
+    async fn restore(
+        store: SqliteStore,
+        generation: Uuid,
+        team: &PortableTeam,
+        existing: &DestinationReads,
+        accounts: bool,
+    ) -> Result<Self> {
+        let mut registry = Registry::new(team, existing, accounts)?;
         let events = store::load(&store, generation).await?;
         // Store validation has already paired each retirement with exactly
         // one earlier binding and proved that no name was used twice.
@@ -370,6 +482,85 @@ impl LiveReads {
             generation,
             registry: RwLock::new(registry),
         })))
+    }
+
+    /// Only generations with separately reserved MCP server gates support accounts.
+    pub fn supports_accounts(&self) -> bool {
+        self.0.registry.read().is_ok_and(|r| r.accounts.is_some())
+    }
+
+    /// An immutable route selected by its destination-assigned server name.
+    pub fn http_read(&self, server: &Id) -> Option<Arc<HttpBinding>> {
+        self.0
+            .registry
+            .read()
+            .ok()?
+            .accounts
+            .as_ref()?
+            .routes
+            .get(server)
+            .cloned()
+    }
+
+    pub(super) fn member_http(&self, member: &str) -> Option<Vec<Arc<HttpBinding>>> {
+        let registry = self.0.registry.read().ok()?;
+        registry.members.get(member)?;
+        Some(
+            registry
+                .accounts
+                .as_ref()?
+                .routes
+                .values()
+                .filter(|route| route.member.as_str() == member)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// A base route, including a legacy Slack route, owns this slot.
+    pub fn slack_available(&self) -> bool {
+        self.0.registry.read().is_ok_and(|registry| {
+            registry
+                .accounts
+                .as_ref()
+                .is_some_and(|accounts| !accounts.slack_reserved)
+        })
+    }
+
+    /// A reviewed live Slack app only. A base registration remains with
+    /// the original destination owner and prevents a live replacement.
+    pub fn slack_registration(&self) -> Option<SlackRegistration<SlackSecretSource>> {
+        let registry = self.0.registry.read().ok()?;
+        let registration = registry.accounts.as_ref()?.slack.as_ref()?;
+        Some(SlackRegistration {
+            profile: registration.profile.clone(),
+            settings: registration.settings.clone(),
+        })
+    }
+
+    /// Select a fresh server and published alias for one account-backed
+    /// operation. No account is contacted or registered by this preview.
+    pub fn preview_account(
+        &self,
+        member: &str,
+        operation: &str,
+        resource: &str,
+        purpose: &str,
+        mut source: Value,
+    ) -> Result<Value> {
+        let registry = self.0.registry.read().map_err(|_| UNCONFIRMED)?;
+        let (server, tool) = registry.next_account(member)?;
+        if !source.is_object() || source.get("server").is_some() || source.get("account").is_none()
+        {
+            return Err(INVALID.into());
+        }
+        source["server"] = json!(server);
+        let row = json!({
+            "member":member, "operation":operation, "resource":resource,
+            "purpose":purpose, "tool":tool, "source":source
+        });
+        registry.check(&row)?;
+        Ok(row)
     }
 
     pub(crate) fn catalog(&self, member: &str) -> Option<LiveCatalog> {
@@ -454,7 +645,8 @@ impl LiveReads {
         .await
     }
 
-    /// Permanently withdraw this exact live binding across all sessions.
+    /// Permanently withdraw a public or installed read across all sessions.
+    /// An MCP account route cannot be withdrawn through the local catalog.
     /// The old name remains occupied. A subsequent read requires a new
     /// review and a fresh gate. The host handles grant reviews separately.
     pub async fn retire(&self, row: Value) -> Result<()> {
@@ -463,7 +655,9 @@ impl LiveReads {
             let index = registry
                 .active
                 .iter()
-                .position(|(active, _)| active == &row)
+                .position(|(active, binding)| {
+                    active == &row && matches!(&binding.route, Route::Local(_))
+                })
                 .ok_or(INVALID)?;
             (registry.events.clone(), index)
         };
@@ -511,6 +705,185 @@ mod tests {
             "public_arguments":{"query":"Meerkat"}, "public_definition_sha256":"a".repeat(64),
             "public_result_kib":16
         })
+    }
+
+    #[tokio::test]
+    async fn hosted_routes_share_the_append_order_and_require_the_original_pin_and_server()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (team, existing) = setup()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let pin = crate::hosted_read::candidates()?
+            .into_iter()
+            .find(|pin| pin.resolve().is_ok_and(|url| !requires_registration(&url)))
+            .ok_or(INVALID)?;
+        let account = json!({
+            "hosted":pin, "raw_operation":"search_docs",
+            "account":"test-reader", "public_arguments":{"query":"Meerkat"}
+        });
+        let preview = |live: &LiveReads| {
+            live.preview_account(MEMBER, "docs.read", "guides", "research", account.clone())
+        };
+        let legacy = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+        assert!(!legacy.supports_accounts() && !legacy.slack_available());
+        assert!(preview(&legacy).is_err());
+        let live =
+            LiveReads::open_with_accounts(store.clone(), generation, &team, &existing).await?;
+        let stale = preview(&live)?;
+        let mut search = source();
+        search["public_arguments"] = json!({"locale":"en"});
+        search["public_search"] =
+            json!({"parameter":"query","phrases":["Release notes", "Setup guide"]});
+        let public = live.preview(
+            MEMBER,
+            "documents.read",
+            "project-documents",
+            "decision-context",
+            search.clone(),
+        )?;
+        live.commit(public.clone()).await?;
+        assert!(live.commit(stale).await.is_err());
+        let route = preview(&live)?;
+        let (server, alias) = account_names(MEMBER).nth(1).ok_or(INVALID)?;
+        let server = Id::new(server)?;
+        assert_eq!(route["source"]["server"], json!(server));
+        assert_eq!(route["tool"], alias);
+        assert!(live.http_read(&server).is_none());
+        for key in ["server", "tool", "library_digest"] {
+            let mut bad = route.clone();
+            match key {
+                "server" => bad["source"]["server"] = json!("different"),
+                "tool" => bad["tool"] = json!(names(MEMBER)[1]),
+                _ => bad["source"]["hosted"]["library_digest"] = json!("0".repeat(64)),
+            }
+            assert!(live.commit(bad.clone()).await.is_err());
+            let other = Uuid::new_v4();
+            let original = Event::Add(public.clone());
+            store::append(&store, other, &[], original.clone()).await?;
+            store::append(&store, other, &[original], Event::Add(bad)).await?;
+            assert!(
+                LiveReads::open_with_accounts(store.clone(), other, &team, &existing)
+                    .await
+                    .is_err()
+            );
+        }
+        live.commit(route.clone()).await?;
+        assert!(preview(&live).is_err());
+        assert!(live.retire(route.clone()).await.is_err());
+        assert_eq!(live.revision(), 2);
+        assert_eq!(store::load(&store, generation).await?.len(), 2);
+        live.retire(public).await?;
+        let next = live.preview(MEMBER, "docs.read", "other", "research", search)?;
+        assert_eq!(next["tool"], names(MEMBER)[2]);
+        live.commit(next.clone()).await?;
+        assert!(
+            LiveReads::open(store.clone(), generation, &team, &existing)
+                .await
+                .is_err()
+        );
+        let restored =
+            LiveReads::open_with_accounts(store.clone(), generation, &team, &existing).await?;
+        assert_eq!(restored.revision(), 4);
+        assert_eq!(restored.rows(), vec![route.clone(), next]);
+        assert!(restored.retire(route.clone()).await.is_err());
+        let binding = restored.http_read(&server).ok_or(INVALID)?;
+        assert_eq!(binding.member.as_str(), MEMBER);
+        assert_eq!(binding.read.identity().server_url(), pin.resolve()?);
+        assert_eq!(binding.read.server().tool_names["search_docs"], alias);
+        assert_eq!(
+            json!(binding.read.public_arguments()),
+            account["public_arguments"]
+        );
+        // A valid event checksum alone cannot retire an account binding.
+        let prior = store::load(&store, generation).await?;
+        store::append(&store, generation, &prior, Event::retirement(&route)?).await?;
+        assert!(
+            LiveReads::open_with_accounts(store, generation, &team, &existing)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slack_registration_is_single_browser_only_and_published_after_commit() -> Result<()> {
+        use crate::provisioning::slack::{ENDPOINT, OPERATION};
+        let root = tempfile::tempdir()?;
+        let (team, existing) = setup()?;
+        let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = Uuid::new_v4();
+        let live =
+            LiveReads::open_with_accounts(store.clone(), generation, &team, &existing).await?;
+        let source = json!({
+            "url":ENDPOINT,"account":"T1:U2","raw_operation":OPERATION,
+            "public_arguments":{"channel_id":"C1","limit":10},
+            "slack":{"app_id":"A1","client_id":"12.34","callback_port":3118,"browser_prompt":true}
+        });
+        let preview = |source| {
+            live.preview_account(
+                MEMBER,
+                "messages.history",
+                "project-channel",
+                "research",
+                source,
+            )
+        };
+        for key in [
+            "server",
+            "missing",
+            "file",
+            "extra",
+            "operation",
+            "url",
+            "arguments",
+        ] {
+            let mut bad = source.clone();
+            match key {
+                "server" => bad["server"] = json!("client-choice"),
+                "missing" => {
+                    bad.as_object_mut().unwrap().remove("slack");
+                }
+                "file" => {
+                    bad["slack"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("browser_prompt");
+                    bad["slack"]["secret_file"] = json!("/private/input");
+                }
+                "extra" => bad["public_result_kib"] = json!(16),
+                "operation" => bad["raw_operation"] = json!("other"),
+                "url" => bad["url"] = json!("https://mcp.slack.com/other"),
+                _ => bad["public_arguments"]["limit"] = json!(101),
+            }
+            assert!(preview(bad).is_err(), "{key}");
+        }
+        let row = preview(source.clone())?;
+        assert!(live.slack_available());
+        assert!(live.slack_registration().is_none());
+        live.commit(row.clone()).await?;
+        let restored = LiveReads::open_with_accounts(store, generation, &team, &existing).await?;
+        for current in [live, restored] {
+            assert!(!current.slack_available());
+            let registration = current.slack_registration().ok_or(INVALID)?;
+            assert_eq!(registration.settings, SlackSecretSource::BrowserPrompt);
+            assert_eq!(
+                json!(registration.profile.setup().server),
+                row["source"]["server"]
+            );
+            assert!(
+                current
+                    .preview_account(
+                        MEMBER,
+                        "messages.history",
+                        "second-channel",
+                        "research",
+                        source.clone()
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

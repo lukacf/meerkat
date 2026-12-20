@@ -36,6 +36,8 @@ use std::{
 /// tool grant, including when Meta rebuilds the member after a restart.
 pub struct HostReads {
     http: Vec<HttpRead>,
+    #[cfg(feature = "colony-host")]
+    pub(super) account_auth: Option<Arc<dyn meerkat_mcp::McpAuthResolver>>,
     allow_unconfigured: bool,
     discovery: BTreeSet<Id>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
@@ -46,6 +48,8 @@ impl HostReads {
         Self {
             resolver,
             http: vec![],
+            #[cfg(feature = "colony-host")]
+            account_auth: None,
             allow_unconfigured: false,
             discovery: BTreeSet::new(),
         }
@@ -322,6 +326,34 @@ pub(super) fn reserve_live(
     Ok(())
 }
 
+// Unlike local reads, MCP operations have a dedicated server gate.
+// The host can attach a route later but cannot change its native target.
+#[cfg(feature = "colony-host")]
+pub(super) fn reserve_accounts(
+    definition: &mut meerkat_mob::MobDefinition,
+    roster: &[super::DurableAgentSpec],
+) -> Result<(), HostError> {
+    for member in roster {
+        let profile = definition
+            .profiles
+            .get_mut(&member.profile)
+            .and_then(|binding| binding.as_inline_mut())
+            .ok_or(HostError::UnresolvedGate)?;
+        let tools = &mut profile.tools;
+        for (server, alias) in super::live::account_names(member.identity.as_str()) {
+            if tools.mcp_servers.iter().any(|config| {
+                config.name == server || config.tool_names.values().any(|name| name == &alias)
+            }) || tools.grant_gated.tools.contains(alias.as_str())
+                || !tools.grant_gated.mcp_servers.insert(server)
+            {
+                return Err(HostError::UnresolvedGate);
+            }
+            tools.discovery.inline.push(alias);
+        }
+    }
+    Ok(())
+}
+
 impl PortableTeam {
     /// Consume the unchanged result of [`PortableTeam::parse`] or
     /// [`super::selection::TeamSelector::recover`] and return a fresh builder
@@ -363,6 +395,8 @@ impl PortableTeam {
             reads,
             #[cfg(feature = "colony-host")]
             BTreeMap::new(),
+            #[cfg(feature = "colony-host")]
+            None,
         )
     }
 
@@ -390,7 +424,8 @@ impl PortableTeam {
             ))),
             other => other,
         };
-        self.prepare_with(builder, reads, catalogs)
+        let accounts = live.supports_accounts().then_some(live);
+        self.prepare_with(builder, reads, catalogs, accounts)
     }
 
     fn prepare_with(
@@ -398,6 +433,7 @@ impl PortableTeam {
         mut builder: UnifiedRuntimeBuilder,
         reads: Option<HostReads>,
         #[cfg(feature = "colony-host")] live: BTreeMap<String, crate::embedded::LiveCatalog>,
+        #[cfg(feature = "colony-host")] accounts: Option<super::live::LiveReads>,
     ) -> Result<PreparedMetaTeam, HostError> {
         for request in &self.publications {
             let publisher = self
@@ -464,6 +500,23 @@ impl PortableTeam {
                 }
             }
             let mut http = BTreeMap::new();
+            #[cfg(feature = "colony-host")]
+            if let Some(routes) = &accounts {
+                // Bind the generation owner before the first route exists.
+                // A later grant may attach to an already running member.
+                if let Some(auth) = &reads.account_auth {
+                    for id in live.keys() {
+                        http.insert(
+                            id.clone(),
+                            MemberHttp::with_live(auth.clone(), routes.clone()),
+                        );
+                    }
+                } else if !routes.rows().is_empty() {
+                    // A restricted host can preserve an empty profile's
+                    // gates without opening accounts or accepting additions.
+                    return Err(HostError::InvalidHttpRead);
+                }
+            }
             let mut startup_reads = Vec::new();
             for route in reads.http {
                 let request = route.read.request();
@@ -633,6 +686,9 @@ impl PortableTeam {
             #[cfg(feature = "colony-host")]
             if !live.is_empty() {
                 reserve_live(&mut self.definition, &self.roster)?;
+                if accounts.is_some() {
+                    reserve_accounts(&mut self.definition, &self.roster)?;
+                }
             }
             hook.reads = Some(ReadPlanHook::with_destinations(
                 self.definition.id.clone(),

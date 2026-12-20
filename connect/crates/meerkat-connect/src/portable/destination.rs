@@ -272,6 +272,74 @@ pub(super) fn validate_retired_source(row: &Value) -> Result<(), DestinationErro
     Ok(())
 }
 
+/// A live HTTP binding takes the same destination path as a file-backed
+/// optional route. Its two names are assigned by the host. Never accept
+/// public-read fields, an alternate Slack endpoint or private file input.
+#[cfg(feature = "colony-host")]
+pub(super) fn live_account(
+    row: &Value,
+) -> Result<(HttpBinding, Option<slack::Registration>), DestinationError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Source {
+        server: Id,
+        account: String,
+        raw_operation: String,
+        public_arguments: PublicReadArguments,
+        #[serde(default, deserialize_with = "present")]
+        url: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        hosted: Option<Object<HostedReadPin>>,
+        #[serde(default, deserialize_with = "present")]
+        slack: Option<Object<SlackSettings>>,
+    }
+
+    let binding = LiveRow::<Source>::parse(row)?;
+    let Object(source) = binding.source;
+    for value in [&source.account, &source.raw_operation] {
+        if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            return Err(DestinationError::Document);
+        }
+    }
+    let route = Route {
+        member: binding.member.clone(),
+        operation: binding.operation,
+        resource: binding.resource,
+        purpose: binding.purpose,
+        server: source.server,
+        tool: binding.tool.to_string(),
+        account: Some(source.account),
+        raw_operation: source.raw_operation,
+        public_arguments: source.public_arguments,
+        url: source.url,
+        hosted: source.hosted,
+        slack: source.slack,
+        public_definition_sha256: None,
+        public_result_kib: None,
+        public_search: None,
+    };
+    let registration = route.slack_registration()?;
+    let (read, _) = route.reviewed()?;
+    let endpoint = read.identity().server_url();
+    if endpoint.len() > 2048 || !crate::provisioning::lead::citation(endpoint) {
+        return Err(DestinationError::Endpoint);
+    }
+    if crate::provisioning::slack::requires_registration(endpoint) != registration.is_some()
+        || registration
+            .as_ref()
+            .is_some_and(|r| r.settings != SlackSecretSource::BrowserPrompt)
+    {
+        return Err(DestinationError::Slack);
+    }
+    Ok((
+        HttpBinding {
+            member: binding.member,
+            read,
+        },
+        registration,
+    ))
+}
+
 /// Bind a host-assigned optional read under the destination's dispatch
 /// policy. The session binding and Core's grant gate apply independently.
 #[cfg(feature = "colony-host")]
@@ -470,9 +538,40 @@ impl Route {
 
 /// One dedicated MCP server and its member. The destination supplies the
 /// binding. Optional reads also require a Core grant.
+#[derive(Clone)]
 pub struct HttpBinding {
     pub member: Id,
     pub read: Arc<FixedHttpRead>,
+}
+
+impl HttpBinding {
+    /// Check this exact route with the signed-in account after explicit approval.
+    /// Connect and enumerate only. No service operation is called.
+    pub async fn inputs_match(
+        &self,
+        resolver: Arc<dyn McpAuthResolver>,
+        egress: &HttpEgressProfile,
+    ) -> bool {
+        let config = self.read.server();
+        // FixedHttpRead is HTTP only and has one reviewed operation.
+        let Some(operation) = config.tool_names.keys().next() else {
+            return false;
+        };
+        let Ok((connection, tools)) = McpConnection::connect_and_enumerate_with_profiles(
+            config,
+            McpAuthMode::Stored,
+            Some(resolver),
+            None,
+            &McpStdioLaunchProfile::trusted_host(),
+            egress,
+        )
+        .await
+        else {
+            return false;
+        };
+        connection.close().await.is_ok()
+            && inputs::matches_operation(&tools, operation, self.read.public_arguments())
+    }
 }
 
 #[derive(Clone)]
@@ -806,6 +905,10 @@ impl DestinationReads {
                 resolver.clone(),
             );
         }
+        #[cfg(feature = "colony-host")]
+        {
+            reads.account_auth = auth;
+        }
         Ok(reads)
     }
 
@@ -884,25 +987,7 @@ impl DestinationReads {
         let Some(binding) = self.routes.get(server) else {
             return false;
         };
-        let config = binding.read.server();
-        // FixedHttpRead is HTTP only and has one reviewed operation.
-        let Some(operation) = config.tool_names.keys().next() else {
-            return false;
-        };
-        let Ok((connection, tools)) = McpConnection::connect_and_enumerate_with_profiles(
-            config,
-            McpAuthMode::Stored,
-            Some(resolver),
-            None,
-            &McpStdioLaunchProfile::trusted_host(),
-            egress,
-        )
-        .await
-        else {
-            return false;
-        };
-        connection.close().await.is_ok()
-            && inputs::matches_operation(&tools, operation, binding.read.public_arguments())
+        binding.inputs_match(resolver, egress).await
     }
 
     /// The base destination's exact binding for a required HTTP read.
@@ -942,6 +1027,18 @@ impl DestinationReads {
     pub fn contains(&self, row: &ReadRequirement<'_>) -> bool {
         self.local.contains(row) || self.http_read(row).is_some()
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_account(project: &str) -> Arc<dyn McpAuthResolver> {
+    let auth = meerkat::HostAuthService::new(
+        meerkat::TokenStoreBackend::Ephemeral
+            .open_with_refresh_authority()
+            .unwrap(),
+        meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
+    )
+    .with_mcp_realm(meerkat_core::mob_realm_id(project).unwrap());
+    Arc::new(auth.mcp_oauth_authority().unwrap())
 }
 
 #[cfg(test)]
@@ -1090,21 +1187,12 @@ mod tests {
             catalog.host_reads(None),
             Err(DestinationError::MissingResolver)
         ));
-        let reads = catalog.host_reads(Some(account())).unwrap();
+        let reads = catalog
+            .host_reads(Some(test_account("launch-brief")))
+            .unwrap();
         let prepared = team.prepare_meta(Some(reads)).unwrap();
         assert_eq!(prepared.optional_reads.len(), 1);
         assert_eq!(prepared.optional_reads[0].name.as_str(), "launch_decision");
-    }
-
-    fn account() -> Arc<dyn McpAuthResolver> {
-        let auth = meerkat::HostAuthService::new(
-            meerkat::TokenStoreBackend::Ephemeral
-                .open_with_refresh_authority()
-                .unwrap(),
-            meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
-        )
-        .with_mcp_realm(meerkat_core::mob_realm_id("launch-brief").unwrap());
-        Arc::new(auth.mcp_oauth_authority().unwrap())
     }
 
     #[test]
@@ -1129,7 +1217,7 @@ mod tests {
                 catalog.project().clone(),
                 binding.member.clone(),
                 binding.read.clone(),
-                account(),
+                test_account("launch-brief"),
             );
             assert!(matches!(
                 team.prepare_meta(Some(reads)),
@@ -1145,7 +1233,7 @@ mod tests {
 
         let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
         let catalog = parse(&team, &routes()).unwrap();
-        let auth = account();
+        let auth = test_account("launch-brief");
         let mut member = MemberHttp::new(auth.clone());
         let mut profile = SessionBuildOptions::default();
         let mut expected = meerkat_core::tool_grant::GrantGatedTools::default();
@@ -1167,16 +1255,190 @@ mod tests {
                 .unwrap();
             profile.mcp_servers.push(binding.read.server().clone());
         }
-        assert!(member.install(&mut profile).is_err());
+        assert!(member.install("member", &mut profile).is_err());
         assert!(profile.mcp_auth_resolver_override.is_none());
         let mut both = expected.clone();
         both.mcp_servers.insert("history".into());
         profile.grant_gated_tools = Some(both);
-        assert!(member.install(&mut profile).is_err());
+        assert!(member.install("member", &mut profile).is_err());
         assert!(profile.mcp_auth_resolver_override.is_none());
         profile.grant_gated_tools = Some(expected);
-        member.install(&mut profile).unwrap();
+        member.install("member", &mut profile).unwrap();
         assert!(profile.mcp_auth_resolver_override.is_some());
+    }
+
+    #[cfg(feature = "colony-host")]
+    #[tokio::test]
+    async fn account_policy_sees_commits_and_only_extends_the_gated_member_build()
+    -> super::super::local::Result<()> {
+        use super::super::http::{HttpPolicy, MemberHttp};
+        use super::super::live::{LiveReads, account_names};
+        use meerkat_core::{
+            Session, ToolCallView, ToolMutationClass, service::SessionBuildOptions,
+            tool_grant::GrantGatedTools,
+        };
+        use meerkat_mcp::McpCallContextProvider;
+
+        let member = "researcher:main";
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let session = Session::new();
+        let context =
+            ToolDispatchContext::default().with_runtime_identity(session.id().clone(), None);
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let permits = allowed.clone();
+        let existing =
+            DestinationReads::parse(&team, Some(BASE.as_bytes()), [], move |scope, _| {
+                scope.member.as_str() == member
+                    && scope.operator_reviewed
+                    && permits.load(std::sync::atomic::Ordering::SeqCst)
+            })?;
+        let root = tempfile::tempdir()?;
+        let store = toolkit_store::SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = uuid::Uuid::new_v4();
+        let open = || LiveReads::open_with_accounts(store.clone(), generation, &team, &existing);
+        let live = open().await?;
+        let owner = test_account("launch-brief");
+        let routes = BTreeMap::from([(
+            member.to_owned(),
+            MemberHttp::with_live(owner.clone(), live.clone()),
+        )]);
+        let source = &routes[member];
+        let policy = HttpPolicy::from_members(&routes)?;
+        let mut gate = GrantGatedTools::default();
+        gate.mcp_servers
+            .extend(account_names(member).map(|(name, _)| name));
+        let profile = || {
+            let mut build = SessionBuildOptions::default();
+            build.grant_gated_tools = Some(gate.clone());
+            build.resume_session = Some(session.clone());
+            build
+        };
+        let mut empty = profile();
+        source.install(member, &mut empty)?;
+        assert!(empty.mcp_servers.is_empty());
+        assert!(empty.mcp_auth_resolver_override.is_some());
+        let row = live.preview_account(
+            member,
+            "docs.read",
+            "guides",
+            "research",
+            json!({
+                "account":"test-reader", "raw_operation":"search_docs",
+                "url":"https://docs.example.org/mcp", "public_arguments":{"query":"Meerkat"}
+            }),
+        )?;
+        let (binding, _) = live_account(&row)?;
+        let config = binding.read.server();
+        let args = serde_json::value::to_raw_value(&json!({"tool":row["tool"]}))?;
+        let call = ToolCallView {
+            id: "arguments",
+            name: "connect_account_read_arguments",
+            args: &args,
+        };
+        let guidance = empty.host_tools.as_ref().unwrap();
+        assert_eq!(
+            guidance.tool_mutation_class(call.name),
+            ToolMutationClass::ReadOnly
+        );
+        assert!(
+            guidance
+                .dispatch_with_context(call, &context)
+                .await
+                .is_err()
+        );
+        let mut collision = profile();
+        collision.external_tools = Some(guidance.clone());
+        assert!(source.install(member, &mut collision).is_err());
+        assert_eq!(
+            policy.tool_mutation_class(config, "search_docs"),
+            ToolMutationClass::Unknown
+        );
+        let expected = json!({
+            "tool":row["tool"], "operation":"docs.read", "resource":"guides",
+            "purpose":"research", "public_arguments":{"query":"Meerkat"}
+        });
+        live.commit(row).await?;
+        let result = guidance.dispatch_with_context(call, &context).await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.result.text_content())?,
+            expected
+        );
+        assert!(empty.mcp_servers.is_empty());
+        assert!(guidance.dispatch(call).await.is_err());
+        let foreign = ToolDispatchContext::default()
+            .with_runtime_identity(meerkat_core::SessionId::new(), None);
+        assert!(
+            guidance
+                .dispatch_with_context(call, &foreign)
+                .await
+                .is_err()
+        );
+        for invalid in [
+            json!({"tool":expected["tool"],"member":member}),
+            json!({"tool":account_names("other:main").next().unwrap().1}),
+            json!({"tool":"search_docs"}),
+        ] {
+            let args = serde_json::value::to_raw_value(&invalid)?;
+            let wrong = ToolCallView {
+                args: &args,
+                ..call
+            };
+            assert!(
+                guidance
+                    .dispatch_with_context(wrong, &context)
+                    .await
+                    .is_err()
+            );
+        }
+        allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            guidance
+                .dispatch_with_context(call, &context)
+                .await
+                .is_err()
+        );
+        allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            policy.tool_mutation_class(config, "search_docs"),
+            ToolMutationClass::ReadOnly
+        );
+        assert_eq!(
+            policy.tool_mutation_class(config, "other"),
+            ToolMutationClass::Unknown
+        );
+        let mut drifted = config.clone();
+        drifted.tool_names.clear();
+        assert_eq!(
+            policy.tool_mutation_class(&drifted, "search_docs"),
+            ToolMutationClass::Unknown
+        );
+        let mut wrong = profile();
+        wrong
+            .grant_gated_tools
+            .as_mut()
+            .unwrap()
+            .mcp_servers
+            .remove(&config.name);
+        assert!(source.install(member, &mut wrong).is_err());
+        assert!(wrong.mcp_servers.is_empty() && wrong.mcp_auth_resolver_override.is_none());
+        assert!(source.install("other:main", &mut profile()).is_err());
+        let mut rebuilt = profile();
+        MemberHttp::with_live(owner, open().await?).install(member, &mut rebuilt)?;
+        assert_eq!(rebuilt.mcp_servers.as_slice(), std::slice::from_ref(config));
+        assert_eq!(rebuilt.grant_gated_tools.as_ref(), Some(&gate));
+        let result = rebuilt
+            .host_tools
+            .unwrap()
+            .dispatch_with_context(call, &context)
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.result.text_content())?,
+            expected
+        );
+        let instructions = rebuilt.additional_instructions.unwrap().join(" ");
+        assert!(instructions.contains("Meerkat"));
+        assert!(!instructions.contains("test-reader"));
+        Ok(())
     }
 
     #[test]

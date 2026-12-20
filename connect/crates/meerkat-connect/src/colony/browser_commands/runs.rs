@@ -323,7 +323,7 @@ mod tests {
         let status = summary(&review, id, &run).unwrap();
         let (recent, complete) = recent(&review, Some(std::slice::from_mut(&mut run)));
         assert!(complete);
-        assert_eq!(recent, [status.clone()]);
+        assert_eq!(recent.as_slice(), std::slice::from_ref(&status));
         let results = outputs(
             &review,
             id,

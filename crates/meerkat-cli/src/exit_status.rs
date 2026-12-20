@@ -382,24 +382,30 @@ fn config_write_admission_code(cause: &(dyn std::error::Error + 'static)) -> Opt
 }
 
 /// The runtime classes that carry a public code: native input refusal and
-/// readiness, a teardown still in progress, and a session another runtime
-/// owner hosts.
+/// readiness, a pending member build release, a teardown still in progress,
+/// and a session another runtime owner hosts.
 fn runtime_driver_error_code(error: &meerkat_runtime::RuntimeDriverError) -> Option<ErrorCode> {
     if let Some(detail) = meerkat::surface::native_admission_error_detail(error) {
         return Some(detail.code());
+    }
+    if let Some(busy) = meerkat::surface::build_release_busy_error(error) {
+        return Some(busy.code);
     }
     runtime_driver_session_error(error)
         .map(|session_error| session_transport_error_code(&session_error))
 }
 
 /// The wire data of the runtime classes that carry a public code: the
-/// details of the shared native admission envelope, or the data of the
+/// shared native admission or pending release details, or the data of the
 /// teardown or hosting session error the code is read from.
 fn runtime_driver_error_details(
     error: &meerkat_runtime::RuntimeDriverError,
 ) -> Option<serde_json::Value> {
     if let Some(detail) = meerkat::surface::native_admission_error_detail(error) {
         return detail.to_wire_error().ok().and_then(|wire| wire.details);
+    }
+    if let Some(busy) = meerkat::surface::build_release_busy_error(error) {
+        return busy.details;
     }
     runtime_driver_session_error(error)
         .and_then(|session_error| session_error_details(&session_error))
@@ -1074,6 +1080,29 @@ mod tests {
                 "{failure}"
             );
         }
+    }
+
+    #[test]
+    fn build_release_pending_is_a_retryable_session_busy_error() {
+        let failure = crate::runtime_accept_failure(
+            RuntimeDriverError::BuildReleasePending {
+                state: meerkat_runtime::RuntimeState::Running,
+            },
+            &None,
+        );
+        let document = serde_json::to_value(failure_document(&failure)).unwrap();
+        assert_eq!(
+            failure_exit_status(&failure),
+            code_exit_status(ErrorCode::SessionBusy)
+        );
+        assert_eq!(document["error"]["code"], "SESSION_BUSY");
+        assert_eq!(
+            document["error"]["details"],
+            serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })
+        );
     }
 
     /// A refused help-session resume gives the document the refusal's own

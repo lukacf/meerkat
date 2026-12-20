@@ -19190,6 +19190,53 @@ async fn build_release_admits_only_replays_and_owed_inputs() {
 }
 
 #[tokio::test]
+async fn build_release_pending_serializes_direct_turn_capture() {
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = MeerkatMachine::persistent_without_blobs(store).unwrap();
+    let session = SessionId::new();
+    let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let edit = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    let mut first = Box::pin(machine.capture_service_turn_identity(&session));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(edit);
+    let admitted = first.await.expect("a rolled back edit permits the turn");
+    let run_id = RunId::new();
+    bindings
+        .turn_state()
+        .start_immediate_append(run_id.clone())
+        .unwrap();
+    machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap()
+        .commit();
+    bindings.turn_state().primitive_applied(run_id).unwrap();
+    let mut lease = machine
+        .prepare_service_turn_commit_lease(&admitted)
+        .await
+        .expect("an admitted turn still owns its terminal commit");
+    let snapshot =
+        BoundSessionCommit::sealed(Arc::new(meerkat_core::Session::with_id(session.clone())))
+            .unwrap();
+    machine
+        .commit_service_turn_terminal_receipt_with_lease(&mut lease, snapshot)
+        .await
+        .unwrap();
+    drop(lease);
+    assert!(matches!(
+        machine.capture_service_turn_identity(&session).await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+}
+
+#[tokio::test]
 async fn build_release_expires_with_the_exact_registration() {
     let machine = MeerkatMachine::ephemeral();
     let session = SessionId::new();

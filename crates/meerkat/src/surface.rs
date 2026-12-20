@@ -3063,6 +3063,26 @@ pub async fn emit_mcp_lifecycle_events(
     }
 }
 
+/// A member's registration is finishing work from its previous build.
+/// This refusal admitted no input. A caller can retry with the same key.
+pub fn build_release_busy_error(
+    error: &meerkat_runtime::RuntimeDriverError,
+) -> Option<meerkat_contracts::WireError> {
+    match error {
+        meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. } => Some(
+            meerkat_contracts::WireError::new(
+                meerkat_contracts::ErrorCode::SessionBusy,
+                error.to_string(),
+            )
+            .with_details(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })),
+        ),
+        _ => None,
+    }
+}
+
 /// Project only native admission refusal/readiness into the shared wire contract.
 /// Unrelated validation, lifecycle, and internal errors keep their existing
 /// surface mapping. The result contains no authority-bearing or private data.

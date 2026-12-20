@@ -3072,6 +3072,13 @@ pub(crate) fn runtime_driver_error_to_rpc(err: RuntimeDriverError) -> RpcError {
             },
         };
     }
+    if let Some(busy) = meerkat::surface::build_release_busy_error(&err) {
+        return RpcError {
+            code: busy.code.jsonrpc_code(),
+            message: busy.message.into_owned(),
+            data: busy.details,
+        };
+    }
     // A teardown that outlived its bounded wait is still running: answer the
     // retryable busy class with its typed data, not an internal error.
     if let Some(in_progress) = err.teardown_in_progress_session_error() {
@@ -29868,6 +29875,21 @@ mod tests {
                 .provider_supports_inline_video(&gemini_video_model_on_gemini)
                 .await,
             "owned Gemini inline-video capability should still resolve"
+        );
+    }
+
+    #[test]
+    fn build_release_pending_is_a_retryable_session_busy_error() {
+        let busy = runtime_driver_error_to_rpc(RuntimeDriverError::BuildReleasePending {
+            state: RuntimeState::Running,
+        });
+        assert_eq!(busy.code, error::SESSION_BUSY);
+        assert_eq!(
+            busy.data,
+            Some(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            }))
         );
     }
 

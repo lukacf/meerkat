@@ -12415,13 +12415,31 @@ impl MobBuilder {
             notify_orchestrator_on_resume,
             dsl_authority.state(),
         );
-        let boot_plan = super::boot_plan::apply_boot_materialization_plan(
+        let mut boot_plan = super::boot_plan::apply_boot_materialization_plan(
             dsl_authority,
             member_residency,
             &obligations,
             &notified_orchestrators,
             "resume_plan_boot_materialization",
         )?;
+        // The surviving registration belongs to the previous composition.
+        // It cannot bind to this controller, and takeover ends queued inputs.
+        // Keep the boot obligation for the machine's ordinary wake retry.
+        for identity in retained_for_release {
+            if boot_plan.materialize.remove(&identity) {
+                let agent_identity = mob_dsl::AgentIdentity::from_domain(&identity);
+                let attempt = open_member_wake_attempt(dsl_authority.state(), &agent_identity)?;
+                apply_seeded_mob_signal(
+                    dsl_authority,
+                    mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
+                        agent_identity,
+                        attempt,
+                        kind: mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
+                    },
+                    "resume_member_build_release_pending",
+                )?;
+            }
+        }
         // Recreate the sessions of the boot set: each member's reads and
         // provision running alongside other members' (at most
         // `restore_concurrency` at a time) and every write applied in roster
@@ -12434,7 +12452,6 @@ impl MobBuilder {
             dsl_authority.state(),
             &definition.id,
             &boot_plan.materialize,
-            &retained_for_release,
         );
         let (restore_set, unborn_seats) =
             unborn_seats_after_born_members(restore_set, dsl_authority.state());
@@ -14126,9 +14143,6 @@ const DEFAULT_RESUME_RESTORE_CONCURRENCY: usize = 16;
 /// state binds it to.
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct ResumeRestoreCandidate {
-    /// A surviving registration owed a guarded close by the recovered
-    /// identity row. A normal takeover would stop its queued inputs.
-    pub(super) retained_for_release: bool,
     pub(super) entry: RosterEntry,
     pub(super) machine_session_id: crate::machines::mob_machine::SessionId,
     /// The member is restored entirely in its own turn, after every member
@@ -14171,7 +14185,6 @@ fn resume_restore_set(
     machine_state: &crate::machines::mob_machine::MobMachineState,
     mob_id: &MobId,
     boot_set: &BTreeSet<AgentIdentity>,
-    retained_for_release: &BTreeSet<AgentIdentity>,
 ) -> Vec<ResumeRestoreCandidate> {
     let mut bound_sessions = BTreeSet::new();
     entries
@@ -14195,7 +14208,6 @@ fn resume_restore_set(
             let machine_session_id = machine_state.member_session_bindings.get(&dsl_identity)?;
             let shares_session = !bound_sessions.insert(machine_session_id.0.clone());
             Some(ResumeRestoreCandidate {
-                retained_for_release: retained_for_release.contains(&entry.agent_identity),
                 entry: entry.clone(),
                 machine_session_id: machine_session_id.clone(),
                 in_turn: shares_session || member_restore_follows_in_mob_source(entry, mob_id),
@@ -15838,23 +15850,7 @@ async fn restore_resumed_member_body(
             machine_session_id.0, entry.agent_identity
         ))
     })?;
-    // The old registration must drain its admitted work before its
-    // guarded release. A normal attachment takeover would stop queued
-    // inputs. If it changed in the meantime, keep the successor too:
-    // recover_build_releases fences the close to the recorded registration.
-    if candidate.retained_for_release
-        && let Some(adapter) = &ctx.tool_handle.runtime_adapter
-        && adapter
-            .current_session_registration_witness(&bridge_session_id)
-            .await
-            .is_some()
-        && session_service
-            .live_session_actor_registered(&bridge_session_id)
-            .await?
-    {
-        return Ok(MemberRestorePlan::Kept);
-    }
-    // Every other durable local session crosses the explicit replacement seam,
+    // Every durable local session crosses the explicit replacement seam,
     // even when the service actor is already absent: the machine can still
     // retain the old exact attachment and a fresh provisioner must never
     // adopt it. The roster may already carry a BackendPeer endpoint

@@ -82,10 +82,12 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   };
   const event = async (turn, kind) => {
     assert(turn.interaction_id && turn.input_frame_id);
-    return eventually(async () => {
-      return (await frames()).find(frame => frame.source?.kind === "console_event"
-        && frame.kind === kind && frame.identity === name && frame.interaction_id === turn.interaction_id);
-    }, `${kind} of ${turn.interaction_id}`, 60_000);
+    const found = await eventually(async () => (await frames()).find(frame =>
+      frame.source?.kind === "console_event" && frame.identity === name
+      && frame.interaction_id === turn.interaction_id
+      && [kind, "interaction_failed"].includes(frame.kind)), `${kind} of ${turn.interaction_id}`, 60_000);
+    assert.equal(found.kind, kind, `${turn.interaction_id} in ${turn.session_id}: ${JSON.stringify(found.payload)}`);
+    return found;
   };
   const completed = async turn => {
     const end = await event(turn, "interaction_complete");

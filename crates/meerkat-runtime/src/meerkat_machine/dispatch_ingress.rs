@@ -12,16 +12,31 @@ impl SessionMutationGate {
         &self,
         input: &Input,
     ) -> Result<bool, RuntimeDriverError> {
+        self.build_release_requires_replay_for(
+            input.kind().into(),
+            (&input.header().source).into(),
+            input.header().correlation_id.is_some(),
+            input.continuation_kind().into(),
+        )
+    }
+
+    pub(super) fn build_release_requires_replay_for(
+        &self,
+        input_kind: dsl::AdmissionInputKind,
+        input_origin: dsl::AdmissionInputOriginKind,
+        has_correlation: bool,
+        continuation_kind: dsl::AdmissionContinuationKind,
+    ) -> Result<bool, RuntimeDriverError> {
         if !self.has_committed_build_release() {
             return Ok(false);
         }
         let transition = dsl::MeerkatMachineMutator::apply(
             &mut projection_authority(),
             dsl::MeerkatMachineInput::ClassifyBuildReleaseIngress {
-                input_kind: input.kind().into(),
-                input_origin: (&input.header().source).into(),
-                has_correlation: input.header().correlation_id.is_some(),
-                continuation_kind: input.continuation_kind().into(),
+                input_kind,
+                input_origin,
+                has_correlation,
+                continuation_kind,
             },
         )
         .map_err(|error| {

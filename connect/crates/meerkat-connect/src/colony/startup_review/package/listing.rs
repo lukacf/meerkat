@@ -5,6 +5,8 @@ use crate::installed::unseal_attempt;
 use meerkat_connect::provisioning::{acquisition::listing::Archive, download, lead::citation};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
 
+pub(crate) mod npm;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Discover {
@@ -28,12 +30,20 @@ struct Challenge {
 
 impl Challenge {
     // Bind the listing to the software as well as the exact schemas shown.
-    fn issue(mut view: Value, parent: Option<&ContentDigest>) -> Result<(Self, Value)> {
+    fn issue(view: Value, parent: Option<&ContentDigest>) -> Result<(Self, Value)> {
+        Self::bounded(view, parent, MAX_REVIEW)
+    }
+
+    fn bounded(
+        mut view: Value,
+        parent: Option<&ContentDigest>,
+        limit: usize,
+    ) -> Result<(Self, Value)> {
         let id = Uuid::new_v4();
         view["review_id"] = json!(id);
         let digest = ContentDigest::of_bytes(&toolkit_package::canonical_json(&(parent, &view))?);
         view["review_sha256"] = json!(digest);
-        if serde_json::to_vec(&view)?.len() > MAX_REVIEW {
+        if serde_json::to_vec(&view)?.len() > limit {
             return Err("Too many package details to review.".into());
         }
         Ok((
@@ -54,9 +64,13 @@ impl Challenge {
     }
 }
 
+enum Origin {
+    Mcpb { details: Box<Discover>, local: bool },
+    Npm(Box<npm::Selection>),
+}
+
 struct Software {
-    details: Discover,
-    local: bool,
+    origin: Origin,
     runtime: Runtime,
 }
 
@@ -121,8 +135,10 @@ impl Discover {
             None,
         )?;
         let software = Software {
-            details: self,
-            local,
+            origin: Origin::Mcpb {
+                details: Box::new(self),
+                local,
+            },
             runtime,
         };
         Ok((
@@ -175,9 +191,13 @@ impl Launch {
             .iter()
             .map(|(operation, schema)| json!({"operation":operation,"input_schema_json":schema}))
             .collect::<Vec<_>>();
+        let tool = match &self.software.origin {
+            Origin::Mcpb { details, .. } => &details.tool,
+            Origin::Npm(selection) => &selection.tool,
+        };
         let (challenge, view) = Challenge::issue(
             json!({
-                "tool":self.software.details.tool, "operations":rows
+                "tool":tool, "operations":rows
             }),
             Some(&self.challenge.digest),
         )?;
@@ -203,28 +223,29 @@ impl Select {
             .operations
             .remove(operation.as_str())
             .ok_or("Choose one of the listed operations.")?;
-        let Software {
-            details,
-            runtime,
-            local,
-        } = self.software;
-        let request = Inspect {
-            tool: details.tool,
-            publisher: details.publisher,
-            license: details.license,
-            source: details.source,
-            archive_url: details.archive_url,
-            archive_sha256: details.archive_sha256,
-            pin: details.pin,
-            confirm: details.confirm,
-            mirror_base64: None,
-            operation,
-            input_schema_json,
-        }
-        .request()?;
+        let Software { origin, runtime } = self.software;
         let (pending, view) = spawn_blocking(move || {
             runtime.recheck()?;
-            request.inspect(self.file, runtime, local)
+            match origin {
+                Origin::Npm(selection) => {
+                    selection.review(self.file, runtime, operation, input_schema_json)
+                }
+                Origin::Mcpb { details, local } => Inspect {
+                    tool: details.tool,
+                    publisher: details.publisher,
+                    license: details.license,
+                    source: details.source,
+                    archive_url: details.archive_url,
+                    archive_sha256: details.archive_sha256,
+                    pin: details.pin,
+                    confirm: details.confirm,
+                    mirror_base64: None,
+                    operation,
+                    input_schema_json,
+                }
+                .request()?
+                .inspect(self.file, runtime, local),
+            }
         })
         .await??;
         Ok((Step::Install(Box::new(pending)), view))

@@ -795,6 +795,59 @@ registration and account identification. For a registered Slack client,
 use the [Slack route](#review-a-slack-channel). Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
 
+### Find a local npm server
+
+Start the standalone agent with `--registry-search` and without `--mirror`.
+Ask it to search the MCP Registry for a local stdio server for your task
+and explain which npm release fits. Choose an **Unverified npm stdio server**
+in `/setup`. Check the exact package, version and publisher independently.
+
+1. Confirm `fetch npm PACKAGE@VERSION` to let the host contact
+   `registry.npmjs.org` for the release and dependencies. This downloads
+   software without running it.
+2. Review the files’ provenance, package hashes, dependency lock and
+   entry point. Enter the approved **archive** SHA-256. Select a trusted
+   Node executable meeting the displayed minimum. The local import label
+   does not verify a publisher.
+3. **Listing tools runs the code unsandboxed as your OS user.** If you
+   trust it, confirm `launch NAME once to list tools`. Choose one observed
+   operation by number or type `agent` to request a suggestion. Check what
+   will be sent to the model before confirming.
+4. Review the actual schema and effect across all arguments. Accept the
+   software proposal, then use `/review` for the separate installation,
+   launch and Core access decisions.
+
+This path supports [a limited npm package profile](../../PROVISIONING.md#import-an-npm-stdio-server)
+without credentials or extra arguments. If any dependency is unfamiliar,
+cancel the launch until you have reviewed it.
+
+#### Exercise the complete npm path with a real model
+
+[The live exercise](live_npm.py) starts with an empty catalog. It asks the
+agent to find a local converter for a random number of hours. The test
+requires the agent to recommend the reviewed npm release, select
+`convert_unit` from the observed tools, request access and use the connector.
+It checks the returned minutes and the model’s usage receipts.
+
+**This test makes billable provider calls and runs third-party code as your
+OS user.** Use a private disposable environment. Review AllUnits
+`allunits-mcp@1.0.2`, the code and data licenses, the exact files and
+the trusted Node executable first. The conversion factors credit
+[AllUnits.org](https://allunits.org/) under CC BY 4.0. The test checks the
+npm tarball digest separately from the generated MCPB. Supply your
+independently approved MCPB digest in `APPROVED_MCPB`. The
+[registry inspection check](../../PROVISIONING.md#check-a-real-registry-selection-without-launching-it)
+can fetch the package for comparison with keyword `units`.
+
+Only run this command if you approve the script’s listing, software review,
+temporary grant, installation, launch and conversion decisions.
+
+```sh
+python3 -B "$sample/live_npm.py" "$CONNECT" --config "$MODEL_CONFIG" \
+  --model "$MODEL" --node "$NODE" --approve-archive "$APPROVED_MCPB" \
+  --approve-local-trial
+```
+
 ### Find a local bundle in the registry
 
 In standalone Connect, start the agent with `--registry-search`. Ask for a
@@ -1026,8 +1079,8 @@ checks that two model-driven reads used a single server launch.
 ## Limits
 
 This is one disposable session with one trusted terminal. Use only software
-you trust to run as your OS user. It supports self-contained Node MCPBs
-without accounts and fixed HTTP reads with or without accounts. Each server publishes
+you trust to run as your OS user. It supports self-contained Node MCPBs and
+[eligible npm servers](#find-a-local-npm-server) without accounts and fixed HTTP reads with or without accounts. Each server publishes
 one operation. Settings are public.
 The agent uses an explicit model file and
 its operator role policy. It rejects configured MCP servers, review rules

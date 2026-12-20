@@ -1,7 +1,7 @@
 import React, { useRef, useState } from "react";
-import { Action, Field } from "./colony-services-fields.jsx";
+import { Action, Field, RegistryNpm } from "./colony-services-fields.jsx";
 import {
-  endpointHost, matchesInputs, packageAllowed, registryKeyword, scopeKey, suggestedRows, validRegistryPackage,
+  endpointHost, matchesInputs, packageAllowed, registryKeyword, scopeKey, suggestedRows, validRegistryNpm, validRegistryPackage,
 } from "./colony-services.mjs";
 import { canonicalJson } from "./state.mjs";
 
@@ -139,7 +139,7 @@ function checkResult(result, mode, task) {
   }
   if (mode === "packages") {
     if (visible(result?.finder_error) && Object.keys(result).length === 1) throw new Error(result.finder_error);
-    if (validRegistryPackage(result?.package) && Object.keys(result).length === 2 &&
+    if ((validRegistryPackage(result?.package) || (task.live && validRegistryNpm(result?.package))) && Object.keys(result).length === 2 &&
         visible(result.rationale) && new TextEncoder().encode(result.rationale).length <= 1024) {
       const record = canonicalJson(result.package);
       const match = task.shared.packages.find(item => canonicalJson(item) === record);
@@ -275,10 +275,13 @@ function Suggestion({ keywords: terms, lead, connector, hosted, services, drafts
 function PackageSuggestion({ package: item, rationale, change, finderRequest, live }) {
   return <section aria-label="Suggested package">
     <h4>Unverified package suggestion</h4>
-    <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
-    <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
+    {item.package ? <RegistryNpm item={item} /> : <>
+      <p><bdi>{item.name}</bdi> · <bdi>{item.version}</bdi> · <code>{item.archive_url}</code></p>
+      <p>Directory SHA-256 <code>{item.archive_sha256}</code></p>
+    </>}
     <p>Finder’s rationale · <bdi>{rationale}</bdi></p>
-    <p>Verify the publisher and get the independent pin separately. {live ? "Keeping a suggestion" : "Copying"} won’t download, launch or install software.</p>
+    <p>{item.package ? "Verify the release and its dependencies independently." : "Verify the publisher and get the independent pin separately."}
+      {" "}{live ? "Keeping a suggestion" : "Copying"} won’t download, launch or install software.</p>
     <Action onClick={() => change(item, finderRequest)}>
       {live ? "Keep suggested package for setup" : "Copy suggested archive URL and directory digest"}
     </Action>

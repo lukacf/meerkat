@@ -11,6 +11,7 @@ use meerkat_connect::provisioning::{
         ReviewedBundle,
         preview::{Release, ReviewInputs},
     },
+    npm::NpmReview,
     proposal::{BundleLead, Proposal},
 };
 use serde::Deserialize;
@@ -26,12 +27,16 @@ use tokio::{io::AsyncReadExt, process::Command, task::spawn_blocking, time::time
 use uuid::Uuid;
 
 const MAX_REVIEW: usize = 256 * 1024;
+// The running channel allows 4 MiB. Keep the complete dependency and
+// archive inventories together, with room for the response envelope.
+const MAX_NPM_REVIEW: usize = 3 * 1024 * 1024;
 const MAX_MIRROR: usize = 512 * 1024;
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) mod listing;
 
 pub(crate) enum Step {
+    Npm(Box<listing::npm::Launch>),
     Launch(Box<listing::Launch>),
     Select(Box<listing::Select>),
     Install(Box<Pending>),
@@ -208,38 +213,86 @@ impl Request {
         let preview = self.release()?.inspect(&mut archive)?;
         toolkit_package::check_mcpb_node_version(runtime.version(), preview.minimum_node())?;
         let draft = preview.draft(self.inputs)?;
+        let files = preview
+            .inventory()
+            .iter()
+            .filter(|entry| !entry.directory)
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>();
+        InstallReview {
+            draft,
+            proposal: self.proposal,
+            evidence: preview.evidence().clone(),
+            archive,
+            runtime,
+        }
+        .present(files, local_mirror, None)
+    }
+}
+
+struct InstallReview {
+    draft: Vec<u8>,
+    proposal: Proposal,
+    evidence: BundleLead,
+    archive: File,
+    runtime: Runtime,
+}
+
+impl InstallReview {
+    fn present(
+        self,
+        files: Vec<&str>,
+        local_mirror: bool,
+        npm: Option<&NpmReview>,
+    ) -> Result<(Pending, Value)> {
+        let Self {
+            draft,
+            proposal,
+            evidence,
+            archive,
+            runtime,
+        } = self;
         let digest = ContentDigest::of_bytes(&draft);
-        let software = ReviewedBundle::from_review(&draft, &digest, &self.proposal)?;
+        let software = ReviewedBundle::from_review(&draft, &digest, &proposal)?;
         let recipe = software.recipe();
         if !recipe.arguments.is_empty() || !recipe.configuration.is_empty() {
             return Err(
                 "Choose an account-free bundle without launch arguments or settings.".into(),
             );
         }
-        let files = preview
-            .inventory()
-            .iter()
-            .filter(|entry| !entry.directory)
-            .map(|entry| &entry.path)
-            .collect::<Vec<_>>();
+        // A citation-only npm proposal carries no archive or schema itself.
+        // Its selected operation must match the same retained evidence.
+        let schema = evidence.input_schema().ok_or("Missing package schema.")?;
+        if recipe.archive_digest != evidence.archive_sha256
+            || recipe.archive_url != evidence.archive_url
+            || recipe.schema_digest
+                != ContentDigest::of_bytes(&toolkit_package::canonical_json(&schema)?)
+        {
+            return Err("Package review differs from the selected operation.".into());
+        }
         let review_id = Uuid::new_v4();
         let mut result = json!({
             "review_id": review_id, "review_sha256": digest,
             "software": runtime.review(&software), "tool": recipe.tool,
             "local_mirror": local_mirror,
-            "input_schema_json": preview.evidence().input_schema_json,
+            "input_schema_json": evidence.input_schema_json,
             "license": recipe.license, "description": recipe.description, "files": files,
         });
         // Never truncate the inventory or schema to fit a browser review.
+        let limit = if let Some(review) = npm {
+            result["npm"] = json!(review);
+            MAX_NPM_REVIEW
+        } else {
+            MAX_REVIEW
+        };
         let size = serde_json::to_vec(&result)?.len();
-        if size > MAX_REVIEW {
+        if size > limit {
             return Err("The complete software review is too large to display.".into());
         }
         // Optional hints never change the reviewed bytes or displace required
         // evidence when the full review is near the browser's size limit.
-        if let Some(schema) = preview.evidence().input_schema()
-            && let Some(fields) = crate::http::input_fields(&schema)
-            && size + r#","fields":"#.len() + serde_json::to_vec(&fields)?.len() <= MAX_REVIEW
+        if let Some(fields) = crate::http::input_fields(&schema)
+            && size + r#","fields":"#.len() + serde_json::to_vec(&fields)?.len() <= limit
         {
             result["fields"] = Value::Array(fields);
         }
@@ -248,7 +301,8 @@ impl Request {
                 review_id,
                 digest,
                 draft,
-                proposal: self.proposal,
+                proposal,
+                evidence,
                 archive,
                 runtime,
                 tool: recipe.tool.clone(),
@@ -264,6 +318,7 @@ pub(crate) struct Pending {
     digest: ContentDigest,
     draft: Vec<u8>,
     proposal: Proposal,
+    evidence: BundleLead,
     archive: File,
     runtime: Runtime,
     tool: String,
@@ -297,7 +352,7 @@ impl Pending {
         let software = self.runtime.review(&bundle);
         // Staging rechecks the executable and the retained archive against
         // the original pins. Core access and destination binding come later.
-        let lead = self.proposal.bundle.ok_or("Missing package release.")?;
+        let lead = self.evidence;
         let schema = lead
             .input_schema()
             .ok_or("Missing reviewed package schema.")?;

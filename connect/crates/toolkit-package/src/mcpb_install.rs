@@ -275,7 +275,7 @@ impl ImportedMcpbManifest {
         {
             return Err(invalid("unsupported MCPB metadata"));
         }
-        safe_script(&manifest.server.entry_point)?;
+        check_mcpb_script_path(&manifest.server.entry_point)?;
         validate_public_config(config)?;
         if config.keys().ne(manifest.user_config.keys()) {
             return Err(invalid(
@@ -350,10 +350,26 @@ impl ImportedMcpbManifest {
     feature = "local-artifacts",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn safe_script(path: &str) -> Result<(), ValidationError> {
+/// Accept literal JavaScript paths, including an npm scope directly beneath
+/// node_modules. Keep the same check at recipe review and at launch.
+pub fn check_mcpb_script_path(path: &str) -> Result<(), ValidationError> {
+    let script = if let Some(scoped) = path.strip_prefix("node_modules/@") {
+        let mut components = scoped.splitn(3, '/');
+        let (Some(scope), Some(name), Some(script)) =
+            (components.next(), components.next(), components.next())
+        else {
+            return Err(invalid("unsupported scoped MCPB script path"));
+        };
+        if !crate::local_artifacts::npm::valid_name(&format!("@{scope}/{name}")) {
+            return Err(invalid("invalid scoped npm package"));
+        }
+        script
+    } else {
+        path
+    };
     if path.len() > 240
         || !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs"))
-        || path.split('/').any(|part| {
+        || script.split('/').any(|part| {
             part.is_empty()
                 || part == "."
                 || part == ".."

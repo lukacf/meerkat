@@ -125,7 +125,7 @@ pub(super) fn checked_release<'a>(
     })
 }
 
-fn show_selection(bytes: &[u8], pin: &ContentDigest, bundle: &BundleLead) -> Result<()> {
+fn show_selection(bytes: &[u8], pin: &ContentDigest, input_schema_json: &str) -> Result<Id> {
     let Selection { proposal, recipe } = serde_json::from_slice(bytes)?;
     eprintln!(
         "Review {:?} for {:?}   {:?}\nEvidence {:?}\nRelease {:?}\nArchive SHA-256 {}",
@@ -150,10 +150,10 @@ fn show_selection(bytes: &[u8], pin: &ContentDigest, bundle: &BundleLead) -> Res
         recipe.tool,
         recipe.effect,
         recipe.duration_ms / 1000,
-        bundle.input_schema_json,
+        input_schema_json,
         recipe.schema_digest
     );
-    Ok(())
+    Ok(recipe.name)
 }
 
 // The publisher in the citation need not match the name in the catalog.
@@ -267,6 +267,21 @@ pub(super) async fn publisher_details(terminal: &Terminal) -> Result<(Id, String
         return Err("Missing license".into());
     }
     Ok((publisher, license))
+}
+
+pub(super) async fn classify(terminal: &Terminal, operation: &str) -> Result<DeclaredEffect> {
+    eprintln!(
+        "Verify the complete input schema and behavior of {operation} for ALL arguments. Cancel for unsupported effects."
+    );
+    match terminal
+        .ask("Classify all arguments as read or write")
+        .await?
+        .as_str()
+    {
+        "read" => Ok(DeclaredEffect::Read),
+        "write" => Ok(DeclaredEffect::Write),
+        _ => Err("Cancelled".into()),
+    }
 }
 
 impl Session<'_> {
@@ -397,18 +412,7 @@ impl Session<'_> {
             let value = terminal.ask(&format!("Public setting {key}")).await?;
             configuration.insert(key.clone(), value);
         }
-        eprintln!(
-            "Verify the complete input schema and behavior of {operation} for ALL arguments. Cancel for unsupported effects."
-        );
-        let effect = match terminal
-            .ask("Classify all arguments as read or write")
-            .await?
-            .as_str()
-        {
-            "read" => DeclaredEffect::Read,
-            "write" => DeclaredEffect::Write,
-            _ => return Err("Cancelled".into()),
-        };
+        let effect = classify(terminal, operation).await?;
         let bytes = preview.draft(ReviewInputs {
             publisher,
             license,
@@ -417,16 +421,32 @@ impl Session<'_> {
             tool: published_name(&name, operation),
             duration_ms: 600_000,
         })?;
-        let pin = ContentDigest::of_bytes(&bytes);
-        show_selection(&bytes, &pin, preview.evidence())?;
+        self.accept_selection(
+            terminal,
+            proposal,
+            &bytes,
+            &preview.evidence().input_schema_json,
+            archive,
+        )
+        .await
+    }
+
+    pub(super) async fn accept_selection(
+        &mut self,
+        terminal: &Terminal,
+        proposal: &Proposal,
+        bytes: &[u8],
+        input_schema_json: &str,
+        archive: File,
+    ) -> Result<AfterAcceptance> {
+        let pin = ContentDigest::of_bytes(bytes);
+        let name = show_selection(bytes, &pin, input_schema_json)?;
         eprintln!(
             "Acceptance makes this candidate discoverable. Access, installation and launch require separate decisions."
         );
         let next_turn = acceptance(terminal, &name).await?;
-        let candidate = Candidate::local(
-            Software::accepted(&bytes, &pin, proposal, archive)?,
-            pin.to_string(),
-        );
+        let software = Software::accepted(bytes, &pin, proposal, archive)?;
+        let candidate = Candidate::local(software, pin.to_string());
         let next = offers(&self.candidates, Some(&candidate))?;
         self.publish(candidate, next)?;
         eprintln!(

@@ -307,7 +307,10 @@ impl Commands {
         if self.registry(host.review).is_none() || !packages::available(host.review) {
             return Err(STALE);
         }
-        let reply = self.packages.execute(action, host).await?;
+        let reply = self
+            .packages
+            .execute(action, host, &mut self.registry)
+            .await?;
         host.check()?;
         Ok(reply)
     }
@@ -321,6 +324,7 @@ impl Commands {
                 controls["live_public_search"] = json!(true);
                 if packages::available(review) {
                     controls["live_installed_reads"] = json!(true);
+                    controls["live_npm_packages"] = json!(true);
                 }
             }
         }
@@ -471,7 +475,8 @@ impl Commands {
                 let registry = self.registry(host.review).ok_or(
                     "Registry search is unavailable. Finish any pending review and refresh the controls.",
                 )?;
-                let result = Box::pin(registry.search(search)).await?;
+                let result =
+                    Box::pin(registry.search(search, packages::available(host.review))).await?;
                 host.check()?;
                 Ok(result)
             }

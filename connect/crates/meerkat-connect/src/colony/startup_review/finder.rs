@@ -5,7 +5,7 @@ use super::super::finder::{Answer, Discovery, Finder, Search, Settings, check_ho
 use super::{ContentDigest, Id, PortableTeam, Result, Review};
 use meerkat_connect::provisioning::http::{PublicInspection, PublicInventory};
 use meerkat_connect::provisioning::lead::ReadLead;
-use meerkat_connect::provisioning::research::registry::{PackageListing, Registry};
+use meerkat_connect::provisioning::research::registry::{NpmListing, PackageListing, Registry};
 use meerkat_core::{Config, Provider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,7 +104,7 @@ impl InstalledDraft {
 enum Task {
     InstalledDraft(InstalledDraft),
     Packages {
-        packages: Vec<PackageListing>,
+        packages: Vec<ReviewedPackage>,
     },
     Select {
         url: String,
@@ -181,7 +181,29 @@ impl Review {
     }
 }
 
-fn package_id(record: &Value) -> Result<ContentDigest> {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ReviewedPackage {
+    Mcpb(PackageListing),
+    Npm(NpmListing),
+}
+
+fn retained_packages(registry: &Registry) -> Result<Vec<ReviewedPackage>> {
+    let npm = registry.npm_packages()?;
+    Ok(registry
+        .packages()?
+        .into_iter()
+        .map(ReviewedPackage::Mcpb)
+        .chain(
+            npm.iter()
+                .filter(|row| !row.conflicts_with(&npm))
+                .cloned()
+                .map(ReviewedPackage::Npm),
+        )
+        .collect())
+}
+
+pub(crate) fn package_id(record: &Value) -> Result<ContentDigest> {
     Ok(ContentDigest::of_bytes(&toolkit_package::canonical_json(
         record,
     )?))
@@ -190,33 +212,34 @@ fn package_id(record: &Value) -> Result<ContentDigest> {
 // A browser can choose from previous pages but cannot supply any listing
 // contents or override a publisher, version, release URL or digest.
 pub(crate) fn identify_packages(mut result: Value) -> Result<Value> {
-    if let Some(rows) = result["packages"].as_array() {
-        let ids = rows.iter().map(package_id).collect::<Result<Vec<_>>>()?;
-        result["package_ids"] = json!(ids);
+    for (list, field) in [
+        ("packages", "package_ids"),
+        ("npm_packages", "npm_package_ids"),
+    ] {
+        if let Some(rows) = result[list].as_array() {
+            let ids = rows.iter().map(package_id).collect::<Result<Vec<_>>>()?;
+            result[field] = json!(ids);
+        }
     }
     Ok(result)
 }
 
 fn selected_packages(
-    known: Vec<PackageListing>,
+    known: Vec<ReviewedPackage>,
     ids: &[ContentDigest],
-) -> Result<Vec<PackageListing>> {
+) -> Result<Vec<ReviewedPackage>> {
     if !(1..=16).contains(&ids.len()) {
         return Err("Choose between one and sixteen package listings.".into());
     }
     let mut records = BTreeMap::new();
-    for row in &known {
+    for row in known {
         records.insert(package_id(&json!(row))?.to_string(), row);
     }
     ids.iter()
         .map(|id| {
             records
                 .remove(id.as_str())
-                .filter(|row| !row.conflicts_with(&known))
-                .cloned()
-                .ok_or_else(|| {
-                    "Choose distinct registry packages with consistent archive digests.".into()
-                })
+                .ok_or_else(|| "Choose distinct packages listed during this review.".into())
         })
         .collect()
 }
@@ -251,7 +274,7 @@ impl Question {
         registry: &Registry,
         ids: &[ContentDigest],
     ) -> Result<Self> {
-        let packages = selected_packages(registry.packages()?, ids)?;
+        let packages = selected_packages(retained_packages(registry)?, ids)?;
         Self::new(team, config, model, need, Task::Packages { packages })
     }
 
@@ -401,11 +424,8 @@ impl Question {
             }
             (Task::Packages { packages }, Source::Startup(Review { registry, .. }))
             | (Task::Packages { packages }, Source::Live(LiveSource::Packages(registry))) => {
-                let retained = registry.packages()?;
-                if packages
-                    .iter()
-                    .any(|row| !retained.contains(row) || row.conflicts_with(&retained))
-                {
+                let retained = retained_packages(registry)?;
+                if packages.iter().any(|row| !retained.contains(row)) {
                     return Err(
                         "The directory results changed. Review the public question again.".into(),
                     );
@@ -520,23 +540,26 @@ mod tests {
             archive_sha256: ContentDigest::of_bytes(b"changed"),
             ..first.clone()
         };
-        let first_id = package_id(&json!(first))?;
-        // A different page can contradict the digest even when the operator
-        // sends just one ID. Finder must not choose between those records.
-        assert!(selected_packages(vec![first.clone(), changed.clone()], &[first_id]).is_err());
-        let changed = PackageListing {
-            archive_url: "https://example.org/weather-v2.mcpb".into(),
-            ..changed
-        };
-        let known = vec![first.clone(), changed.clone()];
-        let page = identify_packages(json!({"listings":[], "packages": known}))?;
-        let ids: Vec<ContentDigest> = serde_json::from_value(page["package_ids"].clone())?;
+        let first = ReviewedPackage::Mcpb(first);
+        let changed = ReviewedPackage::Mcpb(changed);
+        let npm = ReviewedPackage::Npm(NpmListing {
+            name: "org.example/weather".into(),
+            version: "1".into(),
+            package: "@example/weather".into(),
+            package_version: "1.0.0".into(),
+        });
+        let known = vec![first.clone(), changed.clone(), npm.clone()];
+        let page = identify_packages(
+            json!({"listings":[], "packages":[first,changed], "npm_packages":[npm]}),
+        )?;
+        let mut ids: Vec<ContentDigest> = serde_json::from_value(page["package_ids"].clone())?;
+        ids.push(serde_json::from_value(page["npm_package_ids"][0].clone())?);
         assert_ne!(ids[0], ids[1]);
         let mut reversed = ids.clone();
         reversed.reverse();
         assert_eq!(
             selected_packages(known.clone(), &reversed)?,
-            [changed, first.clone()]
+            [npm, changed, first.clone()]
         );
         assert!(selected_packages(vec![first], &ids).is_err());
         assert!(selected_packages(known.clone(), &[ids[0].clone(), ids[0].clone()]).is_err());
@@ -570,7 +593,7 @@ mod tests {
         // The selected records were available at preview, but the window
         // supplied at confirmation no longer contains this release.
         let task = Task::Packages {
-            packages: vec![row.clone()],
+            packages: vec![ReviewedPackage::Mcpb(row.clone())],
         };
         assert!(task.search() == Search::Off);
         let question = Question::new(&team, &config, MODEL.into(), "Weather".into(), task)?;

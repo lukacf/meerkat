@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import { fingerprint } from "./state.mjs";
 import { SlackHistoryWorkbook, WorkbookExport } from "./colony-workbook.jsx";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
-  validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
+  validRegistryLead, validRegistryNpm, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
 import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit, SlackRegistration } from "./colony-services.jsx";
 import { finderAvailable, LiveFinder, visibleJson } from "./colony-finder.jsx";
-import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { Action, CopyableText, Field, PublicSearchDetails, RegistryNpm } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canReadSlackHistory, canViewResults, checkedBuildReview, checkedControls, checkedSlackHistory,
   checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, liveAccounts, nextRunAt, publicationOptions,
   readConflict, replacementAvailable, replacementDraft, retirementSource, revisionCommand, runOnceReview, validInventoryId, validListedOperation,
@@ -189,7 +190,7 @@ function SetupNotice({ canPrepare }) {
   if (lookup?.live || lookup?.livePackages || lookup?.accounts) return <p>
     {lookup.live && <>Inspect a public server and add a read without stopping the colony.
       {lookup.canSearch ? " You can approve exact search phrases alongside fixed arguments." : " Use fixed arguments."} </>}
-    {lookup.livePackages && <>Add a fixed read from a Node MCPB package without stopping the colony.
+    {lookup.livePackages && <>Add a fixed read from a Node MCPB package{lookup.liveNpm && " or an npm release"} without stopping the colony.
       Review the software separately from the read. </>}
     {lookup.accounts && <>Add a service with sign-in without stopping. Review the source before signing in. </>}
     Grant access separately under Service access.
@@ -326,6 +327,18 @@ function PublicPreview({ url, scope, previousRequest }) {
   </details>;
 }
 
+// Surface only the destination's fixed runtime diagnostics. Registry and
+// package errors may include untrusted details, including local paths.
+const npmNodeErrors = new Set([
+  "Check the destination Node executable. npm servers require Node 22 or newer.",
+  "The npm package or a dependency requires a newer Node runtime on the destination host.",
+]);
+// Both errors come only from the host's registry check before launch.
+// A lost reply or a consumed challenge cannot prove that code never ran.
+const npmListingErrors = new Set([
+  "Choose packages from a current registry search.",
+  "Choose an exact npm release from a current registry search.",
+]);
 const contactLimit = "This colony has reached its limit of 8 public service contacts in 15 minutes.";
 const RunningRegistry = React.createContext(null);
 
@@ -343,6 +356,7 @@ function LivePackage({ selected, scope, lead, lookup }) {
   }
   return <section aria-label="Running package setup">
     <h4>Package setup for <code>{selected.tool}</code></h4>
+    <p>Member <bdi>{scope.identity}</bdi> · <bdi>{scope.operation}</bdi> on <bdi>{scope.resource}</bdi> · Purpose <bdi>{scope.purpose}</bdi></p>
     <p>The host allows five minutes for each step. Refreshing, starting another package setup or opening a different
       host review closes this setup. Any installation you approved stays on the host.</p>
     <PackageRead draft={draft} change={patch => setDraft(current => ({ ...current, ...patch }))}
@@ -368,7 +382,14 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
   }
   return <fieldset disabled={disabled} className="colony-running-registry">
     {active ? <LivePackage key={selected.selection_id} selected={selected} scope={scope} lead={lead} lookup={lookup} /> : <>
-      {lead?.archive_url ? <>
+      {lead?.npm ? <>
+        <p>Kept for running setup · Unverified npm package</p>
+        <RegistryNpm item={lead.npm} />
+        <p>Keep the registry entry current through launch approval. The colony’s shared 15-minute search window
+          can end before the five minutes allowed for each setup step.</p>
+        <p>Removing the package or refreshing the colony clears this selection. It won’t carry over after stopping.</p>
+        <Action onClick={() => keep(null)}>Remove package</Action>
+      </> : lead?.archive_url ? <>
         <p>Kept for setup · Unverified MCPB package</p>
         <RegistryPackage item={lead} />
         <Action onClick={() => keep(null)}>Remove package</Action>
@@ -387,14 +408,14 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
         {lookup.remaining > 0 && (!registry?.keyword || registry.finderRequest) &&
           <LiveFinder finder={lookup.finder} publicSearch={scope.public_search} change={update} />}
         <Registry running live={lookup.live} livePackages={lookup.livePackages} liveSlack={lookup.accounts?.slack}
-          livePackageFinder={lookup.packageFinder} publicSearch={scope.public_search}
+          livePackageFinder={lookup.packageFinder} publicSearch={scope.public_search} liveNpm={lookup.liveNpm}
           signIn={!!lookup.accounts} canStop={lookup.canStop}
           registry={registry} update={update} select={keep} run={lookup.run} remaining={lookup.remaining} />
       </>}
-      {lookup.accounts && !lead?.archive_url && <LiveAccount key={JSON.stringify([lookup.accounts, lead?.endpoint])}
+      {lookup.accounts && !lead?.archive_url && !lead?.npm && <LiveAccount key={JSON.stringify([lookup.accounts, lead?.endpoint])}
         scope={scope} services={lookup.accounts} endpoint={lead?.endpoint} keyword={registry?.keyword} run={lookup.run} />}
-      {lookup.livePackages && !lead?.endpoint && <>
-        <p>Check this read with the host before selecting a package. This step won’t download, install or launch code.</p>
+      {lookup.livePackages && !lead?.endpoint && (!lead?.npm || lookup.liveNpm) && <>
+        <p>Check this read with the host before package setup. This step won’t download, install or launch code.</p>
         <Action onClick={begin}>Set up a package without stopping</Action>
       </>}
     </>}
@@ -423,7 +444,7 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, rep
       lead={lead} keep={item => lookup.keep(key, item, origin?.[0])} />}
     {onPrepareRead && <button type="button" className="setup-action" disabled={disabled}
       aria-label={proposed ? `Review stop for proposed read · ${identity} · ${origin[1]}` : undefined}
-      onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && { registryLead: lead }) })}>
+      onClick={() => onPrepareRead({ ...scope, ...(proposed && { proposal: true }), ...(lead && !lead.npm && { registryLead: lead }) })}>
       {proposed ? "Review stop for proposed read" : suggested ? "Review stop for suggested read" : "Review stop for setup"}
       {repeated && <> · <bdi>{identity}</bdi></>}
     </button>}
@@ -638,7 +659,7 @@ function ManualRead({ identity, controls, disabled, onPrepareRead }) {
         lookup={lookup} lead={lead} keep={keep} />}
       <SetupNotice canPrepare={!!onPrepareRead} />
       {onPrepareRead && <button type="button" className="setup-action" disabled={disabled || !valid}
-        onClick={() => onPrepareRead(lookup && lead ? { ...draft, registryLead: lead } : draft)}>Review stop for new read</button>}
+        onClick={() => onPrepareRead(lookup && lead && !lead.npm ? { ...draft, registryLead: lead } : draft)}>Review stop for new read</button>}
     </fieldset>
   </>;
 }
@@ -1089,6 +1110,8 @@ export function ColonyReviews({ deploymentId, teamSha256, request, busy, onPrepa
 
 const packageSteps = {
   begin_live_package: "Checking the read with the host…",
+  preview_npm_listing: "Downloading the npm release and its dependencies for review…",
+  list_npm_package_tools: "Launching the reviewed npm package once to list tools…",
   preview_package_listing: "Inspecting the package before launch review…",
   inspect_package: "Inspecting the package before installation review…",
   list_package_tools: "Launching the package once to list tools…",
@@ -1186,7 +1209,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         controls.preview_public !== true || command.inventory_id !== inventoryId ||
         (command.public_search && controls.live_public_search !== true))) return;
     if ((packageStep || addingInstalled) && controls?.live_installed_reads !== true) return;
-    if ((addingInstalled || action === "inspect_package" || action === "preview_package_listing") &&
+    if ((action === "preview_npm_listing" || action === "list_npm_package_tools") && (!liveNpm || !packageSelection)) return;
+    if ((addingInstalled || action === "inspect_package" || action === "preview_package_listing" || action === "preview_npm_listing") &&
         (!packageSelection || command.selection_id !== packageSelection.selection_id)) return;
     locked.current = true;
     // The editor also retains this exact object. A new host command, even
@@ -1239,6 +1263,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setProgress(packageSteps[action]);
         const result = await request(command);
         if (!panel.current) return;
+        if ((action === "preview_npm_listing" || action === "list_npm_package_tools") && npmListingErrors.has(result?.error)) {
+          setError("The host could not confirm the registry entry before launch. It may have expired or changed. Choose Close package setup, then Remove package and repeat the registry search.");
+          return;
+        }
+        if (action === "preview_npm_listing" && npmNodeErrors.has(result?.error))
+          throw new Error(result.error);
         if (action === "begin_live_package") {
           const selected = checkedPackageSelection(result, command);
           setPackageSelection(selected);
@@ -1278,6 +1308,16 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
             || (reply.packages !== undefined && (!Array.isArray(reply.packages) || reply.packages.length > 20 ||
               !reply.packages.every(validRegistryPackage)))
             || (reply.next_after !== undefined && (typeof reply.next_after !== "string" || !/^[0-9a-f]{64}$/.test(reply.next_after)))) throw new Error();
+        if (liveNpm && (reply.npm_packages !== undefined || reply.npm_package_ids !== undefined)) {
+          const { npm_packages: releases, npm_package_ids: ids } = reply;
+          if (!Array.isArray(releases) || releases.length > 20 || !releases.every(validRegistryNpm) ||
+              !Array.isArray(ids) || releases.length !== ids.length) throw new Error();
+          // An npm ID authorizes a particular download after confirmation.
+          // Verify it before making that release available even without Finder.
+          const expected = await Promise.all(releases.map(fingerprint));
+          if (!panel.current) return;
+          if (expected.some((id, i) => id !== ids[i])) throw new Error();
+        }
         selection(reply);
         return;
       }
@@ -1404,9 +1444,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setError("The workflow changed. Check the current recipients before starting a new run.");
       }
       if (!registryCount(next.registry_remaining)) setKept(new Map());
-      else if (next.live_account_reads === true && next.live_slack_available !== true) {
+      else {
         // Another window may have filled the only slot since this selection.
-        setKept(current => new Map([...current].filter(([, { item }]) => !item.endpoint || !slackAddress(item.endpoint))));
+        const slackTaken = next.live_account_reads === true && next.live_slack_available !== true;
+        setKept(current => new Map([...current].filter(([, { item }]) =>
+          !item.npm && !(slackTaken && item.endpoint && slackAddress(item.endpoint)))));
       }
       setRegistryVersion(version => version + 1);
       setControls(next);
@@ -1424,10 +1466,15 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         return;
       }
       if (packageStep) {
+        if (action === "preview_npm_listing" && npmNodeErrors.has(failure?.message)) {
+          setError(failure.message);
+          return;
+        }
         setError(action === "begin_live_package"
           ? "Could not verify this package selection. Check the member and read, then refresh the colony."
           : action === "install_package" ? "Could not verify installation. The package may have been installed. Review it again before adding a read."
-          : action === "list_package_tools" ? "Could not verify the tool list. The package may have run. Inspect it again before approving another launch."
+          : action === "preview_npm_listing" ? "Could not verify this npm release and its dependencies. Check the release or repeat the registry search before approving another download."
+          : action === "list_package_tools" || action === "list_npm_package_tools" ? "Could not verify the tool list. The package may have run. Inspect it again before approving another launch."
           : "Could not verify the package review. Check the release, independent pin and operation. If the selection expired, close package setup and start again.");
         return;
       }
@@ -1616,6 +1663,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // ability to stop this revision. Each live source has its own host flag.
   const live = controls?.preview_public === true && controls.live_public_reads === true;
   const livePackages = controls?.live_installed_reads === true;
+  const liveNpm = livePackages && controls.live_npm_packages === true;
   const route = controls && finderAvailable(controls) && {
     models: controls.finder_models, providers: controls.finder_providers, inventoryId, run: perform, finderReview,
   };
@@ -1624,7 +1672,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   const accounts = liveAccounts(controls);
   const registry = accounts || livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
     ? { accounts, remaining: controls.registry_remaining, preview: controls.preview_public === true,
-      live, livePackages, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
+      live, livePackages, liveNpm, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
       inventoryId, run: perform, kept, keep, finder, packageFinder, version: registryVersion,
       selected: packageSelection, closePackage: () => setPackageSelection(null) } : null;
   return <RunningRegistry.Provider value={registry}>

@@ -3,11 +3,12 @@ use super::{Inbox, Listing, PackageListing, ProposalError, Suggestion};
 use async_trait::async_trait;
 pub(crate) use meerkat_connect::provisioning::is_registry_recommendation_tool as reserved;
 use meerkat_connect::provisioning::research::registry::{
-    RegistryRecommendation, RegistryRecommendationSink,
+    NpmListing, RegistryRecommendation, RegistryRecommendationSink,
 };
 #[cfg(test)]
 pub(crate) use meerkat_connect::provisioning::{
-    RECOMMEND_REGISTRY_PACKAGE as PACKAGE, RECOMMEND_REGISTRY_SERVER as NAME,
+    RECOMMEND_REGISTRY_NPM as NPM, RECOMMEND_REGISTRY_PACKAGE as PACKAGE,
+    RECOMMEND_REGISTRY_SERVER as NAME,
 };
 use meerkat_core::{RunId, SessionId};
 
@@ -37,6 +38,43 @@ pub(crate) struct PackageReview {
 }
 
 impl Inbox {
+    pub(crate) fn npm_review(&self) -> super::super::Result<Vec<(NpmListing, Vec<String>)>> {
+        let Some(registry) = &self.registry else {
+            return Ok(Vec::new());
+        };
+        self.annotate_npm(registry.npm_packages()?)
+    }
+
+    fn annotate_npm(
+        &self,
+        listings: Vec<NpmListing>,
+    ) -> super::super::Result<Vec<(NpmListing, Vec<String>)>> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Proposal inbox unavailable")?;
+        Ok(listings
+            .iter()
+            .filter(|item| !item.conflicts_with(&listings))
+            .map(|item| {
+                let notes = entries
+                    .iter()
+                    .filter_map(|entry| match &entry.suggestion {
+                        Suggestion::Recommendation(RegistryRecommendation::Npm {
+                            listing,
+                            need,
+                            rationale,
+                        }) if listing == item => {
+                            Some(format!("for {need:?} · Unverified rationale {rationale:?}"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (item.clone(), notes)
+            })
+            .collect())
+    }
+
     pub(crate) fn package_review(
         &self,
         packages: &[PackageListing],
@@ -111,6 +149,66 @@ impl Inbox {
 mod tests {
     use super::*;
     use meerkat_connect::provisioning::ContentDigest;
+
+    #[tokio::test]
+    async fn npm_recommendations_bind_both_registry_and_npm_versions() {
+        let item = NpmListing {
+            name: "org.example/maps".into(),
+            version: "1".into(),
+            package: "@example/maps".into(),
+            package_version: "2.1.0".into(),
+        };
+        let session = SessionId::new();
+        let inbox = Inbox::new(session.clone(), None);
+        let run = RunId::new();
+        let pick = || RegistryRecommendation::Npm {
+            listing: item.clone(),
+            need: "Maps".into(),
+            rationale: "May provide routes".into(),
+        };
+        for _ in 0..2 {
+            inbox
+                .submit_recommendation(&session, &run, "pick", pick())
+                .await
+                .unwrap();
+        }
+        let rows = inbox
+            .annotate_npm(vec![
+                item.clone(),
+                NpmListing {
+                    name: "org.other/maps".into(),
+                    ..item.clone()
+                },
+                NpmListing {
+                    version: "2".into(),
+                    ..item.clone()
+                },
+            ])
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1.len(), 1);
+        assert!(rows[0].1[0].contains("May provide routes"));
+        assert!(rows[1..].iter().all(|(_, notes)| notes.is_empty()));
+        for changed in [
+            NpmListing {
+                package: "maps".into(),
+                ..item.clone()
+            },
+            NpmListing {
+                package_version: "2.1.1".into(),
+                ..item.clone()
+            },
+        ] {
+            assert!(
+                inbox
+                    .annotate_npm(vec![item.clone(), changed])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(inbox.proposals().unwrap().is_empty());
+        assert!(inbox.npm_review().unwrap().is_empty());
+    }
 
     fn package(name: &str) -> PackageListing {
         PackageListing {

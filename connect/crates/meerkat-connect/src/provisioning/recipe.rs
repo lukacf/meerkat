@@ -257,16 +257,7 @@ impl Recipe {
     }
 
     pub(super) fn valid_entrypoint(entrypoint: &str) -> bool {
-        !(entrypoint.len() > 240
-            || ![".js", ".mjs", ".cjs"]
-                .into_iter()
-                .any(|ext| entrypoint.ends_with(ext))
-            || entrypoint.split('/').any(|part| {
-                matches!(part, "" | "." | "..")
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }))
+        toolkit_package::check_mcpb_script_path(entrypoint).is_ok()
     }
 
     fn validate_inputs(&self) -> Result<(), RecipeError> {

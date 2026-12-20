@@ -650,6 +650,9 @@ async def test_live_package_commands_require_separate_selection_launch_and_insta
     inspect = {**preview, "action": "inspect_package", "operation": "lookup", "input_schema_json": "{}"}
     listing = {"action": "list_package_tools", "review_id": str(uuid4()), "review_sha256": "b" * 64,
                "confirm": "launch once to list tools"}
+    npm_preview = {"action": "preview_npm_listing", "selection_id": preview["selection_id"], "tool": preview["tool"],
+                   "npm_package_id": "ab01" * 16, "confirm": "registry.npmjs.org"}
+    npm_listing = {**listing, "action": "list_npm_package_tools", "review_id": str(uuid4()), "pin": "ef02" * 16}
     select = {"action": "select_package_tool", "review_id": str(uuid4()), "review_sha256": "c" * 64,
               "operation": "lookup"}
     install = {"action": "install_package", "review_id": str(uuid4()), "review_sha256": "d" * 64,
@@ -659,13 +662,29 @@ async def test_live_package_commands_require_separate_selection_launch_and_insta
     async def control(command):
         return await api.post("control", instance=instance, command=command)
 
-    for command in (begin, preview, inspect):
+    for command in (begin, preview, inspect, npm_preview, npm_listing):
         assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    for command in (npm_preview, npm_listing):
+        for key in command.keys() & {"npm_package_id", "review_sha256", "pin"}:
+            for invalid in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "sha256:" + "a" * 64):
+                assert (await control({**command, key: invalid})).status_code == 422
+        for key in command.keys() & {"selection_id", "review_id"}:
+            for invalid in ("bad", "12345678-aaaa-1abc-8123-123456789abc", "12345678-AAAA-4ABC-8123-123456789ABC"):
+                assert (await control({**command, key: invalid})).status_code == 422
+        for extra in ({"package": "@example/maps"}, {"package_version": "1.0.0"}, {"archive_url": "https://example.org"},
+                      {"mirror_base64": "YWJj"}, {"argv": []}, {"node": "/bin/node"}, {"operation": "lookup"}):
+            assert (await control({**command, **extra})).status_code == 422
     for command, invalid in (
         (begin, [{"tool": "mine"}, {"selection_id": str(uuid4())}]),
         (preview, [{"selection_id": "bad"}, {"pin": "bad"}, {"mirror_base64": ""}, {"operation": "lookup"}]),
         (inspect, [{"selection_id": "bad"}, {"archive_sha256": "A" * 64}, {"mirror_base64": "x" * 699_053}]),
-        (listing, [{"review_id": "bad"}, {"confirm": install["confirm"]}, {"selection_id": str(uuid4())}]),
+        (listing, [{"review_id": "bad"}, {"confirm": install["confirm"]}, {"selection_id": str(uuid4())},
+                   {"pin": npm_listing["pin"]}]),
+        (npm_preview, [{"confirm": "registry.npmjs.org "}, {"confirm": listing["confirm"]},
+                       {"tool": " "}, {"tool": "@example/maps"}, {"tool": "x" * 65},
+                       {"pin": npm_listing["pin"]}, {"review_id": npm_listing["review_id"]}]),
+        (npm_listing, [{"confirm": install["confirm"]}, {"confirm": npm_preview["confirm"]},
+                       {"selection_id": npm_preview["selection_id"]}, {"npm_package_id": npm_preview["npm_package_id"]}]),
         (select, [{"review_sha256": "bad"}, {"input_schema_json": "{}"}, {"argv": []}]),
         (install, [{"review_id": "bad"}, {"confirm": listing["confirm"]}, {"node": "/bin/node"}]),
     ):
@@ -677,7 +696,7 @@ async def test_live_package_commands_require_separate_selection_launch_and_insta
             assert (await control({**command, **extra})).status_code == 422
     api.client.control.assert_not_called()
 
-    for command in (begin, preview, listing, select, install, {**inspect, "mirror_base64": "YWJj"}):
+    for command in (begin, preview, listing, npm_preview, npm_listing, select, install, {**inspect, "mirror_base64": "YWJj"}):
         api.client.control.return_value = {**host, "instance": str(uuid4())}
         assert (await control(command)).status_code == 409
         api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})

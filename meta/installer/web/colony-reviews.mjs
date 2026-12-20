@@ -716,7 +716,7 @@ function matchesInstalledAddition(details, command, controls, selection) {
   return controls?.live_installed_reads === true && exactFields(command, ["action", ...fields]) &&
     exactFields(details, ["deployment", "operation", "tool", "software", ...fields]) &&
     matchesPackageScope(selected, command) && selected.selection_id === command.selection_id &&
-    details.tool === selected.tool && validInstallation(installed, selected.tool) &&
+    details.tool === selected.tool && validInstallation(installed, selected.tool, controls.live_npm_packages === true) &&
     installed.receipt_sha256 === command.receipt_sha256 && installed.software.raw_operation === command.raw_operation &&
     canonicalJson(installed.software) === canonicalJson(details.software) && details.operation === command.action &&
     fields.every(key => text(command[key]) && details[key] === command[key]) &&

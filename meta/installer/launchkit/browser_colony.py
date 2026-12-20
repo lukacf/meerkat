@@ -86,6 +86,8 @@ _COMMANDS = {
         "add_public_read": _LIVE_READ_SCOPE | {"inventory_id", "url", "operation", "definition_sha256",
                                                "arguments_json", "result_kib"},
         "begin_live_package": _LIVE_READ_SCOPE,
+        "preview_npm_listing": {"selection_id", "tool", "npm_package_id", "confirm"},
+        "list_npm_package_tools": {"review_id", "review_sha256", "pin", "confirm"},
         **{name: fields | {"selection_id"} for name, fields in _PACKAGE_PREVIEWS.items()},
         **_PACKAGE_REVIEWS,
         "add_installed_read": _LIVE_READ_SCOPE | {"selection_id", "receipt_sha256", "raw_operation",
@@ -222,17 +224,19 @@ def _command(action, command, origin):
     if action == "control" and name == "finder_query":
         if not _uuid(command["review_id"], version=4) or command["confirm"] != "find":
             raise ValueError
-    if name in _PACKAGE_PREVIEWS and not all(
-        re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")
-    ):
+    for key in fields & {"archive_sha256", "pin", "npm_package_id", "review_sha256"}:
+        if not re.fullmatch("[0-9a-f]{64}", command[key]):
+            raise ValueError
+    if name == "preview_npm_listing":
+        if command["confirm"] != "registry.npmjs.org" or not re.fullmatch("[A-Za-z0-9_-]{1,64}", command["tool"]):
+            raise ValueError
+    if name == "list_npm_package_tools" and not _uuid(command["review_id"], version=4):
         raise ValueError
-    if name == "list_package_tools" and command["confirm"] != "launch once to list tools":
+    if name in ("list_package_tools", "list_npm_package_tools") and command["confirm"] != "launch once to list tools":
         raise ValueError
     if action == "control" and name == "install_package" and command["confirm"] != "install and allow launch":
         raise ValueError
-    if name in _PACKAGE_REVIEWS and (
-        not _uuid(command["review_id"]) or not re.fullmatch("[0-9a-f]{64}", command["review_sha256"])
-    ):
+    if name in _PACKAGE_REVIEWS and not _uuid(command["review_id"]):
         raise ValueError
     if name == "finder_packages":
         ids = command["package_ids"]

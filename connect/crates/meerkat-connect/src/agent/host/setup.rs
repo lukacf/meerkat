@@ -5,7 +5,10 @@ use super::{
     slack,
 };
 use meerkat_connect::provisioning::{
-    Id, lead::HostedLead, proposal::Proposal, research::registry::Listing,
+    Id,
+    lead::HostedLead,
+    proposal::Proposal,
+    research::registry::{Listing, NpmListing},
 };
 use std::path::{Path, PathBuf};
 
@@ -25,6 +28,19 @@ enum Choice {
     Registry(usize, Listing, Vec<String>),
     Web(String, HostedLead),
     Package(PackageReview),
+    Npm(NpmListing, Vec<String>),
+}
+
+pub(super) fn npm_description(item: &NpmListing, notes: &[String]) -> String {
+    let mut description = format!(
+        "Unverified npm stdio server · {:?} version {:?} · npm {:?} version {:?}",
+        item.name, item.version, item.package, item.package_version
+    );
+    for note in notes {
+        description.push_str("\n    Agent recommends this npm package ");
+        description.push_str(note);
+    }
+    description
 }
 
 pub(super) fn web_description(need: &str, lead: &HostedLead) -> String {
@@ -40,6 +56,7 @@ pub(super) fn web_description(need: &str, lead: &HostedLead) -> String {
 impl Choice {
     fn description(&self) -> String {
         match self {
+            Self::Npm(item, notes) => npm_description(item, notes),
             Self::Package(PackageReview {
                 item,
                 conflict,
@@ -117,6 +134,9 @@ fn route(
     web_search: bool,
     occupied: impl FnOnce(&Id, &str) -> bool,
 ) -> Option<Route> {
+    if super::npm::operation_choice(proposal) {
+        return None;
+    }
     if writer.matches_proposal(proposal) {
         return writer.available(catalog).then_some(Route::Workbook);
     }
@@ -309,6 +329,14 @@ impl Session<'_> {
                 .into_iter()
                 .map(Choice::Package),
         );
+        if self.options.mirror.is_none() {
+            choices.extend(
+                self.inbox
+                    .npm_review()?
+                    .into_iter()
+                    .map(|(item, notes)| Choice::Npm(item, notes)),
+            );
+        }
         Ok(choices)
     }
 
@@ -335,8 +363,9 @@ impl Session<'_> {
             return Ok(None);
         };
         let choice = recheck(index, &choices[index], &self.choices()?)?;
-        use Choice::{Package, Registry, Suggestion, Web};
+        use Choice::{Npm, Package, Registry, Suggestion, Web};
         let action = match choice {
+            Npm(item, _) => Box::pin(self.list_npm(terminal, item)).await?,
             Package(review) => self.list_package(terminal, &review.item).await?,
             Registry(_, item, _) => {
                 self.explore_public(terminal, remote::PublicSource::Registry(item))
@@ -503,6 +532,41 @@ mod tests {
         ] {
             assert!(recheck(2, &changed, &menu).is_err());
         }
+    }
+
+    #[test]
+    fn npm_selection_must_match_the_whole_displayed_release() {
+        let item = NpmListing {
+            name: "org.example/maps".into(),
+            version: "1".into(),
+            package: "@example/maps".into(),
+            package_version: "2.1.0".into(),
+        };
+        let choose = |listing| Choice::Npm(listing, vec!["for route planning".into()]);
+        let choice = choose(item.clone());
+        let description = choice.description();
+        for field in [
+            &item.name,
+            &item.version,
+            &item.package,
+            &item.package_version,
+        ] {
+            assert!(description.contains(&format!("{field:?}")));
+        }
+        assert!(description.contains("Agent recommends this npm package for route planning"));
+        assert!(recheck(0, &choice, &[choose(item.clone())]).is_ok());
+        assert!(recheck(0, &choice, &[Choice::Npm(item.clone(), vec![])]).is_err());
+        assert!(
+            recheck(
+                0,
+                &choice,
+                &[choose(NpmListing {
+                    package_version: "2.1.1".into(),
+                    ..item
+                })]
+            )
+            .is_err()
+        );
     }
 
     #[test]

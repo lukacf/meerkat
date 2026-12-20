@@ -5,7 +5,7 @@ use meerkat_connect::fixed_http_read::PublicReadArguments;
 use meerkat_connect::provisioning::{
     http::{PublicInspection, PublicInventory, PublicResultLimit, PublicSearch},
     lead::citation,
-    research::registry::{Listing, Registry, RegistryPageWithPackages, registry_after},
+    research::registry::{Listing, NpmListing, Registry, RegistryPageWithPackages, registry_after},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,13 +33,23 @@ pub(super) struct Receipt {
 
 impl Search {
     pub(super) async fn lookup(self, registry: &Registry) -> Result<Receipt> {
+        self.lookup_for(registry, false).await
+    }
+
+    async fn lookup_for(self, registry: &Registry, allow_npm: bool) -> Result<Receipt> {
         if self.confirm != "search" {
             return Err("Confirm the public keyword before searching.");
         }
         let before = registry.remaining();
-        let page = registry
-            .lookup_with_packages(&self.keyword, self.after.as_ref())
-            .await;
+        let page = if allow_npm {
+            registry
+                .lookup_with_npm(&self.keyword, self.after.as_ref())
+                .await
+        } else {
+            registry
+                .lookup_with_packages(&self.keyword, self.after.as_ref())
+                .await
+        };
         reply(page, before, registry.remaining())
     }
 }
@@ -212,6 +222,17 @@ pub(super) struct Window {
     contacts: VecDeque<Instant>,
 }
 
+fn selected_npm(rows: &[NpmListing], id: &ContentDigest) -> Result<NpmListing> {
+    for row in rows {
+        let key = crate::startup_review::finder::package_id(&json!(row))
+            .map_err(|_| "Registry evidence unavailable")?;
+        if &key == id && !row.conflicts_with(rows) {
+            return Ok(row.clone());
+        }
+    }
+    Err("Choose an exact npm release from a current registry search.")
+}
+
 impl Window {
     fn refresh(&mut self, now: Instant) {
         if self
@@ -329,6 +350,10 @@ impl Window {
             .ok_or("Choose packages from a current registry search.")
     }
 
+    pub(super) fn npm_listing(&mut self, id: &ContentDigest) -> Result<NpmListing> {
+        selected_npm(&self.package_registry()?.npm_packages()?, id)
+    }
+
     pub(super) fn inspection(
         &mut self,
         inventory_id: Uuid,
@@ -392,10 +417,10 @@ impl Window {
         self.registry.remaining()
     }
 
-    pub(super) async fn search(&mut self, search: Search) -> Result<Value> {
+    pub(super) async fn search(&mut self, search: Search, allow_npm: bool) -> Result<Value> {
         let now = Instant::now();
         self.refresh(now);
-        let receipt = search.lookup(&self.registry).await?;
+        let receipt = search.lookup_for(&self.registry, allow_npm).await?;
         self.record(now, receipt)
     }
 
@@ -494,9 +519,28 @@ mod tests {
         };
         let id =
             ContentDigest::of_bytes(&toolkit_package::canonical_json(&json!(package)).unwrap());
+        let npm = NpmListing {
+            name: "org.example/manual".into(),
+            version: "1".into(),
+            package: "@example/manual".into(),
+            package_version: "1.2.3".into(),
+        };
+        let npm_id = ContentDigest::of_bytes(
+            br#"{"name":"org.example/manual","package":"@example/manual","package_version":"1.2.3","version":"1"}"#
+        );
+        let retained = std::slice::from_ref(&npm);
+        assert_eq!(selected_npm(retained, &npm_id).unwrap(), npm);
+        assert!(selected_npm(retained, &id).is_err());
+        let changed = NpmListing {
+            package_version: "1.2.4".into(),
+            ..npm.clone()
+        };
+        assert!(selected_npm(std::slice::from_ref(&changed), &npm_id).is_err());
+        assert!(selected_npm(&[changed, npm.clone()], &npm_id).is_err());
         let page = RegistryPageWithPackages {
             listings: vec![],
             packages: vec![package.clone()],
+            npm_packages: vec![npm.clone()],
             next_after: None,
         };
         let view = window
@@ -505,10 +549,12 @@ mod tests {
         assert_eq!(
             view,
             json!({
-                "listings":[], "packages":[package], "package_ids":[id], "registry_remaining":7
+                "listings":[], "packages":[package], "package_ids":[id], "registry_remaining":7,
+                "npm_packages":[npm], "npm_package_ids":[npm_id]
             })
         );
         // A receipt alone cannot add a selection to the host's registry.
+        assert!(window.npm_listing(&npm_id).is_err());
         assert!(
             window
                 .package_registry()
@@ -693,7 +739,7 @@ mod tests {
             search("private details", "search", None),
             search("docs", "search", Some(ContentDigest::of_bytes(b"unknown"))),
         ] {
-            assert!(window.search(request).await.is_err());
+            assert!(window.search(request, true).await.is_err());
             assert_eq!(window.remaining(), 8);
             assert!(window.started.is_none());
         }
@@ -707,6 +753,7 @@ mod tests {
         let next = ContentDigest::of_bytes(b"page");
         let page = RegistryPageWithPackages {
             packages: vec![],
+            npm_packages: vec![],
             listings: vec![],
             next_after: Some(next.clone()),
         };
@@ -728,7 +775,7 @@ mod tests {
         );
         assert_eq!(window.remaining(), 0);
         assert_eq!(
-            window.search(search("docs", "search", None)).await,
+            window.search(search("docs", "search", None), false).await,
             Err("Registry search closed or exhausted")
         );
         window.refresh(first + WINDOW - Duration::from_millis(1));
@@ -738,7 +785,7 @@ mod tests {
         assert!(window.started.is_none());
         assert!(
             window
-                .search(search("docs", "search", Some(next)))
+                .search(search("docs", "search", Some(next)), true)
                 .await
                 .is_err()
         );

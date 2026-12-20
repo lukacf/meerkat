@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import React, { act } from "react";
 import { loadTestModule } from "./test-support/bundle.mjs";
+import { checkNpmReview, checkSelectedPackage, checkInstallation as checkReceipt } from "./colony-package.mjs";
 import { accessOperations, canReadSlackHistory, checkedBuildReview, checkedControls, checkedInstallation, checkedPackageSelection, checkedPublicReads, checkedReview, checkedSlackHistory,
   checkedRevisionReview, checkedRunResults, checkedRunInputs, runSource, dailyReview, replacementDraft, stopActivity,
   validProposedRead } from "./colony-reviews.mjs";
@@ -4411,6 +4412,217 @@ test("running package Finder binds paged packages to their IDs and rejects stale
   assert.ok(button("Send to model"));
   await click(searchMaps);
   assert.ok(!button("Send to model") && !button(keepSuggestion));
+});
+
+const npmControls = { ...packageFinderSnapshot, live_npm_packages: true };
+const npmLead = { name: runningPackage.name, package: "@maps/read", package_version: "2.1.0", version: runningPackage.version };
+const npmId = item => createHash("sha256").update(JSON.stringify(item, Object.keys(item).sort())).digest("hex");
+const npmPage = { ...packagePage, npm_packages: [npmLead], npm_package_ids: [npmId(npmLead)] };
+const npmPreview = { action: "preview_npm_listing", tool: selectedPackage.tool, selection_id: selectedPackage.selection_id,
+  npm_package_id: npmId(npmLead), confirm: "registry.npmjs.org" };
+const npmDependency = { package: "geo", version: "1.0.0", path: "node_modules/geo", sha256: "5".repeat(64),
+  integrity: "sha512-" + "A".repeat(86) + "==" };
+const npmDetails = { package: "@maps/read", version: "2.1.0", license: "MIT", description: "npm package @maps/read@2.1.0",
+  source: "https://www.npmjs.com/package/@maps/read/v/2.1.0", entrypoint: "node_modules/@maps/read/dist/index.mjs",
+  archive_sha256: "4".repeat(64), lock_sha256: "e".repeat(64), server: "npm-" + "e".repeat(24),
+  packages: [npmDependency, { ...npmDependency, package: "@maps/read", version: "2.1.0", path: "node_modules/@maps/read",
+    sha256: "8".repeat(64), integrity: "sha512-" + "B".repeat(85) + "A==" }] };
+const npmLaunch = { ...launch, npm: npmDetails, local_mirror: true, description: npmDetails.description,
+  files: ["manifest.json", "package-lock.json", ...npmDetails.packages.map(row => row.path + "/package.json"), npmDetails.entrypoint],
+  software: { ...launch.software, publisher: "local-npm-import", name: npmDetails.server, version: npmDetails.version,
+    source: npmDetails.source, entrypoint: npmDetails.entrypoint, archive_url: null, archive_sha256: npmDetails.archive_sha256 } };
+const npmInstall = { ...install, files: npmLaunch.files, local_mirror: true, description: npmDetails.description, npm: npmDetails,
+  software: { ...install.software, ...npmLaunch.software } };
+const npmReceipt = { ...receipt, software: npmInstall.software };
+const npmDownload = "Download and inspect npm package";
+const npmConfirm = "Type registry.npmjs.org to approve the npm download";
+const npmKeep = "Keep npm package for setup";
+const launchTools = "Launch once to list tools";
+
+async function searchNpm(ui, action = searchMaps) {
+  if (action === searchMaps) await ui.edit(".colony-running-registry input", "maps");
+  await ui.click(action);
+  // The browser checks each npm listing ID using Web Crypto.
+  for (let i = 0; i < 100 && ui.text().includes("Searching the public MCP Registry"); i++)
+    await act(async () => new Promise(resolve => setTimeout(resolve, 5)));
+}
+
+test("running npm Finder separates registry choice, download, pinned launch, installation and binding", async t => {
+  const ui = await runningPackages(t, {
+    registry: command => command.after ? npmPage : { ...packagePage, next_after: "b".repeat(64) },
+    finder_packages: () => ({ finder: { ...packageQuestion, packages: [runningPackage, npmLead] } }),
+    finder_query: () => ({ ...packageAnswer, package: npmLead }),
+    preview_npm_listing: () => npmLaunch, list_npm_package_tools: () => listed,
+    select_package_tool: () => npmInstall, install_package: () => npmReceipt,
+    add_installed_read: command => {
+      const review = bindingReview(command);
+      return { ...review, details: { ...review.details, software: npmReceipt.software } };
+    },
+  }, npmControls);
+  const { calls, click, button, enter, verify, text, document } = ui;
+  await searchNpm(ui);
+  await searchNpm(ui, "Load more");
+  assert.ok(button(npmKeep) && button("Keep package for setup") && button("Keep for setup"));
+  await openLiveFinder(ui, packageHelp);
+  await click("Review Finder request");
+  assert.deepEqual(calls.at(-1), { action: "finder_packages", ...finderFields,
+    package_ids: [...packagePage.package_ids, npmId(npmLead)] });
+  const disclosure = document.querySelector(finderPanel("Finder request review"));
+  assert.ok(disclosure.textContent.includes(npmLead.package) && !disclosure.textContent.includes(npmId(npmLead)));
+  await click("Send to model");
+  assert.ok(document.querySelector(finderPanel("Suggested package")).textContent.includes("@maps/read@2.1.0"));
+  await click(keepSuggestion);
+  assert.deepEqual(calls.at(-1), finderQuery);
+  await click(beginPackage);
+  assert.deepEqual(calls.at(-1), { action: "begin_live_package", ...packageScope });
+  const setup = document.querySelector(packageSection);
+  for (const value of [...Object.values(packageScope), npmLead.name, npmLead.package, npmPreview.confirm])
+    assert.ok(setup.textContent.includes(value), value);
+  assert.ok(button(npmDownload).disabled && !button(launchTools));
+  await enter(npmConfirm, npmPreview.confirm);
+  await click(npmDownload);
+  assert.deepEqual(calls.at(-1), npmPreview);
+  for (const value of [npmDetails.source, npmDetails.lock_sha256, npmDetails.archive_sha256, npmDependency.integrity,
+    npmDependency.path, npmDependency.sha256, npmDetails.entrypoint, "without a sandbox"]) assert.ok(text().includes(value), value);
+  await enter("Type launch once to list tools to approve this launch", "launch once to list tools");
+  await enter("Confirm host-built archive SHA-256", npmDetails.lock_sha256);
+  assert.ok(button(launchTools).disabled);
+  await enter("Confirm host-built archive SHA-256", npmDetails.archive_sha256);
+  await click(launchTools);
+  assert.deepEqual(calls.at(-1), { action: "list_npm_package_tools", review_id: npmLaunch.review_id,
+    review_sha256: npmLaunch.review_sha256, pin: npmDetails.archive_sha256, confirm: "launch once to list tools" });
+  await enter("Operation reported by the package", packageTool.operation);
+  await click("Review installation");
+  assert.ok(text().includes(npmDetails.lock_sha256) && !button(launchTools));
+  await installRelease(ui);
+  await click("Fill required fields");
+  await enter("Value", "south");
+  await verify();
+  await click(reviewPackage);
+  assert.deepEqual(calls.at(-1), bind);
+  assert.ok(button("Add installed read") && !button("Grant access"));
+  assert.ok(document.querySelector(finderPanel("Host review")).textContent.includes(npmDetails.source));
+  await click("Add installed read");
+  assert.ok(button("Review 10-minute grant") && !button("Grant access"));
+});
+
+for (const [reason, error, beforeLaunch] of [
+  ["expired registry window", "Choose packages from a current registry search.", true],
+  ["changed registry entry", "Choose an exact npm release from a current registry search.", true],
+  ["unconfirmed launch", "The host could not confirm the npm archive or list its tools. Inspect the package again.", false],
+]) {
+  test(`npm listing handles ${reason} and consumes the launch approval`, async t => {
+    const ui = await runningPackages(t, {
+      registry: () => npmPage, preview_npm_listing: () => npmLaunch,
+      list_npm_package_tools: () => ({ error }),
+    }, npmControls);
+    await searchNpm(ui);
+    await ui.click(npmKeep);
+    assert.match(ui.text(), /shared 15-minute search window/);
+    await ui.click(beginPackage);
+    await ui.enter(npmConfirm, npmPreview.confirm);
+    await ui.click(npmDownload);
+    assert.match(ui.text(), /five minutes and before the colony’s shared 15-minute registry window/);
+    await ui.enter("Type launch once to list tools to approve this launch", "launch once to list tools");
+    await ui.enter("Confirm host-built archive SHA-256", npmDetails.archive_sha256);
+    await ui.click(launchTools);
+    assert.ok(!ui.button(launchTools));
+    if (beforeLaunch) {
+      assert.match(ui.text(), /Close package setup, then Remove package and repeat the registry search/);
+      assert.doesNotMatch(ui.text(), /package may have run/);
+      await ui.click("Close package setup");
+      await ui.click("Remove package");
+      assert.ok(!ui.button("Remove package"));
+    } else {
+      assert.match(ui.text(), /package may have run/);
+      assert.doesNotMatch(ui.text(), /could not confirm the registry entry before launch/);
+    }
+  });
+}
+
+for (const [reason, error] of [
+  ["the host minimum", "Check the destination Node executable. npm servers require Node 22 or newer."],
+  ["a dependency requirement", "The npm package or a dependency requires a newer Node runtime on the destination host."],
+]) {
+  test(`npm download reports ${reason} without suggesting another search`, async t => {
+    const ui = await runningPackages(t, {
+      registry: () => npmPage, preview_npm_listing: () => ({ error }),
+    }, npmControls);
+    await searchNpm(ui);
+    await ui.click(npmKeep);
+    await ui.click(beginPackage);
+    await ui.enter(npmConfirm, npmPreview.confirm);
+    await ui.click(npmDownload);
+    assert.ok(ui.text().includes(error));
+    assert.doesNotMatch(ui.text(), /repeat the registry search/);
+    assert.ok(!ui.button(launchTools) && ui.button(npmDownload).disabled);
+  });
+}
+
+test("running npm setup verifies the release ID without Finder and consumes the download approval on failure", async t => {
+  let snapshot = { ...npmControls, live_package_finder: false }, page = npmPage;
+  const ui = await runningPackages(t, { controls: () => snapshot, registry: () => page,
+    preview_npm_listing: () => ({ ...npmLaunch, npm: { ...npmDetails, package: "other" },
+      error: "Check the destination Node executable. npm servers require Node 22 or newer. PRIVATE_PATH" }) });
+  const { button, click, text, enter } = ui;
+  await searchNpm(ui);
+  assert.ok(button(npmKeep) && !button(packageHelp));
+  await click(npmKeep);
+  await click(beginPackage);
+  await enter(npmConfirm, npmPreview.confirm);
+  await click(npmDownload);
+  assert.match(text(), /Could not verify this npm release/);
+  assert.doesNotMatch(text(), /PRIVATE_PATH/);
+  assert.ok(!button(launchTools) && button(npmDownload).disabled);
+  await click("Refresh");
+  assert.ok(!button(npmDownload) && !button("Remove package"));
+  for (const patch of [{ npm_package_ids: [] }, { npm_package_ids: ["a".repeat(64)] },
+    { npm_packages: [{ ...npmLead, package_version: "latest" }] }, { npm_packages: [{ ...npmLead, command: "extra" }] }]) {
+    page = { ...npmPage, ...patch };
+    await searchNpm(ui);
+    assert.ok(!button(npmKeep) && !text().includes(npmLead.package));
+    await click("Refresh");
+  }
+  page = npmPage;
+  for (const change of [{ live_npm_packages: "true" }, { live_installed_reads: false }]) {
+    snapshot = { ...npmControls, ...change };
+    await click("Refresh");
+    await searchNpm(ui);
+    assert.ok(!button(npmKeep) && !text().includes(npmLead.package) && button("Keep for setup"));
+  }
+});
+
+test("conflicting npm releases on successive pages leave only unambiguous packages for Finder and manual setup", async t => {
+  const conflict = { ...npmLead, package_version: "2.1.1" };
+  const ui = await runningPackages(t, {
+    registry: command => command.after ? { ...npmPage, npm_packages: [conflict], npm_package_ids: [npmId(conflict)] }
+      : { ...npmPage, next_after: "c".repeat(64) },
+    finder_packages: () => ({ finder: packageQuestion }),
+  }, npmControls);
+  await searchNpm(ui);
+  assert.ok(ui.button(npmKeep));
+  await searchNpm(ui, "Load more");
+  assert.match(ui.text(), /conflicting npm releases/);
+  assert.ok(!ui.button(npmKeep) && ui.button("Keep package for setup"));
+  await openLiveFinder(ui, packageHelp);
+  await ui.click("Review Finder request");
+  assert.deepEqual(ui.calls.at(-1), { action: "finder_packages", ...finderFields, package_ids: packagePage.package_ids });
+});
+
+test("npm approval binds the release, full dependency inventory, archive and selected operation", () => {
+  const check = changes => checkNpmReview({ ...npmLaunch, ...changes }, npmPreview, npmLead);
+  assert.ok(check({}));
+  for (const patch of [{ tool: "other" }, { local_mirror: false }, { files: npmLaunch.files.slice(1) },
+    { software: { ...npmLaunch.software, archive_url: runningPackage.archive_url } },
+    { software: { ...npmLaunch.software, entrypoint: "other.js" } }]) assert.throws(() => check(patch));
+  for (const patch of [{ version: "1.0.0" }, { archive_sha256: "f".repeat(64) }, { lock_sha256: "f".repeat(64) },
+    { packages: [] }, { packages: [...npmDetails.packages, npmDependency] }, { packages: [npmDependency] },
+    { packages: [{ ...npmDependency, integrity: "wrong" }, npmDetails.packages[1]] }])
+    assert.throws(() => check({ npm: { ...npmDetails, ...patch } }));
+  const changed = { ...npmDetails, packages: [{ ...npmDependency, sha256: "d".repeat(64) }, npmDetails.packages[1]] };
+  assert.throws(() => checkSelectedPackage({ ...npmInstall, npm: changed }, npmLaunch, listed, packageTool.operation));
+  assert.throws(() => checkReceipt(receipt, npmInstall));
+  assert.throws(() => checkReceipt(npmReceipt, install));
 });
 
 test("a running registry package requires distinct launch, installation, binding and member grant decisions", async t => {

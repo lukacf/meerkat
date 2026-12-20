@@ -8,6 +8,8 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Stop " \o IF ((0..2) # {}) THEN 
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyAttentionEligibility " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyAttentionAuthority " \o IF ((AttentionDelegatedAuthorityValues) # {} /\ (WorkAttentionModeValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyAttentionWeighing " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveDependencyReady " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RestoreUnadmittedDependency " \o IF ((0..2) # {} /\ (AttentionWeighingRecordValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkAttentionUnweighed " \o IF ((0..2) # {} /\ (AttentionWriteAttributionValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:WeighAttentionPursuerWrite " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BindAttentionClaim " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
@@ -390,6 +392,90 @@ GuardEnabled_InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision)
     /\ (weighing_record = "NoRecord")
     /\ (origin = "EarlierStartUnresolved")
     /\ (item_revision > 0)
+
+GuardEnabled_ReconsiderReleasedDependency(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, continuity_carried, turn_starts_enabled, pursues, still_ready, latest_sequence, covered_sequence, started_sequence) ==
+    /\ phase = "Active"
+    /\ (revision = expected_revision)
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (continuity_carried = TRUE)
+    /\ (turn_starts_enabled = TRUE)
+    /\ (pursues = TRUE)
+    /\ (still_ready = TRUE)
+    /\ (latest_sequence > covered_sequence)
+    /\ (started_sequence = 0)
+    /\ (IF (weighing_record = "Weighed") THEN TRUE ELSE (weighing_record = "Baselined"))
+    /\ (weighed_item_revision = item_revision)
+    /\ (incomplete_end_starts = 0)
+    /\ (marked_item_revision = 0)
+
+GuardEnabled_RestoreReleasedDependencyActive(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ phase = "Active"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (continuity_carried = TRUE)
+    /\ (weighing_record = "NeverWeighed")
+    /\ ((weighing_starts = starts) /\ (starts > 0))
+    /\ (IF (prior = "Weighed") THEN TRUE ELSE (prior = "Baselined"))
+    /\ (started_revision > 0)
+    /\ (started_revision <= observed_item_revision)
+    /\ (IF (recorded_own_revision = 0) THEN TRUE ELSE (recorded_own_revision > started_revision))
+    /\ (recorded_own_revision <= observed_item_revision)
+    /\ (captured_sequence > covered_sequence)
+    /\ (captured_sequence <= latest_sequence)
+    /\ (incomplete_end_starts = 0)
+    /\ (marked_item_revision = 0)
+
+GuardEnabled_RestoreReleasedDependencyPaused(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (continuity_carried = TRUE)
+    /\ (weighing_record = "NeverWeighed")
+    /\ ((weighing_starts = starts) /\ (starts > 0))
+    /\ (IF (prior = "Weighed") THEN TRUE ELSE (prior = "Baselined"))
+    /\ (started_revision > 0)
+    /\ (started_revision <= observed_item_revision)
+    /\ (IF (recorded_own_revision = 0) THEN TRUE ELSE (recorded_own_revision > started_revision))
+    /\ (recorded_own_revision <= observed_item_revision)
+    /\ (captured_sequence > covered_sequence)
+    /\ (captured_sequence <= latest_sequence)
+    /\ (incomplete_end_starts = 0)
+    /\ (marked_item_revision = 0)
+
+GuardEnabled_RestoreReleasedDependencySuperseded(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ phase = "Superseded"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (continuity_carried = TRUE)
+    /\ (weighing_record = "NeverWeighed")
+    /\ ((weighing_starts = starts) /\ (starts > 0))
+    /\ (IF (prior = "Weighed") THEN TRUE ELSE (prior = "Baselined"))
+    /\ (started_revision > 0)
+    /\ (started_revision <= observed_item_revision)
+    /\ (IF (recorded_own_revision = 0) THEN TRUE ELSE (recorded_own_revision > started_revision))
+    /\ (recorded_own_revision <= observed_item_revision)
+    /\ (captured_sequence > covered_sequence)
+    /\ (captured_sequence <= latest_sequence)
+    /\ (incomplete_end_starts = 0)
+    /\ (marked_item_revision = 0)
+
+GuardEnabled_RestoreReleasedDependencyStopped(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ phase = "Stopped"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (continuity_carried = TRUE)
+    /\ (weighing_record = "NeverWeighed")
+    /\ ((weighing_starts = starts) /\ (starts > 0))
+    /\ (IF (prior = "Weighed") THEN TRUE ELSE (prior = "Baselined"))
+    /\ (started_revision > 0)
+    /\ (started_revision <= observed_item_revision)
+    /\ (IF (recorded_own_revision = 0) THEN TRUE ELSE (recorded_own_revision > started_revision))
+    /\ (recorded_own_revision <= observed_item_revision)
+    /\ (captured_sequence > covered_sequence)
+    /\ (captured_sequence <= latest_sequence)
+    /\ (incomplete_end_starts = 0)
+    /\ (marked_item_revision = 0)
 
 GuardEnabled_MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding) ==
     /\ phase = "Active"
@@ -1856,6 +1942,26 @@ Checked_InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision, crea
     /\ InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
     /\ ambiguous_transition' = FALSE
 
+Checked_ReconsiderReleasedDependency(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, continuity_carried, turn_starts_enabled, pursues, still_ready, latest_sequence, covered_sequence, started_sequence) ==
+    /\ ReconsiderReleasedDependency(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, continuity_carried, turn_starts_enabled, pursues, still_ready, latest_sequence, covered_sequence, started_sequence)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RestoreReleasedDependencyActive(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ RestoreReleasedDependencyActive(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RestoreReleasedDependencyPaused(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ RestoreReleasedDependencyPaused(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RestoreReleasedDependencySuperseded(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ RestoreReleasedDependencySuperseded(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RestoreReleasedDependencyStopped(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried) ==
+    /\ RestoreReleasedDependencyStopped(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+    /\ ambiguous_transition' = FALSE
+
 Checked_MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target) ==
     /\ GuardEnabled_MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)
     /\ IF ((GuardEnabled_MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding)) \/ (GuardEnabled_MarkAnothersWriteWhileStarted(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)) \/ (GuardEnabled_MarkAnothersWriteAfterIncompleteEnd(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)) \/ (GuardEnabled_MarkAnothersWriteWhileTheMarkerStands(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)))
@@ -2532,6 +2638,11 @@ ExclusivityNext ==
     \/ (phase = "Paused") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : \E replaced_record \in AttentionWeighingRecordValues : \E replaced_weighed_item_revision \in 0..2 : Checked_InitializeWeighingUnresolvedNotActivePaused(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
     \/ (phase = "Superseded") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : \E replaced_record \in AttentionWeighingRecordValues : \E replaced_weighed_item_revision \in 0..2 : Checked_InitializeWeighingUnresolvedNotActiveSuperseded(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
     \/ (phase = "Stopped") /\ \E origin \in AttentionWeighingOriginValues : \E item_revision \in 0..2 : \E creator \in AttentionBindingCreatorValues : \E mode \in WorkAttentionModeValues : \E replaced_record \in AttentionWeighingRecordValues : \E replaced_weighed_item_revision \in 0..2 : Checked_InitializeWeighingUnresolvedNotActiveStopped(origin, item_revision, creator, mode, replaced_record, replaced_weighed_item_revision)
+    \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E latest_sequence \in 0..2 : \E covered_sequence \in 0..2 : \E started_sequence \in 0..2 : Checked_ReconsiderReleasedDependency(expected_revision, item_revision, record_epoch, ledger_epoch, TRUE, TRUE, TRUE, TRUE, TRUE, latest_sequence, covered_sequence, started_sequence)
+    \/ (phase = "Active") /\ \E started_revision \in 0..2 : \E recorded_own_revision \in 0..2 : \E observed_item_revision \in 0..2 : \E starts \in 0..2 : \E prior \in AttentionWeighingRecordValues : \E captured_sequence \in 0..2 : \E covered_sequence \in 0..2 : \E latest_sequence \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : Checked_RestoreReleasedDependencyActive(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, TRUE, TRUE)
+    \/ (phase = "Paused") /\ \E started_revision \in 0..2 : \E recorded_own_revision \in 0..2 : \E observed_item_revision \in 0..2 : \E starts \in 0..2 : \E prior \in AttentionWeighingRecordValues : \E captured_sequence \in 0..2 : \E covered_sequence \in 0..2 : \E latest_sequence \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : Checked_RestoreReleasedDependencyPaused(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, TRUE, TRUE)
+    \/ (phase = "Superseded") /\ \E started_revision \in 0..2 : \E recorded_own_revision \in 0..2 : \E observed_item_revision \in 0..2 : \E starts \in 0..2 : \E prior \in AttentionWeighingRecordValues : \E captured_sequence \in 0..2 : \E covered_sequence \in 0..2 : \E latest_sequence \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : Checked_RestoreReleasedDependencySuperseded(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, TRUE, TRUE)
+    \/ (phase = "Stopped") /\ \E started_revision \in 0..2 : \E recorded_own_revision \in 0..2 : \E observed_item_revision \in 0..2 : \E starts \in 0..2 : \E prior \in AttentionWeighingRecordValues : \E captured_sequence \in 0..2 : \E covered_sequence \in 0..2 : \E latest_sequence \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : Checked_RestoreReleasedDependencyStopped(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, TRUE, TRUE)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E written_by \in AttentionWriteAttributionValues : \E writer_is_the_bindings_target \in BOOLEAN : Checked_MarkUnweighedClaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE, written_by, writer_is_the_bindings_target)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E written_by \in AttentionWriteAttributionValues : \E writer_is_the_bindings_target \in BOOLEAN : Checked_MarkUnweighedUnclaimed(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE, written_by, writer_is_the_bindings_target)
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E written_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : Checked_WeighPursuerWriteBaselinedActive(expected_revision, item_revision, written_item_revision, record_epoch, ledger_epoch, TRUE)

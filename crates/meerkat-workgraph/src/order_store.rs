@@ -500,6 +500,8 @@ pub struct WorkOrderStepCommitted {
     pub second: Option<WorkOrder>,
     /// The item as stored, when the step inserted or swapped one.
     pub item: Option<WorkItem>,
+    /// The dependent readiness on the committed close, if any.
+    pub(crate) ready: Option<crate::WorkGraphDependenciesReady>,
 }
 
 /// The store's answer to one step. Only `Committed` wrote anything.
@@ -993,6 +995,12 @@ impl MemoryWorkGraphState {
         // only.
         let prepared = self.order_item_part_as_recorded(prepared)?;
 
+        let ready = match &prepared {
+            PreparedItemPart::Cas { item, events, .. } => events
+                .last()
+                .and_then(|event| crate::WorkGraphDependenciesReady::from_close(item, event)),
+            PreparedItemPart::None | PreparedItemPart::Insert { .. } => None,
+        };
         // 7. What a rewritten item owes the attention weighing ledger: the
         // marks of that write, read over the item's bindings as stored.
         // This step reads only. A mark that cannot be
@@ -1004,7 +1012,12 @@ impl MemoryWorkGraphState {
                 expected_revision,
                 written_by,
                 ..
-            } => match self.order_step_item_write_marks(item, *expected_revision, written_by) {
+            } => match self.order_step_marks_with_dependencies(
+                item,
+                *expected_revision,
+                written_by,
+                ready.as_ref(),
+            ) {
                 Ok(marks) => marks,
                 Err(AttentionMarkedWriteError::MarkNotMade { binding_id, detail }) => {
                     return Ok(WorkOrderStepOutcome::AttentionMarkNotMade { binding_id, detail });
@@ -1049,6 +1062,7 @@ impl MemoryWorkGraphState {
                 event_seq,
                 second: second_after,
                 item: item_after,
+                ready,
             },
         )))
     }

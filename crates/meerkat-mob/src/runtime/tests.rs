@@ -41591,13 +41591,15 @@ async fn test_an_attention_continuation_that_carries_no_started_turn_is_refused_
     ] {
         let refused = bound
             .handle
-            .start_attention_continuation(&bound.identity, continuation)
+            .start_attention_continuation(&bound.identity, &session_id, continuation)
             .await
             .map(|_| ());
         match refused {
-            Err(MobError::AttentionContinuationUnbound {
-                session_id: refused_for,
-            }) => {
+            Err(meerkat::AttentionTurnHandOverError::Refused(
+                MobError::AttentionContinuationUnbound {
+                    session_id: refused_for,
+                },
+            )) => {
                 assert_eq!(refused_for, session_id, "{what}");
             }
             other => panic!("{what} is refused at the door, typed: {other:?}"),
@@ -41609,9 +41611,37 @@ async fn test_an_attention_continuation_that_carries_no_started_turn_is_refused_
         "the member's model is called for no refused continuation"
     );
 
+    let missing = bound
+        .handle
+        .start_attention_continuation(
+            &AgentIdentity::from("absent-at-hand-over"),
+            &session_id,
+            started.clone(),
+        )
+        .await;
+    assert!(matches!(
+        missing,
+        Err(meerkat::AttentionTurnHandOverError::Refused(
+            MobError::MemberNotFound(_)
+        ))
+    ));
+    assert_eq!(bound.model_calls(), calls_before);
+
+    // The prepared seat moved before the caller submitted. Even a
+    // correctly keyed turn must never follow the identity to another session.
+    let old = meerkat_core::SessionId::new();
+    let refused = bound
+        .handle
+        .start_attention_continuation(&bound.identity, &old, started.clone())
+        .await;
+    assert!(
+        matches!(refused, Err(meerkat::AttentionTurnHandOverError::Refused(MobError::StaleDeliveryScope { expected_session, actual_session: Some(actual), .. })) if expected_session == old && actual == session_id)
+    );
+    assert_eq!(bound.model_calls(), calls_before);
+
     let turn = bound
         .handle
-        .start_attention_continuation(&bound.identity, started)
+        .start_attention_continuation(&bound.identity, &session_id, started)
         .await
         .expect("the hand-over of a started turn is admitted");
     let ended = tokio::time::timeout(Duration::from_mins(1), turn.wait())
@@ -41630,6 +41660,49 @@ async fn test_an_attention_continuation_that_carries_no_started_turn_is_refused_
     bound.handle.shutdown().await.expect("shutdown test mob");
 }
 
+/// Keep the pre-retirement watch snapshot at the handle. The queued
+/// submission reaches the real actor after the member has gone.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn test_an_attention_continuation_losing_its_member_in_the_queue_is_refused() {
+    let bound = attention_bound_member("w-attention-departed").await;
+    let session = bound
+        .handle
+        .resolve_bridge_session_id(&bound.identity)
+        .await
+        .expect("session");
+    let mut stale = bound.handle.clone();
+    let snapshot = stale.machine_state_watch_rx.borrow().clone();
+    let (_tx, rx) = tokio::sync::watch::channel(snapshot);
+    stale.machine_state_watch_rx = rx;
+    let input = as_a_started_attention_turn(
+        meerkat::surface::workgraph_attention_continuation(&bound.projection).expect("projection"),
+        &bound.projection,
+        1,
+    );
+    bound
+        .handle
+        .retire(bound.identity.clone())
+        .await
+        .expect("retire the member");
+    let before = bound.model_calls();
+    let reply = stale
+        .start_attention_continuation(&bound.identity, &session, input)
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(
+            &reply,
+            Err(meerkat::AttentionTurnHandOverError::Refused(
+                MobError::MemberNotFound(_)
+            ))
+        ),
+        "expected a definite pre-ingress refusal, got {reply:?}"
+    );
+    assert_eq!(bound.model_calls(), before);
+    bound.handle.shutdown().await.expect("shutdown test mob");
+}
+
 /// A WorkGraph attention continuation handed to a bound member is admitted
 /// by the member's session as a continuation and the member takes exactly
 /// one turn, under the continuation's projection. The one who handed it
@@ -41644,12 +41717,17 @@ async fn test_an_attention_continuation_handed_to_a_member_takes_one_turn_under_
         &bound.projection,
         1,
     );
+    let session_id = bound
+        .handle
+        .resolve_bridge_session_id(&bound.identity)
+        .await
+        .expect("bound session");
     let handed_over = continuation.header.id.clone();
 
     let calls_before = bound.model_calls();
     let turn = bound
         .handle
-        .start_attention_continuation(&bound.identity, continuation)
+        .start_attention_continuation(&bound.identity, &session_id, continuation)
         .await
         .expect("the member's session admits the continuation");
     let admission = turn
@@ -41726,13 +41804,17 @@ async fn test_an_attention_continuation_for_a_member_hosted_elsewhere_is_refused
         .handle
         .start_attention_continuation(
             &AgentIdentity::from("attention-placed"),
+            &meerkat_core::SessionId::new(),
             unread_attention_continuation().await,
         )
         .await
         .map(|_| ());
 
     match refused {
-        Err(MobError::UnsupportedForMode { reason, .. }) => {
+        Err(meerkat::AttentionTurnHandOverError::Refused(MobError::UnsupportedForMode {
+            reason,
+            ..
+        })) => {
             assert_eq!(reason, ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION);
         }
         other => panic!("a member hosted elsewhere is refused the continuation: {other:?}"),
@@ -41775,13 +41857,17 @@ async fn test_an_attention_continuation_for_a_member_without_a_session_is_refuse
     let refused = handle
         .start_attention_continuation(
             &AgentIdentity::from("l-ext-attention"),
+            &meerkat_core::SessionId::new(),
             unread_attention_continuation().await,
         )
         .await
         .map(|_| ());
 
     match refused {
-        Err(MobError::UnsupportedForMode { reason, .. }) => {
+        Err(meerkat::AttentionTurnHandOverError::Refused(MobError::UnsupportedForMode {
+            reason,
+            ..
+        })) => {
             assert_eq!(reason, ATTENTION_CONTINUATION_NEEDS_LOCAL_SESSION);
         }
         other => panic!("a member without a session is refused the continuation: {other:?}"),

@@ -468,7 +468,26 @@ pub(super) struct SubmitWorkPayload {
 #[derive(Debug)]
 pub(super) struct AttentionContinuationDelivery {
     pub(super) input: meerkat_runtime::ContinuationInput,
-    pub(super) admission_tx: super::handle::MemberInputAdmissionSender,
+    pub(super) admission_tx: oneshot::Sender<AttentionAdmission>,
+}
+
+/// Only the actor can attest that its rejection preceded the ingress
+/// effect. A dropped sender is not evidence of a refusal.
+#[derive(Debug)]
+pub(super) enum AttentionAdmission {
+    RejectedBeforeIngress,
+    #[cfg(feature = "runtime-adapter")]
+    Admitted(super::handle::MemberInputAdmission),
+}
+
+impl AttentionContinuationDelivery {
+    pub(super) fn reject_before_ingress(delivery: Option<Box<Self>>) {
+        if let Some(delivery) = delivery {
+            let _ = delivery
+                .admission_tx
+                .send(AttentionAdmission::RejectedBeforeIngress);
+        }
+    }
 }
 
 /// Why a WorkGraph attention continuation is refused for a member that is

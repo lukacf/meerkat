@@ -549,7 +549,7 @@ fn a_call_cut_before_its_store_write_writes_nothing_and_tells_nothing() {
 /// In the service no notice is given through the caller's own value
 /// (`self.notify_item(`, `self.notify_binding(`): each is given through the
 /// copy a unit is handed (`service.notify_...`), inside that unit. In the
-/// order service the two notices of a step, the item's and the host's of an
+/// order service the notices of a step, for writes, readiness and an
 /// order that moved, are given in one function, which is the step's unit.
 ///
 /// The sources are read as the formatter leaves them: a unit begins on a
@@ -598,7 +598,9 @@ mod the_places_that_tell {
         let by_the_caller: Vec<&(usize, &str)> = lines
             .iter()
             .filter(|(_, line)| {
-                line.contains("self.notify_item(") || line.contains("self.notify_binding(")
+                line.contains("self.notify_item(")
+                    || line.contains("self.notify_binding(")
+                    || line.contains("self.notify_dependencies_ready(")
             })
             .collect();
         assert!(
@@ -609,7 +611,9 @@ mod the_places_that_tell {
         lines
             .iter()
             .filter(|(_, line)| {
-                line.contains("service.notify_item(") || line.contains("service.notify_binding(")
+                line.contains("service.notify_item(")
+                    || line.contains("service.notify_binding(")
+                    || line.contains("service.notify_dependencies_ready(")
             })
             .map(|(number, line)| {
                 unit_around(&lines, *number).unwrap_or_else(|| {
@@ -626,14 +630,14 @@ mod the_places_that_tell {
     }
 
     /// Every notice of an item or binding write is given inside a unit:
-    /// sixteen notices of fourteen units in the service, five of four in
+    /// seventeen notices of fourteen units in the service, five of four in
     /// its part for targets.
     #[test]
     fn every_notice_of_an_item_write_is_given_inside_a_unit() {
         let service = told_through_units("service.rs", SERVICE);
         assert_eq!(
             (service.len(), units(&service)),
-            (16, 14),
+            (17, 14),
             "the notices of service.rs and the units that give them: {service:?}"
         );
         let targets = told_through_units("service/targets.rs", SERVICE_TARGETS);
@@ -664,7 +668,11 @@ mod the_places_that_tell {
             .find(|(number, line)| *number > begins && *line == "    }")
             .map(|(number, _)| *number)
             .expect("the function ends");
-        for notice in ["self.notify_item(", ".exchange_order_moved("] {
+        for notice in [
+            "self.notify_item(",
+            "self.notify_dependencies_ready(",
+            ".exchange_order_moved(",
+        ] {
             let given = numbers_of(notice);
             assert!(
                 matches!(given[..], [at] if begins < at && at < ends),

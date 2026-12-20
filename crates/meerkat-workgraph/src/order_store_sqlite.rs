@@ -70,10 +70,10 @@ use crate::store::{
     AttentionItemWriteMark, AttentionMarkedWriteError, SqliteWorkGraphStore,
     active_target_conflict, active_target_occupant_in, current_revision_tx, duplicate_edge_error,
     enrich_item_transition_facts, enrich_item_transition_facts_tx, insert_edge_tx,
-    insert_event_record_tx, insert_item_row_tx, judge_checklist_waits_of_linked_parent_tx,
-    list_sqlite_edges, list_sqlite_items, mark_order_step_item_write_tx,
-    order_step_commit_call_failed, order_step_item_write_actor, row_json, select_attention,
-    select_item, update_attention_tx, update_item_noting_waits_tx,
+    insert_item_row_tx, judge_checklist_waits_of_linked_parent_tx, list_sqlite_edges,
+    list_sqlite_items, mark_order_step_item_write_tx, order_step_commit_call_failed,
+    order_step_item_write_actor, row_json, select_attention, select_item, update_attention_tx,
+    update_item_noting_waits_tx,
 };
 use crate::targets::WorkItemTargets;
 use crate::types::{
@@ -299,14 +299,13 @@ impl SqliteWorkGraphStore {
     ) -> Result<WorkOrderStepOutcome, WorkGraphError> {
         step.validate()?;
         let actor = crate::WorkGraphAttributedStore::actor(self);
-        let handle_holds_witness = self.holds_attention_continuity_witness();
         let wake_after_commit = Cell::new(false);
         let result = self.with_connection(|conn| {
             provision_order_storage(conn)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(store_error)?;
-            commit_order_step_tx(tx, step, actor, handle_holds_witness, &wake_after_commit)
+            commit_order_step_tx(tx, step, actor, self, &wake_after_commit)
         });
         self.wakes_may_be_owed_after_commit(&wake_after_commit);
         result
@@ -323,7 +322,6 @@ impl SqliteWorkGraphStore {
     ) -> Result<WorkOrderHeldStepOutcome, WorkGraphError> {
         step.validate()?;
         let actor = crate::WorkGraphAttributedStore::actor(self);
-        let handle_holds_witness = self.holds_attention_continuity_witness();
         let wake_after_commit = Cell::new(false);
         let result = self.with_connection(|conn| {
             provision_order_storage(conn)?;
@@ -338,7 +336,7 @@ impl SqliteWorkGraphStore {
                         tx,
                         step,
                         actor,
-                        handle_holds_witness,
+                        self,
                         &wake_after_commit,
                     ));
                 }
@@ -387,13 +385,11 @@ enum ItemPartCheck {
 /// One step inside its IMMEDIATE transaction: every check first, in the
 /// trait's order and reading only; then every write and the `COMMIT`. Any
 /// return before the `COMMIT` drops `tx`, which rolls back.
-/// `handle_holds_witness` is whether the handle the step is written through
-/// holds the host's continuity witness (see `write_order_item_part`).
 fn commit_order_step_tx(
     tx: Transaction<'_>,
     step: WorkOrderStepCommit,
     actor: Option<&WorkOwnerKey>,
-    handle_holds_witness: bool,
+    store: &SqliteWorkGraphStore,
     wake_after_commit: &Cell<bool>,
 ) -> Result<WorkOrderStepOutcome, WorkGraphError> {
     step.check_item_reader(|id, reader| {
@@ -507,13 +503,19 @@ fn commit_order_step_tx(
     }
 
     // Every check passed: write, then commit.
+    let ready = match &prepared {
+        PreparedItemPart::Cas { item, events, .. } => events
+            .last()
+            .and_then(|event| crate::WorkGraphDependenciesReady::from_close(item, event)),
+        PreparedItemPart::None | PreparedItemPart::Insert { .. } => None,
+    };
     let item_write_carried_a_mark = matches!(
         &prepared,
         PreparedItemPart::Cas { written_by, .. } if written_by.carries_a_mark()
     );
     let ended_waits = Cell::new(false);
     let item_after =
-        match write_order_item_part(&tx, prepared, actor, handle_holds_witness, &ended_waits)? {
+        match write_order_item_part(&tx, prepared, actor, store, ready.as_ref(), &ended_waits)? {
             ItemPartWrite::Written(item) => item,
             // The transaction is let go with the item's write in it: a write
             // that owes a mark is never committed without it.
@@ -554,7 +556,7 @@ fn commit_order_step_tx(
         // witness is a marked write: whether it and its mark were committed
         // is not known. Every other step is answered the store's failure.
         return Err(order_step_commit_call_failed(
-            handle_holds_witness,
+            store.holds_attention_continuity_witness(),
             item_write_carried_a_mark,
             error.to_string(),
         ));
@@ -565,6 +567,7 @@ fn commit_order_step_tx(
             event_seq,
             second: second_after,
             item: item_after,
+            ready,
         },
     )))
 }
@@ -813,9 +816,8 @@ enum ItemPartWrite {
 /// entries and IN FRONT OF the stops of the item's bindings: the mark
 /// reads the bindings as stored, so a record of another holder takes the
 /// mark of the step's write before its binding is stopped.
-/// `handle_holds_witness` is whether the handle the step is written through
-/// holds the host's continuity witness; through a handle that holds none
-/// nothing is marked. A mark that cannot be made is answered as
+/// Append each item event through the store's ordinary continuity seam.
+/// A handle without a witness marks nothing. A failed mark is answered as
 /// [`ItemPartWrite::MarkNotMade`], typed as every marked write answers it,
 /// and the caller drops the transaction: neither the item, nor a binding,
 /// nor a row of the order is written.
@@ -823,7 +825,8 @@ fn write_order_item_part(
     tx: &Transaction<'_>,
     prepared: PreparedItemPart,
     actor: Option<&WorkOwnerKey>,
-    handle_holds_witness: bool,
+    store: &SqliteWorkGraphStore,
+    ready: Option<&crate::WorkGraphDependenciesReady>,
     ended_waits: &Cell<bool>,
 ) -> Result<ItemPartWrite, WorkGraphError> {
     match prepared {
@@ -836,12 +839,12 @@ fn write_order_item_part(
             // An item that an order step creates starts with no target.
             insert_item_row_tx(tx, &item, &WorkItemTargets::none())?;
             for event in &events {
-                insert_event_record_tx(tx, event, actor, None)?;
+                store.append_event_tx(tx, event, actor, None)?;
             }
             if let Some((edge, event)) = &parent_edge {
                 insert_edge_tx(tx, edge)?;
                 judge_checklist_waits_of_linked_parent_tx(tx, edge, ended_waits)?;
-                insert_event_record_tx(tx, event, actor, None)?;
+                store.append_event_tx(tx, event, actor, None)?;
             }
             Ok(ItemPartWrite::Written(Some(item)))
         }
@@ -863,16 +866,18 @@ fn write_order_item_part(
                 )));
             }
             for event in &events {
-                insert_event_record_tx(tx, event, actor, None)?;
+                store.append_event_tx(tx, event, actor, None)?;
             }
             // The mark first, the stops behind it.
             match mark_order_step_item_write_tx(
                 tx,
-                handle_holds_witness,
+                store.holds_attention_continuity_witness(),
                 &item,
                 expected_revision,
                 &written_by,
-            ) {
+            )
+            .and_then(|()| store.record_dependencies_tx(tx, ready, &written_by))
+            {
                 Ok(()) => {}
                 Err(AttentionMarkedWriteError::MarkNotMade { binding_id, detail }) => {
                     return Ok(ItemPartWrite::MarkNotMade(
@@ -888,7 +893,7 @@ fn write_order_item_part(
                         attention.binding_id
                     )));
                 }
-                insert_event_record_tx(tx, event, actor, None)?;
+                store.append_event_tx(tx, event, actor, None)?;
             }
             Ok(ItemPartWrite::Written(Some(item)))
         }

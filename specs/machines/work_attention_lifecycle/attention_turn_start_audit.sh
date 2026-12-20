@@ -16,7 +16,11 @@
 # reconciliation needs the host's grant, the item's revision as its fence
 # and the count of the attempt it names; nothing is written on a record
 # that is not trusted; a mark reopens nothing at an unchanged revision;
-# exactly one classification verdict holds for every observation under
+# a dependency release reopens only the eligible copy and changes
+# no claim, binding or attempt count at that revision. A withdrawal
+# restores the prior record through the contiguous own writes only
+# under the matching attempt count and valid release evidence.
+# Exactly one classification verdict holds for every observation under
 # every reading of the witness; a completion never moves the count; asked
 # whether an attempt may be handed over again, exactly one verdict holds,
 # and "hand over again" only for the standing attempt while its claim
@@ -247,6 +251,9 @@ arms = [
     "InitializeWeighingUnresolvedNotActiveStopped",
     "ReconcileWeighingActive", "ReconcileWeighingPaused", "ReconcileWeighingSuperseded",
     "ReconcileWeighingStopped",
+    "RestoreReleasedDependencyActive", "RestoreReleasedDependencyPaused",
+    "RestoreReleasedDependencySuperseded", "RestoreReleasedDependencyStopped",
+    "ReconsiderReleasedDependency",
     "MarkUnweighedClaimed", "MarkUnweighedUnclaimed", "BindClaimActive", "TurnStartFirst",
     "WeighPursuerWriteBaselinedActive", "WeighPursuerWriteBaselinedPaused",
     "WeighPursuerWriteWeighedActive", "WeighPursuerWriteWeighedPaused",
@@ -346,6 +353,7 @@ PHASED_FAMILIES = (
     "TurnCompletedKeepingAnothersMark",
     "TurnCompletedOverItsOwnWrites",
     "TurnCompletedOverItsOwnWritesKeepingAnothersMark",
+    "RestoreReleasedDependency",
     "WithdrawTurnStart",
     "ReconcileWeighing",
     "ReconcileAcknowledgingIncompleteEnd",
@@ -453,6 +461,22 @@ NOT_READ_BY_A_COMPLETION = {
 assert sorted(NOT_READ_BY_A_COMPLETION) == sorted(
     arm for arm in arms if arm.startswith("TurnCompleted")), "the audit composes other completion arms than the sixteen"
 reads_none(text, NOT_READ_BY_A_COMPLETION)
+# A change in the input order must not silently change which bit or
+# sequence the audit supplies to the generated arm.
+reads_none(text, {"ReconsiderReleasedDependency": (
+    ["expected_revision", "item_revision", "record_epoch", "ledger_epoch", "record_names_binding",
+     "continuity_carried", "turn_starts_enabled", "pursues", "still_ready",
+     "latest_sequence", "covered_sequence", "started_sequence"], [])})
+for arm in (name for name in arms if name.startswith("RestoreReleasedDependency")):
+    reads_none(text, {arm: (
+        ["started_revision", "recorded_own_revision", "observed_item_revision", "starts", "prior", "captured_sequence",
+         "covered_sequence", "latest_sequence", "record_epoch", "ledger_epoch",
+         "record_names_binding", "continuity_carried"], [])})
+    # No reachable never-weighed record carries a marker or mark. Their
+    # removal cannot be detected by a run on reachable states alone.
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    for field in ("incomplete_end_starts", "marked_item_revision"):
+        assert f"    /\\ ({field} = 0)" in body, f"{arm} does not refuse a nonzero {field}"
 # The depth of a chain: the audit hands every start it makes, and every
 # start it asks about outside the two exchange invariants and their
 # witness, depth 0 ("THE EXCHANGE LIMIT" in the audit module's head).
@@ -506,6 +530,8 @@ audit_invariants=(
   AuditNoUnweighedMarkUnderTheMarker
   AuditNoPursuerWriteOverAMark
   AuditNoStartPastTheExchangeLimit
+  AuditDependencyRestoration
+  AuditDependencyOnCopy
   AuditTheExchangeGuardRefusesNothingElse
 )
 # The whole space is checked in three runs. The first checks every action
@@ -929,6 +955,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   AcknowledgmentDeferredBesideALaterStart \
   NamedWriteDuringTheLaterStartIsKeptByItsCompletion \
   LastLinkOfAChainStarts \
+  DependencyReopensBaseline DependencyReopensWeighed \
+  DependencyRestoresAfterWithdrawal DependencyRestoresAfterNoStage \
   StartWithdrawnWhilePausedIsPutBackWithoutItsMark; do
   if witness_is_passed_over; then
     continue
@@ -1104,7 +1132,7 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
         '# ordinary reconciliation acknowledges nothing: the audit offers a copy' \
         '# only in its phase, those arms only where a marker stands and the' \
         '# ordinary reconciliation only without the word.' \
-        'PHASED_COPIES = [(family, copy) for family in ("TurnCompleted", "TurnCompletedKeepingAnothersMark", "TurnCompletedOverItsOwnWrites", "TurnCompletedOverItsOwnWritesKeepingAnothersMark", "WithdrawTurnStart", "ReconcileWeighing", "ReconcileAcknowledgingIncompleteEnd", "AcknowledgeIncompleteEnd", "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndAwaitsTheLaterStart", "ObserveContinuityCarried", "ObserveContinuityNotCarried", "ObserveContinuityStoreWrittenPast") for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
+        'PHASED_COPIES = [(family, copy) for family in ("TurnCompleted", "TurnCompletedKeepingAnothersMark", "TurnCompletedOverItsOwnWrites", "TurnCompletedOverItsOwnWritesKeepingAnothersMark", "WithdrawTurnStart", "RestoreReleasedDependency", "ReconcileWeighing", "ReconcileAcknowledgingIncompleteEnd", "AcknowledgeIncompleteEnd", "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndAwaitsTheLaterStart", "ObserveContinuityCarried", "ObserveContinuityNotCarried", "ObserveContinuityStoreWrittenPast") for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
         'PHASED_COPIES += [("WithdrawTurnStartUnderTheMarkerNotActive", copy) for copy in ("Paused", "Superseded", "Stopped")]' \
         'UNDER_THE_MARKER = [family + copy for family, copy in PHASED_COPIES' \
         '                    if "Acknowledg" in family or family == "WithdrawTurnStartUnderTheMarkerNotActive"]' \
@@ -2784,6 +2812,112 @@ replace_arm_line(
     "    /\\ phase' = \"Paused\"", whole_line=True,
 )
 PY
+  # Delete one dependency guard at a time. The ordinary mark cannot
+  # explain any of these failures, since the observation is on a copy.
+  for pair in \
+    'phase:phase = "Active"' \
+    'revision:revision = expected_revision' \
+    'epoch:record_epoch = ledger_epoch' \
+    'binding:record_names_binding = TRUE' \
+    'continuity:continuity_carried = TRUE' \
+    'switch:turn_starts_enabled = TRUE' \
+    'mode:pursues = TRUE' \
+    'ready:still_ready = TRUE' \
+    'fresh:latest_sequence > covered_sequence' \
+    'outstanding:started_sequence = 0' \
+    'settled:weighing_record = "Weighed"' \
+    'item:weighed_item_revision = item_revision' \
+    'marker:incomplete_end_starts = 0' \
+    'mark:marked_item_revision = 0'; do
+    export DEPENDENCY_GUARD="${pair#*:}"
+    mutate "dependency_without_${pair%%:*}" AuditDependencyOnCopy \
+      "Invariant AuditDependencyOnCopy" <<'PYTHON'
+replace_arm_line("ReconsiderReleasedDependency", os.environ["DEPENDENCY_GUARD"], "    /\\ TRUE")
+PYTHON
+  done
+  # Missing or strictly adjacent closes only, a duplicate accepted, a
+  # later close misread as permission to overlap an outstanding start.
+  for pair in \
+    'never:FALSE' \
+    'adjacent_only:latest_sequence = covered_sequence + 1' \
+    'duplicate:latest_sequence >= covered_sequence' \
+    'regression:latest_sequence # covered_sequence'; do
+    export DEPENDENCY_COMPARISON="${pair#*:}"
+    mutate "dependency_${pair%%:*}" AuditDependencyOnCopy \
+      "Invariant AuditDependencyOnCopy" <<'PYTHON'
+replace_arm_line("ReconsiderReleasedDependency", "latest_sequence > covered_sequence",
+                 "    /\\ (" + os.environ["DEPENDENCY_COMPARISON"] + ")")
+PYTHON
+  done
+  mutate dependency_overlaps_prior_start AuditDependencyOnCopy \
+    "Invariant AuditDependencyOnCopy" <<'PYTHON'
+replace_arm_line("ReconsiderReleasedDependency", "started_sequence = 0",
+                 "    /\\ (started_sequence # latest_sequence)")
+PYTHON
+  mutate dependency_keeps_revision AuditDependencyOnCopy \
+    "Invariant AuditDependencyOnCopy" <<'PYTHON'
+replace_arm_line("ReconsiderReleasedDependency", "weighed_item_revision' = 0",
+                 "    /\\ weighed_item_revision' = item_revision")
+PYTHON
+  mutate dependency_spends_count AuditDependencyOnCopy \
+    "Invariant AuditDependencyOnCopy" <<'PYTHON'
+write_instead_of_keeping("ReconsiderReleasedDependency", "weighing_starts", "weighing_starts + 1")
+PYTHON
+  # The second arm must put back the actual prior record, at the
+  # last proved revision, without erasing a later write or the spent count.
+  for pair in \
+    'continuity:continuity_carried = TRUE' \
+    'withdrawal:weighing_record = "NeverWeighed"' \
+    'prior:prior = "Weighed"' \
+    'revision:started_revision > 0' \
+    'item:started_revision <= observed_item_revision' \
+    'own_start:recorded_own_revision > started_revision' \
+    'own_item:recorded_own_revision <= observed_item_revision' \
+    'coverage:captured_sequence > covered_sequence' \
+    'capture:captured_sequence <= latest_sequence'; do
+    export DEPENDENCY_GUARD="${pair#*:}"
+    mutate "dependency_restore_without_${pair%%:*}" AuditDependencyRestoration \
+      "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", os.environ["DEPENDENCY_GUARD"], "    /\\ TRUE")
+PYTHON
+  done
+  mutate dependency_restore_other_attempt AuditDependencyRestoration \
+    "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", "weighing_starts = starts", "    /\\ (starts > 0)")
+PYTHON
+  mutate dependency_restore_zero_attempt AuditDependencyRestoration \
+    "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", "starts > 0", "    /\\ (weighing_starts = starts)")
+PYTHON
+  mutate dependency_restore_hides_later_write AuditDependencyRestoration \
+    "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", "weighed_item_revision' =",
+                 "    /\\ weighed_item_revision' = observed_item_revision")
+PYTHON
+  mutate dependency_restore_drops_own_writes AuditDependencyRestoration \
+    "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", "weighed_item_revision' =",
+                 "    /\\ weighed_item_revision' = started_revision")
+PYTHON
+  mutate dependency_restore_always_baselines AuditDependencyRestoration \
+    "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line("RestoreReleasedDependencyActive", "weighing_record' = prior",
+                 "    /\\ weighing_record' = \"Baselined\"")
+PYTHON
+  for phase in Active Paused Superseded Stopped; do
+    export RESTORE_ARM="RestoreReleasedDependency${phase}"
+    for pair in 'epoch:record_epoch = ledger_epoch' 'binding:record_names_binding = TRUE'; do
+      export DEPENDENCY_GUARD="${pair#*:}"
+      mutate "dependency_restore_without_${pair%%:*}_$(lower "${phase}")" AuditDependencyRestoration \
+        "Invariant AuditDependencyRestoration" <<'PYTHON'
+replace_arm_line(os.environ["RESTORE_ARM"], os.environ["DEPENDENCY_GUARD"], "    /\\ TRUE")
+PYTHON
+    done
+    mutate "dependency_restore_unspends_count_$(lower "${phase}")" AuditDependencyRestoration \
+      "Invariant AuditDependencyRestoration" <<'PYTHON'
+write_instead_of_keeping(os.environ["RESTORE_ARM"], "weighing_starts", "weighing_starts - 1")
+PYTHON
+  done
   echo "seeded defects refused: ${mutants_run} of the ${mutant_number} in the list"
   if (( mutants_run == 0 )); then
     echo "error: no seeded defect was run" >&2

@@ -284,7 +284,7 @@ fn adopt_rows_in(
     let plan = read_plan(conn)?;
     for (binding, first) in &plan.first_records {
         let work_ref = &binding.work_ref;
-        let row = first_ledger_row(binding, *first, ledger_epoch)?;
+        let row = first_ledger_row(binding, first, ledger_epoch)?;
         write_ledger_row(
             conn,
             &work_ref.realm_id,

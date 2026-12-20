@@ -8790,12 +8790,22 @@ async fn hand_over(
     );
     tokio::time::timeout(
         WAIT,
-        fixture
-            .handle
-            .start_attention_continuation(member, continuation),
+        fixture.handle.start_attention_continuation(
+            member,
+            &fixture
+                .handle
+                .resolve_bridge_session_id(member)
+                .await
+                .unwrap_or_else(meerkat_core::SessionId::new),
+            continuation,
+        ),
     )
     .await
     .expect("the handover answers")
+    .map_err(|error| match error {
+        meerkat::AttentionTurnHandOverError::Refused(e)
+        | meerkat::AttentionTurnHandOverError::Failed(e) => e,
+    })
 }
 
 /// A WorkGraph attention continuation handed to a member that is seated and

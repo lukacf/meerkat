@@ -993,6 +993,27 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn update_item_and_attention_with_readiness(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        written_by: Option<AttentionItemWriteMark>,
+    ) -> Result<(WorkItem, Option<crate::WorkGraphDependenciesReady>), AttentionMarkedWriteError>
+    {
+        hand_over(self, move |store| {
+            answered(store.update_item_and_attention_with_readiness(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+                written_by,
+            ))
+        })
+        .await
+    }
+
     async fn insert_wait(&self, wait: WorkWait) -> Result<WorkWait, WorkGraphError> {
         hand_over(self, move |store| answered(store.insert_wait(wait))).await
     }

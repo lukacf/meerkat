@@ -73,6 +73,9 @@
 //!   item; a write to a binding for that binding alone; a write that is
 //!   told for both (a goal's creation) is asked about twice, and the second
 //!   ask is answered by the record the first one left;
+//! - a close that made other work ready gives a separate prompt for the
+//!   bindings of that work, even at an unchanged revision. As with any
+//!   prompt, only the start entry can answer that a turn is owed;
 //! - the writer's own record moves with its write, so the ask for the
 //!   writer's own binding starts nothing: a member takes no turn for its
 //!   own write. Every other pursuer of the item is owed a turn for that
@@ -147,18 +150,11 @@
 //! turn that then runs is told, in its notice, that an earlier turn for
 //! the work ended without completing and that what it did is not known.
 //!
-//! A write that finds a start in its way. While a binding's start is
-//! outstanding the ledger records no second one, so a write that arrives
-//! then is answered "already started". When that answer names a start
-//! recorded before the item's current revision, a write stands behind
-//! it: the pursuit keeps that, in memory, and asks the entry once more
-//! when the WorkGraph tells it that the start was resolved (its
-//! completion or its withdrawal, recorded through the service by
-//! whoever ended the turn). The answer is the pass's as much as a told
-//! write's: a host start that finds a start outstanding behind which the
-//! item was written keeps the same, so a write made before a restart is
-//! asked about when the turn that was in its way ends, whichever
-//! process handed that turn over. A turn's own writes make nobody ask.
+//! An outstanding start excludes a second one. If a newer revision
+//! or a dependency hint arrives behind it, the pursuit asks again when
+//! the WorkGraph reports that the start was resolved. The ledger tells
+//! the producer about an external release beyond that start's snapshot
+//! even on reattach. A hint alone never registers an extra retry.
 //!
 //! Nothing else is kept across a process: what a later host start knows of
 //! a start is the ledger's record and what the member session's runtime
@@ -253,7 +249,13 @@ impl PursuitRoutes {
 impl meerkat::WorkGraphCommitObserver for PursuitRoutes {
     fn committed(&self, notice: meerkat::WorkGraphCommitNotice) {
         if let Some(route) = self.lock().get_mut(notice.realm_id()) {
-            route.send(Told::Write(notice));
+            route.send(Told::Committed(Committed::Write(notice)));
+        }
+    }
+
+    fn dependencies_ready(&self, notice: meerkat::WorkGraphDependenciesReady) {
+        if let Some(route) = self.lock().get_mut(notice.realm_id()) {
+            route.send(Told::Committed(Committed::DependenciesReady(notice)));
         }
     }
 
@@ -890,6 +892,8 @@ enum Asked {
     /// resolved: an outstanding start is one this host may be waiting
     /// for already.
     AfterAWrite,
+    /// A close observed readiness without revising the dependent.
+    AfterDependencyReady,
 }
 
 /// The end of a turn this pursuit handed over, as its handle answered it.
@@ -904,9 +908,16 @@ struct TurnEnded {
     end: Result<ExactTurnTerminal, MobError>,
 }
 
+/// A prompt to ask the start entry. Readiness never stands for a write
+/// of the dependent, or attributes the closing writer to it.
+enum Committed {
+    Write(meerkat::WorkGraphCommitNotice),
+    DependenciesReady(meerkat::WorkGraphDependenciesReady),
+}
+
 /// One thing the pursuit's task is told.
 enum Told {
-    Write(meerkat::WorkGraphCommitNotice),
+    Committed(Committed),
     Resolved(meerkat::AttentionTurnResolvedNotice),
     TurnEnded(TurnEnded),
 }
@@ -915,7 +926,12 @@ impl Told {
     /// What a weighing was about, for the log of one that died.
     fn about(&self) -> String {
         match self {
-            Self::Write(notice) => format!("the write of item {}", notice.item_id()),
+            Self::Committed(Committed::Write(notice)) => {
+                format!("the write of item {}", notice.item_id())
+            }
+            Self::Committed(Committed::DependenciesReady(notice)) => {
+                format!("the readiness of {} dependents", notice.items().len())
+            }
             Self::Resolved(notice) => {
                 format!("the resolved start of binding {}", notice.binding_id)
             }
@@ -1089,7 +1105,7 @@ async fn pursue(
             let weighing = Arc::clone(&weighing);
             async move {
                 match told {
-                    Told::Write(notice) => weigh_write(&weighing, notice).await,
+                    Told::Committed(notice) => weigh_write(&weighing, notice).await,
                     Told::Resolved(notice) => start_resolved(&weighing, notice).await,
                     Told::TurnEnded(ended) => turn_ended(&weighing, ended).await,
                 }
@@ -1313,6 +1329,7 @@ async fn start_time_pass(weighing: &Weighing) {
 /// entry is asked: everything that can fail without the member's session,
 /// so that a start is recorded only for a turn that can be handed over.
 struct PreparedTurn {
+    projection: ProjectionRevisions,
     member: AgentIdentity,
     /// The member's session: where the turn is handed, and whose runtime
     /// holds the record of the turn's input.
@@ -1325,6 +1342,32 @@ struct PreparedTurn {
     /// turn was prepared. The hand-over gives it the started turn and the
     /// attempt's key.
     continuation: meerkat_runtime::ContinuationInput,
+}
+
+/// A later item read must never lend its revision to earlier instructions.
+/// The store checks the same pair again when it commits the start.
+pub(super) struct ProjectionRevisions {
+    binding: u64,
+    item: u64,
+}
+
+impl From<&meerkat::AttentionContextProjection> for ProjectionRevisions {
+    fn from(projection: &meerkat::AttentionContextProjection) -> Self {
+        Self {
+            binding: projection.binding_revision,
+            item: projection.item_revision,
+        }
+    }
+}
+
+impl ProjectionRevisions {
+    pub(super) fn matches(
+        &self,
+        binding: &meerkat::WorkAttentionBinding,
+        item: &meerkat::WorkItem,
+    ) -> bool {
+        self.binding == binding.machine_state.revision && self.item == item.revision
+    }
 }
 
 /// Prepare a turn of `binding` for `member`: `None` when the member holds
@@ -1364,6 +1407,7 @@ async fn prepare_turn(
     let projection = pursuable_projection(&weighing.mob, &reader, binding).await?;
     match meerkat::surface::workgraph_attention_continuation(&projection) {
         Ok(continuation) => Some(PreparedTurn {
+            projection: ProjectionRevisions::from(&projection),
             member: member.clone(),
             handover_target: meerkat::workgraph_attention_session_handover_target(&session_id),
             session_id,
@@ -1426,6 +1470,11 @@ async fn ask_the_entry(
     use meerkat::AttentionTurnNotStarted as NotStarted;
     use meerkat::AttentionTurnStart as Start;
 
+    // Both startup recovery and committed writes come through here. Leave
+    // the start available to the newer hint, including a hint already queued.
+    if !prepared.projection.matches(binding, item) {
+        return Decision::NotAsked;
+    }
     let member = &prepared.member;
     let hand_over = MemberHandOver {
         weighing,
@@ -1490,15 +1539,20 @@ async fn ask_the_entry(
             // the member session's runtime holds of it is read, and an
             // end without a completed run is offered to the WorkGraph.
             NotStarted::AlreadyStarted { outstanding } => {
+                // The ledger separately reports external releases that
+                // this attempt did not capture, even at the same revision.
+                if outstanding
+                    .as_ref()
+                    .is_some_and(|turn| item.revision > turn.item_revision())
+                {
+                    weighing.waiting.wait_behind_the_start_of(binding);
+                }
                 if let Some(turn) = outstanding.as_ref() {
-                    if item.revision > turn.item_revision() {
-                        weighing.waiting.wait_behind_the_start_of(binding);
-                    }
                     match asked {
                         Asked::AtTheHostStart => {
                             hand_over_again(weighing, binding, prepared, turn).await;
                         }
-                        Asked::AfterAWrite => {
+                        Asked::AfterAWrite | Asked::AfterDependencyReady => {
                             offer_the_run_end(
                                 weighing,
                                 &binding.binding_id,
@@ -1670,6 +1724,10 @@ impl MemberHandOver<'_> {
 impl meerkat::AttentionTurnHandOver for MemberHandOver<'_> {
     type Error = MobError;
 
+    fn dependency_waiting(&self, binding: &meerkat::WorkAttentionBinding) {
+        self.weighing.waiting.wait_behind_the_start_of(binding);
+    }
+
     async fn hand_over(
         &self,
         turn: &meerkat::StartedAttentionTurn,
@@ -1678,7 +1736,11 @@ impl meerkat::AttentionTurnHandOver for MemberHandOver<'_> {
         match self
             .weighing
             .mob
-            .start_attention_continuation(&self.prepared.member, continuation)
+            .start_attention_continuation(
+                &self.prepared.member,
+                &self.prepared.session_id,
+                continuation,
+            )
             .await
         {
             Ok(handle) => {
@@ -1693,7 +1755,7 @@ impl meerkat::AttentionTurnHandOver for MemberHandOver<'_> {
                 );
                 Ok(())
             }
-            Err(error) => Err(hand_over_error(error)),
+            Err(error) => Err(error),
         }
     }
 }
@@ -1872,9 +1934,10 @@ fn say_an_earlier_turn_ended_incomplete(
     });
 }
 
-/// How a hand-over that did not happen is reported to the start entry.
+/// Classify the actor's answer. The caller handles errors before enqueue
+/// separately, where it knows that no admission was attempted.
 ///
-/// A closed mob admission, a refused member wake, and an input the runtime
+/// A closed mob admission, stale session scope, a refused member wake, and an input the runtime
 /// explicitly refused all establish that nothing was handed over. On these
 /// refusals the entry takes the start back, so the turn is owed again. Every other
 /// error is a failure and leaves the record "started": among them are
@@ -1887,6 +1950,8 @@ pub(super) fn hand_over_error(error: MobError) -> meerkat::AttentionTurnHandOver
             error: meerkat_runtime::RuntimeDriverError::InputRefused { .. },
             ..
         } | MobError::MemberWakeRefused { .. }
+            | MobError::StaleDeliveryScope { .. }
+            | MobError::StaleFenceToken { .. }
             | MobError::AdmissionClosed { .. }
     ) {
         meerkat::AttentionTurnHandOverError::Refused(error)
@@ -1911,20 +1976,21 @@ async fn member_on_roster(
         .then_some(named)
 }
 
-/// Weigh one committed write: ask the start entry for each pursued binding
-/// it concerns. The pursuit marks nothing and tells the ledger nothing of
-/// the write: the store recorded what the write owes each record of the
-/// item inside the write's own transaction, and the entry answers from
-/// that. The writer's own record moved with its write, so the ask for its
-/// own binding starts nothing; every other pursuer's ask starts its turn.
-async fn weigh_write(weighing: &Weighing, notice: meerkat::WorkGraphCommitNotice) {
+/// Ask once per current pursued binding that the commit concerns. A
+/// close's batch is routed by its committed facts, without traversing the
+/// graph again. Duplicate or delayed hints ask the same durable ledger.
+async fn weigh_write(weighing: &Weighing, notice: Committed) {
     let Weighing {
         mob,
         service,
         pursues,
         ..
     } = weighing;
-    if notice.namespace() != service.default_namespace() {
+    let namespace = match &notice {
+        Committed::Write(write) => write.namespace(),
+        Committed::DependenciesReady(ready) => ready.namespace(),
+    };
+    if namespace != service.default_namespace() {
         return;
     }
     let live = match live_bindings(service).await {
@@ -1932,7 +1998,7 @@ async fn weigh_write(weighing: &Weighing, notice: meerkat::WorkGraphCommitNotice
         Err(error) => {
             tracing::warn!(
                 mob_id = %mob.mob_id(),
-                item_id = %notice.item_id(),
+                ?namespace,
                 %error,
                 "the attention bindings could not be read after a WorkGraph write; nothing is asked for it"
             );
@@ -1940,22 +2006,27 @@ async fn weigh_write(weighing: &Weighing, notice: meerkat::WorkGraphCommitNotice
         }
     };
     for binding in live {
-        // The pursued bindings of the written item that are live (active,
-        // or paused) and whose target is a member of this mob.
-        if &binding.work_ref.item_id != notice.item_id() || !pursues(&binding) {
-            continue;
+        let asked = match &notice {
+            Committed::Write(write) => {
+                if write.item_id() != &binding.work_ref.item_id
+                    || write
+                        .binding_id()
+                        .is_some_and(|id| id != &binding.binding_id)
+                {
+                    continue;
+                }
+                Asked::AfterAWrite
+            }
+            Committed::DependenciesReady(ready) => {
+                if !ready.items().contains(&binding.work_ref.item_id) {
+                    continue;
+                }
+                Asked::AfterDependencyReady
+            }
+        };
+        if pursues(&binding) && bound_member(mob, &binding.target).await.is_some() {
+            ask_about(weighing, &binding, asked).await;
         }
-        if bound_member(mob, &binding.target).await.is_none() {
-            continue;
-        }
-        // A write to a binding is asked about for that binding alone.
-        if notice
-            .binding_id()
-            .is_some_and(|written| written != &binding.binding_id)
-        {
-            continue;
-        }
-        ask_about(weighing, &binding).await;
     }
 }
 
@@ -1963,7 +2034,7 @@ async fn weigh_write(weighing: &Weighing, notice: meerkat::WorkGraphCommitNotice
 /// could be handed over: a target that is not on the roster, a member
 /// without a session, a binding with no projection (a paused one has
 /// none).
-async fn ask_about(weighing: &Weighing, binding: &meerkat::WorkAttentionBinding) {
+async fn ask_about(weighing: &Weighing, binding: &meerkat::WorkAttentionBinding, asked: Asked) {
     let Some(member) = member_on_roster(&weighing.mob, &binding.target).await else {
         // The write is committed and its turn stays owed. An operator is
         // told why nobody took it: as a warning the first time this
@@ -1995,7 +2066,7 @@ async fn ask_about(weighing: &Weighing, binding: &meerkat::WorkAttentionBinding)
     let Some(item) = read_item(weighing, binding).await else {
         return;
     };
-    let decision = ask_the_entry(weighing, binding, &item, &prepared, Asked::AfterAWrite).await;
+    let decision = ask_the_entry(weighing, binding, &item, &prepared, asked).await;
     tracing::debug!(
         mob_id = %weighing.mob.mob_id(),
         member = %member,
@@ -2297,7 +2368,7 @@ async fn ask_again_about(weighing: &Weighing, binding_id: &meerkat::WorkAttentio
     if !(weighing.pursues)(&binding) {
         return;
     }
-    ask_about(weighing, &binding).await;
+    ask_about(weighing, &binding, Asked::AfterAWrite).await;
 }
 
 /// The live attention bindings of the service's namespace: the active ones

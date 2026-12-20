@@ -4429,6 +4429,178 @@ async fn a_fresh_claim_after_unblock_cannot_revive_an_accepted_order() {
     }
 }
 
+/// The ordinary write and the other items it made ready are distinct.
+/// Both the direct and order paths use their own committed item event.
+#[derive(Default)]
+struct CloseNotices {
+    written: Mutex<Vec<WorkItemId>>,
+    ready: Mutex<Vec<crate::WorkGraphDependenciesReady>>,
+}
+
+impl crate::WorkGraphCommitObserver for CloseNotices {
+    fn committed(&self, notice: crate::WorkGraphCommitNotice) {
+        self.written.lock().unwrap().push(notice.item_id().clone());
+    }
+
+    fn dependencies_ready(&self, notice: crate::WorkGraphDependenciesReady) {
+        self.ready.lock().unwrap().push(notice);
+    }
+}
+
+impl CloseNotices {
+    fn check(&self, written: &[WorkItemId], ready: &[WorkItemId]) {
+        let writes = std::mem::take(&mut *self.written.lock().unwrap());
+        assert_eq!(writes, written, "only the closing item was written");
+        let hints = std::mem::take(&mut *self.ready.lock().unwrap());
+        assert_eq!(hints.len(), usize::from(!ready.is_empty()));
+        for hint in hints {
+            assert_eq!(hint.realm_id(), REALM);
+            assert_eq!(hint.namespace(), &WorkNamespace::default());
+            assert_eq!(
+                hint.items(),
+                &ready.iter().cloned().collect::<BTreeSet<_>>()
+            );
+        }
+    }
+}
+
+async fn blocked_by(service: &WorkGraphService, blockers: &[&WorkItem]) -> WorkItem {
+    let target = service
+        .create(CreateWorkItemRequest {
+            title: "dependent".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for blocker in blockers {
+        service
+            .link(crate::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: crate::WorkEdgeKind::Blocks,
+                from_id: blocker.id.clone(),
+                to_id: target.id.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    target
+}
+
+#[tokio::test]
+async fn only_a_committed_final_close_hints_the_ready_dependents() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let host = graph.unbound();
+        let first = blocked_by(&host, &[]).await;
+        let last = blocked_by(&host, &[]).await;
+        let dependent = blocked_by(&host, &[&first, &last]).await;
+        let other = blocked_by(&host, &[&last]).await;
+        // Also a child of the same target. The close carries one fact.
+        host.link(crate::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: crate::WorkEdgeKind::Parent,
+            from_id: last.id.clone(),
+            to_id: other.id.clone(),
+        })
+        .await
+        .unwrap();
+        let notices = Arc::new(CloseNotices::default());
+        let observed = host.with_commit_observer(notices.clone());
+        let close = |item: &WorkItem| CloseWorkItemRequest {
+            realm_id: None,
+            namespace: None,
+            id: item.id.clone(),
+            expected_revision: item.revision,
+            status: WorkStatus::Completed,
+        };
+        observed.close(close(&first)).await.unwrap();
+        notices.check(std::slice::from_ref(&first.id), &[]);
+        let mut stale = close(&last);
+        stale.expected_revision += 1;
+        assert!(observed.close(stale).await.is_err());
+        notices.check(&[], &[]);
+        if let Some(dir) = &graph._dir {
+            // Failure after enrichment, inside the actual write transaction.
+            let db = rusqlite::Connection::open(dir.path().join("work.sqlite")).unwrap();
+            db.execute_batch("CREATE TRIGGER reject_close BEFORE INSERT ON workgraph_events BEGIN SELECT RAISE(ABORT, 'row rollback'); END;").unwrap();
+            assert!(observed.close(close(&last)).await.is_err());
+            notices.check(&[], &[]);
+            assert_eq!(
+                observed.get(None, None, last.id.clone()).await.unwrap(),
+                last
+            );
+            db.execute_batch("DROP TRIGGER reject_close").unwrap();
+        }
+        observed.close(close(&last)).await.unwrap();
+        notices.check(
+            std::slice::from_ref(&last.id),
+            &[dependent.id.clone(), other.id],
+        );
+        assert_eq!(
+            observed
+                .get(None, None, dependent.id.clone())
+                .await
+                .unwrap(),
+            dependent
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_order_close_hints_the_ready_dependent_only_on_commit() {
+    use crate::order::{WorkOrderCloseOutcome, WorkOrderEvidenceRef};
+    for graph in SeverGraph::both(RowFacts::default) {
+        let (accepted, item) = assignment_to_bob(&graph).await;
+        let host = graph.unbound();
+        let dependent = blocked_by(&host, &[&item]).await;
+        let notices = Arc::new(CloseNotices::default());
+        let holder = graph
+            .as_principal("bob")
+            .with_commit_observer(notices.clone());
+        let input = WorkOrderInputRequest::new(
+            accepted.id.clone(),
+            accepted.version,
+            WorkOrderInput::close(
+                WorkOrderCloseOutcome::Completed,
+                vec![WorkOrderEvidenceRef::item("report-1")],
+            ),
+        );
+        let input_key = key("close");
+        assert!(
+            holder
+                .order_input(input.clone(), input_key.clone())
+                .await
+                .is_err()
+        );
+        notices.check(&[], &[]);
+        host.add_evidence(crate::AddEvidenceRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            evidence: crate::WorkEvidenceRef::new("report", "report-1"),
+        })
+        .await
+        .unwrap();
+        let receipt = committed(
+            holder
+                .order_input(input.clone(), input_key.clone())
+                .await
+                .unwrap(),
+        );
+        notices.check(
+            std::slice::from_ref(&item.id),
+            std::slice::from_ref(&dependent.id),
+        );
+        assert_eq!(
+            holder.order_input(input, input_key).await.unwrap(),
+            WorkOrderOutcome::Replayed { receipt }
+        );
+        notices.check(&[], &[]);
+    }
+}
+
 #[tokio::test]
 async fn accepting_an_assignment_notifies_the_item_observer_once_and_only_on_commit() {
     use crate::{WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin};

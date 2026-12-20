@@ -55,6 +55,7 @@ impl meerkat::WorkGraphCommitObserver for RecordedNotices {
 pub(super) struct Retelling {
     told: Arc<dyn meerkat::WorkGraphCommitObserver>,
     kept: std::sync::Mutex<Vec<meerkat::WorkGraphCommitNotice>>,
+    ready: std::sync::Mutex<Option<meerkat::WorkGraphDependenciesReady>>,
 }
 
 impl Retelling {
@@ -71,6 +72,7 @@ impl Retelling {
         let retelling = Arc::new(Self {
             told,
             kept: std::sync::Mutex::new(Vec::new()),
+            ready: std::sync::Mutex::new(None),
         });
         let through = service.clone().with_commit_observer(retelling.clone());
         (Some(retelling), through)
@@ -97,6 +99,11 @@ impl meerkat::WorkGraphCommitObserver for Retelling {
     fn committed(&self, notice: meerkat::WorkGraphCommitNotice) {
         self.kept.lock().expect("kept notices").push(notice.clone());
         self.told.committed(notice);
+    }
+
+    fn dependencies_ready(&self, notice: meerkat::WorkGraphDependenciesReady) {
+        *self.ready.lock().expect("kept readiness") = Some(notice.clone());
+        self.told.dependencies_ready(notice);
     }
 
     fn attention_turn_resolved(&self, notice: meerkat::AttentionTurnResolvedNotice) {
@@ -754,6 +761,290 @@ impl Pursued {
     }
 }
 
+/// Keep an attempt outstanding without admitting it to the session. The
+/// probe has ephemeral sessions, so the host start pass cannot hand it
+/// over again under a claim of durable deduplication.
+struct HeldBeforeAdmission;
+
+#[async_trait]
+impl meerkat::AttentionTurnHandOver for HeldBeforeAdmission {
+    type Error = MobError;
+
+    async fn hand_over(
+        &self,
+        _turn: &meerkat::StartedAttentionTurn,
+    ) -> Result<(), meerkat::AttentionTurnHandOverError<MobError>> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CloseBesideStart {
+    None,
+    ByOwnerWhileAttached,
+    ByAnotherBeforeStart,
+    ByAnotherWhileDetached,
+}
+
+/// Withdrawal of a start leaves its count spent. The pursuit should ask
+/// again at resolution only if a newer cause waits behind that start.
+async fn withdrawal_on_reattach(close: CloseBesideStart) {
+    use meerkat::AttentionStartPassDecision as Decision;
+    use meerkat::AttentionWeighingRecordValue as Record;
+
+    let pursued = Pursued::new("pursuit-withdraw-on-reattach", false).await;
+    let mob = &pursued.mob;
+    let (member, session) = mob.spawn("owner").await;
+    let (other, _) = mob.spawn("other").await;
+    let base = mob.calls(&session);
+    let goal = mob.goal("held goal", mob.owner_target(&member)).await;
+    let release_dependency = async |by: Writer| {
+        let writer = by.service(&pursued, &member, &other);
+        let blocker = writer
+            .create(meerkat::CreateWorkItemRequest {
+                title: "blocker".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("create blocker");
+        writer
+            .link(meerkat::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: meerkat::WorkEdgeKind::Blocks,
+                from_id: blocker.id.clone(),
+                to_id: goal.item.id.clone(),
+            })
+            .await
+            .expect("link blocker");
+        writer
+            .close(meerkat::CloseWorkItemRequest {
+                id: blocker.id,
+                realm_id: None,
+                namespace: None,
+                expected_revision: blocker.revision,
+                status: meerkat::WorkStatus::Completed,
+            })
+            .await
+            .expect("close final blocker");
+    };
+    if matches!(close, CloseBesideStart::ByAnotherBeforeStart) {
+        release_dependency(Writer::AnotherMember).await;
+    }
+    let started = mob
+        .workgraph
+        .offer_owed_attention_turn(
+            &goal.item,
+            &goal.attention,
+            &session.to_string(),
+            &HeldBeforeAdmission,
+        )
+        .await;
+    let turn = match started {
+        Ok(meerkat::AttentionTurnStart::HandedOver(turn)) => turn,
+        other => panic!("expected a held start, got {other:?}"),
+    };
+    if matches!(close, CloseBesideStart::ByAnotherWhileDetached) {
+        release_dependency(Writer::AnotherMember).await;
+    }
+    pursued.attach();
+    let pass = complete_pass(&pursued, None).await;
+    assert_eq!(
+        pass.bindings
+            .iter()
+            .find(|asked| asked.binding_id == goal.attention.binding_id)
+            .map(|asked| asked.decision.clone()),
+        Some(Decision::AlreadyStarted { starts: Some(1) })
+    );
+    if matches!(close, CloseBesideStart::ByOwnerWhileAttached) {
+        release_dependency(Writer::ThePursuerItself).await;
+    }
+    if matches!(
+        close,
+        CloseBesideStart::ByOwnerWhileAttached | CloseBesideStart::ByAnotherBeforeStart
+    ) {
+        let observer = pursued.retelling.as_ref().expect("opted in");
+        let hint = observer
+            .ready
+            .lock()
+            .expect("kept readiness")
+            .clone()
+            .expect("the actual close supplied a readiness hint");
+        observer.told.dependencies_ready(hint);
+    }
+    let drained = async || {
+        let guards = &mob.handle.work_guards;
+        tokio::time::timeout(WAIT, async {
+            while guards.open() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("work still guarded by {:?}", guards.open_labels()));
+        assert_eq!(guards.lost(), 0);
+    };
+    drained().await;
+    assert_eq!(mob.calls(&session), base);
+    assert_eq!(
+        weighing_row(&pursued, &goal).await,
+        (Record::Started, 1, goal.item.revision)
+    );
+    mob.workgraph
+        .withdraw_attention_turn_start(&turn)
+        .await
+        .expect("the held start was never admitted");
+    drained().await;
+    pursued.no_start_outstanding().await;
+    let (record, starts, revision) = weighing_row(&pursued, &goal).await;
+    if matches!(close, CloseBesideStart::ByAnotherWhileDetached) {
+        assert_eq!(
+            (record, starts, revision),
+            (Record::Weighed, 2, goal.item.revision)
+        );
+        assert_eq!(mob.calls(&session), base + 1);
+    } else {
+        assert_eq!((record, starts), (Record::NeverWeighed, 1));
+        assert_eq!(mob.calls(&session), base);
+    }
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn reattaching_alone_does_not_retry_a_withdrawn_start() {
+    withdrawal_on_reattach(CloseBesideStart::None).await;
+}
+
+#[tokio::test]
+async fn the_owners_own_ready_hint_does_not_retry_a_withdrawn_start() {
+    withdrawal_on_reattach(CloseBesideStart::ByOwnerWhileAttached).await;
+}
+
+#[tokio::test]
+async fn a_delayed_hint_included_in_the_start_does_not_retry_it_on_withdrawal() {
+    withdrawal_on_reattach(CloseBesideStart::ByAnotherBeforeStart).await;
+}
+
+#[tokio::test]
+async fn a_new_ready_transition_while_detached_survives_an_outstanding_start() {
+    withdrawal_on_reattach(CloseBesideStart::ByAnotherWhileDetached).await;
+}
+
+/// A different member closes a blocker while the owner's turn is running.
+/// The hint and its duplicate leave one check at resolution and exactly
+/// one more turn, even at the same item revision.
+#[tokio::test]
+async fn duplicate_dependency_hints_behind_a_running_turn_recheck_the_ledger_once() {
+    use std::sync::atomic::AtomicUsize;
+    let (host, _dirs) = opted_in_host_service().await;
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asks);
+    let pursuit = crate::WorkGraphPursuit::new(
+        host,
+        Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            true
+        }),
+    );
+    let (observer, writes) = Retelling::before(pursuit.workgraph_service());
+    let observer = observer.expect("opted in");
+    let mob = ProbeMob::new("pursuit-duplicate-readiness", &writes).await;
+    let (owner, session) = mob.spawn("owner").await;
+    let (other, _) = mob.spawn("other").await;
+    let base = mob.calls(&session);
+    pursuit.attach(&mob.handle).expect("start pursuit");
+    tokio::time::timeout(WAIT, async {
+        while !pursuit
+            .host_start_pass(mob.handle.mob_id())
+            .is_some_and(|pass| pass.complete)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("empty start pass");
+
+    mob.gate.armed.store(true, Ordering::SeqCst);
+    let goal = mob.goal("held goal", mob.owner_target(&owner)).await;
+    tokio::time::timeout(WAIT, mob.gate.entered.notified())
+        .await
+        .expect("turn held");
+    mob.gate.armed.store(false, Ordering::SeqCst);
+    let writer = mob
+        .workgraph
+        .clone()
+        .with_commit_origin(meerkat::WorkGraphCommitOrigin::Member(
+            crate::lower_agent_identity_owner_key(mob.handle.mob_id(), &other).expect("member key"),
+        ));
+    let blocker = writer
+        .create(meerkat::CreateWorkItemRequest {
+            title: "dependency".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("create");
+    writer
+        .link(meerkat::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: meerkat::WorkEdgeKind::Blocks,
+            from_id: blocker.id.clone(),
+            to_id: goal.item.id.clone(),
+        })
+        .await
+        .expect("link");
+
+    let drained = async || {
+        tokio::time::timeout(WAIT, async {
+            while mob
+                .handle
+                .work_guards
+                .open_labels()
+                .contains(&"workgraph_pursuit_notice")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pursuit weighed the notices");
+        assert_eq!(mob.handle.work_guards.lost(), 0);
+        asks.load(Ordering::SeqCst)
+    };
+    let before = drained().await;
+    writer
+        .close(meerkat::CloseWorkItemRequest {
+            id: blocker.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: blocker.revision,
+            status: meerkat::WorkStatus::Completed,
+        })
+        .await
+        .expect("other member completes the blocker");
+    assert_eq!(drained().await, before + 1);
+    let hint = observer
+        .ready
+        .lock()
+        .expect("kept readiness")
+        .clone()
+        .expect("the actual committed hint");
+    observer.told.dependencies_ready(hint);
+    assert_eq!(drained().await, before + 2);
+    assert_eq!(mob.calls(&session), base);
+
+    mob.gate.release.notify_one();
+    mob.wait_calls(&session, base + 2).await;
+    tokio::time::timeout(WAIT, async {
+        while asks.load(Ordering::SeqCst) < before + 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resolution asks once even at the same revision");
+    assert_eq!(drained().await, before + 3);
+    mob.handle.shutdown().await.expect("shutdown");
+    assert_eq!(mob.calls(&session), base + 2);
+}
+
 /// The host binds a goal to an idle member and later revises the item. The
 /// goal's creation (a write of the item and of the binding, told twice)
 /// starts one turn of the member: a binding the host makes in the pursue
@@ -777,6 +1068,14 @@ async fn a_host_write_starts_one_turn_of_the_bound_idle_member_under_the_current
         .mob
         .goal("work for the owner", pursued.mob.owner_target(&member))
         .await;
+    let prepared = crate::runtime::workgraph_pursuit::ProjectionRevisions::from(
+        &pursued.mob.projection(&goal).await,
+    );
+    assert!(prepared.matches(&goal.attention, &goal.item));
+    let mut newer_binding = goal.attention.clone();
+    newer_binding.machine_state.revision += 1;
+    assert!(!prepared.matches(&newer_binding, &goal.item));
+
     pursued.mob.wait_calls(&session, base + 1).await;
     pursued.settled().await;
     pursued.settled().await;
@@ -801,6 +1100,20 @@ async fn a_host_write_starts_one_turn_of_the_bound_idle_member_under_the_current
         .mob
         .revise(&goal.item.id, "revised by the host")
         .await;
+    let revised = pursued
+        .mob
+        .workgraph
+        .get(None, None, goal.item.id.clone())
+        .await
+        .expect("revised item");
+    assert!(
+        !prepared.matches(&goal.attention, &revised),
+        "a projection read before the write must not consume the new start"
+    );
+    let fresh = crate::runtime::workgraph_pursuit::ProjectionRevisions::from(
+        &pursued.mob.projection(&goal).await,
+    );
+    assert!(fresh.matches(&goal.attention, &revised));
     pursued.mob.wait_calls(&session, base + 2).await;
     pursued.settled().await;
     pursued.settled().await;
@@ -857,6 +1170,147 @@ async fn a_host_write_starts_one_turn_of_the_bound_idle_member_under_the_current
         "its first write starts one turn"
     );
     pursued.mob.handle.shutdown().await.expect("shutdown");
+}
+
+/// The owner has already weighed this revision. Only the last completion
+/// makes the goal ready, and it does so on the blocker's event. Count
+/// actual turns independently of the fact. On the next blocking cycle at
+/// the very same revision the host misses the notice and must recover the
+/// turn from the store on its start pass.
+#[tokio::test]
+async fn the_last_blocker_closing_resumes_a_weighed_goal_once_per_ready_transition() {
+    use meerkat::{AttentionWeighingRecordValue as Record, WorkGraphEventKind, WorkGraphFact};
+
+    let pursued = Pursued::new("pursuit-last-blocker", true).await;
+    let owner = a_pursuer_at_rest(&pursued, "owner").await;
+    let (other, _) = pursued.mob.spawn("other").await;
+    let writer = Writer::AnotherMember.service(&pursued, &owner.member, &other);
+    let item = &owner.goal.item;
+    let add_blocker = async |title: &str| {
+        let blocker = writer
+            .create(meerkat::CreateWorkItemRequest {
+                title: title.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("create blocker");
+        writer
+            .link(meerkat::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: meerkat::WorkEdgeKind::Blocks,
+                from_id: blocker.id.clone(),
+                to_id: item.id.clone(),
+            })
+            .await
+            .expect("block the weighed goal");
+        blocker
+    };
+    let complete = async |blocker: &meerkat::WorkItem, ready: bool| {
+        writer
+            .close(meerkat::CloseWorkItemRequest {
+                id: blocker.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: blocker.revision,
+                status: meerkat::WorkStatus::Completed,
+            })
+            .await
+            .expect("complete blocker");
+        let events = writer.events(Default::default()).await.expect("events");
+        let closed = events
+            .iter()
+            .find(|event| {
+                event.kind == WorkGraphEventKind::Closed
+                    && event.item_id.as_ref() == Some(&blocker.id)
+            })
+            .expect("the blocker's close is committed");
+        let facts = closed
+            .facts
+            .iter()
+            .filter_map(|fact| match fact {
+                WorkGraphFact::ItemReady {
+                    item_id,
+                    item_revision,
+                } if *item_id == item.id => Some(*item_revision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(facts, if ready { vec![item.revision] } else { vec![] });
+        assert_eq!(
+            writer
+                .ready(Default::default())
+                .await
+                .expect("ready items")
+                .iter()
+                .any(|work| work.id == item.id),
+            ready
+        );
+        assert_eq!(
+            writer
+                .get(None, None, item.id.clone())
+                .await
+                .expect("goal")
+                .revision,
+            item.revision
+        );
+    };
+    let observed = async || {
+        // Each notice takes a guard before the writer returns and releases
+        // it after weighing. Avoid another write to trigger progress.
+        let guards = &pursued.mob.handle.work_guards;
+        tokio::time::timeout(WAIT, async {
+            while guards.open() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("work still guarded by {:?}", guards.open_labels()));
+        assert_eq!(guards.lost(), 0);
+        pursued.no_start_outstanding().await;
+        (
+            pursued.mob.calls(&owner.session) - owner.base,
+            weighing_row(&pursued, &owner.goal).await,
+        )
+    };
+    let initial = (0, (Record::Weighed, 1, item.revision));
+    let once = (1, (Record::Weighed, 2, item.revision));
+    let twice = (2, (Record::Weighed, 3, item.revision));
+    let first = add_blocker("first").await;
+    let last = add_blocker("last").await;
+    assert_eq!(observed().await, initial);
+    complete(&first, false).await;
+    pursued.tell_again(&first);
+    assert_eq!(observed().await, initial, "one blocker remains");
+
+    complete(&last, true).await;
+    let live = observed().await;
+    pursued.tell_again(&last);
+    pursued.tell_again(item);
+    let replay = observed().await;
+    let previous = complete_pass(&pursued, None).await;
+    pursued.attach();
+    complete_pass(&pursued, Some(&previous.pass_id)).await;
+    let restart = observed().await;
+    let after_live = start_pass_read(&pursued, &owner.goal).await;
+
+    let next = add_blocker("next cycle").await;
+    let reblocked = observed().await;
+    pursued.pursuit.forget(pursued.mob.handle.mob_id());
+    complete(&next, true).await;
+    pursued.attach();
+    complete_pass(&pursued, None).await;
+    let recovered = observed().await;
+    let after_miss = start_pass_read(&pursued, &owner.goal).await;
+    pursued.tell_again(&next);
+    let repeated = observed().await;
+    pursued.mob.handle.shutdown().await.expect("shutdown");
+
+    assert_eq!(
+        [live, replay, restart, reblocked, recovered, repeated],
+        [once, once, once, once, twice, twice],
+        "follow-up model calls and ledger after live close, replay, restart, reblock, missed close recovery and replay. Start passes {after_live:?}, {after_miss:?}"
+    );
 }
 
 /// Two revisions while the member's turn runs find that turn in their way:
@@ -3058,6 +3512,16 @@ fn only_a_typed_answer_that_nothing_was_delivered_is_reported_as_a_refusal() {
     };
     let report = crate::runtime::workgraph_pursuit::hand_over_error;
 
+    let stale = MobError::StaleFenceToken {
+        runtime_id: crate::AgentRuntimeId::initial(AgentIdentity::from("moved")),
+        expected: crate::FenceToken::new(2),
+        actual: crate::FenceToken::new(1),
+    };
+    assert!(matches!(
+        report(stale),
+        Reported::Refused(MobError::StaleFenceToken { .. })
+    ));
+
     let closed = MobError::AdmissionClosed {
         mob_id: crate::MobId::from("closed-before-admission"),
         reason: crate::runtime::MobAdmissionCloseReason::IdleClose,
@@ -3113,6 +3577,8 @@ fn only_a_typed_answer_that_nothing_was_delivered_is_reported_as_a_refusal() {
             mode: crate::MobRuntimeMode::TurnDriven,
             reason: "the member has no local session".to_string(),
         },
+        MobError::MemberNotFound(AgentIdentity::from("missing-without-ingress-evidence")),
+        MobError::ActorReplyChannelClosed,
         MobError::Internal("the admission was not forwarded".to_string()),
     ] {
         let reported = report(failure);
@@ -3375,9 +3841,16 @@ impl meerkat::AttentionTurnHandOver for KeepsTheHandle<'_> {
         );
         let handle = self
             .mob
-            .start_attention_continuation(self.member, continuation)
-            .await
-            .map_err(meerkat::AttentionTurnHandOverError::Failed)?;
+            .start_attention_continuation(
+                self.member,
+                &self
+                    .mob
+                    .resolve_bridge_session_id(self.member)
+                    .await
+                    .expect("bound session"),
+                continuation,
+            )
+            .await?;
         *self.handle.lock().expect("the kept handle") = Some(handle);
         Ok(())
     }
@@ -3539,6 +4012,7 @@ async fn a_start_whose_input_is_superseded_before_it_runs_is_taken_back() {
         .handle
         .start_attention_continuation(
             &member,
+            &session,
             // Handed over as a start of the row's own, as the door takes
             // one: a count the ledger never recorded for the binding.
             super::as_a_started_attention_turn(

@@ -1,13 +1,53 @@
 //! Account-free HTTPS reads keep the reviewed invocation on the host.
 //! The member receives a scoped tool with no input or one approved choice, never the MCP server.
 use super::{
-    ContentDigest, DestinationError, DestinationReads, Id, PublicReadArguments, Route,
+    ContentDigest, DestinationError, DestinationReads, Id, PublicReadArguments, ReadPermits, Route,
     ServiceAccess, SnapshotCatalog, SnapshotScope, ToolDispatchContext,
 };
 use crate::provisioning::http::{PublicInspection, PublicResultLimit, PublicSearch, endpoint};
 use serde::Serialize;
 use serde_json::Value;
 use std::{num::NonZeroU64, sync::Arc};
+
+#[cfg(feature = "colony-host")]
+impl Route {
+    /// The stored source can only pin one fixed, account-free public call.
+    /// Its server name comes from the tool slot assigned by the host.
+    pub(super) fn live_public(row: &Value) -> Result<Self, DestinationError> {
+        use super::{LiveRow, Object};
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Source {
+            url: String,
+            raw_operation: String,
+            public_arguments: PublicReadArguments,
+            public_definition_sha256: ContentDigest,
+            public_result_kib: PublicResultLimit,
+        }
+
+        let binding = LiveRow::<Source>::parse(row)?;
+        let Object(source) = binding.source;
+        Ok(Self {
+            member: binding.member,
+            operation: binding.operation,
+            resource: binding.resource,
+            purpose: binding.purpose,
+            tool: binding.tool.to_string(),
+            server: binding.tool,
+            url: Some(source.url),
+            raw_operation: source.raw_operation,
+            public_arguments: source.public_arguments,
+            public_definition_sha256: Some(source.public_definition_sha256),
+            public_result_kib: Some(source.public_result_kib),
+            public_search: None,
+            account: None,
+            hosted: None,
+            slack: None,
+        })
+    }
+}
 
 #[derive(Serialize)]
 pub(super) struct PublicRead {
@@ -30,7 +70,7 @@ impl PublicRead {
         project: &Id,
         required: bool,
         local: &mut SnapshotCatalog,
-        permits: Arc<impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static>,
+        permits: ReadPermits,
     ) -> Result<Arc<Self>, DestinationError> {
         let (Some(url), None) = (row.url, row.hosted) else {
             return Err(DestinationError::EndpointChoice);
@@ -148,5 +188,135 @@ impl DestinationReads {
                 .map_err(|_| unavailable())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "colony-host"))]
+mod tests {
+    use super::super::{ReadRequirement, live_adapter};
+    use super::*;
+    use serde_json::json;
+
+    fn binding() -> Value {
+        json!({
+            "member":"researcher:main", "operation":"docs.read", "resource":"guides",
+            "purpose":"weekly-summary", "tool":"live_read_01",
+            "source":{
+                "url":"https://docs.example.org/mcp", "raw_operation":"search_docs",
+                "public_arguments":{"query":"Meerkat"}, "public_definition_sha256":"a".repeat(64),
+                "public_result_kib":16
+            }
+        })
+    }
+
+    #[test]
+    fn live_binding_preserves_the_host_pin_and_only_matches_the_optional_scope() {
+        let row = binding();
+        let route = Route::live_public(&row).unwrap();
+        assert_eq!(route.server.as_str(), "live_read_01");
+        let serialized = json!(route);
+        for (key, value) in row["source"].as_object().unwrap() {
+            assert_eq!(&serialized[key], value);
+        }
+        let project = Id::new("launch-brief").unwrap();
+        let catalog = live_adapter(&project, &row, Arc::new(|_, _| false), None).unwrap();
+        let mut scope = ReadRequirement {
+            project: &project,
+            member: &route.member,
+            access: &ServiceAccess {
+                operation: route.operation,
+                resource: route.resource,
+            },
+            purpose: &route.purpose,
+            operator_reviewed: true,
+        };
+        assert_eq!(catalog.tool_name(&scope).unwrap().as_str(), "live_read_01");
+        scope.operator_reviewed = false;
+        assert!(!catalog.contains(&scope));
+        scope.operator_reviewed = true;
+        let other = Id::new("other").unwrap();
+        scope.project = &other;
+        assert!(!catalog.contains(&scope));
+    }
+
+    #[test]
+    fn live_binding_requires_exact_objects_without_overrides() {
+        let project = Id::new("launch-brief").unwrap();
+        let rejected = |row: &Value| {
+            assert!(matches!(
+                live_adapter(&project, row, Arc::new(|_, _| false), None),
+                Err(DestinationError::Document)
+            ));
+        };
+        let original = binding();
+        for pointer in ["", "/source"] {
+            for key in original
+                .pointer(pointer)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                let mut row = original.clone();
+                row.pointer_mut(pointer)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                rejected(&row);
+            }
+            for key in [
+                "server",
+                "account",
+                "hosted",
+                "slack",
+                "public_search",
+                "extra",
+            ] {
+                let mut row = original.clone();
+                row.pointer_mut(pointer).unwrap()[key] = json!({});
+                rejected(&row);
+            }
+        }
+        let mut row = original.clone();
+        row["source"] = json!([
+            "https://docs.example.org/mcp",
+            "search_docs",
+            {},
+            "a".repeat(64),
+            16
+        ]);
+        rejected(&row);
+        rejected(&json!([
+            "researcher:main",
+            "docs.read",
+            "guides",
+            "weekly-summary",
+            "live_read_01",
+            original["source"]
+        ]));
+    }
+
+    #[test]
+    fn live_binding_reuses_destination_and_catalog_validation() {
+        let project = Id::new("launch-brief").unwrap();
+        for (pointer, value) in [
+            ("/member", json!("not a member")),
+            ("/tool", json!("invalid.name")),
+            ("/source/url", json!("http://127.0.0.1:8080/mcp")),
+            ("/source/url", json!("https://docs.example.org/mcp?param=1")),
+            ("/source/raw_operation", json!("not a tool")),
+            ("/source/public_arguments", json!({"query":["editable"]})),
+            ("/source/public_definition_sha256", json!("bad")),
+            ("/source/public_result_kib", json!(32)),
+            ("/source/public_result_kib", Value::Null),
+        ] {
+            let mut row = binding();
+            *row.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                live_adapter(&project, &row, Arc::new(|_, _| false), None).is_err(),
+                "{pointer}"
+            );
+        }
     }
 }

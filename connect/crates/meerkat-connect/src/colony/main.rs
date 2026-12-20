@@ -208,7 +208,10 @@ enum Mode<'a> {
         #[cfg(not(unix))] std::marker::PhantomData<&'a ()>,
     ),
     #[cfg(unix)]
-    Browser(uuid::Uuid),
+    Browser {
+        launch: uuid::Uuid,
+        live_revision: usize,
+    },
     Direct,
     Guided,
 }
@@ -481,8 +484,11 @@ async fn run_team(
         )?
     };
     #[cfg(unix)]
-    let inputs = if matches!(mode, Mode::Browser(_)) {
-        inputs.with_browser_read_proposals()
+    let inputs = if let Mode::Browser { live_revision, .. } = mode {
+        inputs
+            .with_browser_read_proposals()
+            .with_live_reads()
+            .expect_live_revision(live_revision)
     } else {
         inputs
     };
@@ -511,7 +517,7 @@ async fn run_team(
     // them in separate frames so dispatch fits the host stack budget.
     let preparation = match (options.apply_reads_at, expected) {
         #[cfg(unix)]
-        (None, choice) if matches!(mode, Mode::Browser(_)) => {
+        (None, choice) if matches!(mode, Mode::Browser { .. }) => {
             box_in_own_frame(|| inputs.open_reviewed(root, choice, resolver))
         }
         (None, Some(selection)) => {
@@ -524,6 +530,15 @@ async fn run_team(
     };
     let result = preparation.await;
     let local = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+        #[cfg(unix)]
+        if matches!(mode, Mode::Browser { .. })
+            && matches!(
+                error.downcast_ref::<meerkat_connect::portable::selection::SelectionError>(),
+                Some(meerkat_connect::portable::selection::SelectionError::Conflict)
+            )
+        {
+            return browser::LaunchFailure::Changed.into();
+        }
         match error.downcast_ref::<DeclarationError>() {
             Some(DeclarationError::Review { fields, epoch }) => format!(
                 "review changes to {} and supply --apply-reads-at {epoch} to declare this addition",
@@ -559,7 +574,7 @@ async fn run_team(
     prepared.builder = prepared.builder.meerkat_config(config.clone());
     #[cfg(unix)]
     let browser = match mode {
-        Mode::Browser(launch) => Some(background::Control::bind(
+        Mode::Browser { launch, .. } => Some(background::Control::bind(
             root,
             &approved,
             launch,
@@ -573,7 +588,7 @@ async fn run_team(
         #[cfg(unix)]
         background: match mode {
             Mode::Service(control) => control,
-            Mode::Browser(_) => browser.as_ref(),
+            Mode::Browser { .. } => browser.as_ref(),
             _ => None,
         },
         options,
@@ -589,6 +604,7 @@ async fn run_team(
         &inputs,
         &local.generation_dir,
         &local.destination,
+        local.live_reads,
     ));
     #[cfg(unix)]
     let change = if let Some(control) = browser.as_ref() {
@@ -616,6 +632,7 @@ async fn serve(
     inputs: &reload::Inputs<'_>,
     generation: &std::path::Path,
     destination: &DestinationReads,
+    live_reads: Option<meerkat_connect::portable::live::LiveReads>,
 ) -> Result<Option<reload::Change>> {
     let PreparedMetaTeam {
         definition: _,
@@ -669,6 +686,7 @@ async fn serve(
             })
             .collect();
         Some(Arc::new(operator::Review {
+            live_reads,
             installed_reads,
             roster,
             #[cfg(unix)]

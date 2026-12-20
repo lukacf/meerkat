@@ -233,7 +233,7 @@ impl Store {
         Ok(root)
     }
 
-    /// Call only after independent host approval, while the team is stopped.
+    /// Call only after independent host approval for this exact package.
     /// Installation neither launches software nor grants access.
     pub(super) async fn stage(
         &self,

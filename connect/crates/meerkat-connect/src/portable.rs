@@ -11,6 +11,8 @@
 pub mod destination;
 pub mod host;
 pub(crate) mod http;
+#[cfg(feature = "colony-host")]
+pub mod live;
 pub mod local;
 pub mod publication;
 pub mod selection;

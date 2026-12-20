@@ -2,9 +2,9 @@
 //! resolves the receipt to installed software and owns its invocation.
 
 use super::{
-    ContentDigest, DestinationError, DestinationReads, Id, PinnedReads, PortableTeam,
-    PublicReadArguments, ReportSource, ServiceAccess, SnapshotCatalog, SnapshotScope,
-    ToolDispatchContext,
+    ContentDigest, DestinationError, DestinationReads, Id, LiveRow, Object, PinnedReads,
+    PortableTeam, PublicReadArguments, ReadPermits, ReportSource, ServiceAccess, SnapshotCatalog,
+    SnapshotScope, ToolDispatchContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,11 +39,34 @@ pub trait InstalledReadSource: Send + Sync {
 }
 
 impl InstalledRead {
+    pub(super) fn live(row: &Value) -> Result<Self, DestinationError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Source {
+            receipt_sha256: ContentDigest,
+            raw_operation: Id,
+            public_arguments: PublicReadArguments,
+        }
+
+        let binding = LiveRow::<Source>::parse(row)?;
+        let Object(source) = binding.source;
+        Ok(Self {
+            member: binding.member,
+            operation: binding.operation,
+            resource: binding.resource,
+            purpose: binding.purpose,
+            tool: binding.tool.to_string(),
+            receipt_sha256: source.receipt_sha256,
+            raw_operation: source.raw_operation,
+            public_arguments: source.public_arguments,
+        })
+    }
+
     pub(super) fn bind(
         self,
         project: &Id,
         local: &mut SnapshotCatalog,
-        permits: Arc<impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static>,
+        permits: ReadPermits,
         source: Arc<dyn InstalledReadSource>,
     ) -> Result<Arc<Self>, DestinationError> {
         let scope = SnapshotScope {
@@ -142,6 +165,7 @@ mod tests {
 
     struct Host {
         approved: Value,
+        checks: AtomicUsize,
         calls: AtomicUsize,
     }
 
@@ -149,6 +173,7 @@ mod tests {
         fn new(file: &Value) -> Arc<Self> {
             Arc::new(Self {
                 approved: file["installed_reads"][0].clone(),
+                checks: AtomicUsize::new(0),
                 calls: AtomicUsize::new(0),
             })
         }
@@ -157,6 +182,7 @@ mod tests {
     #[async_trait::async_trait]
     impl InstalledReadSource for Host {
         fn accepts(&self, scope: &SnapshotScope, read: &InstalledRead) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
             scope.project.as_str() == PROJECT
                 && scope.operator_reviewed
                 && scope.member == read.member
@@ -171,6 +197,163 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Some(json!({"status": "ready"}))
         }
+    }
+
+    fn installed_source() -> Value {
+        json!({
+            "receipt_sha256": ContentDigest::of_bytes(b"receipt"),
+            "raw_operation": "fetch",
+            "public_arguments": {"document": "decision"}
+        })
+    }
+
+    #[test]
+    fn live_installed_source_requires_exact_pins_and_cannot_mix_with_public_routes() {
+        let project = Id::new(PROJECT).unwrap();
+        let file = addition();
+        let host = Host::new(&file);
+        let row = json!({
+            "member": "researcher:main", "operation": "documents.read",
+            "resource": "project-documents", "purpose": "decision-context",
+            "tool": "launch_decision", "source": installed_source()
+        });
+        let bind = |row: &Value| {
+            super::super::live_adapter(&project, row, Arc::new(|_, _| false), Some(host.clone()))
+        };
+        for key in ["receipt_sha256", "raw_operation", "public_arguments"] {
+            let mut missing = row.clone();
+            missing["source"].as_object_mut().unwrap().remove(key);
+            assert!(matches!(bind(&missing), Err(DestinationError::Document)));
+        }
+        for key in [
+            "path",
+            "command",
+            "env",
+            "account",
+            "server",
+            "tool",
+            "grant",
+            "public_search",
+        ] {
+            let mut extra = row.clone();
+            extra["source"][key] = json!("unexpected");
+            assert!(matches!(bind(&extra), Err(DestinationError::Document)));
+        }
+        let mut mixed = row.clone();
+        mixed["source"]["url"] = json!("https://docs.example.org/mcp");
+        mixed["source"]["public_definition_sha256"] = json!("a".repeat(64));
+        mixed["source"]["public_result_kib"] = json!(16);
+        assert!(matches!(bind(&mixed), Err(DestinationError::Document)));
+        assert_eq!(host.checks.load(Ordering::SeqCst), 0);
+        assert!(bind(&row).is_ok());
+        for (key, value) in [
+            ("receipt_sha256", json!(ContentDigest::of_bytes(b"other"))),
+            ("raw_operation", json!("other")),
+            ("public_arguments", json!({"document":"other"})),
+        ] {
+            let mut changed = row.clone();
+            changed["source"][key] = value;
+            assert!(matches!(bind(&changed), Err(DestinationError::Installed)));
+        }
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    }
+
+    async fn dispatch_live(
+        live: &crate::portable::live::LiveReads,
+        member: &str,
+        tool: &str,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+        use meerkat_core::service::SessionBuildOptions;
+
+        let mut build = SessionBuildOptions::default();
+        let session = SessionId::new();
+        live.catalog(member)
+            .unwrap()
+            .install(session.clone(), &mut build)
+            .unwrap();
+        assert!(build.grant_gated_tools.unwrap().tools.contains(tool));
+        let context = ToolDispatchContext::default().with_runtime_identity(session, None);
+        let args = to_raw_value(&json!({})).unwrap();
+        let call = ToolCallView {
+            id: "test",
+            name: tool,
+            args: &args,
+        };
+        build
+            .host_tools
+            .unwrap()
+            .dispatch_with_context(call, &context)
+            .await
+    }
+
+    #[tokio::test]
+    async fn installed_live_reads_require_current_host_approval_on_commit_and_replay()
+    -> crate::portable::local::Result<()> {
+        use crate::portable::live::{LiveReads, names};
+
+        let member = "researcher:main";
+        let operation = "documents.read";
+        let resource = "project-documents";
+        let purpose = "decision-context";
+        let root = tempfile::tempdir()?;
+        let store = toolkit_store::SqliteStore::open(root.path().join("selection.sqlite"))?;
+        let generation = uuid::Uuid::new_v4();
+        let team = PortableTeam::parse(PROJECT, TEAM)?;
+        let mut file = addition();
+        let tool = names(member).remove(0);
+        file["installed_reads"][0]["tool"] = json!(tool);
+        let records = |host: Arc<Host>, allow: bool| {
+            DestinationReads::parse_with_installed_reads(
+                &team,
+                Some(BASE),
+                [],
+                move |_, _| allow,
+                None,
+                host,
+            )
+        };
+        let host = Host::new(&file);
+        let existing = records(host.clone(), false)?;
+        assert!(!existing.has_installed_reads());
+        let live = LiveReads::open(store.clone(), generation, &team, &existing).await?;
+        assert_eq!(live.next_tool(member, operation, resource, purpose)?, tool);
+        assert_eq!(host.checks.load(Ordering::SeqCst), 0);
+        let row = live.preview(member, operation, resource, purpose, installed_source())?;
+        assert_eq!(row["tool"], tool);
+        let mut changed = row.clone();
+        changed["source"]["raw_operation"] = json!("other");
+        assert!(live.commit(changed).await.is_err());
+        assert!(live.rows().is_empty());
+        live.commit(row.clone()).await?;
+        assert!(
+            live.next_tool(member, operation, resource, purpose)
+                .is_err()
+        );
+        assert!(matches!(
+            dispatch_live(&live, member, &tool).await,
+            Err(meerkat_core::ToolError::AccessDenied { .. })
+        ));
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+        drop(live);
+
+        let absent = DestinationReads::parse(&team, Some(BASE), [], |_, _| true)?;
+        let wrong = records(Host::new(&addition()), true)?;
+        for denied in [&absent, &wrong] {
+            assert!(
+                LiveReads::open(store.clone(), generation, &team, denied)
+                    .await
+                    .is_err()
+            );
+        }
+        let current = Host::new(&file);
+        let existing = records(current.clone(), true)?;
+        let restored = LiveReads::open(store, generation, &team, &existing).await?;
+        assert_eq!(restored.rows(), [row]);
+        let output = dispatch_live(&restored, member, &tool).await?;
+        assert_eq!(output.result.text_content(), r#"{"status":"ready"}"#);
+        assert_eq!(current.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[test]

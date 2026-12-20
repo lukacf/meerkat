@@ -235,6 +235,54 @@ pub(super) struct LocalRead {
     pub purpose: Id,
 }
 
+pub(super) type ReadPermits =
+    Arc<dyn Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync>;
+
+#[cfg(feature = "colony-host")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveRow<S> {
+    member: Id,
+    operation: Id,
+    resource: Id,
+    purpose: Id,
+    tool: Id,
+    source: Object<S>,
+}
+
+#[cfg(feature = "colony-host")]
+impl<S: serde::de::DeserializeOwned> LiveRow<S> {
+    fn parse(row: &Value) -> Result<Self, DestinationError> {
+        let bytes = serde_json::to_vec(row).map_err(|_| DestinationError::Document)?;
+        let Object(binding): Object<Self> =
+            serde_json::from_slice(&bytes).map_err(|_| DestinationError::Document)?;
+        Ok(binding)
+    }
+}
+
+/// Bind a host-assigned optional read under the destination's dispatch
+/// policy. The session binding and Core's grant gate apply independently.
+#[cfg(feature = "colony-host")]
+pub(super) fn live_adapter(
+    project: &Id,
+    row: &Value,
+    permits: ReadPermits,
+    installed: Option<Arc<dyn InstalledReadSource>>,
+) -> Result<Arc<SnapshotCatalog>, DestinationError> {
+    let mut catalog = SnapshotCatalog::default();
+    // Each source requires all its fields and denies extras. A receipt can
+    // never fall back to a public call, even if approval is unavailable.
+    if row["source"].get("receipt_sha256").is_some() {
+        let read = InstalledRead::live(row)?;
+        let source = installed.ok_or(DestinationError::Installed)?;
+        read.bind(project, &mut catalog, permits, source)?;
+    } else {
+        let route = Route::live_public(row)?;
+        PublicRead::bind(route, project, false, &mut catalog, permits)?;
+    }
+    Ok(Arc::new(catalog))
+}
+
 // Check an addition before merging its declaration into the team. Use the
 // destination decoder on the original bytes, including nested snapshot data.
 // Endpoint policy, tool names and the complete base are checked at binding.
@@ -428,6 +476,10 @@ pub(super) enum PinnedReads {
 /// the complete native member profiles and gates before starting the team.
 pub struct DestinationReads {
     project: Id,
+    #[cfg(feature = "colony-host")]
+    pub(super) permits: ReadPermits,
+    #[cfg(feature = "colony-host")]
+    pub(super) installed_source: Option<Arc<dyn InstalledReadSource>>,
     local: Arc<SnapshotCatalog>,
     report_ages: BTreeMap<String, u64>,
     public: BTreeMap<String, Arc<PublicRead>>,
@@ -445,8 +497,9 @@ impl DestinationReads {
     /// Parse the original file and an ordered series of optional additions.
     /// The caller decides whether each local excerpt is available to this
     /// dispatch context. Keep that decision fast and side-effect free. Core
-    /// separately checks the session and grants. HTTP routes use the host's
-    /// account resolver and the native MCP policy, never this callback.
+    /// separately checks the session and grants. Reads added live
+    /// use this same callback. Account-backed HTTP routes use the host's
+    /// account resolver and the native MCP policy.
     pub fn parse<'a>(
         team: &PortableTeam,
         source: Option<&[u8]>,
@@ -511,6 +564,11 @@ impl DestinationReads {
         let mut public = BTreeMap::new();
         #[cfg(feature = "colony-host")]
         let mut installed = BTreeMap::new();
+        #[cfg(feature = "colony-host")]
+        let installed_source = match &pinned {
+            PinnedReads::PublicAndInstalled(source) => Some(source.clone()),
+            PinnedReads::Public | PinnedReads::Disabled => None,
+        };
         let mut servers = BTreeSet::new();
         let permits = Arc::new(permits);
         let project =
@@ -534,9 +592,9 @@ impl DestinationReads {
             }
             #[cfg(feature = "colony-host")]
             if let Some(rows) = input.installed_reads {
-                let PinnedReads::PublicAndInstalled(source) = &pinned else {
-                    return Err(DestinationError::Installed);
-                };
+                let source = installed_source
+                    .as_ref()
+                    .ok_or(DestinationError::Installed)?;
                 for Object(row) in rows {
                     if !names.insert(row.tool.clone()) {
                         return Err(DestinationError::ToolConflict);
@@ -664,6 +722,10 @@ impl DestinationReads {
         }
         let catalog = Self {
             project,
+            #[cfg(feature = "colony-host")]
+            permits,
+            #[cfg(feature = "colony-host")]
+            installed_source,
             local: Arc::new(local),
             report_ages,
             public,

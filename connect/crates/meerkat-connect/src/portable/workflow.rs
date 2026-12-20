@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// Every step receives all activation parameters and each listed step's
 /// full output, even across members with different service access.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct WorkflowStep {
     pub step: String,
     pub member: String,
@@ -19,6 +19,7 @@ pub struct WorkflowStep {
 
 /// A fixed selection for one workflow, derived from the approved roster.
 /// It conveys no grants and holds no run state.
+#[derive(Clone)]
 pub struct ReviewedWorkflow {
     project: String,
     name: String,

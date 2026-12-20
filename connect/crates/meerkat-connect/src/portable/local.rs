@@ -96,6 +96,10 @@ pub struct LocalTeam {
     /// The live catalog used for this build. Withdrawals can only narrow
     /// access after the file-backed profile gates have been established.
     pub destination: DestinationReads,
+    /// Available only for public-enabled hosts with reserved read gates.
+    /// Hold the generation claim for the lifetime of the live host.
+    #[cfg(feature = "colony-host")]
+    pub live_reads: Option<super::live::LiveReads>,
     /// Meta's own receipt, present only on a successful update.
     pub update: Option<SpecUpdateReceipt>,
 }
@@ -109,6 +113,9 @@ pub struct LocalDeployment<'a> {
     additions: Vec<ReviewedFile<'a>>,
     extended_plan: Option<crate::embedded::ReadPlan>,
     browser_read_proposals: bool,
+    initial_mode: additions::ReadMode,
+    #[cfg(feature = "colony-host")]
+    expected_live_revision: Option<usize>,
     records: DestinationReads,
     pinned_reads: PinnedReads,
     reports: Option<Arc<dyn ReportSource>>,
@@ -283,10 +290,12 @@ impl<'a> LocalDeployment<'a> {
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
         reports: Option<Arc<dyn ReportSource>>,
     ) -> Result<Self> {
-        let deployment = Self::with_public_reads(project, team, base, additions, permits, reports)?;
+        let mut deployment =
+            Self::with_public_reads(project, team, base, additions, permits, reports)?;
         if deployment.records.has_public_reads() {
             return Err("Public reads require explicit host opt-in".into());
         }
+        deployment.pinned_reads = PinnedReads::Disabled;
         Ok(deployment)
     }
 
@@ -365,6 +374,9 @@ impl<'a> LocalDeployment<'a> {
                 .is_some()
                 .then_some(resolved.team.plan),
             browser_read_proposals: false,
+            initial_mode: additions::ReadMode::Fixed,
+            #[cfg(feature = "colony-host")]
+            expected_live_revision: None,
             records,
             pinned_reads,
             reports,
@@ -379,6 +391,38 @@ impl<'a> LocalDeployment<'a> {
         self
     }
 
+    /// Reserve closed gates for later read additions on the first build.
+    /// An existing generation always retains the mode in its Meta definition.
+    #[cfg(feature = "colony-host")]
+    pub fn with_live_reads(mut self) -> Self {
+        self.initial_mode = additions::ReadMode::Live;
+        self
+    }
+
+    /// Require the append-only inventory seen at review, including zero
+    /// for an empty or fixed inventory. Check under the generation claim
+    /// before opening persistent accounts or committing a declaration.
+    #[cfg(feature = "colony-host")]
+    pub fn expect_live_revision(mut self, revision: usize) -> Self {
+        self.expected_live_revision = Some(revision);
+        self
+    }
+
+    #[cfg(feature = "colony-host")]
+    async fn open_live(
+        &self,
+        store: &SqliteStore,
+        generation: uuid::Uuid,
+        team: &PortableTeam,
+    ) -> Result<super::live::LiveReads> {
+        let live =
+            super::live::LiveReads::open(store.clone(), generation, team, &self.records).await?;
+        if matches!(self.pinned_reads, PinnedReads::Disabled) && !live.rows().is_empty() {
+            return Err("Public reads require explicit host opt-in".into());
+        }
+        Ok(live)
+    }
+
     fn prefix(&self, count: usize) -> Result<(PortableTeam, Vec<&'a [u8]>)> {
         local_plan(
             self.project,
@@ -391,6 +435,7 @@ impl<'a> LocalDeployment<'a> {
         &self,
         count: usize,
         preview: Option<Arc<dyn McpAuthResolver>>,
+        mode: additions::ReadMode,
     ) -> Result<meerkat_mob::MobDefinition> {
         let (team, additions) = self.prefix(count)?;
         let sources = DestinationReads::parse_destination(
@@ -402,7 +447,16 @@ impl<'a> LocalDeployment<'a> {
             self.pinned_reads.clone(),
         )?;
         let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
-        Ok(team.prepare_meta(Some(reads))?.definition)
+        match mode {
+            additions::ReadMode::Fixed => Ok(team.prepare_meta(Some(reads))?.definition),
+            #[cfg(feature = "colony-host")]
+            additions::ReadMode::Live => {
+                let roster = team.roster.clone();
+                let mut definition = team.prepare_meta(Some(reads))?.definition;
+                super::host::reserve_live(&mut definition, &roster)?;
+                Ok(definition)
+            }
+        }
     }
 
     /// Validate account setup targets before acquiring any persistent state.
@@ -578,18 +632,39 @@ impl<'a> LocalDeployment<'a> {
         // The declaration checks again and fences its own write.
         if resume {
             additions::verify_pins(&store, selected.generation, &digests).await?;
-            additions::verify_resume(&state, &checked).await?;
         } else {
             additions::existing(&store, selected.generation, &digests).await?;
         }
-        drop(checked);
         // Selection recovery authenticates the immutable export. Only the
         // validated read plan changes, under the same generation claim.
         if let Some(plan) = self.extended_plan.take() {
-            if !resume {
-                additions::require_deployed(&state).await?;
-            }
             team.plan = plan;
+        }
+        let mode = self
+            .read_mode(
+                &state,
+                &team,
+                &checked,
+                preview.clone(),
+                resume,
+                extended || apply_at.is_some(),
+            )
+            .await?;
+        drop(checked);
+        // Validate the complete proposed plan against the generation's live
+        // bindings before opening accounts, pinning files or updating Meta.
+        #[cfg(feature = "colony-host")]
+        let live_reads = match mode {
+            additions::ReadMode::Fixed => None,
+            additions::ReadMode::Live => {
+                Some(self.open_live(&store, selected.generation, &team).await?)
+            }
+        };
+        #[cfg(feature = "colony-host")]
+        if let Some(expected) = self.expected_live_revision
+            && expected != live_reads.as_ref().map_or(0, |live| live.rows().len())
+        {
+            return Err(SelectionError::Conflict.into());
         }
         if self.browser_read_proposals {
             for member in &mut team.roster {
@@ -623,15 +698,22 @@ impl<'a> LocalDeployment<'a> {
                 );
             }
         }
-        let previous = |count: usize| self.prefix_definition(count, preview);
+        let previous = |count: usize| self.prefix_definition(count, preview, mode);
         let auth = http.then(|| resolver(Some(&state))).transpose()?;
         let reads = self.records.host_reads(auth)?.allow_unconfigured_optional();
+        #[cfg(feature = "colony-host")]
+        let mut prepared = match &live_reads {
+            None => team.prepare_on(builder, Some(reads))?,
+            Some(live) => team.prepare_live_on(builder, Some(reads), live.clone())?,
+        };
+        #[cfg(not(feature = "colony-host"))]
         let mut prepared = team.prepare_on(builder, Some(reads))?;
         if selector.current().await?.as_ref() != Some(&selected) {
             return Err(SelectionError::Conflict.into());
         }
         let update = if resume {
             additions::verify_pins(&store, selected.generation, &digests).await?;
+            additions::verify_resume(&state, &prepared.definition).await?;
             None
         } else {
             additions::configure(
@@ -659,6 +741,8 @@ impl<'a> LocalDeployment<'a> {
             prepared,
             selection: selected,
             destination: self.records,
+            #[cfg(feature = "colony-host")]
+            live_reads: live_reads.filter(|_| !matches!(self.pinned_reads, PinnedReads::Disabled)),
             update: receipt,
         })
     }
@@ -787,12 +871,122 @@ mod tests {
         assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
         drop(runtime);
 
+        #[cfg(feature = "colony-host")]
+        {
+            // A browser opening a committed legacy deployment is not a
+            // declaration to replace its definition with reserved gates.
+            let legacy = Box::pin(deployment().with_live_reads().open_reviewed(
+                root,
+                Some(&selected),
+                no_http,
+            ))
+            .await
+            .unwrap();
+            assert!(legacy.live_reads.is_none());
+            assert_eq!(legacy.prepared.definition, first.prepared.definition);
+        }
+
         let resumed = Box::pin(resume()).await.unwrap();
         assert_eq!(resumed.selection, selected);
         assert_eq!(resumed.generation_dir, first.generation_dir);
         assert!(resumed.update.is_none());
         let runtime = Box::pin(resumed.prepared.builder.build()).await.unwrap();
         assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    }
+
+    #[cfg(feature = "colony-host")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_reads_survive_restart_and_exclude_conflicting_stopped_additions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = "live-read-replay";
+        let data = [TEAM, BASE, EXTRA].map(|file| file.replace("launch-brief", project));
+        let [design, history, decision] = data.each_ref().map(String::as_bytes);
+        let [team, base, extra] = [design, history, decision].map(ContentDigest::of_bytes);
+        let deployment = |with_extra: bool| {
+            LocalDeployment::with_public_reads(
+                project,
+                ReviewedFile::new(design, &team).unwrap(),
+                Some(ReviewedFile::new(history, &base).unwrap()),
+                with_extra.then(|| ReviewedFile::new(decision, &extra).unwrap()),
+                |_, _| true,
+                None,
+            )
+        };
+        let first = Box::pin(
+            deployment(false)?
+                .with_live_reads()
+                .open_reviewed(root, None, no_http),
+        )
+        .await?;
+        let selected = first.selection;
+        let runtime = Box::pin(first.prepared.builder.build()).await?;
+        let live = first.live_reads.unwrap();
+        let row = live.preview(
+            "researcher:main",
+            "documents.read",
+            "project-documents",
+            "decision-context",
+            serde_json::json!({
+                "url":"https://example.org/mcp", "raw_operation":"lookup",
+                "public_arguments":{"document":"brief"}, "public_result_kib":16,
+                "public_definition_sha256":ContentDigest::of_bytes(b"reviewed"),
+            }),
+        )?;
+        live.commit(row.clone()).await?;
+        drop(live);
+        assert!(
+            Box::pin(deployment(false)?.resume_selected(root, &selected, no_http))
+                .await
+                .is_err()
+        );
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+
+        let review = async || {
+            deployment(false)?
+                .addition_review(root, &selected, || panic!("no HTTP"))
+                .await
+        };
+        let before = Box::pin(review()).await?.unwrap();
+        assert!(!before.retry_last);
+        let append = Start::Append {
+            epoch: before.epoch,
+            expected: Some(&selected),
+        };
+        assert!(
+            Box::pin(deployment(true)?.prepare(root, append, no_http))
+                .await
+                .is_err()
+        );
+        assert_eq!(Box::pin(review()).await?, Some(before));
+        assert_eq!(
+            pinned_additions(root, project, &team, Some(&base)).await?,
+            Some((selected.clone(), vec![]))
+        );
+
+        // A different launcher cannot replay live public reads if this
+        // host did not opt into public sources.
+        let restricted = LocalDeployment::new(
+            project,
+            ReviewedFile::new(design, &team)?,
+            Some(ReviewedFile::new(history, &base)?),
+            [],
+            |_, _| true,
+        )?;
+        assert!(
+            Box::pin(restricted.resume_selected(root, &selected, no_http))
+                .await
+                .is_err()
+        );
+        let resumed =
+            Box::pin(deployment(false)?.resume_selected(root, &selected, no_http)).await?;
+        assert_eq!(resumed.prepared.definition, first.prepared.definition);
+        assert_eq!(resumed.live_reads.unwrap().rows(), vec![row.clone()]);
+        drop(resumed.prepared);
+        let reopened = Box::pin(deployment(false)?.prepare(root, Start::Open, no_http)).await?;
+        assert_eq!(reopened.live_reads.unwrap().rows(), vec![row]);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

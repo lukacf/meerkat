@@ -45,7 +45,7 @@ impl HostedSuggestion<'_> {
 
 /// The same recipe inventory with a private view of each member's missing
 /// reads. Rebuild this from the current host plan whenever bindings change.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HostedSuggestions(BTreeMap<Id, Arc<RecipeTools>>);
 
 impl HostedSuggestions {

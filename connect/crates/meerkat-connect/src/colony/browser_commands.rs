@@ -3,6 +3,9 @@
 //! then rechecks it at confirmation. A private build additionally requires
 //! the original pending approval that Meta holds for its exact bytes.
 
+mod live;
+mod packages;
+pub(super) use live::refresh_reads;
 mod publication;
 mod receipts;
 mod runs;
@@ -49,6 +52,8 @@ pub(super) enum Request {
         operation: super::Id,
         inventory_id: Uuid,
     },
+    AddPublicRead(Box<live::Addition>),
+    AddInstalledRead(Box<packages::Addition>),
     CheckInstallation {
         identity: String,
         tool: String,
@@ -165,6 +170,7 @@ pub(super) struct Host<'a> {
 pub(super) struct Commands {
     pending: Option<Pending>,
     registry: Window,
+    packages: packages::Packages,
     publication: Option<Box<publication::Holding>>,
 }
 
@@ -199,6 +205,8 @@ struct Plan<'a> {
 }
 
 enum Effect<'a> {
+    AddPublicRead(Value),
+    AddInstalledRead(Value),
     Grant(&'a Read, GrantWindow),
     Revoke(&'a Read, ToolGrantId),
     Respawn(&'a Read, String),
@@ -223,10 +231,32 @@ impl Commands {
         .then_some(&mut self.registry)
     }
 
+    pub(super) async fn execute_package(
+        &mut self,
+        command: &str,
+        host: &Host<'_>,
+    ) -> Result<Value> {
+        let action = serde_json::from_str(command)
+            .map_err(|_| "Unknown colony command or invalid fields.")?;
+        host.check()?;
+        if self.registry(host.review).is_none() || !packages::available(host.review) {
+            return Err(STALE);
+        }
+        let reply = self.packages.execute(action, host).await?;
+        host.check()?;
+        Ok(reply)
+    }
+
     fn registry_controls(&mut self, review: &Review, controls: &mut Value) {
         if let Some(registry) = self.registry(review) {
             controls["registry_remaining"] = json!(registry.remaining());
             controls["preview_public"] = json!(true);
+            if review.live_reads.is_some() {
+                controls["live_public_reads"] = json!(true);
+                if packages::available(review) {
+                    controls["live_installed_reads"] = json!(true);
+                }
+            }
         }
     }
 
@@ -312,6 +342,7 @@ impl Commands {
             }
             Request::Cancel { review_id } => {
                 self.take(review_id)?;
+                self.packages.clear();
                 Ok(json!({"message":"Review cancelled."}))
             }
             Request::Controls {} => {
@@ -349,13 +380,29 @@ impl Commands {
                 // Consume even on uncertainty, expired grants or interrupted RPC.
                 let pending = self.take(review_id)?;
                 host.check()?;
-                let plan = host.plan(&pending.request).await?;
+                let plan = host
+                    .plan(&pending.request, &mut self.registry, &self.packages)
+                    .await?;
                 let effect = pending.validate(plan)?;
                 host.check()?;
+                if matches!(
+                    effect,
+                    Effect::AddPublicRead(_) | Effect::AddInstalledRead(_)
+                ) {
+                    self.packages.clear();
+                    self.registry.clear_live();
+                }
                 let message = host.apply(effect).await?;
                 Ok(json!({"message":message}))
             }
             request => {
+                if matches!(
+                    request,
+                    Request::AddPublicRead(_) | Request::AddInstalledRead(_)
+                ) && self.registry(host.review).is_none()
+                {
+                    return Err(STALE);
+                }
                 self.pending = None;
                 self.withdraw(host.runtime)
                     .await
@@ -363,10 +410,16 @@ impl Commands {
                 host.check()?;
                 if let Request::Publish(selection) = request {
                     let (holding, prompt) = Box::pin(selection.hold(host)).await?;
+                    self.packages.clear();
                     self.publication = Some(holding);
                     return Ok(prompt);
                 }
-                let plan = host.plan(&request).await?;
+                let plan = host
+                    .plan(&request, &mut self.registry, &self.packages)
+                    .await?;
+                if !matches!(request, Request::AddInstalledRead(_)) {
+                    self.packages.clear();
+                }
                 Ok(self.offer(request, plan))
             }
         }
@@ -698,8 +751,15 @@ impl<'a> Host<'a> {
         }))
     }
 
-    async fn plan(&self, request: &Request) -> Result<Plan<'a>> {
+    async fn plan(
+        &self,
+        request: &Request,
+        registry: &mut Window,
+        packages: &packages::Packages,
+    ) -> Result<Plan<'a>> {
         let mut plan = match request {
+            Request::AddInstalledRead(add) => Box::pin(add.review(self, packages)).await?,
+            Request::AddPublicRead(add) => Box::pin(add.review(self, registry)).await?,
             Request::Review(access) => {
                 let row = selection(self.review, &access.identity, &access.tool)?;
                 self.access(row, &access.operation).await?
@@ -876,6 +936,11 @@ impl<'a> Host<'a> {
 
     async fn apply(&self, effect: Effect<'_>) -> Result<String> {
         let message = match effect {
+            Effect::AddPublicRead(row) | Effect::AddInstalledRead(row) => {
+                let live = self.review.live_reads.as_ref().ok_or(STALE)?;
+                Box::pin(live.commit(row)).await.map_err(|_| "The live addition could not be confirmed. Refresh the colony before retrying.")?;
+                return Ok("Read added to the running colony. Review access separately before the member can use it.".into());
+            }
             Effect::Grant(row, window) => {
                 let result = self
                     .rpc(

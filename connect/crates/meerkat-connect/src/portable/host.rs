@@ -154,6 +154,7 @@ impl TopologyProvider for Peers {
 
 /// An optional scope and the exact destination tool Core gates for it.
 /// This is operator review information. It carries no grant or provider data.
+#[derive(Clone)]
 pub struct ReviewedRead {
     pub identity: Id,
     pub operation: Id,
@@ -286,6 +287,41 @@ impl SessionHook for PortableSessionHook {
     }
 }
 
+// Project the same closed gates when composing a new host and when
+// comparing a recovered definition. No live binding carries a grant.
+#[cfg(feature = "colony-host")]
+pub(super) fn reserve_live(
+    definition: &mut meerkat_mob::MobDefinition,
+    roster: &[super::DurableAgentSpec],
+) -> Result<(), HostError> {
+    for member in roster {
+        let profile = definition
+            .profiles
+            .get_mut(&member.profile)
+            .and_then(|binding| binding.as_inline_mut())
+            .ok_or(HostError::UnresolvedGate)?;
+        let tools = &mut profile.tools;
+        if !tools
+            .deny
+            .iter()
+            .any(|name| name == REQUEST_TOOL_GRANT_TOOL)
+        {
+            tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
+        }
+        for name in super::live::names(member.identity.as_str()) {
+            if tools
+                .mcp_servers
+                .iter()
+                .any(|server| server.tool_names.values().any(|alias| alias == &name))
+                || !tools.grant_gated.tools.insert(name.as_str())
+            {
+                return Err(HostError::UnresolvedGate);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PortableTeam {
     /// Consume the unchanged result of [`PortableTeam::parse`] or
     /// [`super::selection::TeamSelector::recover`] and return a fresh builder
@@ -318,9 +354,50 @@ impl PortableTeam {
     // Local startup claims the generation on this same builder before
     // opening persistent accounts. Never accept an arbitrary host builder.
     pub(super) fn prepare_on(
+        self,
+        builder: UnifiedRuntimeBuilder,
+        reads: Option<HostReads>,
+    ) -> Result<PreparedMetaTeam, HostError> {
+        self.prepare_with(
+            builder,
+            reads,
+            #[cfg(feature = "colony-host")]
+            BTreeMap::new(),
+        )
+    }
+
+    #[cfg(feature = "colony-host")]
+    pub(super) fn prepare_live_on(
+        self,
+        builder: UnifiedRuntimeBuilder,
+        reads: Option<HostReads>,
+        live: super::live::LiveReads,
+    ) -> Result<PreparedMetaTeam, HostError> {
+        let catalogs = self
+            .roster
+            .iter()
+            .map(|member| {
+                let id = member.identity.as_str();
+                let catalog = live.catalog(id).ok_or(HostError::UnresolvedGate)?;
+                Ok((id.to_owned(), catalog))
+            })
+            .collect::<Result<_, HostError>>()?;
+        // A team with no declared reads still needs the session hook.
+        // Never substitute an empty resolver for a declared requirement.
+        let reads = match reads {
+            None if self.plan.members().next().is_none() => Some(HostReads::new(Arc::new(
+                crate::embedded::SnapshotCatalog::default(),
+            ))),
+            other => other,
+        };
+        self.prepare_with(builder, reads, catalogs)
+    }
+
+    fn prepare_with(
         mut self,
         mut builder: UnifiedRuntimeBuilder,
         reads: Option<HostReads>,
+        #[cfg(feature = "colony-host")] live: BTreeMap<String, crate::embedded::LiveCatalog>,
     ) -> Result<PreparedMetaTeam, HostError> {
         for request in &self.publications {
             let publisher = self
@@ -341,6 +418,8 @@ impl PortableTeam {
             reads: None,
         };
         let has_reads = self.plan.members().next().is_some();
+        #[cfg(feature = "colony-host")]
+        let has_reads = has_reads || !live.is_empty();
         if has_reads
             || reads
                 .as_ref()
@@ -442,14 +521,16 @@ impl PortableTeam {
                     .ok_or(HostError::UnresolvedGate)?;
                 instructions.push(format!(
                     concat!(
-                        "Optional read of {} on {} for {}. This needs destination setup. ",
-                        "If needed, explain why. In prose, finish with the following lines. ",
+                        "Optional read of {} on {} for {}. Check your current tools each time. ",
+                        "If a matching tool is available, use it when needed and omit this request. ",
+                        "Only if the read is necessary and unavailable, explain why. ",
+                        "In prose, finish with the following lines. ",
                         "In a JSON handoff that allows missing_sources, put only these lines ",
                         "in needed_read, separated by the JSON escape \\n. Keep the explanation ",
                         "in source. Replace <service> with only the public product name and ",
-                        "kind of read (up to 256 bytes). This searches for a connector. Omit ",
+                        "kind of read (up to 256 bytes). Omit ",
                         "the user's search terms, selectors, project names, account details ",
-                        "and private data. If the service is private or unknown, omit the ",
+                        "and private data. For a configured, private or unknown service, omit the ",
                         "Public search line. Keep the final line exact.\n",
                         "Public search <service> MCP connector\n{}"
                     ),
@@ -549,6 +630,10 @@ impl PortableTeam {
                 builder =
                     builder.mcp_call_context_provider(Arc::new(HttpPolicy::from_members(&http)?));
             }
+            #[cfg(feature = "colony-host")]
+            if !live.is_empty() {
+                reserve_live(&mut self.definition, &self.roster)?;
+            }
             hook.reads = Some(ReadPlanHook::with_destinations(
                 self.definition.id.clone(),
                 &self.roster,
@@ -556,6 +641,8 @@ impl PortableTeam {
                 reads.resolver,
                 http,
                 discovery,
+                #[cfg(feature = "colony-host")]
+                live,
             )?);
         }
         let builder = builder
@@ -579,6 +666,110 @@ impl PortableTeam {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[cfg(feature = "colony-host")]
+    #[tokio::test]
+    async fn live_gates_are_per_member_and_required_even_without_declared_reads() {
+        use crate::{
+            embedded::SnapshotCatalog,
+            portable::{destination::DestinationReads, live::LiveReads},
+        };
+        use meerkat_core::{
+            MobMemberBinding, SessionId, mob_realm_id,
+            service::{DeferredPromptPolicy, InitialTurnPolicy},
+        };
+        use meerkat_mobkit::member_comms_id::roster_member_id_for_identity;
+
+        let mut doc: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/portable/paired.json"))
+                .unwrap();
+        doc["requirements"]["needs"] = json!([]);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let mut team = PortableTeam::parse("launch-desk", &bytes).unwrap();
+        let legacy = PortableTeam::parse("launch-desk", &bytes)
+            .unwrap()
+            .prepare_meta(None)
+            .unwrap();
+        assert_eq!(legacy.definition, team.definition);
+        let root = tempfile::tempdir().unwrap();
+        let store = toolkit_store::SqliteStore::open(root.path().join("selection.sqlite")).unwrap();
+        let destination = DestinationReads::parse(&team, None, [], |_, _| false).unwrap();
+        let live = LiveReads::open(store, uuid::Uuid::new_v4(), &team, &destination)
+            .await
+            .unwrap();
+        let prepared = PortableTeam::parse("launch-desk", &bytes)
+            .unwrap()
+            .prepare_live_on(UnifiedRuntime::builder(), None, live.clone())
+            .unwrap();
+        reserve_live(&mut team.definition, &team.roster).unwrap();
+        assert_eq!(prepared.definition, team.definition);
+        let mut catalogs = BTreeMap::new();
+        for member in &team.roster {
+            let id = member.identity.as_str();
+            let names = super::super::live::names(id);
+            let binding = team.definition.profiles.get(&member.profile).unwrap();
+            let tools = &binding.as_inline().unwrap().tools;
+            assert_eq!(tools.deny, [REQUEST_TOOL_GRANT_TOOL]);
+            assert_eq!(tools.grant_gated.tools.len(), names.len());
+            assert!(
+                names
+                    .iter()
+                    .all(|name| tools.grant_gated.tools.contains(name))
+            );
+            catalogs.insert(id.to_owned(), live.catalog(id).unwrap());
+        }
+        assert!(matches!(
+            reserve_live(&mut team.definition.clone(), &team.roster),
+            Err(HostError::UnresolvedGate)
+        ));
+
+        let member = &team.roster[0];
+        let profile = team
+            .definition
+            .profiles
+            .get(&member.profile)
+            .unwrap()
+            .as_inline()
+            .unwrap();
+        let hook = ReadPlanHook::with_destinations(
+            team.definition.id.clone(),
+            &team.roster,
+            team.plan,
+            Arc::new(SnapshotCatalog::default()),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            catalogs,
+        )
+        .unwrap();
+        let mut build = SessionBuildOptions {
+            realm_id: Some(mob_realm_id("launch-desk").unwrap()),
+            mob_member_binding: Some(MobMemberBinding {
+                mob_id: "launch-desk".into(),
+                member: roster_member_id_for_identity(member.identity.as_str()).to_string(),
+                role: member.profile.as_str().into(),
+            }),
+            ..Default::default()
+        };
+        build.mint_session_with_id(SessionId::new());
+        let mut request = CreateSessionRequest {
+            model: profile.model.clone(),
+            prompt: "Check the launch".into(),
+            injected_context: vec![],
+            system_prompt: Default::default(),
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(build),
+            labels: None,
+        };
+        assert!(hook.before_create(&mut request).await.is_err());
+        let build = request.build.as_mut().unwrap();
+        assert!(build.host_tools.is_none());
+        build.grant_gated_tools = Some(profile.tools.grant_gated.clone());
+        hook.before_create(&mut request).await.unwrap();
+        assert!(request.build.unwrap().host_tools.is_some());
+    }
 
     #[test]
     fn read_only_visibility_preserves_other_restrictions_and_launch_policy() {

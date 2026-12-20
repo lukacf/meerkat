@@ -47,6 +47,11 @@ _PUBLIC_DISCOVERY = {
     "registry": {"keyword", "confirm"},
     "discover": {"url", "confirm"},
 }
+_LIVE_FINDER_PREVIEWS = {
+    "finder_preview": {"model", "mode", "need"},
+    "finder_select": {"model", "need", "url", "inventory_id"},
+    "finder_draft": {"model", "need", "url", "inventory_id", "operation", "definition_sha256"},
+}
 _LIVE_READ_SCOPE = {"member", "read_operation", "resource", "purpose"}
 _BUILD_SELECTION = {"run_id", "step", "resource", "member", "purpose"}
 _COMMANDS = {
@@ -73,6 +78,8 @@ _COMMANDS = {
         "controls": set(),
         **_PUBLIC_DISCOVERY,
         "inspect": {"url", "operation", "inventory_id"},
+        **_LIVE_FINDER_PREVIEWS,
+        "finder_query": {"review_id", "confirm"},
         "lookup_account": {"url", "confirm"},
         "add_account_read": _LIVE_READ_SCOPE | {"binding_json"},
         "add_public_read": _LIVE_READ_SCOPE | {"inventory_id", "url", "operation", "definition_sha256",
@@ -103,8 +110,11 @@ _COMMANDS = {
 }
 
 
-def _uuid(value):
-    return isinstance(value, str) and str(UUID(value)) == value
+def _uuid(value, *, version=None):
+    if not isinstance(value, str):
+        return False
+    identifier = UUID(value)
+    return str(identifier) == value and (version is None or identifier.version == version)
 
 
 def _validate_public_search(search, fixed):
@@ -199,10 +209,18 @@ def _command(action, command, origin):
             raise ValueError
         if name == "retire_live_read" and not command[key].strip():
             raise ValueError
-        if key in ("inventory_id", "selection_id"):
-            identifier = UUID(command[key])
-            if identifier.version != 4 or str(identifier) != command[key]:
-                raise ValueError
+        if key in ("inventory_id", "selection_id") and not _uuid(command[key], version=4):
+            raise ValueError
+    if action == "control" and name in _LIVE_FINDER_PREVIEWS:
+        if name == "finder_preview" and command["mode"] != "keywords":
+            raise ValueError
+        need = command["need"]
+        if (not all(command[key].strip() for key in fields) or need.strip() != need
+                or len(need.encode()) > 256 or re.search(r"[\x00-\x1f\x7f-\x9f]", need)):
+            raise ValueError
+    if action == "control" and name == "finder_query":
+        if not _uuid(command["review_id"], version=4) or command["confirm"] != "find":
+            raise ValueError
     if name in _PACKAGE_PREVIEWS and not all(
         re.fullmatch("[0-9a-f]{64}", command[field]) for field in ("archive_sha256", "pin")
     ):

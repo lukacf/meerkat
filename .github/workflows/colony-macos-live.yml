@@ -21,6 +21,10 @@ on:
         description: On 0.9.30, connect Microsoft Learn after startup through the public MCP registry
         type: boolean
         default: false
+      running_finder:
+        description: Connect after startup and pay for three extra Finder requests for keywords, operation and arguments
+        type: boolean
+        default: false
       approve_live:
         description: Pay for GPT-6.1 Sol calls and grant a ten-minute Microsoft Learn read on the disposable runner
         type: boolean
@@ -100,7 +104,8 @@ jobs:
       - name: Exercise the installed candidate with real Guide, Connect, Core and Console
         timeout-minutes: 32
         env:
-          COLONY_RUNNING_ADDITION: ${{ inputs.running_addition && '1' || '0' }}
+          COLONY_RUNNING_ADDITION: ${{ (inputs.running_addition || inputs.running_finder) && '1' || '0' }}
+          COLONY_RUNNING_FINDER: ${{ inputs.running_finder && '1' || '0' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail

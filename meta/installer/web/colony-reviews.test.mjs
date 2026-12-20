@@ -3607,6 +3607,276 @@ async function inspectLive({ edit, click }, section = '[aria-label="Optional rea
 
 const verifyRead = ui => act(async () => ui.document.querySelector(preview + " input[type=checkbox]").click());
 
+const finderSnapshot = { ...liveSnapshot, finder_models: ["team-model"], finder_providers: { "team-model": "openai" } };
+const finderFields = { model: "team-model", need: "Find a public route map" };
+const finderId = "eafeb21e-e6e1-4bff-91dc-4239ad9815b1";
+const finderQuery = { action: "finder_query", review_id: finderId, confirm: "find" };
+const finderInventory = { url: mapListing.url, inventory_id: mapListing.inventory_id };
+const finderLead = { operation: mapDetails.operation, source: "https://maps.example.com/docs", provider: "Maps",
+  rationale: "Reported by <i>Maps</i>", public_arguments: { query: "not from schema review" } };
+const finderQuestion = mode => ({
+  review_id: finderId, provider: "openai", mode, ...finderFields,
+  ...(mode === "select" && { url: mapListing.url, operations: mapListing.operations }),
+  ...(mode === "draft" && { operation: mapDetails.operation, definition_sha256: mapDetails.definition_sha256,
+    input_schema_json: JSON.stringify(mapDetails.input_schema, null, 2) }),
+});
+const keywordHelp = "Suggest registry keywords", selectionHelp = "Help me choose an operation",
+  draftingHelp = "Help me draft arguments";
+const finderPanel = label => `[aria-label="${label}"]`;
+
+async function openLiveFinder(ui, label, copy) {
+  await ui.click(label);
+  const form = ui.document.querySelector(finderPanel(label));
+  const field = form.querySelector("input");
+  assert.equal(form.querySelectorAll("select").length, 1);
+  assert.equal(field.value, "");
+  assert.ok(ui.button("Review Finder request").disabled);
+  assert.match(form.textContent, /Web search is off/);
+  if (copy) {
+    await ui.click(copy);
+    assert.equal(field.value, copy === "Reuse public request" ? finderFields.need : hint.public_search);
+  }
+  await ui.edit(field, finderFields.need);
+  await ui.edit(form.querySelector("select"), finderFields.model);
+  return form;
+}
+
+test("running Finder discloses each public question and copies only the chosen keyword, listed name and draft", async t => {
+  const answers = [{ keywords: ["maps", "routes"] }, { lead: finderLead }, { public_arguments: { query: "roads" } }];
+  const ui = await liveControls(t, { snapshot: finderSnapshot, canStop: false, output: withHint(hint), respond(command) {
+    if (command.action === "finder_query") return answers.shift();
+    if (command.action.startsWith("finder_")) return { finder: finderQuestion(command.mode ?? command.action.slice(7)) };
+  } });
+  const { click, calls, document, button, edit } = ui;
+  await click("View results");
+  const source = document.querySelector('[aria-label="Suggested service read"]');
+  const form = await openLiveFinder(ui, keywordHelp, "Copy to public request");
+  assert.ok(source.contains(form) && !source.querySelector("b"));
+  assert.deepEqual(calls.map(c => c.action), ["controls", "run_results"]);
+  await click("Review Finder request");
+  assert.deepEqual(calls.at(-1), { action: "finder_preview", mode: "keywords", ...finderFields });
+  const disclosure = () => source.querySelector('[aria-label="Finder request review"]');
+  const payload = () => [...disclosure().querySelectorAll("pre")].map(node => node.textContent);
+  assert.deepEqual(payload(), [finderFields.need]);
+  assert.match(disclosure().textContent, /openai · team-model.*Provider charges may apply/s);
+  assert.doesNotMatch(disclosure().textContent, /analyst|Calendar|check-dates|Untrusted server/);
+  await click("Send to model");
+  assert.deepEqual(calls.at(-1), finderQuery);
+  const keyword = source.querySelector("details input");
+  assert.equal(keyword.value, "");
+  assert.ok(!button("Send to model"));
+  await click("Copy “maps” to registry search");
+  assert.ok(document.activeElement === keyword);
+  assert.equal(keyword.value, "maps");
+  assert.equal(document.querySelector('[aria-label="Optional reads awaiting setup"] input').value, "");
+  assert.equal(calls.length, 4);
+  await click("Search public registry for “maps”");
+  await click("Keep for setup");
+  assert.deepEqual(calls.at(-1), { action: "registry", keyword: "maps", confirm: "search" });
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  await openLiveFinder(ui, selectionHelp, "Reuse public request");
+  await click("Review Finder request");
+  assert.deepEqual(calls.at(-1), { action: "finder_select", ...finderFields, ...finderInventory });
+  assert.deepEqual(payload(), [finderFields.need, JSON.stringify({ url: mapListing.url, operations: mapListing.operations }, null, 2)]);
+  assert.ok(!disclosure().textContent.includes(mapListing.inventory_id));
+  await click("Send to model");
+  assert.deepEqual(calls.at(-1), finderQuery);
+  assert.ok(button("Preview tool definition").disabled && !source.querySelector("i"));
+  assert.doesNotMatch(source.textContent, /not from schema review/);
+  await click("Copy operation name");
+  assert.equal(document.querySelector(preview + " select").value, mapDetails.operation);
+  assert.equal(calls.length, 8);
+  await click("Preview tool definition");
+  await openLiveFinder(ui, draftingHelp, "Reuse public request");
+  await click("Review Finder request");
+  assert.deepEqual(calls.at(-1), { action: "finder_draft", ...finderFields, ...finderInventory,
+    operation: mapDetails.operation, definition_sha256: mapDetails.definition_sha256 });
+  assert.deepEqual(payload(), [finderFields.need, finderQuestion("draft").input_schema_json]);
+  assert.match(disclosure().textContent, /Operation · maps.lookup.*Host verification only/s);
+  assert.ok(disclosure().textContent.includes(mapDetails.definition_sha256));
+  assert.doesNotMatch(disclosure().textContent, /Official|maps.example.com|analyst|check-dates/);
+  await click("Send to model");
+  assert.deepEqual(calls.at(-1), finderQuery);
+  assert.ok(!button("Remove"));
+  await click("Fill public arguments");
+  const query = source.querySelector(".portable-daily-fields label:nth-of-type(3) input");
+  assert.equal(query.value, "roads");
+  assert.ok(!button(draftingHelp) && button(liveButton).disabled);
+  await edit(query, "roads-2");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "run_results", "finder_preview", "finder_query",
+    "registry", "discover", "finder_select", "finder_query", "inspect", "finder_draft", "finder_query"]);
+  await verifyRead(ui);
+  await click(liveButton);
+  assert.deepEqual(calls.at(-1), { ...liveCommand, arguments_json: '{"query":"roads-2"}' });
+  assert.ok(button("Add public read"));
+});
+
+test("running Finder keeps alternate keywords after an empty search without replacing manual edits", async t => {
+  const ui = await liveControls(t, { snapshot: finderSnapshot, respond(command) {
+    if (command.action === "finder_preview") return { finder: finderQuestion("keywords") };
+    if (command.action === "finder_query") return { keywords: ["maps", "routes", "travel"] };
+    if (command.action === "registry") return command.keyword === "maps"
+      ? { listings: [], registry_remaining: 7 } : { listings: [runningLead], registry_remaining: 6 };
+  } });
+  const { click, edit, button, document, calls } = ui;
+  await openLiveFinder(ui, keywordHelp);
+  await click("Review Finder request");
+  await click("Send to model");
+  const keyword = document.querySelector(".colony-running-registry details input");
+  await click("Copy “travel” to registry search");
+  await act(async () => keyword.closest("details").querySelector("summary").click());
+  await click("Copy “maps” to registry search");
+  assert.ok(keyword.closest("details").open && document.activeElement === keyword);
+  await click("Search public registry for “maps”");
+  assert.match(ui.text(), /No new eligible servers or packages/);
+  await click("Copy “routes” to registry search");
+  assert.equal(keyword.value, "routes");
+  assert.ok(document.activeElement === keyword && !button("Keep for setup"));
+  assert.doesNotMatch(ui.text(), /No new eligible/);
+  assert.equal(calls.length, 4);
+  await click("Search public registry for “routes”");
+  assert.ok(button("Keep for setup") && button("Copy “travel” to registry search"));
+  await edit(keyword, "manual");
+  assert.ok(!button("Copy “travel” to registry search") && button("Search public registry for “manual”"));
+  assert.deepEqual(calls.slice(1), [{ action: "finder_preview", mode: "keywords", ...finderFields }, finderQuery,
+    { action: "registry", keyword: "maps", confirm: "search" }, { action: "registry", keyword: "routes", confirm: "search" }]);
+});
+
+test("running Finder requires explicit live controls and a usable team route, leaving manual search available", async t => {
+  let snapshot = liveSnapshot;
+  const { click, button, calls } = await mount(t, () => snapshot, false, () => assert.fail());
+  assert.ok(!button(keywordHelp) && button("Search public registry"));
+  for (const change of [{ live_public_reads: false }, { preview_public: "true" }, { finder_models: [] },
+    { finder_models: ["team-model", "team-model"] }, { finder_providers: {} }, { finder_providers: { "team-model": " " } },
+    { registry_remaining: 0 }]) {
+    snapshot = { ...finderSnapshot, ...change };
+    await click("Refresh");
+    assert.ok(!button(keywordHelp) && button("Search public registry"));
+  }
+  snapshot = finderSnapshot;
+  await click("Refresh");
+  assert.ok(button(keywordHelp) && calls.every(row => row.action === "controls"));
+});
+
+test("running Finder rejects different disclosures, mixed suggestions and names outside this inventory", async t => {
+  let reply;
+  const ui = await liveControls(t, { snapshot: finderSnapshot, respond(command) {
+    if (command.action.startsWith("finder_")) return reply;
+  } });
+  const { click, edit, button, calls, document } = ui;
+  async function refuse(mode, changes) {
+    await openLiveFinder(ui, { keywords: keywordHelp, select: selectionHelp, draft: draftingHelp }[mode]);
+    for (const change of changes) {
+      reply = { finder: { ...finderQuestion(mode), ...change } };
+      await click("Review Finder request");
+      assert.ok(!button("Send to model"));
+      assert.match(ui.text(), /Could not verify the Finder request/);
+    }
+  }
+  async function reject(mode, result) {
+    reply = { finder: finderQuestion(mode) };
+    await click("Review Finder request");
+    reply = result;
+    await click("Send to model");
+    assert.ok(!button("Send to model") && !button("Copy operation name") && !button("Fill public arguments"));
+    assert.match(ui.text(), /no usable suggestion.*If the listing expired, list the tools again/);
+  }
+  await refuse("keywords", [{ provider: "other" }, { model: "other" }, { mode: "web" }, { need: "another request" },
+    { review_id: "invalid" }, { context: "extra" }]);
+  await reject("keywords", { keywords: ["maps"], lead: finderLead });
+  await reject("keywords", { keywords: ["maps", "bad keyword"] });
+  assert.ok(!button("Copy “maps” to registry search"));
+  await edit(".colony-running-registry details input", "manual");
+  assert.ok(!button("Close Finder"));
+  await click("Search public registry for “manual”");
+  await click("Keep for setup");
+  await edit(preview + " input", previewCommand.confirm);
+  await click(listMaps);
+  await refuse("select", [{ url: "https://different.org/" }, { operations: [...mapListing.operations].reverse() }]);
+  await reject("select", { lead: { ...finderLead, operation: "maps.unlisted" } });
+  await reject("select", { lead: finderLead, public_arguments: {} });
+  assert.ok(button("Preview tool definition").disabled);
+  await edit(preview + " > label select", mapDetails.operation);
+  assert.ok(!button("Close Finder"));
+  await click("Preview tool definition");
+  await refuse("draft", [{ definition_sha256: "e".repeat(64) }, { operation: "maps.routes" }, { input_schema_json: "{}" }]);
+  await reject("draft", { public_arguments: { query: 3 } });
+  reply = { finder: finderQuestion("draft") };
+  await click("Review Finder request");
+  reply = { public_arguments: { query: "valid" } };
+  await click("Send to model");
+  assert.ok(button("Fill public arguments"));
+  await click("Add argument");
+  assert.ok(!button("Fill public arguments") && !button(draftingHelp));
+  assert.equal(document.querySelector(preview + " .portable-daily-fields input").value, "");
+  assert.ok(calls.every(row => ["controls", "registry", "discover", "inspect", "finder_preview", "finder_select",
+    "finder_draft", "finder_query"].includes(row.action)));
+});
+
+test("running Finder keeps one review in its originating editor and drops stale or failed requests", async t => {
+  let finish;
+  const repeated = { finder: finderQuestion("keywords") };
+  const ui = await liveControls(t, { snapshot: finderSnapshot, output: withHint(hint), respond(command) {
+    if (command.action === "finder_preview") return repeated;
+    if (command.action === "finder_query") return new Promise(resolve => { finish = resolve; });
+  } });
+  const { click, edit, button, calls, document } = ui;
+  await click("View results");
+  const first = await openLiveFinder(ui, keywordHelp);
+  await click("Review Finder request");
+  assert.ok(first.contains(button("Send to model")));
+  await click(keywordHelp);
+  const second = document.querySelector('[aria-label="Optional reads awaiting setup"] ' + finderPanel(keywordHelp));
+  await edit(second.querySelector("input"), finderFields.need);
+  await edit(second.querySelector("select"), finderFields.model);
+  await click("Review Finder request");
+  assert.ok(second.contains(button("Send to model")) && !first.querySelector('[aria-label="Finder request review"]'));
+  await edit(second.querySelector("input"), "Changed");
+  await edit(second.querySelector("input"), finderFields.need);
+  assert.ok(!button("Send to model"));
+  await click("Review Finder request");
+  await click("Send to model");
+  assert.ok(!button("Send to model"));
+  await edit(first.querySelector("input"), "Changed while waiting");
+  await act(async () => finish({ keywords: ["maps"] }));
+  assert.ok(!button("Copy “maps” to registry search"));
+  await edit(first.querySelector("input"), finderFields.need);
+  await click("Review Finder request");
+  await click("Send to model");
+  await act(async () => finish({ finder_error: "private diagnostic" }));
+  assert.ok(!button("Send to model") && !ui.text().includes("private diagnostic"));
+  await click("Review Finder request");
+  await click("Refresh");
+  assert.ok(!button("Send to model"));
+  assert.deepEqual(calls.filter(row => row.action === "finder_query"), [finderQuery, finderQuery]);
+});
+
+test("running Finder discards a late preview when the manual read scope changes and changes back", async t => {
+  let finish;
+  const ui = await liveControls(t, {
+    snapshot: { ...finderSnapshot, missing_reads: [] }, respond(command) {
+      if (command.action === "finder_preview") return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  const { click, edit, button, calls } = ui;
+  await click("View results");
+  const manual = button("Review stop for new read").closest("details");
+  const field = placeholder => manual.querySelector(`input[placeholder="${placeholder}"]`);
+  await edit(field("documents.read"), "maps.read");
+  await edit(field("learn-docs"), "routes");
+  await edit(field("fact-check"), "report");
+  await openLiveFinder(ui, keywordHelp);
+  await click("Review Finder request");
+  await edit(field("fact-check"), "other");
+  await edit(field("fact-check"), "report");
+  await act(async () => finish({ finder: finderQuestion("keywords") }));
+  assert.ok(!button("Send to model") && button(keywordHelp));
+  await click(keywordHelp);
+  assert.equal(manual.querySelector(finderPanel(keywordHelp) + " input").value, "");
+  assert.deepEqual(calls.map(c => c.action), ["controls", "run_results", "finder_preview"]);
+});
+
 test("replacing a retired read requires fresh inspection, binding and grant decisions", async t => {
   const old = { ...livePublic, ...missing };
   const snapshot = { ...liveSnapshot, reads: [old], missing_reads: [] };

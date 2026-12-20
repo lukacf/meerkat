@@ -20,6 +20,8 @@ const net = require('node:net');
 const key = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 const runningAddition = process.env.COLONY_RUNNING_ADDITION === '1';
+// Opt into three more paid turns on hosts with running Finder support.
+const runningFinder = process.env.COLONY_RUNNING_FINDER === '1';
 const config = process.platform === 'linux' && !process.env.GITHUB_ACTIONS && process.env.COLONY_LIVE_CONFIG;
 const provider = config ? 'anthropic' : 'openai';
 const model = config ? 'claude-opus-5-5' : 'gpt-6.1-sol';
@@ -117,7 +119,7 @@ async function action(page, name, kind, scope = dialog(page)) {
       if (r.request().method() !== 'POST' || !/\/api\/guide\/[^/]+\/colony$/.test(new URL(r.url()).pathname)) return false;
       const body = r.request().postDataJSON();
       return (body.command?.action ?? body.action) === kind;
-    }),
+    }, { timeout: kind === 'finder_query' ? 120000 : 60000 }),
     click(scope, name),
   ]);
   if (!response.ok()) console.log('Colony HTTP', response.status());
@@ -239,17 +241,47 @@ async function services(page) {
   return { team, read, digest: plan.sha256, pin: approved.services.destination_sha256 };
 }
 
+async function askFinder(page, setup, name, kind, need, verify) {
+  step('Review Finder disclosure for ' + kind);
+  const panel = region(setup, name);
+  await click(panel, name);
+  await label(panel, 'Public request').fill(need);
+  await dropdown(panel, 'Finder model').selectOption(model);
+  const { finder } = await action(page, 'Review Finder request', kind, panel);
+  check(finder.need === need && finder.model === model && finder.provider === provider && verify(finder));
+  const review = region(panel, 'Finder request review');
+  await review.getByText(need, { exact: true }).waitFor();
+  return action(page, 'Send to model', 'finder_query', review);
+}
+
 async function inspectRead(page, setup) {
   await label(setup, 'Type inspect learn.microsoft.com to allow this connection').fill('inspect learn.microsoft.com');
   step('List Microsoft Learn tools and verify the reviewed search definition');
-  await action(page, 'List tools at learn.microsoft.com', 'discover');
-  await dropdown(setup, 'Operation reported by the server').selectOption(operation);
+  const listing = await action(page, 'List tools at learn.microsoft.com', 'discover');
+  const need = 'Search Microsoft Learn documentation for the exact query AzureFunctions';
+  if (runningFinder) {
+    const { lead } = await askFinder(page, setup, 'Help me choose an operation', 'finder_select', need,
+      row => row.mode === 'select' && row.url === endpoint && listing.operations.includes(operation) &&
+        JSON.stringify(row.operations) === JSON.stringify(listing.operations));
+    check(lead.operation === operation);
+    await click(setup, 'Copy operation name');
+    check(await dropdown(setup, 'Operation reported by the server').inputValue() === operation);
+  } else await dropdown(setup, 'Operation reported by the server').selectOption(operation);
   const reply = await action(page, runningAddition ? 'Preview tool definition' : 'Review tool definition', 'inspect');
   const result = runningAddition ? reply : reply.result;
   check(result.url === endpoint && result.operation === operation && result.definition_sha256 === definition);
-  await click(setup, 'Add argument');
-  await label(setup, 'Name').fill('query');
-  await label(setup, 'Value').fill(query);
+  if (runningFinder) {
+    const reply = await askFinder(page, setup, 'Help me draft arguments', 'finder_draft', need,
+      row => row.mode === 'draft' && row.operation === operation && row.definition_sha256 === definition &&
+        JSON.stringify(JSON.parse(row.input_schema_json)) === JSON.stringify(result.input_schema));
+    check(JSON.stringify(reply.public_arguments) === JSON.stringify({ query }));
+    await click(setup, 'Fill public arguments');
+    check(await label(setup, 'Name').inputValue() === 'query' && await label(setup, 'Value').inputValue() === query);
+  } else {
+    await click(setup, 'Add argument');
+    await label(setup, 'Name').fill('query');
+    await label(setup, 'Value').fill(query);
+  }
   await setup.getByRole('checkbox', { name: /I verified that this operation is read-only/ }).check();
 }
 
@@ -259,8 +291,17 @@ async function addRunningRead(page, read, before) {
   step('Find the Microsoft Learn server for the missing read on the running host');
   check(before.live_public_reads && before.missing_reads.length === 1 && !before.reads.length);
   const setup = region(page, 'Optional reads awaiting setup');
-  await setup.getByText('Find a public server or package', { exact: true }).click();
-  await label(setup, 'Public keyword').fill('microsoft-learn');
+  if (runningFinder) {
+    check(before.finder_models.includes(model) && before.finder_providers[model] === provider);
+    const { keywords } = await askFinder(page, setup, 'Suggest registry keywords', 'finder_preview',
+      'Find the Microsoft Learn documentation server', row => row.mode === 'keywords');
+    check(keywords.includes('microsoft-learn'));
+    await click(setup, 'Copy “microsoft-learn” to registry search');
+    check(await label(setup, 'Public keyword').inputValue() === 'microsoft-learn');
+  } else {
+    await setup.getByText('Find a public server or package', { exact: true }).click();
+    await label(setup, 'Public keyword').fill('microsoft-learn');
+  }
   const listing = await action(page, /^Search public registry for /, 'registry', setup);
   check(listing.listings.some(row => row.name === 'com.microsoft/microsoft-learn-mcp' && row.endpoint === endpoint));
   const entry = setup.locator('div').filter({ has: page.getByText('com.microsoft/microsoft-learn-mcp', { exact: true }) });
@@ -497,6 +538,7 @@ async function exercise(browser, binary, root) {
 
 async function main() {
   const [flag, binary] = process.argv.slice(2);
+  check(!runningFinder || runningAddition);
   check(process.argv.length === 4 && flag === '--paid' && (config ? isAbsolute(config) : key?.trim()) && isAbsolute(binary));
   process.umask(0o077);
   const { chromium } = createRequire(resolve(__dirname, '../../console/package.json'))('playwright');

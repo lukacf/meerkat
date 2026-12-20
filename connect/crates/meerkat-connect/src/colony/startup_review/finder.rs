@@ -1,5 +1,5 @@
 //! A reviewed public question is distinct from approving a destination.
-//! The browser receives a short-lived handle. Only this planner retains
+//! The browser receives a short-lived handle. Only the host retains
 //! the model, search choice and the exact operator-supplied description.
 use super::super::finder::{Answer, Discovery, Finder, Search, Settings, check_host, model_id};
 use super::{ContentDigest, Id, PortableTeam, Result, Review};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(in super::super) enum Mode {
+pub(crate) enum Mode {
     Keywords,
     Suggest,
     Web,
@@ -33,7 +33,7 @@ impl Mode {
 
 // Never resolve a model from the Guide, the browser or a fallback default.
 // If an alias has more than one provider, it is not a unique choice.
-pub(super) fn providers<'a>(
+pub(crate) fn providers<'a>(
     team: &'a PortableTeam,
     config: &Config,
 ) -> BTreeMap<&'a str, Provider> {
@@ -96,7 +96,7 @@ impl InstalledDraft {
     }
 }
 
-// Only the planner can build a disclosure from an actual listing or an
+// Only the host can build a disclosure from an actual listing or an
 // inspected definition. These modes are deliberately absent from Mode,
 // the set of methods a browser can name in an ordinary public question.
 #[derive(Serialize)]
@@ -150,13 +150,21 @@ impl Task {
 }
 
 #[derive(Serialize)]
-pub(super) struct Question {
+pub(crate) struct Question {
     review_id: Uuid,
     model: String,
     provider: Provider,
     need: String,
     #[serde(flatten)]
     task: Task,
+}
+
+enum Source<'a> {
+    Startup(&'a Review),
+    Live {
+        inventory: Option<&'a PublicInventory>,
+        inspection: Option<&'a PublicInspection>,
+    },
 }
 
 impl Review {
@@ -204,6 +212,10 @@ fn selected_packages(
 }
 
 impl Question {
+    pub(crate) fn id(&self) -> Uuid {
+        self.review_id
+    }
+
     pub(super) fn is_package(&self) -> bool {
         matches!(self.task, Task::Packages { .. } | Task::InstalledDraft(_))
     }
@@ -233,7 +245,7 @@ impl Question {
         Self::new(team, config, model, need, Task::Packages { packages })
     }
 
-    pub(super) fn preview(
+    pub(crate) fn preview(
         team: &PortableTeam,
         config: &Config,
         model: String,
@@ -243,7 +255,7 @@ impl Question {
         Self::new(team, config, model, need, Task::Public { mode })
     }
 
-    pub(super) fn select(
+    pub(crate) fn select(
         team: &PortableTeam,
         config: &Config,
         model: String,
@@ -262,7 +274,7 @@ impl Question {
         )
     }
 
-    pub(super) fn draft(
+    pub(crate) fn draft(
         team: &PortableTeam,
         config: &Config,
         model: String,
@@ -313,6 +325,42 @@ impl Question {
         confirm: String,
         review: &Review,
     ) -> Result<Value> {
+        self.execute(team, config, review_id, confirm, Source::Startup(review))
+            .await
+    }
+
+    /// The running host checks the listing handle and selected operation
+    /// before passing the corresponding retained snapshot to Finder.
+    pub(crate) async fn query_live(
+        self,
+        team: &PortableTeam,
+        config: &Config,
+        review_id: Uuid,
+        confirm: String,
+        inventory: Option<&PublicInventory>,
+        inspection: Option<&PublicInspection>,
+    ) -> Result<Value> {
+        self.execute(
+            team,
+            config,
+            review_id,
+            confirm,
+            Source::Live {
+                inventory,
+                inspection,
+            },
+        )
+        .await
+    }
+
+    async fn execute(
+        self,
+        team: &PortableTeam,
+        config: &Config,
+        review_id: Uuid,
+        confirm: String,
+        source: Source<'_>,
+    ) -> Result<Value> {
         if self.review_id != review_id
             || confirm != "find"
             || providers(team, config).get(self.model.as_str()) != Some(&self.provider)
@@ -330,8 +378,8 @@ impl Question {
         };
         // Recheck the host's selection. Only the approved fields enter a
         // fresh model context. A suggestion cannot alter the stored read.
-        let answer = match self.task {
-            Task::InstalledDraft(draft) => {
+        let answer = match (self.task, source) {
+            (Task::InstalledDraft(draft), Source::Startup(review)) => {
                 if InstalledDraft::resolve(review, &draft.tool, &draft.receipt_sha256)? != draft {
                     return Err("The package changed. Review the public question again.".into());
                 }
@@ -351,7 +399,7 @@ impl Question {
                         Ok(json!({"public_arguments":value}))
                     })
             }
-            Task::Packages { packages } => {
+            (Task::Packages { packages }, Source::Startup(review)) => {
                 let retained = review.registry.packages()?;
                 if packages.iter().any(|row| !retained.contains(row)) {
                     return Err(
@@ -364,50 +412,73 @@ impl Question {
                     .await
                     .unwrap_or_else(|reason| json!({"finder_error": reason})));
             }
-            Task::Public {
-                mode: Mode::Suggest | Mode::Web,
-            } => Box::pin(finder.discover(&self.need))
+            (
+                Task::Public {
+                    mode: Mode::Suggest | Mode::Web,
+                },
+                Source::Startup(_),
+            ) => Box::pin(finder.discover(&self.need))
                 .await
                 .map(|found| match found {
                     Discovery::Read(lead) => suggestion(&lead),
                     Discovery::Connector(service) => json!({"connector":service}),
                     Discovery::Hosted(service) => json!({"hosted":service}),
                 }),
-            Task::Public { mode } => {
-                Box::pin(finder.ask_public(self.need, matches!(mode, Mode::Keywords)))
-                    .await
-                    .map(|answer| match answer {
-                        Answer::Keywords(keywords) => json!({"keywords":keywords}),
-                        Answer::Read(found) => suggestion(&found.lead),
-                    })
-            }
-            Task::Select { url, operations } => {
-                let inventory = review
-                    .inventory
-                    .as_ref()
-                    .filter(|i| i.endpoint() == url && i.operations() == operations)
-                    .ok_or("The listing changed. Review the public question again.")?;
+            (
+                Task::Public {
+                    mode: mode @ Mode::Keywords,
+                },
+                _,
+            )
+            | (
+                Task::Public {
+                    mode: mode @ Mode::Exa,
+                },
+                Source::Startup(_),
+            ) => Box::pin(finder.ask_public(self.need, matches!(mode, Mode::Keywords)))
+                .await
+                .map(|answer| match answer {
+                    Answer::Keywords(keywords) => json!({"keywords":keywords}),
+                    Answer::Read(found) => suggestion(&found.lead),
+                }),
+            (Task::Select { url, operations }, source) => {
+                let inventory = match source {
+                    Source::Startup(review) => review.inventory.as_ref(),
+                    Source::Live { inventory, .. } => inventory,
+                }
+                .filter(|i| i.endpoint() == url && i.operations() == operations)
+                .ok_or("The listing changed. Review the public question again.")?;
                 Box::pin(finder.suggest_listed(&self.need, inventory))
                     .await
                     .map(|lead| suggestion(&lead))
             }
-            Task::Draft {
-                url,
-                operation,
-                definition_sha256,
-                input_schema,
-            } => {
-                let inspection = review
-                    .inspected
-                    .get(&(url, operation.clone()))
-                    .filter(|i| {
-                        i.definition_digest() == &definition_sha256
-                            && i.input_schema() == &input_schema
-                    })
-                    .ok_or("The definition changed. Review the public question again.")?;
+            (
+                Task::Draft {
+                    url,
+                    operation,
+                    definition_sha256,
+                    input_schema,
+                },
+                source,
+            ) => {
+                let inspection = match source {
+                    Source::Startup(review) => {
+                        review.inspected.get(&(url.clone(), operation.clone()))
+                    }
+                    Source::Live { inspection, .. } => inspection,
+                }
+                .filter(|i| {
+                    i.endpoint() == url
+                        && i.definition_digest() == &definition_sha256
+                        && i.input_schema() == &input_schema
+                })
+                .ok_or("The definition changed. Review the public question again.")?;
                 Box::pin(finder.draft_checked(&self.need, operation.as_str(), inspection))
                     .await
                     .map(|args| json!({"public_arguments":args}))
+            }
+            (_, Source::Live { .. }) => {
+                return Err("This Finder question is unavailable on a running colony.".into());
             }
         };
         Ok(answer.unwrap_or_else(|_| json!({
@@ -465,6 +536,86 @@ mod tests {
             mode,
             need: "Public transit".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn live_keywords_recheck_confirmation_and_the_host_route() -> Result<()> {
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let config = Config::default();
+        let keywords = || {
+            Question::preview(
+                &team,
+                &config,
+                MODEL.into(),
+                Mode::Keywords,
+                "Transit".into(),
+            )
+        };
+        let first = keywords()?;
+        let next = keywords()?;
+        assert_eq!(
+            json!(first),
+            json!({
+                "review_id":first.review_id, "mode":"keywords", "need":"Transit",
+                "model":MODEL, "provider":"openai"
+            })
+        );
+        let id = next.review_id;
+        let mut changed = Config::default();
+        changed.confinement.all = Some(meerkat_core::LaunchConfinement::TrustedHost);
+        let blocked = keywords()?;
+        let blocked_id = blocked.review_id;
+        let mut rerouted = keywords()?;
+        rerouted.provider = Provider::Anthropic;
+        let rerouted_id = rerouted.review_id;
+        for (question, host, review_id, confirm) in [
+            (first, &config, id, "find"),
+            (next, &config, id, "search"),
+            (blocked, &changed, blocked_id, "find"),
+            (rerouted, &config, rerouted_id, "find"),
+        ] {
+            let error = question
+                .query_live(&team, host, review_id, confirm.into(), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Review the public question and search choice again."
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_questions_exclude_discovery_and_packages() -> Result<()> {
+        let team = PortableTeam::parse("launch-brief", TEAM)?;
+        let config = Config::default();
+        for task in [
+            Task::Public {
+                mode: Mode::Suggest,
+            },
+            Task::Public { mode: Mode::Web },
+            Task::Public { mode: Mode::Exa },
+            Task::Packages { packages: vec![] },
+            Task::InstalledDraft(InstalledDraft {
+                tool: "private_tool".into(),
+                receipt_sha256: ContentDigest::of_bytes(b"receipt"),
+                operation: Id::new("read")?,
+                input_schema_json: "{}".into(),
+            }),
+        ] {
+            let question = Question::new(&team, &config, MODEL.into(), "Transit".into(), task)?;
+            let id = question.review_id;
+            let error = question
+                .query_live(&team, &config, id, "find".into(), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "This Finder question is unavailable on a running colony."
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -613,13 +764,14 @@ mod tests {
         let pin = ContentDigest::of_bytes(b"definition");
         let schema =
             json!({"type":"object","properties":{"index":{"type":"integer", "maximum":u64::MAX}}});
-        let select = Task::Select {
+        let select = || Task::Select {
             url: url.clone(),
             operations: vec!["read".into()],
         };
-        let draft = Task::Draft {
+        let operation = Id::new("read")?;
+        let draft = || Task::Draft {
             url: url.clone(),
-            operation: Id::new("read")?,
+            operation: operation.clone(),
             definition_sha256: pin.clone(),
             input_schema: schema.clone(),
         };
@@ -635,11 +787,11 @@ mod tests {
                 json!({"mode":"installed_draft","operation":"read","receipt_sha256":pin,"input_schema_json":schema.to_string()}),
             ),
             (
-                select,
+                select(),
                 json!({"mode":"select","url":url,"operations":["read"]}),
             ),
             (
-                draft,
+                draft(),
                 json!({"mode":"draft","operation":"read","definition_sha256":pin,"input_schema_json":serde_json::to_string_pretty(&schema)?}),
             ),
         ] {
@@ -652,6 +804,15 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("changed"));
+        }
+        for task in [select(), draft()] {
+            let question = Question::new(&team, &config, MODEL.into(), "Transit".into(), task)?;
+            let id = question.review_id;
+            let error = question
+                .query_live(&team, &config, id, "find".into(), None, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("changed"));
         }
         Ok(())
     }

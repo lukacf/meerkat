@@ -402,6 +402,87 @@ async def test_setup_inspection_uses_the_planner_inventory_without_an_id(api):
     api.plan.setup.assert_awaited_once_with(inspect)
 
 
+async def test_running_finder_rejects_unreviewed_inputs_before_contacting_the_host(api):
+    identifier = "12345678-abcd-4def-8123-0123456789ab"
+    question = {"model": "gpt-6.1-sol", "need": "show departures"}
+    preview = {"action": "finder_preview", "mode": "keywords", **question}
+    select = {"action": "finder_select", "url": "https://transit.example/mcp", "inventory_id": identifier, **question}
+    draft = {**select, "action": "finder_draft", "operation": "departures", "definition_sha256": "ab01" * 16}
+    query = {"action": "finder_query", "review_id": identifier, "confirm": "find"}
+    instance = str(uuid4())
+
+    async def reject(command):
+        assert (await api.post("control", instance=instance, command=command)).status_code == 422
+
+    for command in (preview, select, draft, query):
+        for field in command:
+            await reject({k: v for k, v in command.items() if k != field})
+            for invalid in (True, [], " "):
+                await reject({**command, field: invalid})
+        for field, value in {**preview, **draft, **query}.items():
+            if field not in command:
+                await reject({**command, field: value})
+        for extra in ({"provider": "openai"}, {"schema": {}}, {"input_schema_json": "{}"}, {"inventory": []},
+                      {"operations": ["departures"]}, {"public_arguments": {}}, {"grant": True}):
+            await reject({**command, **extra})
+        for key in command.keys() & {"inventory_id", "review_id"}:
+            for invalid in (identifier.upper(), identifier.replace("-", ""), identifier.replace("-4def", "-1def"),
+                            identifier.replace("-8123", "-7123"), "00000000-0000-0000-0000-000000000000"):
+                await reject({**command, key: invalid})
+    for mode in ("suggest", "web", "exa", "select", "draft", "packages", "installed_draft", "Keywords"):
+        await reject({**preview, "mode": mode})
+    for invalid in ("é" * 129, "extra ", "two\nlines"):
+        await reject({**preview, "need": invalid})
+    for invalid in ("a" * 63, "A" * 64, "g" * 64):
+        await reject({**draft, "definition_sha256": invalid})
+    for invalid in ("Find", "find ", "search"):
+        await reject({**query, "confirm": invalid})
+    for command in (select, draft):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+    api.client.control.assert_not_called()
+    api.plan.setup.assert_not_called()
+
+
+@pytest.mark.parametrize("action,answer", [
+    ("finder_preview", {"keywords": ["transit"]}),
+    ("finder_select", {"lead": {"operation": "departures"}}),
+    ("finder_draft", {"public_arguments": {"station": "Montréal"}}),
+])
+async def test_running_finder_requires_separate_confirmation_on_the_selected_instance(api, action, answer):
+    host = await _deploy(api)
+    model = "gpt-6.1-sol"
+    source = {"url": "https://transit.example/mcp", "inventory_id": str(uuid4())}
+    fields = {
+        "finder_preview": {"mode": "keywords"},
+        "finder_select": source,
+        "finder_draft": {**source, "operation": "departures", "definition_sha256": "ab01" * 16},
+    }
+    preview = {"action": action, "model": model, "need": "départs de Montréal", **fields[action]}
+    review = {"finder": {"review_id": str(uuid4()), "provider": "openai", "model": model, "need": preview["need"]}}
+    query = {"action": "finder_query", "review_id": review["finder"]["review_id"], "confirm": "find"}
+
+    async def control(command):
+        return await api.post("control", instance=host["instance"], command=command)
+
+    controls = {"finder_models": [model], "finder_providers": {model: "openai"}}
+    api.client.control.side_effect = [host, controls]
+    assert (await control({"action": "controls"})).json() == controls
+    for command in (preview, query):
+        for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
+            api.client.control.reset_mock()
+            api.client.control.side_effect = [status]
+            assert (await control(command)).status_code == 409
+            api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+    for command, reply in ((preview, review), (query, answer), (query, {"error": "Review the public question again."})):
+        api.client.control.reset_mock()
+        api.client.control.side_effect = [host, reply]
+        assert (await control(command)).json() == reply
+        assert api.client.control.await_count == 2
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, host["instance"])
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 @pytest.mark.parametrize("action", ["discover", "inspect"])
 async def test_public_preview_only_relays_the_selected_running_host_request(api, action):
     host = await _deploy(api)

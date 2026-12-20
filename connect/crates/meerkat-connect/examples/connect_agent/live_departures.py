@@ -31,11 +31,23 @@ TASK = (
 )
 
 
+def check_initial_suggestions(output):
+    # The need is model-authored prose. Only the host can match a suggestion
+    # to its built-in writer and offer /workbook directly below that row.
+    writer = re.compile(r'Unverified suggestion [1-9][0-9]*   "(?ai:meerkat)" for "(?:[^"\\\r]|\\.)+" '
+                        r'via "save_workbook"   "[^"\\\r]+"\r?')
+    lines = output.split("\n")
+    for index, line in enumerate(lines):
+        if not line.startswith("Unverified suggestion "):
+            continue
+        if (not writer.fullmatch(line) or index + 1 == len(lines)
+                or not lines[index + 1].startswith("Local setup available. Use /workbook ")):
+            raise AssertionError("Unexpected operation proposed before inspection")
+
+
 def select(send, first):
     require(r"^Registry search started\.", first)
-    for suggestion in re.findall(r"^Unverified suggestion (.+)$", first, re.M):
-        if not re.match(r'[1-9][0-9]*   "meerkat" for "excel" via "save_workbook" ', suggestion):
-            raise AssertionError("Unexpected operation proposed before inspection")
+    check_initial_suggestions(first)
     lead, _ = recommended_listing(first, "ch.opendata/transport", ENDPOINT)
     print("Matched the agent recommendation to the independent Swiss transport listing.", flush=True)
     review = send("/explore " + lead[1], b"Server name > ")

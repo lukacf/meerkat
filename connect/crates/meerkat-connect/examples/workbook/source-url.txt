@@ -1,0 +1,1 @@
+https://github.com/lukacf/meerkat/tree/4ec85f24b86a6118e50a602e604cdb25334325a7/connect/crates/meerkat-connect/examples/workbook

@@ -27,12 +27,30 @@ tools, and mobpack deployment all route through the mob system.
 | An app or service orchestrating members directly | host APIs: JSON-RPC `mob/*`, public MCP `meerkat_mob_*`, Python `Mob`, TypeScript `Mob` |
 | A browser-deployed team | Web SDK `@rkat/web` with `MeerkatRuntime.createMob`, or `rkat mob web build` from a mobpack |
 | A repeatable workflow across members | mob flows |
+| Design and deploy a team in a browser | [Deploy locally with Forge](#deploy-locally-with-forge) |
 | Run a reviewed Forge design on another computer | [Hand off a Forge team](#hand-off-a-forge-team) with `meerkat-colony` |
 | A signed, portable team definition | mobpack |
 
 `rkat run` keeps its sessions in memory, so the members of a team an agent
 creates there end with that run's process. A team that must outlive the
 process belongs on a host that keeps sessions.
+
+## Deploy locally with Forge
+
+For the browser workflow, set `VERSION=0.9.29` and follow the
+[Forge source setup](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)
+on a private Linux or macOS desktop. Keep the checkout and Forge home in
+place. Reinstall the shortcut after changing the checkout. For 0.9.28,
+use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+
+1. Launch **Meerkat Forge** and review the Guide’s plan. Configure model
+   access for the team separately from the Guide.
+2. Select **Connect services or manage colony**, then **Review team and
+   services**. Check the recipient and scope of each required read. Optional
+   sources need a separate grant after deployment.
+3. Choose **Deploy** to start the team in the background. Wait for confirmation
+   before choosing **Open in Meta Console**. Closing the tab does not stop the
+   team. Reopen the launcher and use **My deployments** to manage it.
 
 ## Hand off a Forge team
 
@@ -45,10 +63,10 @@ Members can ask for data in their replies, but cannot message peers or open
 interactive questions. For a recurring task, supply a reviewed source for
 any history it needs.
 
-**Choose an installation.** Follow the [0.9.28 source setup](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md)
-on Linux or macOS. Use a clean Git checkout of `v0.9.28`, not a source ZIP.
+**Choose an installation.** Set `VERSION=0.9.29` and follow the [source setup](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)
+on Linux or macOS. Use a clean Git checkout of `v0.9.29`, not a source ZIP.
 To run an existing export, build the standalone commands without starting Forge.
-For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/release/colony/README.md)
+For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/release/colony/README.md)
 only if [Releases](https://github.com/lukacf/meerkat/releases) lists a separate
 `colony-v` release for your platform. The [standalone Forge ZIPs](/meta/forge/quickstart)
 are a different distribution.
@@ -57,14 +75,14 @@ are a different distribution.
    and requested tools. Save the JSON and keep the **Project and SHA-256**
    line separately so the destination operator can verify the exact file.
 2. **Open it on the destination.** Configure the team’s models locally. Follow
-   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/v0.9.28/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/v0.9.29/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
    to open the file and enter the review line. For each required read, supply
    only the excerpt or route the member needs. Check the member, resource and
    scope before approving the team. Read results may reach the model and stay
    in history.
 3. **Review later requests separately.** A member asking for a missing read
    does not gain access. Inspect `/reads`, finish outstanding turns and
-   [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.28/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
+   [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.29/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
    Applying it restarts the team. Check `/reads` again because row numbers can
    change. Grant the member access separately before testing the read.
 

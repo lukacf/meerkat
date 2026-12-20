@@ -8,6 +8,10 @@ on:
       - 'meta/installer/launchkit/colony_browser_session.py'
       - 'meta/installer/launchkit/local_team.py'
       - 'meta/installer/tests/colony_desktop_live.py'
+      - 'meta/installer/tests/installer_live_agent_team.py'
+      - 'meta/installer/launchkit/compiler.py'
+      - 'meta/installer/launchkit/public_meta_runtime.py'
+      - 'meta/installer/launchkit/templates/install_gateway.py'
       - 'meta/installer/web/colony-session.mjs'
   workflow_dispatch:
 
@@ -46,3 +50,8 @@ jobs:
       - name: Verify two browser admissions on one local server
         run: |
           "$RUNNER_TEMP/forge-env/bin/python" -I -B installer/tests/colony_desktop_live.py
+      - name: Start a generated team and application on the published Apple Silicon gateways
+        timeout-minutes: 8
+        run: |
+          test "$(uname -m)" = arm64
+          "$RUNNER_TEMP/forge-env/bin/python" -I -B installer/tests/installer_live_agent_team.py "$RUNNER_TEMP/agent-team-live"

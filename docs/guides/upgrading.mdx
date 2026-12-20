@@ -55,6 +55,179 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.29
+
+### Core SDKs and Live calls
+
+Existing voice applications can keep `answerLiveWebrtcOffer`. A custom
+bridge must return a nonempty `answer_sdp`. The TypeScript SDK now rejects
+a blank answer before handing it to the browser.
+
+To add video, import `answerGptLiveVideoOffer` from
+`@rkat/sdk/live-webrtc`. The host must select `gpt-live-1.2`. Register the
+readiness listener before creating the offer, then supply a fresh peer with
+the microphone and event channel attached. Let `waitUntilReady` resolve only
+when that channel has started. Enable sharing only if the returned
+controller reports `available`. An existing audio-only call needs a new
+offer on a fresh peer to add video.
+
+Use a dedicated track or clone with `startVideo`. The controller stops the
+track when sharing ends. Release any upstream subscription when the
+callback's signal aborts. On hangup, abort the call signal and close the
+microphone, channel and peer. The `video_in` flag covers frames submitted
+through `live/send_input`. WebRTC video works independently of that flag.
+
+**Instant Connect is optional.** Keep the single-use ticket bound to the
+caller, original offer and target session. For automatic startup, generate
+a fresh random reference for each preparation. The browser supplies a
+session ID so the host can connect to OpenAI. Only the provider's matching
+startup event can verify the session. For server-controlled startup,
+verify the webhook signature before calling `parse_connected_webhook`
+and check the reference against the ticket. In either mode, check expiry
+and caller access again before consuming the ticket. Use a fresh peer
+after expiry or a failed verification.
+
+### Rust hosts and storage tools
+
+Set `ModelCapabilities::google_backend_scope` to `None` in existing
+literals to preserve the previous Google route policy. Update custom
+turn drivers for the run ID on `TurnExecutionEffect::CheckCompaction`
+and the new boundary and extraction events. Rebuild any numeric effect
+tables from the new declarations.
+
+If you implement a schedule store, verify that a refill and its replacement
+occurrence cannot both disappear from the same wake calculation. Return
+filtered history in due-time, revision and ordinal order before applying
+the page limit.
+
+Storage inventory helpers now return errors for incomplete scans.
+Propagate the error and inspect the reported paths. For migration or
+pruning, verify that each selected manifest matches the intended realm,
+correct any reported fault and rerun the dry run before applying changes.
+
+### Meta memory and retries
+
+Upgrade the Meta gateway and SDKs together. If the gateway cannot measure
+or read a memory revision's lifetime counts, `usage` now contains only
+`status` and `turn_injections`. Check for `unmeasured` or `unreadable`
+before ranking records. Python returns `None` and TypeScript returns
+`null` for the missing counts. Keep measured zeroes in your totals.
+
+Rust providers overriding `AgentMemoryProvider::mark_usage` must accept
+`realm: &str` after `&self`. Apply each mark in the realm that returned
+the revision. A failed batch can contain committed marks. Check what
+succeeded before retrying. When constructing a `MemoryRecord`, convert
+measured `UsageStats` to `RecordUsage` with `.into()`. For reads,
+`record.usage.counts()` returns `None` when measurements are unavailable.
+
+If you retry an identity archive, unarchive or removal, compare the
+operation ID and agent state. The `schedules` report describes the
+latest applicable attempt. A removal retry can report zero after the
+first attempt ended all schedules. An operation lookup runs no attempt.
+
+### Meta voice and video
+
+Existing JSON registrations keep GPT Live 1.1 voice and leave Instant
+Connect off. Rust hosts constructing `PublicLiveRegistration` must set
+both `webrtc_camera: false` and `instant_connect: InstantConnectMode::Disabled` to preserve
+those defaults. Use `PublicLiveRegistration::parse_console` for Console
+registrations. Remove new configuration keys before running an older
+gateway.
+
+To enable Console voice, use a gateway built with `openai-live` and a
+configured OpenAI API key binding. In `meta_gateway`, supply top-level
+`console_voice`, `auth_config` and `persistent_sessions: true`. In
+`rpc_gateway`, configure persistent state and put `console_voice` and
+`auth_config` under `runtime_options`. Match the registered principal
+to the signed-in Console user. The user needs both `agent.view` and
+`agent.send` for the selected agent.
+
+- **Video.** Set `webrtc_camera` to `true` inside `console_voice` to select
+  GPT Live 1.2. Start a call and choose **Camera** or **Screen**. Confirm
+  the browser prompt and check the preview. Muting audio leaves video
+  on. Choose **Stop** to end sharing. Grant access again on a new call.
+- **Instant Connect without a webhook.** Set `instant_connect` to
+  `"automatic"` inside `console_voice`. The gateway needs outbound HTTPS
+  and WebSocket access to OpenAI. The focused chat can prepare a short-lived
+  connection while devices stay closed. At Start, the gateway checks the
+  provider's startup event against the original preparation before sending
+  private instructions or history. If the gateway cannot verify the event
+  promptly, end the call and start a fresh one.
+- **Server-controlled startup.** Set `instant_connect` to `true` only for
+  a signed callback deployment. Use a project key with Live write access.
+  Subscribe that OpenAI project to `live.transport.connected` at
+  `POST /console/voice/transport-connected` over HTTPS. Route callbacks to
+  the same gateway process as the call, preserving the raw body and webhook
+  headers. Set `MEERKAT_LIVE_WEBHOOK_SECRET` to the endpoint's signing secret
+  on the gateway only. This setting never switches to automatic startup.
+
+Video works with either mode and with Instant Connect off.
+
+For a standalone application, put `webrtc_camera` on
+`runtime_options.openai_live` and control capture in your own WebRTC
+peer. To share Console's registration instead, supply trusted, nonempty
+`runtime_options.console_voice.external_live.session_instructions`.
+The gateway rejects simultaneous `openai_live` and `console_voice`
+registrations. Only Console accepts `instant_connect`.
+
+### Announcement delivery in Rust
+
+Change `NativeDelivery::input` to return an optional `InputReading` in
+the existing result. Use `InputReading::from_runtime` with the report
+from `input_terminal_receipt_observation`, or `InputReading::from_peer`
+with the peer frame. Send a tagged object for `terminal_outcome`. A
+phase alone cannot certify that an input ended without a receipt.
+Readers accept both older callback tags. New senders use
+`callback_pending` for one or more pending callbacks.
+
+### Announcement stores in Rust
+
+The built-in SQLite store handles role registrations automatically.
+If your store supports role children, implement
+`AnnouncementStore::role_child_registrations`. Read links and installed
+states in one snapshot, sorted by template and member. Return each link
+with `None` when its proposed ID is vacant or an independent subscription
+holds it. For an installed child, return its current state. Test a
+pending link that names an occupied ID before enabling reconciliation.
+
+If your store lets another subscription reuse an ID after pruning,
+implement `subscription_for_declaration`, `put_declared_subscription`
+and `cancel_declared_subscription` together. Record whether a declaration
+installed the subscription. Check that origin in the write transaction,
+including during replay. The default methods assume an old declaration
+mark cannot refer to a replacement. Older SQLite records retain the
+evidence available at the time. An upgrade cannot reconstruct an
+installation history that was never recorded.
+
+### Held startup in Rust
+
+Handle `HeldBootstrapRefusal::HostInterrupted` when the host callback
+ends without returning a result. If the caller already left or the
+deadline won, the original refusal stays in effect. Handle
+`HeldCompletionOutcome::Interrupted` separately when observing settlement.
+Wait for `settled()` before retrying. A successful callback after an
+abort settles the callback only. It cannot activate the roster.
+
+### Module supervision in Rust
+
+Handle `RuntimeMutationError::Stopped` when spawning or reconciling
+modules after shutdown. Start a new runtime to install more modules.
+For `ProcessBoundaryError::CleanupUnconfirmed`, callers that own a
+`MetaRuntimeHandle` should call `progress_module_cleanup()` until the
+previous child's exit is confirmed. The unified gateway takes one
+nonblocking cleanup step for that module on each explicit retry.
+
+### Forge and Connect
+
+Keep the existing Forge home and use the same operating-system account.
+Before starting a saved team, check the Guide model, the service accounts
+and the operations the team may use. A tool recommendation still needs
+review. When a source is missing, finish setup in Forge and check the
+original run before scheduling another one.
+
+The paired gateways and SDKs have their own downloads. Check each Forge
+or Connect download for its supported platforms and matching version.
+
 ## Upgrading to 0.9.28
 
 ### WorkGraph shared stores

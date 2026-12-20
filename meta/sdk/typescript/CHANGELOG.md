@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Added
+
+- Set `webrtcCamera: true` on `builder.consoleVoice` or `builder.openaiLive`
+  to select GPT Live 1.2 for WebRTC. Voice defaults to 1.1. Console asks
+  the caller to choose a camera or screen. Applications with their own
+  peer control capture and consent.
+- In `ConsoleVoiceGatewayConfig`, set `instantConnect: "automatic"` to
+  prepare transport without a webhook. `true` selects signed webhook startup.
+  The independent `externalLiveSessionInstructions` option lets
+  a trusted application use Console's registration with its own guidance.
+  Live handles can identify the previous owner in `superseded`.
+- In `OpenAiLiveStdioConfig`, choose
+  `playbackPolicy: "provider_managed_unmeasured"` for a speaker without
+  exact playback receipts. The default remains `caller_confirmed_snapshots`.
+
+### Breaking
+
+- `AgentMemoryRecordUsage` is now a union. When `usage.status` is
+  `"unreadable"` or `"unmeasured"`, `injectedCount`, `explicitRecallCount`
+  and `judgedUsefulCount` are `null`. Narrow with
+  `usage.status === undefined` before doing arithmetic. Zero remains a
+  measured value. `turnInjections` remains available independently.
+
+### Fixed
+
+- When the gateway manages schedules, retries of an archive, unarchive
+  or removal report the latest applicable attempt in `schedules`.
+  Compare `operationId`, `state` and `specDigest` across attempts.
+  A removal count covers only that pass.
+
 ## 0.9.28
 
 ### Added

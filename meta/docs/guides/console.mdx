@@ -1526,12 +1526,13 @@ and conversation. The profile and other agents stay unchanged.
    instructions. Earlier turns stay intact. Under **Tools**, choose
    **Show this agent's tools** to
    [review or change its additions](#tools-of-one-agent).
-4. Choose **Review changes**. Check the proposed changes and the host's
+4. Choose [**Review changes**](#review-an-agent-edit). Check the proposed changes and the host's
    preview. Review alone writes nothing. Use **Back to edit** to revise
    the draft or **Save changes** to submit it. The gateway checks the
    request again and may require approval. If the record has changed,
-   the save is refused. **Read it again** replaces your draft with the
-   latest record. Reapply and review your changes before submitting.
+   the save is refused. Copy edits you want to keep before choosing
+   **Read it again**. This replaces the draft with the latest record.
+   Reapply and review your changes before submitting.
 5. After saving, check the session and open work in **Agent Details**.
    Current and queued work can continue with the previous settings.
    Instructions may still be awaiting delivery when a new run starts.
@@ -1668,6 +1669,42 @@ Every change carries a `request_id`: the same request under the same id
 answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/api/rpc#requests-operations-and-retries)).
+
+#### Review an agent edit
+
+The [edit review update](https://github.com/lukacf/meerkat/pull/4057) adds
+**Review changes** and more detail to **Check model and tools**. In 0.9.29,
+you can [check a session](#check-the-model-and-tools-of-a-session) and
+choose **Save changes** directly without a separate review step.
+
+1. In **Edit**, choose **Review changes**. Check what will actually be
+   sent, including cleared instructions, replaced context, peer changes and
+   changes to tool families or individual tools. Choose **Back to edit**
+   to revise the request. If the request changes during review, the Console
+   shows it again instead of saving a different edit.
+2. Choose **Save changes** to submit the request. If it needs approval,
+   check the decision and the result before trying again. A saved revision
+   confirms the record, not what a running session uses. Saving does not
+   request a restart or resume. Check ongoing work separately, especially
+   after a profile or run mode change.
+3. In **Agent Details**, choose **Check model and tools**. If the Console
+   cannot match the saved record to this session, it shows session readings
+   only. Check again after the current run finishes.
+
+**Model.** You can choose a model for one agent only when the gateway
+provides choices for that agent. Save a profile change first: moving to a
+new profile clears the previous model choice. A turn already running keeps
+its model. Compare **Configured model** with **Effective model**. **Pending**
+means the session reports a switch to the saved model. For **Different**,
+check **Routing and overrides**.
+
+**Standing instructions.** Compare **Saved instructions** with **In effect**.
+A change may still need delivery, the next run or a new conversation. Read
+the reason before deciding whether to act.
+
+**Tools.** Compare saved choices with **Live tools**. **Recorded only**
+describes a previous build, not current access. Even a visible tool can be
+blocked by policy.
 
 #### Change settings for several agents
 

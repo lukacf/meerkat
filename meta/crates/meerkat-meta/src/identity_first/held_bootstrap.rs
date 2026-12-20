@@ -400,7 +400,14 @@ impl HeldTerminal {
                     .ok_or_else(protocol_error);
             }
         };
-        self.published.send_replace(Some(receipt.clone()));
+        // Install the receipt before releasing the owner. A watch
+        // notification can synchronously drop the waiting caller, whose
+        // guard reenters this machine. Release the owner inside the
+        // update, before watch unlocks the receipt and wakes observers.
+        self.published.send_modify(|slot| {
+            *slot = Some(receipt.clone());
+            drop(owner);
+        });
         Ok(Instruction::End(receipt))
     }
 
@@ -1498,6 +1505,45 @@ mod tests {
             assert_eq!(pass.wait_decision().await.unwrap(), HeldDecision::Abort);
             assert!(!pass.terminal.owner.lock().unwrap().state().callback_owed);
         }
+    }
+
+    #[tokio::test]
+    async fn publishing_an_abort_allows_the_waiting_caller_to_drop_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct Caller {
+            terminal: Arc<HeldTerminal>,
+            notified: AtomicBool,
+        }
+
+        impl Wake for Caller {
+            fn wake(self: Arc<Self>) {
+                // Fail deterministically instead of hanging on reentry.
+                assert!(self.terminal.owner.try_lock().is_ok());
+                drop(AbandonOnDrop::new(Arc::clone(&self.terminal)));
+                self.notified.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let pass = pass_until(in_a_minute(), [], 1);
+        let caller = Arc::new(Caller {
+            terminal: pass.terminal(),
+            notified: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&caller));
+        let mut waiting = std::pin::pin!(pass.terminal.aborted());
+        assert!(
+            std::future::Future::poll(waiting.as_mut(), &mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let result = pass.complete(|_, _| async { Err("refused".into()) }).await;
+        assert!(result.is_err());
+        assert!(caller.notified.load(Ordering::SeqCst));
+        assert!(matches!(waiting.await,
+            IdentityRuntimeError::HeldBootstrapRefused(HeldBootstrapRefusal::HostRefused(reason))
+            if reason == "refused"));
     }
 
     #[tokio::test]

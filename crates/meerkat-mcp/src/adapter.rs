@@ -2915,6 +2915,95 @@ mod tests {
         router.shutdown().await;
     }
 
+    /// Host retirement returns no boundary delta. Its lifecycle actions
+    /// must reach the same poll that supplies the agent's ToolConfigChanged
+    /// events, with no premature settlement or duplicate delivery.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn retirement_delivers_each_removal_notice_once() {
+        use meerkat_core::event::{ExternalToolDeltaPhase as Phase, ToolConfigChangeOperation};
+        use meerkat_core::mcp_attachment::McpAttachmentReadiness;
+        use meerkat_core::tool_grant::{InstalledToolGrantGate, ToolGrantGate};
+
+        for inflight in [0, 1] {
+            let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+            let bindings = machine
+                .prepare_bindings(meerkat_core::types::SessionId::new())
+                .await
+                .expect("session bindings");
+            let install = InstalledToolGrantGate {
+                gated_servers: BTreeSet::from(["tools".to_owned()]),
+                ..Default::default()
+            };
+            let owner = bindings.tool_visibility_owner();
+            owner
+                .replace_tool_grant_gate(install.clone())
+                .expect("install gate");
+            let gate = ToolGrantGate::new(
+                Arc::clone(bindings.tool_grants().expect("session grants")),
+                install,
+                owner.clone(),
+            );
+            let router = McpRouter::new_with_surface_handle_and_stdio_profile(
+                Arc::clone(bindings.external_tool_surface()),
+                crate::McpStdioLaunchProfile::trusted_host(),
+            );
+            let adapter = Arc::new(McpRouterAdapter::new(router));
+            let server = test_server_config("tools", &mcp_test_server::fixture_binary());
+            let attempt = adapter
+                .stage_add_governed_observed(server.clone(), test_attachment(&server, Ok(())))
+                .await
+                .expect("stage reviewed server");
+            adapter.apply_staged().await.expect("apply add");
+            assert!(matches!(
+                attempt.wait("echo", async_connect_test_timeout()).await,
+                McpAttachmentReadiness::Usable { .. }
+            ));
+            let installed = adapter.poll_external_updates().await;
+            assert_eq!(installed.notices.len(), 1);
+            assert_eq!(
+                installed.notices[0].operation,
+                ToolConfigChangeOperation::Add
+            );
+            adapter
+                .set_inflight_calls_for_testing("tools", inflight)
+                .await
+                .unwrap();
+
+            adapter
+                .retire_gated_attempt(&attempt, &gate)
+                .await
+                .expect("retire");
+            let update = adapter.poll_external_updates().await;
+            let phases = update
+                .notices
+                .iter()
+                .map(|notice| {
+                    assert_eq!(notice.operation, ToolConfigChangeOperation::Remove);
+                    assert_eq!(notice.target, "tools");
+                    notice.phase
+                })
+                .collect::<Vec<_>>();
+            assert!(adapter.poll_external_updates().await.notices.is_empty());
+            if inflight == 0 {
+                assert_eq!(phases, [Phase::Draining, Phase::Applied]);
+            } else {
+                assert_eq!(phases, [Phase::Draining]);
+                adapter
+                    .set_inflight_calls_for_testing("tools", 0)
+                    .await
+                    .unwrap();
+                // A later explicit drain returns its own delta. It must
+                // not also enqueue that terminal action for another poll.
+                let done = adapter.progress_removals().await.expect("finish drain");
+                assert_eq!(done.lifecycle_actions.len(), 1);
+                assert_eq!(done.lifecycle_actions[0].phase, Phase::Applied);
+                assert!(adapter.poll_external_updates().await.notices.is_empty());
+            }
+            adapter.shutdown().await;
+        }
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn an_active_governed_server_keeps_its_requirement_until_its_removal_finalizes() {

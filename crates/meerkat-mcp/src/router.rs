@@ -2725,7 +2725,22 @@ impl McpRouter {
             None,
             &mut alignment,
         );
-        self.finish_boundary(&mut delta, alignment).await
+        // This host operation returns no delta to the caller. Preserve
+        // Draining before any close effects, then any accepted finalizations
+        // even if another removal later refused in the same pass.
+        self.queue_retirement_actions(&mut delta);
+        let result = self.finish_boundary(&mut delta, alignment).await;
+        self.queue_retirement_actions(&mut delta);
+        result
+    }
+
+    fn queue_retirement_actions(&mut self, delta: &mut McpApplyDelta) {
+        self.completed_updates.extend(
+            delta
+                .lifecycle_actions
+                .drain(..)
+                .map(|action| CompletedLifecycleUpdate { action }),
+        );
     }
 
     /// Stage a server remove intent for the next boundary apply.

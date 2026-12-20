@@ -992,6 +992,20 @@ pub trait SessionToolGrants: Send + Sync {
         Ok(BTreeSet::new())
     }
 
+    /// Exclude grant writers through the synchronous staging of one gated
+    /// server's retirement. Refuse if any subject has a live server grant
+    /// or a grant covering an exposed name, including run-scoped grants.
+    /// Backends that cannot fence this read must refuse.
+    /// Drop the guard immediately after staging, before awaiting cleanup.
+    async fn hold_ungranted_mcp_server(
+        &self,
+        server: &str,
+        exposed: &BTreeSet<ToolName>,
+    ) -> Result<Box<dyn Send>, crate::mcp_attachment::McpAttachmentRefusal> {
+        let _ = (server, exposed);
+        Err(crate::mcp_attachment::McpAttachmentRefusal::Unavailable)
+    }
+
     /// The run `run_id` of the session ended (completed, failed or
     /// cancelled): end the grants scoped to it. Grants bounded by their
     /// window only, and grants of another run, are left as they are.

@@ -1335,6 +1335,71 @@ MCP attachment, and setting the identity-key custody does not commission one. It
 also rejects configurations enabling skills, hooks, built-in tools, shell, comms,
 mobs, scheduling, workgraphs, model fallback or a system-prompt file.
 
+## Retire a reviewed MCP connection on a live member
+
+A trusted Rust host embedding Meta can remove one live connection between
+turns while keeping the member's session. The tested setup uses a persistent
+`UnifiedRuntime` with the host's `native_grant_work_configuration`,
+`member_runtime_registration_hook` and `tool_consequence_policy_registry`.
+The member's profile reserves `tools` in `tools.grant_gated.mcp_servers`
+without configuring a server there.
+
+In the host's bridge, resolve the member's current session and keep that ID
+internal. The example assumes a reviewed `server` named `tools` and a prepared
+`control` for that exact descriptor. The connection checks the control again
+before starting. This live-only add leaves the saved configuration untouched.
+
+```rust
+use meerkat_core::mcp_attachment::LiveMcpAttachment;
+use meerkat_meta::identity_first::bridge::ControllerPinSource;
+use std::{sync::Arc, time::Duration};
+
+let owner: Arc<dyn ControllerPinSource> = runtime.mob_runtime()
+    .controller_pin_source().ok_or("no session owner")?;
+let session = runtime.mob_handle().resolve_bridge_session_id(&member)
+    .await.ok_or("member has no session")?;
+let receipt = owner.try_attach_live_mcp_server(
+    &session,
+    LiveMcpAttachment { server, control, persist: None },
+).await?;
+let readiness = receipt.attempt.wait("lookup", Duration::from_secs(40)).await;
+```
+
+Keep the original `session` and `receipt.attempt` together in memory.
+`receipt.outcome.staged` means the host staged the add. Only `Usable` confirms
+the route for `lookup` at that instant. Check `Pending` again on the same
+attempt. The deadline cancels nothing. Calling the tool still requires
+permission.
+
+When retiring the installed connection, let the relevant grants expire or
+have their authorized owner revoke them. Check both the member identity and
+the session. An active server grant, including a subset or run-scoped grant,
+blocks removal. A tool or family grant covering an exposed name also blocks
+removal, even if the server maps the operation to an alias.
+
+```rust
+owner.try_retire_live_mcp_server(&session, receipt.attempt.clone()).await?;
+```
+
+- `Busy` means another holder has the turn boundary. Neither call queues a retry.
+- `Refused(Denied)` during retirement means a matching grant remains.
+- Retirement requires a grant-gated server and an owner that implements
+  the operation. An ungoverned host or a custom owner can return
+  `Refused(Unavailable)` or `Unsupported`.
+- The in-memory and SQLite stores can exclude grant writers during removal.
+  SQLite needs an existing grant store. An unreadable grant state or a host
+  store using the SPI returns `Refused(Unavailable)`. A local SPI lock cannot
+  exclude a new writer after lease takeover. Ordinary SPI grants still work.
+- `Refused(NotCurrent)` can mean the actor changed or a newer attempt took
+  precedence. Never redirect an old receipt to a replacement session.
+
+`Ok(())` means the member accepted removal. In-flight calls can still be
+draining and the server process may still be running. Retirement leaves
+grants and saved configuration in place.
+A replacement needs its own review and attempt. Check grants again before
+attaching it, since even a fresh server name can reuse an exposed tool name
+covered by an existing grant.
+
 ## Submit governed work from a Console host
 
 Console access controls (Meta's console ABAC) do not commission native owners,

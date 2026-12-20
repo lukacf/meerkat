@@ -11702,6 +11702,45 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
         meerkat_core::mcp_attachment::LiveMcpAttachError,
     > {
+        let lease = self.try_mcp_actor_lease(id).await?;
+        self.attach_live_mcp_server(lease, attachment).await
+    }
+
+    /// Withdraw the exact installed, grant-gated attempt from the current
+    /// member. Like attach, this never waits for the turn boundary and a
+    /// cancelled caller cannot drop either fence while a command can run.
+    /// This does not revoke grants or alter configuration. An accepted
+    /// removal can still be draining.
+    pub async fn try_retire_live_mcp_server(
+        &self,
+        id: &SessionId,
+        attempt: meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        let lease = self.try_mcp_actor_lease(id).await?;
+        let recovery_guard = self
+            .recovery_gate_for_session(lease.session_id())
+            .await
+            .lock_owned()
+            .await;
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let _recovery_guard = recovery_guard;
+            inner
+                .retire_live_mcp_server_for_actor(lease.witness(), attempt)
+                .await
+        })
+        .await
+        .unwrap_or(Err(LiveMcpAttachError::Refused(
+            McpAttachmentRefusal::Unavailable,
+        )))
+    }
+
+    async fn try_mcp_actor_lease(
+        &self,
+        id: &SessionId,
+    ) -> Result<LiveSessionActorTurnBoundaryLease, meerkat_core::mcp_attachment::LiveMcpAttachError>
+    {
         use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
         let Ok(turn_finalization_guard) = self
             .turn_finalization_gate_for_session(id)
@@ -11717,14 +11756,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .ok_or(LiveMcpAttachError::Refused(
                     McpAttachmentRefusal::NotCurrent,
                 ))?;
-        self.attach_live_mcp_server(
-            LiveSessionActorTurnBoundaryLease {
-                witness,
-                _turn_finalization_guard: turn_finalization_guard,
-            },
-            attachment,
-        )
-        .await
+        Ok(LiveSessionActorTurnBoundaryLease {
+            witness,
+            _turn_finalization_guard: turn_finalization_guard,
+        })
     }
 
     /// Live presence for the realtime open path, without an actor command.
@@ -31570,8 +31605,39 @@ mod tests {
         }
     }
 
+    async fn probe_mcp_effect(
+        session_id: &SessionId,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        let probe = attach_probes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        let Some(probe) = probe else {
+            return Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Unsupported);
+        };
+        probe.entered.add_permits(1);
+        if probe.gated.load(Ordering::SeqCst) {
+            probe
+                .release
+                .acquire()
+                .await
+                .expect("the release gate is never closed")
+                .forget();
+        }
+        probe.completed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     #[async_trait::async_trait]
     impl SessionAgent for DummyAgent {
+        async fn retire_mcp_server(
+            &mut self,
+            _attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+            probe_mcp_effect(&self.session_id()).await
+        }
+
         async fn attach_mcp_server(
             &mut self,
             attachment: meerkat_core::mcp_attachment::LiveMcpAttachment,
@@ -31579,24 +31645,7 @@ mod tests {
             meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt,
             meerkat_core::mcp_attachment::LiveMcpAttachError,
         > {
-            let probe = attach_probes()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&self.session_id())
-                .cloned();
-            let Some(probe) = probe else {
-                return Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Unsupported);
-            };
-            probe.entered.add_permits(1);
-            if probe.gated.load(Ordering::SeqCst) {
-                probe
-                    .release
-                    .acquire()
-                    .await
-                    .expect("the release gate is never closed")
-                    .forget();
-            }
-            probe.completed.fetch_add(1, Ordering::SeqCst);
+            probe_mcp_effect(&self.session_id()).await?;
             Ok(meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt {
                 outcome: meerkat_core::mcp_attachment::McpAttachmentOutcome {
                     persisted: false,
@@ -62412,6 +62461,44 @@ mod tests {
             Arc::new(InMemoryRuntimeStore::new()),
             memory_blob_store(),
         ))
+    }
+
+    /// Cancelling a host's wait cannot release either gate while a
+    /// retirement is already inside the actor.
+    #[tokio::test]
+    async fn live_mcp_attachment_retirement_outlives_a_cancelled_waiter() {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentAttempt};
+        let service = live_mcp_race_service();
+        let (session_id, _) = live_mcp_race_member(&service).await;
+        let probe = probe_attach(&session_id, true);
+        let waiter = tokio::spawn({
+            let service = Arc::clone(&service);
+            let id = session_id.clone();
+            async move {
+                service
+                    .try_retire_live_mcp_server(
+                        &id,
+                        McpAttachmentAttempt::new("reviewed", Arc::new(DummyAttachAttemptObserver)),
+                    )
+                    .await
+            }
+        });
+        probe.entered.acquire().await.expect("entered").forget();
+        waiter.abort();
+        assert!(waiter.await.expect_err("cancelled").is_cancelled());
+
+        let recovery = service.recovery_gate_for_session(&session_id).await;
+        assert!(recovery.try_lock().is_err());
+        assert_eq!(
+            service
+                .try_attach_live_mcp_server(&session_id, live_mcp_race_attachment())
+                .await
+                .map(|r| r.outcome),
+            Err(LiveMcpAttachError::Busy)
+        );
+        probe.release.add_permits(1);
+        drop(recovery.lock().await);
+        assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
     }
 
     /// Effect entry: while the member's agent is inside the attachment

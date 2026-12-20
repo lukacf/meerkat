@@ -4053,6 +4053,20 @@ pub trait ControllerPinSource: Send + Sync {
         ))
     }
 
+    /// Withdraw a reviewed live add through the current actor, between
+    /// turns. Only that exact installed attempt can be removed, and only
+    /// after all its member and session server grants have ended. A receipt
+    /// identifies a target and grants no authority to change configuration.
+    /// Success means an accepted removal, not proof of process exit.
+    async fn try_retire_live_mcp_server(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+        attempt: meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        let _ = (session_id, attempt);
+        Err(meerkat_core::mcp_attachment::LiveMcpAttachError::Unsupported)
+    }
+
     /// Attach one reviewed MCP server to the session's current live actor,
     /// through that actor. It never waits for a held turn boundary: `Busy`
     /// means that boundary is held (not necessarily an active model turn)
@@ -4106,6 +4120,17 @@ where
     ) -> Result<meerkat_core::ControllerModelClient, meerkat_session::TryPinControllerError> {
         meerkat_session::PersistentSessionService::try_pin_controller_client_for_actor(self, actor)
             .await
+    }
+
+    async fn try_retire_live_mcp_server(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+        attempt: meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        meerkat_session::PersistentSessionService::try_retire_live_mcp_server(
+            self, session_id, attempt,
+        )
+        .await
     }
 
     // This entry does not wait for a held turn boundary: one answers `Busy`

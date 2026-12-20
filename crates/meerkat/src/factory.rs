@@ -11358,6 +11358,7 @@ impl AgentFactory {
             cleanup.live_mcp = Some(Arc::new(crate::surface::AdapterLiveMcpAttachment::new(
                 Arc::clone(&adapter),
                 configured_authority.is_some(),
+                session_grants.clone(),
             )));
             // Lazy residency: a configured server the grant gate names is
             // staged only while a live server grant of the build's subjects

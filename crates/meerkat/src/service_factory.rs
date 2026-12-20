@@ -580,6 +580,13 @@ impl SessionAgent for FactoryAgent {
         Ok(())
     }
 
+    async fn retire_mcp_server(
+        &mut self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        self.agent.retire_mcp_server(attempt).await
+    }
+
     async fn attach_mcp_server(
         &mut self,
         attachment: meerkat_core::mcp_attachment::LiveMcpAttachment,

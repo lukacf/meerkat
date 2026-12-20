@@ -890,18 +890,62 @@ impl McpRouterAdapter {
         let router = router
             .as_mut()
             .ok_or_else(|| "MCP router has been shut down".to_string())?;
-        let state = router
-            .stage_add_governed_attempt(config, authority)
+        let attempt = router
+            .stage_add_governed_attempt(config, authority, |state| {
+                Some(meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
+                    server.clone(),
+                    Arc::new(crate::attempt::RouterAttemptObserver::new(
+                        Arc::downgrade(self),
+                        server,
+                        state,
+                    )),
+                ))
+            })
             .map_err(|error| error.to_string())?;
         self.sync_router_projection(router);
-        Ok(meerkat_core::mcp_attachment::McpAttachmentAttempt::new(
-            server.clone(),
-            Arc::new(crate::attempt::RouterAttemptObserver::new(
-                Arc::downgrade(self),
-                server,
-                state,
-            )),
-        ))
+        attempt.ok_or_else(|| "the attachment attempt has no observer".to_owned())
+    }
+
+    /// Retire this exact installed attempt through the ordinary generated
+    /// removal boundary. The actor supplies its own grant gate. Keep the
+    /// router write lock through comparison, staging and application, and
+    /// the backend writer fence through the accepted remove intent. Process
+    /// close and drain may complete later.
+    pub async fn retire_gated_attempt(
+        &self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        gate: &meerkat_core::tool_grant::ToolGrantGate,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        let stale = || LiveMcpAttachError::Refused(McpAttachmentRefusal::NotCurrent);
+        let server = attempt.server();
+        if !gate.install().gates_server(server) {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        let mut router = self.router.write().await;
+        let router = router.as_mut().ok_or_else(stale)?;
+        if !router.installed_attempt_is_current(attempt) {
+            return Err(stale());
+        }
+        let names = router.retirement_tool_names(server);
+        let fence = gate
+            .grants()
+            .hold_ungranted_mcp_server(server, &names)
+            .await
+            .map_err(LiveMcpAttachError::Refused)?;
+        self.refuse_if_closing().map_err(|_| stale())?;
+        if !router.installed_attempt_is_current(attempt) {
+            return Err(stale());
+        }
+        let committed = router.commit_installed_removal(server);
+        drop(fence);
+        let result = match committed {
+            Ok(transition) => router.finish_installed_removal(transition).await,
+            Err(error) => Err(error),
+        };
+        self.execution_binding_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sync_router_projection(router);
+        result.map_err(|error| LiveMcpAttachError::Stage(error.to_string()))
     }
 
     /// Process arrived connection results as lifecycle polling does, leaving
@@ -2871,6 +2915,95 @@ mod tests {
         router.shutdown().await;
     }
 
+    /// Host retirement returns no boundary delta. Its lifecycle actions
+    /// must reach the same poll that supplies the agent's ToolConfigChanged
+    /// events, with no premature settlement or duplicate delivery.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn retirement_delivers_each_removal_notice_once() {
+        use meerkat_core::event::{ExternalToolDeltaPhase as Phase, ToolConfigChangeOperation};
+        use meerkat_core::mcp_attachment::McpAttachmentReadiness;
+        use meerkat_core::tool_grant::{InstalledToolGrantGate, ToolGrantGate};
+
+        for inflight in [0, 1] {
+            let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+            let bindings = machine
+                .prepare_bindings(meerkat_core::types::SessionId::new())
+                .await
+                .expect("session bindings");
+            let install = InstalledToolGrantGate {
+                gated_servers: BTreeSet::from(["tools".to_owned()]),
+                ..Default::default()
+            };
+            let owner = bindings.tool_visibility_owner();
+            owner
+                .replace_tool_grant_gate(install.clone())
+                .expect("install gate");
+            let gate = ToolGrantGate::new(
+                Arc::clone(bindings.tool_grants().expect("session grants")),
+                install,
+                owner.clone(),
+            );
+            let router = McpRouter::new_with_surface_handle_and_stdio_profile(
+                Arc::clone(bindings.external_tool_surface()),
+                crate::McpStdioLaunchProfile::trusted_host(),
+            );
+            let adapter = Arc::new(McpRouterAdapter::new(router));
+            let server = test_server_config("tools", &mcp_test_server::fixture_binary());
+            let attempt = adapter
+                .stage_add_governed_observed(server.clone(), test_attachment(&server, Ok(())))
+                .await
+                .expect("stage reviewed server");
+            adapter.apply_staged().await.expect("apply add");
+            assert!(matches!(
+                attempt.wait("echo", async_connect_test_timeout()).await,
+                McpAttachmentReadiness::Usable { .. }
+            ));
+            let installed = adapter.poll_external_updates().await;
+            assert_eq!(installed.notices.len(), 1);
+            assert_eq!(
+                installed.notices[0].operation,
+                ToolConfigChangeOperation::Add
+            );
+            adapter
+                .set_inflight_calls_for_testing("tools", inflight)
+                .await
+                .unwrap();
+
+            adapter
+                .retire_gated_attempt(&attempt, &gate)
+                .await
+                .expect("retire");
+            let update = adapter.poll_external_updates().await;
+            let phases = update
+                .notices
+                .iter()
+                .map(|notice| {
+                    assert_eq!(notice.operation, ToolConfigChangeOperation::Remove);
+                    assert_eq!(notice.target, "tools");
+                    notice.phase
+                })
+                .collect::<Vec<_>>();
+            assert!(adapter.poll_external_updates().await.notices.is_empty());
+            if inflight == 0 {
+                assert_eq!(phases, [Phase::Draining, Phase::Applied]);
+            } else {
+                assert_eq!(phases, [Phase::Draining]);
+                adapter
+                    .set_inflight_calls_for_testing("tools", 0)
+                    .await
+                    .unwrap();
+                // A later explicit drain returns its own delta. It must
+                // not also enqueue that terminal action for another poll.
+                let done = adapter.progress_removals().await.expect("finish drain");
+                assert_eq!(done.lifecycle_actions.len(), 1);
+                assert_eq!(done.lifecycle_actions[0].phase, Phase::Applied);
+                assert!(adapter.poll_external_updates().await.notices.is_empty());
+            }
+            adapter.shutdown().await;
+        }
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn an_active_governed_server_keeps_its_requirement_until_its_removal_finalizes() {
@@ -4686,7 +4819,9 @@ mod tests {
         #[tokio::test]
         async fn a_current_same_name_connection_does_not_satisfy_a_newer_attempt() {
             let adapter = Arc::new(McpRouterAdapter::new(generated_surface_router()));
-            let first = stage(&adapter, &listing_server("same", &["echo"])).await;
+            let mut mapped = listing_server("same", &["echo"]);
+            mapped.tool_names.insert("echo".into(), "lookup".into());
+            let first = stage(&adapter, &mapped).await;
             adapter.apply_staged().await.expect("apply first");
             let McpAttachmentReadiness::Usable {
                 connection_generation,
@@ -4694,9 +4829,35 @@ mod tests {
             else {
                 panic!("the first attempt installs");
             };
-            // Never answers the handshake: stays connecting.
+            let eligible = async |attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt| {
+                adapter
+                    .router
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("live router")
+                    .installed_attempt_is_current(attempt)
+            };
+            assert!(eligible(&first).await);
+            assert_eq!(
+                adapter
+                    .router
+                    .read()
+                    .await
+                    .as_ref()
+                    .expect("live router")
+                    .retirement_tool_names("same"),
+                std::collections::BTreeSet::from([meerkat_core::types::ToolName::from("lookup")])
+            );
+            // Never answers the handshake: stays connecting. A withdrawal
+            // cannot overtake either a staged or a connecting replacement,
+            // even though the first attempt still serves its operation.
             let second = stage(&adapter, &shell_server("same", "sleep 60")).await;
+            assert!(!eligible(&first).await);
+            assert!(!eligible(&second).await);
             adapter.apply_staged().await.expect("apply second");
+            assert!(!eligible(&first).await);
+            assert!(!eligible(&second).await);
             assert!(matches!(
                 adapter.observe_operation("same", "echo").await,
                 meerkat_core::McpOperationObservation::Callable { .. }

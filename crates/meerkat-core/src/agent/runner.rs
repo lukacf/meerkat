@@ -635,6 +635,28 @@ where
         self.live_mcp_attachment.as_ref()
     }
 
+    /// Retire a reviewed live attachment through this actor's own router
+    /// and the gate its construction installed. Never accepts a caller's
+    /// substitute for the member's grant subjects.
+    pub async fn retire_mcp_server(
+        &mut self,
+        attempt: &crate::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), crate::mcp_attachment::LiveMcpAttachError> {
+        use crate::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        let surface = self
+            .live_mcp_attachment
+            .clone()
+            .ok_or(LiveMcpAttachError::Unsupported)?;
+        let gate = self
+            .tool_grant_gate
+            .clone()
+            .ok_or(LiveMcpAttachError::Unsupported)?;
+        if !gate.install().gates_server(attempt.server()) {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        surface.retire(attempt, &gate).await
+    }
+
     pub fn set_runtime_execution_kind(
         &mut self,
         execution_kind: Option<crate::lifecycle::RuntimeExecutionKind>,

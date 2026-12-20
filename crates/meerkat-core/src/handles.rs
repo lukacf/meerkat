@@ -1860,6 +1860,23 @@ pub trait ExternalToolSurfaceHandle: Send + Sync {
         ))
     }
 
+    /// Stage and apply one removal of the exact active lineage in a
+    /// single authority transaction. A refusal leaves no staged work. The
+    /// returned sequence is also the removal's applied turn, as in a normal
+    /// router boundary. Handles without an atomic operation must refuse.
+    fn retire_installed_surface(
+        &self,
+        surface_id: String,
+        lineage: u64,
+        now_ms: u64,
+    ) -> Result<(u64, ExternalToolSurfaceTransition), DslTransitionError> {
+        let _ = (surface_id, lineage, now_ms);
+        Err(DslTransitionError::no_matching(
+            "retire_installed_surface",
+            "this surface handle cannot retire an installed lineage atomically",
+        ))
+    }
+
     fn stage_remove(&self, surface_id: String, now_ms: u64) -> Result<(), DslTransitionError>;
 
     fn stage_reload(&self, surface_id: String, now_ms: u64) -> Result<(), DslTransitionError>;

@@ -255,6 +255,88 @@ impl ExternalToolSurfaceHandle for RuntimeExternalToolSurfaceHandle {
         )
     }
 
+    fn retire_installed_surface(
+        &self,
+        surface_id: String,
+        lineage: u64,
+        now_ms: u64,
+    ) -> Result<(u64, ExternalToolSurfaceTransition), DslTransitionError> {
+        const CONTEXT: &str = "ExternalToolSurfaceHandle::retire_installed_surface";
+        let mut owner = self
+            .dsl
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.state();
+        if lineage == 0
+            || state.surface_active_lineage.get(&surface_id) != Some(&lineage)
+            || state.surface_base_state.get(&surface_id)
+                != Some(&mm_dsl::ExternalToolSurfaceBaseState::Active)
+            || state
+                .surface_staged_intent_sequence
+                .contains_key(&surface_id)
+        {
+            return Err(DslTransitionError::guard_rejected(
+                CONTEXT,
+                "the installed lineage is no longer current",
+            ));
+        }
+
+        // StageRemove can succeed while a pending replacement prevents
+        // ApplyBoundary. Run both existing generated transitions on a private
+        // fork using the same runtime gates. No observer or later lifecycle
+        // poll can see an uncommitted removal, even on refusal of step two.
+        let candidate = Self::new(Arc::new(
+            HandleDslAuthority::from_shared_with_runtime_gates(
+                Arc::new(std::sync::Mutex::new(owner.fork())),
+                crate::session_quiescence::SessionQuiescenceCounter::new(),
+                Arc::clone(&self.dsl.teardown_gate),
+                self.dsl.durability_health.clone(),
+            ),
+        ));
+        let stage = candidate.apply_surface_input(ExternalToolSurfaceInput::StageRemove {
+            surface_id: surface_id.clone(),
+            now_ms,
+        })?;
+        let sequence = stage
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                ExternalToolSurfaceEffect::StageRecorded {
+                    surface_id: id,
+                    staged_intent_sequence,
+                } if id == &surface_id => Some(*staged_intent_sequence),
+                _ => None,
+            })
+            .ok_or_else(|| DslTransitionError::no_matching(CONTEXT, "no staged removal lineage"))?;
+        let boundary = candidate.apply_surface_input(ExternalToolSurfaceInput::ApplyBoundary {
+            surface_id,
+            now_ms,
+            staged_intent_sequence: sequence,
+            applied_at_turn: sequence,
+        })?;
+        let committed = candidate
+            .dsl
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        self.dsl.ensure_durability_ready(CONTEXT)?;
+        self.dsl.teardown_gate.ensure_open(CONTEXT)?;
+        crate::session_quiescence::doors::counted_restore_snapshot(
+            &mut owner,
+            &self.dsl.quiescence,
+            committed,
+        );
+        Ok((
+            sequence,
+            ExternalToolSurfaceTransition {
+                phase: boundary.phase,
+                effects: stage.effects.into_iter().chain(boundary.effects).collect(),
+            },
+        ))
+    }
+
     fn stage_remove(&self, surface_id: String, now_ms: u64) -> Result<(), DslTransitionError> {
         // intra-machine: no route; dispatcher not applicable (handle targets the meerkat DSL directly, not a CompositionDispatcher seam)
         self.dsl.apply_input(
@@ -666,6 +748,53 @@ mod tests {
                 lineage,
             })
             .map(|_| ())
+    }
+
+    #[test]
+    fn a_refused_retirement_boundary_leaves_no_remove_for_the_next_poll() {
+        let handle = handle_in_phase(mm_dsl::MeerkatPhase::Attached);
+        let first = stage_add_recorded(&handle, "alpha");
+        connect(&handle, "alpha", first);
+        let next = stage_add_recorded(&handle, "alpha");
+        assert!(
+            handle
+                .retire_installed_surface("alpha".into(), first, 21)
+                .is_err()
+        );
+        handle
+            .apply_boundary("alpha".into(), 22, next, next)
+            .expect("new add remains staged");
+        let pending = handle.surface_snapshot("alpha").expect("pending");
+        assert_eq!(pending.staged_op, ExternalToolSurfaceStagedOp::None);
+        let before = handle.dsl.snapshot_state();
+        let refusal = handle
+            .retire_installed_surface("alpha".into(), first, 23)
+            .unwrap_err();
+        assert_eq!(refusal.context, "ExternalToolSurfaceHandle::apply_boundary");
+        assert_eq!(
+            handle.dsl.snapshot_state(),
+            before,
+            "no candidate state escaped"
+        );
+        handle
+            .mark_pending_succeeded("alpha".into(), pending.pending_task_sequence.unwrap(), next)
+            .unwrap();
+        assert!(
+            handle
+                .retire_installed_surface("alpha".into(), first, 24)
+                .is_err()
+        );
+        let (sequence, applied) = handle
+            .retire_installed_surface("alpha".into(), next, 25)
+            .unwrap();
+        assert_eq!(sequence, next + 1);
+        assert!(applied.effects.iter().any(|effect| matches!(effect, ExternalToolSurfaceEffect::StageRecorded { staged_intent_sequence, .. } if *staged_intent_sequence == sequence)));
+        let removing = handle.surface_snapshot("alpha").expect("draining");
+        assert_eq!(
+            removing.base_state,
+            Some(ExternalToolSurfaceBaseState::Removing)
+        );
+        assert_eq!(removing.staged_op, ExternalToolSurfaceStagedOp::None);
     }
 
     #[test]

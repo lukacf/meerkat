@@ -1335,7 +1335,7 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
                 .await
                 .unwrap()
                 .grants,
-            [issued]
+            std::slice::from_ref(&issued)
         );
         assert!(
             machine
@@ -1345,6 +1345,107 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
                 .grants
                 .is_empty()
         );
+
+        let attached = if let Ok(receipt) = attached {
+            use meerkat_runtime::tool_grant::{ToolGrantRequest, ToolGrantRevocation};
+            let retire = || owner.try_retire_live_mcp_server(&session, receipt.attempt.clone());
+            let held = runtime
+                .mob_runtime()
+                .session_service()
+                .unwrap()
+                .acquire_runtime_turn_finalization_guard(&session)
+                .await
+                .unwrap();
+            assert_eq!(retire().await, Err(LiveMcpAttachError::Busy));
+            drop(held);
+
+            let denied = Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Denied));
+            assert_eq!(retire().await, denied, "member grant remains");
+            let session_grant = machine
+                .grant_tool(
+                    ToolGrantRequest {
+                        subject: ToolGrantSubject::session(session.clone()),
+                        target: issued.record.target.clone(),
+                        issuer: ToolGrantIssuer::operator(),
+                        reason: None,
+                        window: ToolGrantWindow::For(Duration::from_mins(10)),
+                        run_scope: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            machine
+                .revoke_tool_grant(&issued.record.grant_id, ToolGrantRevocation::default())
+                .await
+                .unwrap();
+            assert_eq!(retire().await, denied, "session grant remains");
+            assert!(matches!(
+                receipt.attempt.observe("lookup").await,
+                McpAttachmentReadiness::Usable { .. }
+            ));
+            machine
+                .revoke_tool_grant(
+                    &session_grant.record.grant_id,
+                    ToolGrantRevocation::default(),
+                )
+                .await
+                .unwrap();
+            retire().await.expect("both grants ended");
+            assert_eq!(
+                receipt.attempt.observe("lookup").await,
+                McpAttachmentReadiness::Superseded
+            );
+            assert!(
+                !machine
+                    .tool_grant_gate(&session)
+                    .await
+                    .unwrap()
+                    .attached_servers
+                    .contains("tools")
+            );
+            assert_eq!(
+                handle.resolve_bridge_session_id(&member).await.as_ref(),
+                Some(&session)
+            );
+
+            // A later review of this same descriptor starts a new attempt.
+            // Even after the new grant ends, the old receipt cannot target it.
+            let renewal = handle
+                .grant_member_tool(
+                    &member,
+                    meerkat_mob::MemberToolGrant {
+                        target: issued.record.target,
+                        issuer: ToolGrantIssuer::operator(),
+                        reason: None,
+                        window: ToolGrantWindow::For(Duration::from_mins(10)),
+                        run_scope: None,
+                    },
+                    Some(&session),
+                )
+                .await
+                .unwrap();
+            let next = attach().await.unwrap();
+            let ready = next.attempt.wait("lookup", Duration::from_secs(40)).await;
+            assert!(
+                matches!(ready, McpAttachmentReadiness::Usable { .. }),
+                "{ready:?}"
+            );
+            machine
+                .revoke_tool_grant(&renewal.record.grant_id, ToolGrantRevocation::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                retire().await,
+                Err(LiveMcpAttachError::Refused(
+                    McpAttachmentRefusal::NotCurrent
+                ))
+            );
+            assert_eq!(next.attempt.observe("lookup").await, ready);
+            Some(next)
+        } else {
+            None
+        };
 
         // A fresh worker actor must never let the predecessor's handle report
         // readiness or redirect a late attachment to the successor.
@@ -1357,7 +1458,23 @@ async fn a_gated_member_keeps_attachment_separate_from_its_tool_grant() {
                 McpAttachmentRefusal::NotCurrent
             ))
         );
-        if let Ok(receipt) = attached {
+        if let Some(receipt) = attached {
+            assert_eq!(
+                owner
+                    .try_retire_live_mcp_server(&session, receipt.attempt.clone())
+                    .await,
+                Err(LiveMcpAttachError::Refused(
+                    McpAttachmentRefusal::NotCurrent
+                ))
+            );
+            assert_eq!(
+                owner
+                    .try_retire_live_mcp_server(&replacement, receipt.attempt.clone())
+                    .await,
+                Err(LiveMcpAttachError::Refused(
+                    McpAttachmentRefusal::NotCurrent
+                ))
+            );
             assert_eq!(
                 receipt.attempt.observe("lookup").await,
                 McpAttachmentReadiness::NotCurrent

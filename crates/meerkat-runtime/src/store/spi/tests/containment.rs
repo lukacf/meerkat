@@ -956,6 +956,42 @@ async fn a_quarantined_tool_grant_scope_refuses_its_load_and_is_left_out_of_ever
     );
 }
 
+/// An SPI writer's local locks cannot exclude another writer after lease
+/// takeover. Even a live lease and an empty grant list cannot prove absence
+/// through retirement. Normal grant issuance and admission remain available.
+#[tokio::test]
+async fn spi_refuses_retirement_even_with_a_live_writer_and_no_grants() {
+    use meerkat_core::mcp_attachment::McpAttachmentRefusal;
+    use meerkat_core::tool_grant::ToolGrantSubject;
+    use meerkat_core::types::SessionId;
+
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    assert!(realm.lease_is_live());
+    let subject = ToolGrantSubject::session(SessionId::new());
+    let key = subject.key();
+    assert!(matches!(
+        store.fence_tool_grants(&[key.as_str().to_owned()]).await,
+        Err(RuntimeStoreError::Unsupported(method)) if method == "fence_tool_grants"
+    ));
+    let service = crate::tool_grant::ToolGrantService::new(Arc::new(store));
+    let subjects = [key];
+    assert!(matches!(
+        service
+            .hold_ungranted_mcp_server(&subjects, "tools", &Default::default())
+            .await,
+        Err(McpAttachmentRefusal::Unavailable)
+    ));
+    service
+        .grant(grant_of(&subject, "lookup"))
+        .await
+        .expect("ordinary grant");
+    service
+        .admit_call(&subjects, call_of("lookup"))
+        .await
+        .expect("ordinary call");
+}
+
 /// A grant of the session's `tool`, for an hour.
 fn grant_of(
     subject: &meerkat_core::tool_grant::ToolGrantSubject,

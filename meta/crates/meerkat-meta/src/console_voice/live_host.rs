@@ -299,7 +299,7 @@ impl ConsoleVoiceController {
             InstantConnectMode::Automatic => Some(InstantBook::automatic()),
             #[cfg(test)]
             InstantConnectMode::SignedWebhook if summary_override.is_some() => {
-                Some(InstantBook::for_test())
+                Some(InstantBook::for_test()?)
             }
             InstantConnectMode::SignedWebhook => Some(InstantBook::configured()?),
         };

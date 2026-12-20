@@ -153,13 +153,17 @@ impl<T> Preview<T> {
         now.duration_since(self.received) >= INVENTORY_TTL
     }
 
+    fn retained(&self, id: Uuid, url: &str, endpoint: impl Fn(&T) -> &str) -> Option<&T> {
+        (self.id == id && endpoint(&self.inventory) == url).then_some(&self.inventory)
+    }
+
     fn take(
         slot: &mut Option<Self>,
         id: Uuid,
         url: &str,
         endpoint: impl Fn(&T) -> &str,
     ) -> Result<Self> {
-        slot.take_if(|preview| preview.id == id && endpoint(&preview.inventory) == url)
+        slot.take_if(|preview| preview.retained(id, url, endpoint).is_some())
             .ok_or(MISSING_INVENTORY)
     }
 }
@@ -303,6 +307,39 @@ impl Window {
         Ok(result)
     }
 
+    // A Finder question borrows the current listing. Only an explicit
+    // inspection consumes it, and neither action renews its deadline.
+    pub(super) fn inventory(&mut self, inventory_id: Uuid, url: &str) -> Result<&PublicInventory> {
+        self.refresh(Instant::now());
+        let inventory = self
+            .inventory
+            .as_ref()
+            .and_then(|p| p.retained(inventory_id, url, PublicInventory::endpoint))
+            .ok_or(MISSING_INVENTORY)?;
+        listed(&self.registry.listings()?, url)?;
+        Ok(inventory)
+    }
+
+    pub(super) fn inspection(
+        &mut self,
+        inventory_id: Uuid,
+        url: &str,
+        operation: &Id,
+        definition_sha256: &str,
+    ) -> Result<(&Id, &PublicInspection)> {
+        self.refresh(Instant::now());
+        let (selected, inspection) = self
+            .inspected
+            .as_ref()
+            .and_then(|p| p.retained(inventory_id, url, |(_, inspection)| inspection.endpoint()))
+            .ok_or(MISSING_INSPECTION)?;
+        if selected != operation || inspection.definition_digest().as_str() != definition_sha256 {
+            return Err(MISSING_INSPECTION);
+        }
+        listed(&self.registry.listings()?, inspection.endpoint())?;
+        Ok((selected, inspection))
+    }
+
     /// Repeat at review and confirmation. The caller owns comparing the
     /// reviewed route and applying it under the current host's authority.
     pub(super) fn validate_live(
@@ -313,17 +350,8 @@ impl Window {
         definition_sha256: &str,
         inputs: LiveInputs<'_>,
     ) -> Result<Value> {
-        self.refresh(Instant::now());
-        let preview = self.inspected.as_ref().ok_or(MISSING_INSPECTION)?;
-        let (selected, inspection) = &preview.inventory;
-        if preview.id != inventory_id
-            || inspection.endpoint() != url
-            || selected != operation
-            || inspection.definition_digest().as_str() != definition_sha256
-        {
-            return Err(MISSING_INSPECTION);
-        }
-        listed(&self.registry.listings()?, inspection.endpoint())?;
+        let (selected, inspection) =
+            self.inspection(inventory_id, url, operation, definition_sha256)?;
         let (arguments, limit) = live_inputs(inputs.arguments_json, inputs.result_kib)?;
         inspection
             .check_search(&arguments, inputs.public_search)
@@ -439,6 +467,29 @@ mod tests {
             Preview::take(&mut slot, id, URL, String::as_str).err(),
             Some(MISSING_INVENTORY)
         );
+    }
+
+    #[test]
+    fn borrowing_a_listing_for_finder_leaves_its_original_deadline_and_inspection_intact() {
+        let now = Instant::now();
+        let preview = Preview::new(now, URL.to_owned());
+        let id = preview.id;
+        assert!(
+            preview
+                .retained(Uuid::new_v4(), URL, String::as_str)
+                .is_none()
+        );
+        assert!(
+            preview
+                .retained(id, "https://example.org/other", String::as_str)
+                .is_none()
+        );
+        for _ in 0..2 {
+            assert_eq!(preview.retained(id, URL, String::as_str).unwrap(), URL);
+        }
+        let selected = Preview::take(&mut Some(preview), id, URL, String::as_str).unwrap();
+        assert_eq!(selected.received, now);
+        assert!(selected.expired(now + INVENTORY_TTL));
     }
 
     #[test]

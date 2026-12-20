@@ -1,7 +1,7 @@
 //! Private, single-selection operator review. The browser submits choices,
 //! never a destination document, state path, adapter name or grant.
 mod additions;
-mod finder;
+pub(crate) mod finder;
 pub(crate) mod package;
 mod sources;
 use additions::Addition;

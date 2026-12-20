@@ -4,7 +4,7 @@ import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicS
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
 import { Arguments, LiveAccount, PublicSearch, ReadNames, ReadOnlyCheck, Registry, ResultLimit } from "./colony-services.jsx";
-import { visibleJson } from "./colony-finder.jsx";
+import { finderAvailable, LiveFinder, visibleJson } from "./colony-finder.jsx";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { accessOperations, accessRequestRead, accountOperations, accountPhases, buildSelection, canViewResults, checkedBuildReview, checkedControls,
   checkedInstallation, checkedPackageSelection, configuredRead, checkedPublicReads, checkedReview, checkedRevisionReview, checkedRunInputs, checkedRunResults, checkedRunStatus, runSource, sameRunWorkflow, dailyReview, grantWindows, liveAccounts, nextRunAt, publicationOptions,
@@ -194,7 +194,7 @@ function ListingDeadline() {
     received the tool list, or sooner if the registry resets. Inspecting the tool does not restart the clock.</p>;
 }
 
-function LiveRead({ scope, definition, run, installed, canSearch }) {
+function LiveRead({ scope, definition, run, installed, canSearch, finder, previousRequest }) {
   const [search, setSearch] = useState();
   const [rows, setRows] = useState([]);
   const [limit, setLimit] = useState("16");
@@ -232,6 +232,9 @@ function LiveRead({ scope, definition, run, installed, canSearch }) {
     <h4>{installed ? "Add an installed read" : "Add a public read"} without stopping</h4>
     <LiveReadNotice />
     {!installed && <ListingDeadline />}
+    {finder && !search && <LiveFinder finder={finder} publicSearch={scope.public_search} previousRequest={previousRequest}
+      draft={{ url, operation, inspection: definition, args: rows, confirmed }}
+      change={({ args }) => { setRows(args); setConfirmed(false); }} />}
     <Arguments rows={rows} searching={!!search} required={!search && !rows.length && required}
       change={next => { setRows(next); setConfirmed(false); }} />
     {canSearch && <PublicSearch search={search} full={rows.length === 16}
@@ -245,11 +248,12 @@ function LiveRead({ scope, definition, run, installed, canSearch }) {
 
 // A preview belongs only to the open listing. Neither this definition nor
 // the confirmation crosses a stop or a new inspection.
-function PublicPreview({ url, scope }) {
-  const { inventoryId, live, canSearch, run } = React.useContext(RunningRegistry);
+function PublicPreview({ url, scope, previousRequest }) {
+  const { inventoryId, live, canSearch, run, finder } = React.useContext(RunningRegistry);
   const [permission, setPermission] = useState("");
   const [listing, setListing] = useState(null);
   const [operation, setOperation] = useState("");
+  const [finderRequest, setFinderRequest] = useState();
   const [definition, setDefinition] = useState(null);
   const domain = endpointHost(url);
   if (!domain) return null;
@@ -259,6 +263,7 @@ function PublicPreview({ url, scope }) {
     setPermission("");
     setListing(null);
     setOperation("");
+    setFinderRequest(undefined);
     setDefinition(null);
     run({ action: "discover", url, confirm }, reply => {
       const names = reply?.operations;
@@ -286,7 +291,11 @@ function PublicPreview({ url, scope }) {
     <Field label={`Type ${confirm} to allow this connection`} value={permission} onChange={setPermission} />
     <Action disabled={permission !== confirm} onClick={discover}>List tools at {domain}</Action>
     {listing && listing.id === inventoryId && <>
-      <Field label="Operation reported by the server" value={operation} onChange={setOperation}>
+      <LiveFinder finder={finder} draft={{ url, operation, permission }} listed={listing.operations}
+        publicSearch={scope.public_search} previousRequest={previousRequest}
+        change={choice => { setOperation(choice.operation); setFinderRequest(choice.finderRequest); }} />
+      <Field label="Operation reported by the server" value={operation}
+        onChange={name => { setOperation(name); setFinderRequest(undefined); }}>
         <option value="">Choose an operation…</option>
         {listing.operations.map(name => <option key={name} value={name}>{name}</option>)}
       </Field>
@@ -296,7 +305,8 @@ function PublicPreview({ url, scope }) {
       <p>Untrusted service description and inputs for <bdi>{operation}</bdi></p>
       <pre>{visibleJson(JSON.stringify({ description: definition.description, input_schema: definition.input_schema }, null, 2))}</pre>
       <p>Definition SHA-256 <code>{definition.definition_sha256}</code></p>
-      {live ? <LiveRead scope={scope} definition={definition} run={run} canSearch={canSearch} /> :
+      {live ? <LiveRead scope={scope} definition={definition} run={run} canSearch={canSearch}
+        finder={finder} previousRequest={finderRequest ?? previousRequest} /> :
         <p>Only the address carries over. After stopping, list the tools again and review the current definition before adding a read.</p>}
     </>}
   </details>;
@@ -332,6 +342,8 @@ function LivePackage({ selected, scope, lead, lookup }) {
 
 function RunningSource({ scope, disabled, lookup, lead, keep }) {
   const [search, setSearch] = useState({});
+  const registry = search.scope === scope ? search.registry : undefined;
+  const update = registry => setSearch({ scope, registry });
   // A scope may appear in multiple workflow results and in the plan. Only
   // the exact editor that started the active selection may use its receipt.
   const [selected, setSelected] = useState(null);
@@ -348,13 +360,17 @@ function RunningSource({ scope, disabled, lookup, lead, keep }) {
         <Action onClick={() => keep(null)}>Remove package</Action>
       </> : lead ? <>
         <p>Kept for setup · Unverified address for <bdi>{lead.name}</bdi> · <code>{lead.endpoint}</code></p>
-        {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} scope={scope} />}
+        {lookup.preview && <PublicPreview key={lead.endpoint} url={lead.endpoint} scope={scope}
+          previousRequest={registry?.finderRequest} />}
         <Action onClick={() => keep(null)}>Remove address</Action>
-      </> : registryCount(lookup.remaining) &&
+      </> : registryCount(lookup.remaining) && <>
+        {/* Searches retain the Finder request. A manual edit drops it, so
+            another suggestion can replace only a Finder-supplied keyword. */}
+        {lookup.remaining > 0 && (!registry?.keyword || registry.finderRequest) &&
+          <LiveFinder finder={lookup.finder} publicSearch={scope.public_search} change={update} />}
         <Registry running live={lookup.live} livePackages={lookup.livePackages} signIn={!!lookup.accounts} canStop={lookup.canStop}
-          registry={search.scope === scope ? search.registry : undefined}
-          update={registry => setSearch({ scope, registry })} select={keep}
-          run={lookup.run} remaining={lookup.remaining} />}
+          registry={registry} update={update} select={keep} run={lookup.run} remaining={lookup.remaining} />
+      </>}
       {lookup.accounts && !lead?.archive_url && <LiveAccount key={JSON.stringify([lookup.accounts, lead?.endpoint])}
         scope={scope} services={lookup.accounts} endpoint={lead?.endpoint} run={lookup.run} />}
       {lookup.livePackages && !lead?.endpoint && <>
@@ -378,7 +394,9 @@ function ReadSetup({ scope, disabled, onPrepareRead, kind = "setup", origin, rep
     {suggested && public_search && <>
       <p>Suggested public search · Untrusted model text</p>
       <pre><bdi>{public_search}</bdi></pre>
-      <p>Check for private details before sharing. Nothing has been sent to Finder.</p>
+      <p>Check for private details before sharing. {lookup?.finder
+        ? "Review the exact public request before sending it to Finder."
+        : "Nothing has been sent to Finder."}</p>
     </>}
     {suggested && <SetupNotice canPrepare={!!onPrepareRead} />}
     {lookup && <RunningSource key={key} scope={scope} disabled={disabled} lookup={lookup}
@@ -596,7 +614,7 @@ function ManualRead({ identity, controls, disabled, onPrepareRead }) {
     <fieldset disabled={disabled}>
       <ReadNames names={names} change={change} />
       {conflict && <p role="alert">{conflict}</p>}
-      {valid && lookup && <RunningSource key={JSON.stringify(names)} scope={draft} disabled={disabled}
+      {valid && lookup && <RunningSource key={JSON.stringify(draft)} scope={draft} disabled={disabled}
         lookup={lookup} lead={lead} keep={keep} />}
       <SetupNotice canPrepare={!!onPrepareRead} />
       {onPrepareRead && <button type="button" className="setup-action" disabled={disabled || !valid}
@@ -1052,6 +1070,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   const [kept, setKept] = useState(() => new Map());
   // A new list retires the previous list and any inspected definition.
   const [inventoryId, setInventoryId] = useState(null);
+  const [finderReview, setFinderReview] = useState(null);
   const [packageSelection, setPackageSelection] = useState(null);
   function keep(key, item, runId) {
     setKept(current => {
@@ -1100,6 +1119,20 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     let receivedDecision = false;
     const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
+    const finding = action.startsWith("finder_");
+    const asking = action === "finder_query";
+    if (finding) {
+      if (!finder) return;
+      if (asking) {
+        if (!finderReview || command.review_id !== finderReview.review_id || command.confirm !== "find") return;
+      } else {
+        if (!finder.models.includes(command.model)) return;
+        if (action === "finder_preview") {
+          if (command.mode !== "keywords") return;
+        } else if (!["finder_select", "finder_draft"].includes(action) ||
+            !inventoryId || command.inventory_id !== inventoryId) return;
+      }
+    }
     const packageStep = Object.hasOwn(packageSteps, action);
     const addingInstalled = action === "add_installed_read";
     const addingAccount = action === "add_account_read";
@@ -1113,6 +1146,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     if ((addingInstalled || action === "inspect_package" || action === "preview_package_listing") &&
         (!packageSelection || command.selection_id !== packageSelection.selection_id)) return;
     locked.current = true;
+    // The editor also retains this exact object. A new host command, even
+    // a failed query, must not leave a previous Send button available.
+    setFinderReview(null);
     // A comparison is scoped to the open preview. Preserve its run (including
     // a run found by ID) and return only the validated receipt projection.
     const comparing = action === "public_read_fingerprints";
@@ -1123,7 +1159,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       "publish", "revise_build", "confirm", "cancel"].includes(action)) setPackageSelection(null);
     // Leave the live editor mounted until a matching host offer arrives.
     // A rejected argument can be corrected against the same inspection.
-    if (!comparing && !checkingInstallation && !previewing && !lookupAccount && !packageStep && !addingRead && action !== "registry") {
+    if (!finding && !comparing && !checkingInstallation && !previewing && !lookupAccount && !packageStep && !addingRead && action !== "registry") {
       if (!["controls", "run_results", "run_status"].includes(action)) setKept(new Map());
       if (action === "run_results") {
         setKept(current => new Map([...current].filter(([, row]) => !row.runId || row.runId === command.run_id)));
@@ -1135,6 +1171,20 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     setError("");
     setMessage("");
     try {
+      if (finding) {
+        setProgress(asking ? "Asking the selected model…" : "Checking the public Finder request…");
+        const reply = await request(command);
+        if (!panel.current) return;
+        if (asking) selection(reply);
+        else {
+          if (!validInventoryId(reply?.finder?.review_id)) throw new Error();
+          // Even identical host replies belong to distinct editor requests.
+          const question = { ...reply.finder };
+          selection({ ...reply, finder: question });
+          setFinderReview(question);
+        }
+        return;
+      }
       if (lookupAccount) {
         setProgress("Complete temporary sign-in in the provider’s browser window…");
         const result = await request(command);
@@ -1304,6 +1354,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       if (!registryCount(next.registry_remaining)) setKept(new Map());
       setControls(next);
     } catch (failure) {
+      if (finding) {
+        setError(asking
+          ? "Finder returned no usable suggestion. If the listing expired, list the tools again. Review a fresh request or continue manually."
+          : "Could not verify the Finder request. Check the model and public request. If the listing expired, list the tools again.");
+        return;
+      }
       if (packageStep) {
         setError(action === "begin_live_package"
           ? "Could not verify this package selection. Check the member and read, then refresh the colony."
@@ -1392,6 +1448,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
 
   useEffect(() => {
     if (busy) {
+      if (!locked.current) setFinderReview(null);
       setObservation(null);
       setInstallation(null);
     }
@@ -1489,12 +1546,15 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   // Manual package selection does not require a directory search or the
   // ability to stop this revision. Each live source has its own host flag.
   const live = controls?.preview_public === true && controls.live_public_reads === true;
+  const finder = live && finderAvailable(controls) && {
+    models: controls.finder_models, providers: controls.finder_providers, inventoryId, run: perform, finderReview,
+  };
   const livePackages = controls?.live_installed_reads === true;
   const accounts = liveAccounts(controls);
   const registry = accounts || livePackages || ((onPrepareRead || live) && registryCount(controls?.registry_remaining))
     ? { accounts, remaining: controls.registry_remaining, preview: controls.preview_public === true,
       live, livePackages, canSearch: controls.live_public_search === true, canStop: !!onPrepareRead,
-      inventoryId, run: perform, kept, keep,
+      inventoryId, run: perform, kept, keep, finder,
       selected: packageSelection, closePackage: () => setPackageSelection(null) } : null;
   return <RunningRegistry.Provider value={registry}>
     {reviews}{renderBackground?.(controls)}

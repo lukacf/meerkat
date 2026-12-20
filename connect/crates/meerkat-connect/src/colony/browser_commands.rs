@@ -4,6 +4,7 @@
 //! the original pending approval that Meta holds for its exact bytes.
 
 mod accounts;
+mod finder;
 mod live;
 mod packages;
 pub(super) use live::refresh_reads;
@@ -44,6 +45,30 @@ const UNCONFIRMED: &str =
 pub(super) enum Request {
     Controls {},
     Registry(Search),
+    FinderPreview {
+        model: String,
+        #[serde(deserialize_with = "finder::keywords")]
+        mode: crate::startup_review::finder::Mode,
+        need: String,
+    },
+    FinderSelect {
+        model: String,
+        need: String,
+        url: String,
+        inventory_id: Uuid,
+    },
+    FinderDraft {
+        model: String,
+        need: String,
+        url: String,
+        operation: super::Id,
+        definition_sha256: super::ContentDigest,
+        inventory_id: Uuid,
+    },
+    FinderQuery {
+        review_id: Uuid,
+        confirm: String,
+    },
     Discover {
         url: String,
         confirm: String,
@@ -179,6 +204,7 @@ pub(super) struct Host<'a> {
 #[derive(Default)]
 pub(super) struct Commands {
     pending: Option<Pending>,
+    question: Option<Box<finder::Pending>>,
     registry: Window,
     packages: packages::Packages,
     publication: Option<Box<publication::Holding>>,
@@ -267,6 +293,7 @@ impl Commands {
     ) -> Result<Value> {
         let action = serde_json::from_str(command)
             .map_err(|_| "Unknown colony command or invalid fields.")?;
+        self.question = None;
         host.check()?;
         if self.registry(host.review).is_none() || !packages::available(host.review) {
             return Err(STALE);
@@ -319,6 +346,22 @@ impl Commands {
     }
 
     pub(super) async fn execute(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
+        // Read-only refreshes can run in another tab. Changing the selection
+        // or starting any other review invalidates an unsent question.
+        if !matches!(
+            request,
+            Request::Controls {}
+                | Request::CheckInstallation { .. }
+                | Request::RecentPublicReads { .. }
+                | Request::PublicReadFingerprints { .. }
+                | Request::RunStatus { .. }
+                | Request::RunResults { .. }
+                | Request::RunInputs(_)
+                | Request::Delivery(_)
+                | Request::FinderQuery { .. }
+        ) {
+            self.question = None;
+        }
         match request {
             Request::CheckInstallation { identity, tool } => {
                 host.check()?;
@@ -380,11 +423,16 @@ impl Commands {
                 host.check()?;
                 let mut controls = host.controls().await?;
                 self.registry_controls(host.review, &mut controls);
+                self.finder_controls(host, &mut controls);
                 if self.review_available() {
                     accounts::controls(host, &mut controls);
                 }
                 Ok(controls)
             }
+            Request::FinderPreview { .. }
+            | Request::FinderSelect { .. }
+            | Request::FinderDraft { .. }
+            | Request::FinderQuery { .. } => Box::pin(self.finder(request, host)).await,
             Request::LookupAccount { url, confirm } => {
                 host.check()?;
                 if !self.review_available() {

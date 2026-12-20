@@ -123,8 +123,20 @@ function hostedAddress(endpoint, source) {
       !label.endsWith("-") && !label.startsWith("xn--"));
 }
 
+function validKeywords(terms) {
+  return Array.isArray(terms) && terms.length >= 1 && terms.length <= 3 && new Set(terms).size === terms.length &&
+    terms.every(term => registryKeyword(term) && term === term.toLowerCase());
+}
+
 function checkResult(result, mode, task) {
   const unusable = "No usable suggestion. Try another public description or choose a source below.";
+  if (task?.live) {
+    // Live suggestions have one destination. Refuse mixed replies, including
+    // a keyword alongside a lead or public arguments alongside a listing.
+    if (Object.keys(result ?? {}).length !== 1) throw new Error(unusable);
+    if (mode === "keywords" && !validKeywords(result.keywords)) throw new Error(unusable);
+    if (mode === "select" && Object.keys(result.lead ?? {}).length !== 5) throw new Error(unusable);
+  }
   if (mode === "packages") {
     if (visible(result?.finder_error) && Object.keys(result).length === 1) throw new Error(result.finder_error);
     if (validRegistryPackage(result?.package) && Object.keys(result).length === 2 &&
@@ -143,9 +155,7 @@ function checkResult(result, mode, task) {
     if ((mode === "web" || (!hosted && mode === "suggest")) && Object.keys(result).length === 1 &&
         service && typeof service === "object" && !Array.isArray(service) && Object.keys(service).length === (hosted ? 5 : 4) &&
         [service.provider, service.source, service.rationale].every(visible) && endpointHost(service.source) &&
-        (!hosted || hostedAddress(service.endpoint, service.source)) &&
-        Array.isArray(terms) && terms.length >= 1 && terms.length <= 3 && new Set(terms).size === terms.length &&
-        terms.every(term => registryKeyword(term) && term === term.toLowerCase())) return result;
+        (!hosted || hostedAddress(service.endpoint, service.source)) && validKeywords(terms)) return result;
     throw new Error(unusable);
   }
   if (visible(result?.finder_error)) throw new Error(result.finder_error);
@@ -273,7 +283,14 @@ function PackageSuggestion({ package: item, rationale, change, finderRequest }) 
   </section>;
 }
 
-function ReadSuggestion({ lead, values, rows, change, finderRequest }) {
+function ReadSuggestion({ keywords, lead, values, rows, change, finderRequest }) {
+  if (keywords) return <section aria-label="Suggested keywords">
+    <h4>Unverified keywords</h4>
+    <p>Copy one keyword into the registry form. You can edit it before deciding whether to search.</p>
+    <ul>{keywords.map(keyword => <li key={keyword}>
+      <Action onClick={() => change({ keyword, fromFinder: true, finderRequest })}>Copy “{keyword}” to registry search</Action>
+    </li>)}</ul>
+  </section>;
   if (lead) return <section aria-label="Suggested operation">
     <h4>Unverified operation · <code><bdi>{lead.operation}</bdi></code></h4>
     <p><bdi>{lead.rationale}</bdi></p>
@@ -294,6 +311,7 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
   const [mode, setMode] = useState(task?.mode ?? "");
   const [need, setNeed] = useState("");
   const requestField = useRef(null);
+  const revision = useRef(0);
   const [previewed, setReview] = useState(null);
   // Only the form that received this exact preview may send it.
   const review = previewed === finderReview ? previewed : null;
@@ -306,6 +324,7 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
 
   function edit(setValue) {
     return value => {
+      revision.current++;
       setReview(null);
       setResult(null);
       setValue(value);
@@ -314,36 +333,40 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
 
   function preview() {
     if (!valid) return;
+    const current = ++revision.current;
     setResult(null);
     const command = task?.command ?? { action: "finder_preview", mode };
     run({ ...command, model, need }, response => {
+      if (current !== revision.current) return;
       const expected = { model, provider, mode, need, ...task?.shared };
       if (mode === "draft") expected.definition_sha256 = command.definition_sha256;
       if (mode === "installed_draft") expected.receipt_sha256 = command.receipt_sha256;
-      if ((mode === "packages" || mode === "installed_draft") && Object.keys(response ?? {}).length !== 1)
-        throw new Error("The host returned a different Finder request. Review the package details again.");
+      if (task && Object.keys(response ?? {}).length !== 1)
+        throw new Error("The host returned a different Finder request. Check the request details again.");
       setReview(checkRequest(response?.finder, expected));
     });
   }
 
   function send() {
     if (!review || !valid) return;
+    const current = ++revision.current;
     setReview(null);
-    run({ action: "finder_query", review_id: review.review_id, confirm: "find" },
-      response => setResult({ ...checkResult(response, mode, task), finderRequest: review.need }));
+    run({ action: "finder_query", review_id: review.review_id, confirm: "find" }, response => {
+      if (current === revision.current) setResult({ ...checkResult(response, mode, task), finderRequest: review.need });
+    });
   }
 
-  const offered = task ? previousRequest : publicSearch;
+  const offered = previousRequest ?? publicSearch;
   return <>
     <p>Describe the read in public terms. Keep team details, private names, account IDs and credentials out.
       Finder only suggests options. You review service access separately.</p>
     {!need && offered && <>
-      <p>{task ? "Previous public request for this read" : "Unverified member suggestion. Check for private details before sending."}</p>
+      <p>{previousRequest ? "Previous public request for this read" : "Unverified member suggestion. Check for private details before sending."}</p>
       <pre><bdi>{offered}</bdi></pre>
       <Action onClick={() => {
         edit(setNeed)(offered);
         requestField.current.focus();
-      }}>{task ? "Reuse public request" : "Copy to public request"}</Action>
+      }}>{previousRequest ? "Reuse public request" : "Copy to public request"}</Action>
     </>}
     <Field ref={requestField} label="Public request" value={need} onChange={edit(setNeed)}
       placeholder={drafting ? "Station ZRH, next 5 departures" : "Find a public train timetable for Switzerland"} maxLength={256} />
@@ -363,7 +386,7 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
       <h4>Review the public request</h4>
       <p><bdi>{review.provider}</bdi> · <bdi>{review.model}</bdi> · {route.label}</p>
       <pre><bdi>{review.need}</bdi></pre>
-      {task && <>
+      {task && mode !== "keywords" && <>
         <p>{mode === "packages" ? "Unverified public registry records sent with your request"
           : mode === "installed_draft" ? "Untrusted package data sent with your request"
           : "Untrusted server data sent with your request"}</p>
@@ -376,6 +399,7 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
         </> : <pre>{visibleJson(JSON.stringify(task.shared, null, 2))}</pre>}
       </>}
       <p>{route.notice} Provider charges may apply.</p>
+      {task?.live && <p>This request expires within five minutes. Sending it won’t search the registry, run a tool or grant access.</p>}
       <div className="portable-export-actions">
         <Action onClick={() => setReview(null)}>Cancel request</Action>
         <Action primary onClick={send}>{route.send ?? "Send to model"}</Action>
@@ -389,8 +413,25 @@ function FinderForm({ models, providers, run, finderReview, task, change, public
 export function finderAvailable(services) {
   const { finder_models: models, finder_providers: providers } = services;
   return !services.interrupted && !services.addition?.retry_sha256 &&
-    Array.isArray(models) && models.length > 0 && !!providers &&
+    Array.isArray(models) && models.length > 0 && new Set(models).size === models.length &&
+    !!providers && typeof providers === "object" && !Array.isArray(providers) &&
     models.every(id => visible(id) && Object.hasOwn(providers, id) && visible(providers[id]));
+}
+
+// A running editor has exactly one task at a time. The listing handle binds
+// the host's snapshot without adding it to the model disclosure.
+export function LiveFinder({ finder, draft, listed, change, publicSearch, previousRequest }) {
+  if (!finder) return null;
+  const { models, providers, inventoryId, run, finderReview } = finder;
+  const task = draft ? readTask(draft, listed) : {
+    ...modes.keywords, mode: "keywords", command: { action: "finder_preview", mode: "keywords" },
+  };
+  if (!task) return null;
+  task.live = true;
+  if (draft) task.command.inventory_id = inventoryId;
+  const key = JSON.stringify([models.map(id => [id, providers[id]]), task, draft?.permission, publicSearch, previousRequest]);
+  return <FinderPanel key={key} task={task} models={models} providers={providers} run={run}
+    finderReview={finderReview} change={change} publicSearch={publicSearch} previousRequest={previousRequest} />;
 }
 
 export function ColonyFinder({ services, run, finderReview, drafts, transfer, draft, listed, change, requestedRead, packageSearch }) {

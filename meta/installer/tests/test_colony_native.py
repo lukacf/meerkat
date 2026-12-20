@@ -4,7 +4,9 @@ Exercise the native planner, detached host, Meta runtime and Core calendar.
 The default test submits no turn. MEERKAT_TEST_COLONY_LIVE_PREVIEW=1 opts
 into a running registry lookup, a public Microsoft Learn tool listing and
 an operator-reviewed read that survives restart. It sends no model request
-and calls no listed tool.
+and calls no listed tool. When the running host offers Finder, the preview
+also checks that a listing cannot disclose a different operation, and a
+stale confirmation cannot be used after inspecting the listing.
 MEERKAT_TEST_COLONY_LIVE_CONFIG opts into
 one real two-member workflow against the supplied host configuration.
 MEERKAT_TEST_COLONY_LIVE_PUBLIC_READ=1 with that config adds a second
@@ -1530,12 +1532,36 @@ async def _preview_running(client, digest, instance, before, *, call_tool=False)
     assert "error" in await request("discover", url=url, confirm="inspect microsoft.com")
     listing = await request("discover", url=url, confirm=confirm)
     assert listing["url"] == url and operation in listing["operations"]
+    # The same test can exercise a published host from before running Finder.
+    # Never send a model request in the preview-only lane.
+    finder = "finder_models" in before
+    if finder:
+        model = "claude-opus-5-5"
+        assert model in before["finder_models"] and before["finder_providers"][model] == "anthropic"
+        ask = {"need": "Find Microsoft Learn documentation", "model": model}
+        offered = (await request("finder_preview", **ask, mode="keywords"))["finder"]
+        assert offered == {**ask, "provider": "anthropic", "mode": "keywords", "review_id": offered["review_id"]}
+        select = {**ask, "url": url, "inventory_id": listing["inventory_id"]}
+        assert "error" in await request("finder_select", **{**select, "inventory_id": str(uuid4())})
+        assert "error" in await request("finder_select", **{**select, "url": url + "/other"})
+        question = (await request("finder_select", **select))["finder"]
+        assert question == {**ask, "mode": "select", "url": url, "provider": "anthropic",
+                            "review_id": question["review_id"], "operations": listing["operations"]}
     assert "error" in await request("inspect", url=url, operation=operation, inventory_id=str(uuid4()))
     details = await request("inspect", url=url, operation=operation, inventory_id=listing["inventory_id"])
     assert details["url"] == url and details["operation"] == operation
     assert details["inventory_id"] == listing["inventory_id"]
     assert details["definition_sha256"] == "3a459423980a2de9e2ab05f526450ac53d56a3516cc0747f37f4bc9a16af325a"
     assert "query" in details["input_schema"]["properties"]
+    if finder:
+        assert "error" in await request("finder_query", review_id=question["review_id"], confirm="find")
+        draft = {**select, "operation": operation, "definition_sha256": details["definition_sha256"]}
+        for invalid in ({"inventory_id": str(uuid4())}, {"operation": "other"}, {"definition_sha256": "0" * 64}):
+            assert "error" in await request("finder_draft", **{**draft, **invalid})
+        disclosure = (await request("finder_draft", **draft))["finder"]
+        assert json.loads(disclosure.pop("input_schema_json")) == details["input_schema"]
+        assert disclosure == {**ask, "operation": operation, "definition_sha256": details["definition_sha256"],
+                              "provider": "anthropic", "mode": "draft", "review_id": disclosure["review_id"]}
     # Only the team member and its scoped logical read enter Core's grant review.
     # The destination holds the fixed public call and the inspected tool definition.
     addition = {"inventory_id": listing["inventory_id"], "url": url, "operation": operation,

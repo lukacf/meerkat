@@ -568,6 +568,23 @@ server or package read, [retire the read](#retire-a-read-without-stopping)
 and review a new addition. The new read remains optional. Account reads
 cannot be edited or retired while the colony runs.
 
+**Ask Finder for help while the colony runs**
+
+Choose **Suggest registry keywords** beside a missing read to get started.
+Enter a public description, select a team model and choose **Review Finder
+request**. If a member supplied a search suggestion, check it for private
+details before copying it. Only **Send to model** sends the reviewed
+question to the provider. Copy a suggested keyword into the registry form
+and check it before searching. Web search is off.
+
+For a kept public server, two more questions are available when the host
+supports them. **Help me choose an operation** shares the server address
+and the listed operation names. **Help me draft arguments** shares the
+operation and its input schema after inspection. Review each disclosure
+separately. Check the model’s suggestions before copying them. You still
+decide which service to contact, which read to add and whom to grant access.
+If the listing expires, list the tools again.
+
 **Public server without an account**
 
 1. Keep a server from the registry. Choose **Inspect tools and add a

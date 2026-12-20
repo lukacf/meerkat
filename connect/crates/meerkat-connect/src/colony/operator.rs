@@ -622,6 +622,10 @@ pub(super) struct Review {
     pub live_rows: BTreeMap<String, Value>,
     #[cfg(unix)]
     pub live_revision: usize,
+    // Finder resolves models against the team that this browser host booted.
+    // Live reads change its tool inventory, never the reviewed profiles.
+    #[cfg(unix)]
+    pub finder_team: Option<std::sync::Arc<PortableTeam>>,
     pub roster: Roster,
     #[cfg(unix)]
     pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,

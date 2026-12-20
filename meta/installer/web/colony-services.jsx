@@ -149,7 +149,7 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
       details.current.open = true;
       details.current.querySelector("input").focus();
     }
-  }, [fromFinder]);
+  }, [fromFinder, keyword]);
 
   function choose(value, finderRequest) {
     select(value, finderRequest);

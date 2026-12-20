@@ -708,6 +708,8 @@ async fn serve(
             } else {
                 None
             },
+            #[cfg(unix)]
+            finder_team: inputs.browser().then(|| Arc::new(team)),
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
             managed,

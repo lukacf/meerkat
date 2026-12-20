@@ -20,6 +20,7 @@ Logs are written into the work folder. Any failed check exits non-zero.
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import select
 import signal
@@ -36,7 +37,10 @@ from launchkit.blueprint import starter_blueprint  # noqa: E402
 from launchkit.compiler import generate_package  # noqa: E402
 
 VERSION = public_meta_runtime.VERSION
-TARGET = "x86_64-unknown-linux-gnu"
+TARGETS = {
+    ("Linux", "x86_64"): ("linux", "x86_64-unknown-linux-gnu"),
+    ("Darwin", "arm64"): ("mac", "aarch64-apple-darwin"),
+}
 PLACEHOLDER_KEY = "forge-ci-placeholder-not-a-provider-key"
 PROVIDER_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY")
 
@@ -65,9 +69,9 @@ def run(team, work, name, arguments, timeout):
     return text
 
 
-def export(team):
+def export(team, target="linux"):
     plan = starter_blueprint().model_dump(mode="json")
-    plan["target"] = "linux"
+    plan["target"] = target
     team.mkdir(parents=True)
     for item in generate_package(plan, public_runtime=True):
         path = team / item.path
@@ -75,6 +79,7 @@ def export(team):
         path.write_bytes(item.as_bytes())
         os.chmod(path, item.mode)
     definition = json.loads((team / "deployment.json").read_text())
+    check(definition["target"] == target, f"the exported team targets {target}")
     check(definition["mobkitVersion"] == VERSION, f"the exported team pins Meta {VERSION}")
     return definition
 
@@ -216,10 +221,10 @@ def interrupt_stopped(fields):
     return fields.get("reason") == "sdk_shutdown_handshake" and "signal" not in fields
 
 
-def application_leg(work, team):
+def application_leg(work, team, target):
     """Ordinary application code on the same verified gateways, with no new download."""
     application_team = work / "application-team"
-    definition = export(application_team)
+    definition = export(application_team, target)
     (application_team / "application").mkdir(exist_ok=True)
     (application_team / "application/__init__.py").write_text(APPLICATION)
     binaries = application_team / ".bin"
@@ -246,18 +251,21 @@ def application_leg(work, team):
 
 
 def main():
+    host = platform.system(), platform.machine()
+    check(host in TARGETS, f"supported native runner {host}")
+    target, triple = TARGETS[host]
     work = Path(sys.argv[1]).resolve()
     work.mkdir(parents=True, exist_ok=False)
     os.umask(0o022)
     team = work / "team"
-    definition = export(team)
+    definition = export(team, target)
     team.chmod(0o755)
 
     installed = run(team, work, "install", ["bash", "install.sh", "--non-interactive"], 1200)
     check(f"Successfully installed meerkat-meta-{VERSION}" in installed, f"install.sh installed meerkat-meta {VERSION}")
     for archive in ("meta-rpc-gateway", "meta-gateway"):
-        check(f"Verified SHA-256 for {archive}-{VERSION}-{TARGET}.tar.gz." in installed,
-            f"install.sh verified {archive} against the release checksums")
+        check(f"Verified SHA-256 for {archive}-{VERSION}-{triple}.tar.gz." in installed,
+            f"install.sh verified {archive} for {triple} against the release checksums")
     probe = subprocess.run([str(team / ".venv/bin/python"), "-c",
         "import importlib.metadata as m, importlib.util as u; print(m.version('meerkat-meta'), u.find_spec('meerkat_mobkit') is None)"],
         capture_output=True, text=True, timeout=60)
@@ -279,7 +287,7 @@ def main():
     check('"definition_revision": 1' in revision, "--definition-revision reads revision 1 from the native ledger")
 
     start_until_ready_then_interrupt(team, work, "start", definition)
-    application_leg(work, team)
+    application_leg(work, team, target)
     print(f"PASS: the agent team and its application package ran on the published Meta {VERSION} release.",
         flush=True)
 

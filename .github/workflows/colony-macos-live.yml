@@ -107,9 +107,3 @@ jobs:
           umask 077
           export PYTHON_BIN="$(command -v python3)"
           node meta/installer/tests/colony_macos_live.cjs --paid "$RUNNER_TEMP"/unpacked/*/meta-forge
-      - name: Restore the runner's HTML opener
-        if: always()
-        run: |
-          if [[ -f "$RUNNER_TEMP/colony-opener/previous" ]]; then
-            python3 -IB meta/scripts/colony-macos-live.py restore
-          fi

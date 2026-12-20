@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from meerkat import (
     WORK_REGISTER_REFUSAL_CODES,
     MeerkatClient,
@@ -28,11 +29,13 @@ from meerkat import (
     WorkActorRecord,
     WorkDecisionGrant,
     WorkDecisionInterpretation,
+    WorkDecisionTrace,
     WorkDelegationRead,
     WorkMemberSeat,
     WorkOwnerKey,
     WorkRegisterReadback,
     WorkRulingException,
+    decision_trace_by_id,
     operative_work_rulings,
     parse_work_register_readback,
     parse_work_register_refusal,
@@ -454,6 +457,68 @@ def test_history_refuses_duplicate_ids_across_lists() -> None:
     assert (
         work_ruling_by_id(parse_work_register_readback(data), SECOND_RULING_ID) is None
     )
+
+
+def test_trace_keeps_the_agent_decision_distinct_from_the_discussion() -> None:
+    data = readback()
+    original = data["superseded"][0]["ruling"]
+    original["reason"] = "The audit window closes before the weekend."
+    original["grant"]["source"] = {
+        "kind": "principal",
+        "key": {"kind": "principal", "id": "operator"},
+    }
+    data["proposals"][0]["answers"] = [
+        {
+            "at": "2026-12-01T01:09:10.196750000Z",
+            "by": actor("reviewer", 1),
+            "role": "consulted",
+            "text": "I would wait until Monday.",
+            "interpretation": dict(_READING, quote="Friday"),
+        }
+    ]
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.superseded and snapshot.proposals
+    trace = decision_trace_by_id(snapshot, FIRST_RULING_ID)
+    assert isinstance(trace, WorkDecisionTrace)
+    assert trace.decision is snapshot.superseded[0]
+    assert trace.decision.ruling.decider.party == member_party("chair", 5)
+    assert trace.decision.ruling.grant.source == original["grant"]["source"]
+    assert trace.decision.ruling.reason == original["reason"]
+    assert trace.proposal is snapshot.proposals[0]
+    assert trace.proposal.answers and trace.proposal.answers[0].interpretation
+    assert trace.proposal.answers[0].interpretation.quote == "Friday"
+    current = decision_trace_by_id(snapshot, SECOND_RULING_ID)
+    assert current and current.proposal is snapshot.proposals[1]
+    assert current.decision.ruling.reason is None
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("operative", 0, "inherited_from"), PARENT_RESPONSIBILITY_ID),
+        (("operative", 0, "ruling", "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("proposals", 1, "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("proposals", 1, "state"), "open"),
+        (("proposals", 1, "ruling"), FIRST_RULING_ID),
+        (("proposals", 0, "id"), SECOND_PROPOSAL_ID),
+        (("proposals", 1, "id"), FIRST_PROPOSAL_ID),
+        (("proposals",), None),
+    ],
+)
+def test_trace_omits_an_unproven_source(path: tuple[Any, ...], value: Any) -> None:
+    snapshot = parse_work_register_readback(altered(readback(), path, value))
+    trace = decision_trace_by_id(snapshot, SECOND_RULING_ID)
+    assert snapshot.operative and trace
+    assert trace.decision is snapshot.operative[0]
+    assert trace.proposal is None
+
+
+def test_trace_requires_a_unique_exact_ruling() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["id"] = SECOND_RULING_ID
+    snapshot = parse_work_register_readback(data)
+    assert decision_trace_by_id(snapshot, FIRST_RULING_ID) is None
+    assert decision_trace_by_id(snapshot, SECOND_RULING_ID) is None
 
 
 def test_every_part_the_schema_names_is_read() -> None:

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from itertools import chain
 from typing import Any, cast
 
@@ -455,6 +456,49 @@ def work_ruling_by_id(
                 return None
             found = row
     return found
+
+
+@dataclass(frozen=True)
+class WorkDecisionTrace:
+    """The recorded decision and its proposal when visible in this snapshot."""
+
+    decision: WorkRulingRead
+    proposal: WorkProposal | None = None
+
+
+def decision_trace_by_id(
+    snapshot: WorkRegisterReadback, ruling_id: str
+) -> WorkDecisionTrace | None:
+    """Trace an exact ruling without following replacements or granting authority.
+
+    A missing or ambiguous ruling returns ``None``. Only a unique local proposal
+    that points back to the ruling can supply the discussion. Its answers
+    remain separate from the decider's recorded reason.
+    """
+    decision = work_ruling_by_id(snapshot, ruling_id)
+    if decision is None:
+        return None
+    ruling = decision.ruling
+    if (
+        decision.inherited_from is not None
+        or ruling.responsibility != snapshot.responsibility.id
+    ):
+        return WorkDecisionTrace(decision)
+
+    proposal = None
+    for candidate in snapshot.proposals or ():
+        if candidate.id == ruling.proposal:
+            if proposal is not None:
+                return WorkDecisionTrace(decision)
+            proposal = candidate
+    if (
+        proposal is not None
+        and proposal.state == "ruled"
+        and proposal.responsibility == ruling.responsibility
+        and proposal.ruling == ruling.id
+    ):
+        return WorkDecisionTrace(decision, proposal)
+    return WorkDecisionTrace(decision)
 
 
 def parse_work_register_readback(value: Any) -> WorkRegisterReadback:

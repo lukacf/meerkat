@@ -72,6 +72,8 @@ from .work_orders import (
 )
 from .work_register import (
     WORK_REGISTER_REFUSAL_CODES,
+    WorkDecisionTrace,
+    decision_trace_by_id,
     operative_work_rulings,
     parse_work_register_citation,
     parse_work_register_readback,
@@ -738,6 +740,7 @@ __all__ = [
     "WorkDecisionGrant",
     "WorkDecisionInterpretation",
     "WorkDecisionStrength",
+    "WorkDecisionTrace",
     "WorkDelegationRead",
     "WorkGrantSource",
     "WorkParticipant",
@@ -759,6 +762,7 @@ __all__ = [
     "WorkRulingRead",
     "WorkRulingState",
     "WorkVerdict",
+    "decision_trace_by_id",
     "operative_work_rulings",
     "parse_work_register_citation",
     "parse_work_register_readback",

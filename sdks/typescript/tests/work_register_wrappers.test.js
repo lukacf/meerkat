@@ -33,6 +33,7 @@ import {
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
+  decisionTraceById,
   operativeWorkRulings,
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,
@@ -416,6 +417,62 @@ describe("the register read", () => {
       });
       assert.deepEqual(calls, [["workgraph/register/read", { work_id: WORK_ID }]]);
     }
+  });
+});
+
+describe("decisionTraceById", () => {
+  it("keeps the agent decision distinct from the discussion", () => {
+    const data = readback();
+    const original = data.superseded[0].ruling;
+    original.reason = "The audit window closes before the weekend.";
+    original.grant.source = { kind: "principal", key: { kind: "principal", id: "operator" } };
+    data.proposals[0].answers = [{
+      at: "2026-12-01T01:09:10.196750000Z",
+      by: actor("reviewer", 1),
+      role: "consulted",
+      text: "I would wait until Monday.",
+      interpretation: {
+        quote: "Friday", strength: "request", certainty: "low",
+        duration: "once", context: "The audit is still underway.",
+      },
+    }];
+    const snapshot = parseWorkRegisterReadback(data);
+    const trace = decisionTraceById(snapshot, FIRST_RULING_ID);
+    assert.equal(trace.decision, snapshot.superseded[0]);
+    assert.deepEqual(trace.decision.ruling.decider.party, member("chair", 5));
+    assert.deepEqual(trace.decision.ruling.grant.source, original.grant.source);
+    assert.equal(trace.decision.ruling.reason, original.reason);
+    assert.equal(trace.proposal, snapshot.proposals[0]);
+    assert.equal(trace.proposal.answers[0].interpretation.quote, "Friday");
+    const current = decisionTraceById(snapshot, SECOND_RULING_ID);
+    assert.equal(current.proposal, snapshot.proposals[1]);
+    assert.equal(current.decision.ruling.reason, undefined);
+  });
+
+  for (const [path, value] of [
+    [["operative", 0, "inherited_from"], PARENT_RESPONSIBILITY_ID],
+    [["operative", 0, "ruling", "responsibility"], PARENT_RESPONSIBILITY_ID],
+    [["proposals", 1, "responsibility"], PARENT_RESPONSIBILITY_ID],
+    [["proposals", 1, "state"], "open"],
+    [["proposals", 1, "ruling"], FIRST_RULING_ID],
+    [["proposals", 0, "id"], SECOND_PROPOSAL_ID],
+    [["proposals", 1, "id"], FIRST_PROPOSAL_ID],
+    [["proposals"], undefined],
+  ]) {
+    it(`omits an unproven source when ${path.join(".")} changes`, () => {
+      const snapshot = parseWorkRegisterReadback(altered(readback(), path, value));
+      const trace = decisionTraceById(snapshot, SECOND_RULING_ID);
+      assert.equal(trace.decision, snapshot.operative[0]);
+      assert.equal(trace.proposal, undefined);
+    });
+  }
+
+  it("requires a unique exact ruling", () => {
+    const data = readback();
+    data.superseded[0].ruling.id = SECOND_RULING_ID;
+    const snapshot = parseWorkRegisterReadback(data);
+    assert.equal(decisionTraceById(snapshot, FIRST_RULING_ID), undefined);
+    assert.equal(decisionTraceById(snapshot, SECOND_RULING_ID), undefined);
   });
 });
 

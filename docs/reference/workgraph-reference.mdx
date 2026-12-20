@@ -3271,7 +3271,7 @@ the host bound nobody, every register tool answers `actor_required`.
 | `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key` plus optional `reason`, `exceptions`, `supersedes` |
 | `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
 | `workgraph_register_succession` | `work_id` |
-| `workgraph_register_read` | exactly one of `responsibility_id` and `work_id` |
+| `workgraph_register_read` | exactly one of `responsibility_id` and `work_id`, optionally filtered by either `ruling_id` or `topic` |
 
 - `to`, `participant` and `decider` designate a party and grant nothing:
   `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
@@ -3326,6 +3326,20 @@ not change that refusal. `workgraph_register_succession` answers
 `{"responsibility": ..., "work": ..., "version": ...}`.
 `workgraph_register_read` answers the readback: `responsibility`,
 `reader_role`, `delegated`, `operative`, `superseded` and `proposals`.
+
+To check a citation without bringing the whole history into context, add
+`ruling_id`. The tool returns `{ruling_id, trace}`. A missing or ambiguous ID
+gives a null trace. Inspect `trace.decision.ruling` for the original decider,
+grant, reason when recorded, and any replacement ID. The tool never follows
+a replacement automatically. The separate `trace.proposal` holds the linked
+question and attributed answers when the local record links both ways. It
+is null for inherited rulings or missing, duplicate or inconsistent links.
+
+To check what stands now, pass `topic` instead. For example,
+`{"work_id":"work_417","topic":"release.cut"}` returns `work_id`, `topic`
+and an `operative` list for that exact work and topic. Inspect every verdict
+and exception, including inherited rejections. An empty list grants nothing.
+Both filters use the same access checks as a full read.
 
 **Refusals.** A refused call writes nothing: no record, no key, no ledger
 entry. The tool error's text ends in the refusal's `code`, and its data
@@ -3466,6 +3480,12 @@ approved it on Monday. Look up Friday's ID to see who declined
 separately to inspect Monday's approval. For an inherited ruling, the
 proposal belongs to the parent responsibility and may be absent from this
 readback.
+
+Use `snapshot.decision_trace_by_id(&ruling_id)` to inspect the ruling
+alongside its proposal. The trace keeps the participant's interpretation
+in `proposal.answers` and the decider's verdict in `decision.ruling`.
+If the local record cannot uniquely link the two, the ruling remains
+visible with `proposal: None`. A missing or repeated ruling ID gives no trace.
 
 Read `ruling.reason` for the decider's stated rationale. If absent, leave
 the separate rationale unknown and preserve the statement as written.

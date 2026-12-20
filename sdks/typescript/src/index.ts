@@ -532,6 +532,7 @@ export {
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
+  decisionTraceById,
   operativeWorkRulings,
   parseWorkRegisterCitation,
   parseWorkRegisterReadback,
@@ -539,6 +540,7 @@ export {
   workRegisterRefusal,
   workRulingById,
 } from "./work-register.js";
+export type { WorkDecisionTrace } from "./work-register.js";
 export type {
   WorkDecisionCertainty,
   WorkDecisionDuration,

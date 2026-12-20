@@ -44,8 +44,8 @@ use super::{
 };
 use crate::order::WorkOrderDesignation;
 use crate::register::{
-    WorkDecisionInterpretation, WorkDecisionScope, WorkParticipantRole, WorkProposalId,
-    WorkRegisterError, WorkRegisterInput, WorkRegisterRefusal, WorkRegisterRequest,
+    WorkDecisionInterpretation, WorkDecisionScope, WorkDecisionTopic, WorkParticipantRole,
+    WorkProposalId, WorkRegisterError, WorkRegisterInput, WorkRegisterRefusal, WorkRegisterRequest,
     WorkResponsibilityId, WorkRulingException, WorkRulingId, WorkVerdict,
 };
 use crate::register_service::WorkRegisterService;
@@ -116,7 +116,7 @@ impl WorkRegisterToolContract {
                 "Read what a take-over must name: the id and the version of the responsibility that stands for a work item. It is answered to a party that takes part and to the member the host seated on the responsibility; everybody else is answered `responsibility_not_found`, exactly as if none stood. While the host cannot read its own record, a caller that takes no part is answered `authority_not_known` where a responsibility stands: make the same call again."
             }
             Self::Read => {
-                "Read a responsibility you take part in, by its id or by its work item (pass exactly one): who answers for the work, who was responsible before, what was delegated, who is consulted, informed and bound as decider, every ruling that stands with its exceptions, every ruling that was replaced with the one that replaced it, and the proposals with their answers. A responsibility you take no part in answers exactly as one that does not exist (`responsibility_not_found`)."
+                "Read a responsibility you take part in by exactly one of responsibility_id or work_id. Omit filters for full history. Pass ruling_id to trace one exact decision, its decider, grant, reason if recorded and visible local proposal. A participant's interpretation is separate from the ruling. Pass topic instead for all operative rulings affecting this work on that exact topic, including rejections. Check exceptions. Neither a past decision nor an empty result grants permission. An inaccessible responsibility answers responsibility_not_found."
             }
         }
     }
@@ -249,6 +249,20 @@ impl WorkRegisterToolContract {
                     (
                         "work_id".to_string(),
                         work_id_schema("The work item the responsibility stands for."),
+                    ),
+                    (
+                        "ruling_id".to_string(),
+                        json!({
+                            "type": "string",
+                            "description": "Exact ruling ID, even if replaced. Exclude topic. A missing or ambiguous ID gives a null trace."
+                        }),
+                    ),
+                    (
+                        "topic".to_string(),
+                        json!({
+                            "type": "string",
+                            "description": "Exact decision topic for the responsibility's own work. Exclude ruling_id."
+                        }),
                     ),
                 ]),
                 &[],
@@ -609,7 +623,7 @@ pub struct WorkRegisterSuccessionArgs {
     pub work_id: WorkItemId,
 }
 
-/// Arguments of `workgraph_register_read`: exactly one of the two.
+/// Identify a responsibility by id or work, optionally narrowing the read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -621,6 +635,12 @@ pub struct WorkRegisterReadArgs {
     /// The responsibility, by the work item it stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<WorkItemId>,
+    /// One exact historical or current ruling. Mutually exclusive with topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling_id: Option<WorkRulingId>,
+    /// Operative rulings on this exact topic for this responsibility's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<WorkDecisionTopic>,
 }
 
 /// What a register tool that writes answers with: its `answer` argument.
@@ -662,8 +682,8 @@ impl WorkRegisterWriteAnswer {
 /// the responsibility beside it ([`WorkRegisterWriteAnswer`]);
 /// `workgraph_register_succession` answers a
 /// [`WorkSuccessionRead`](crate::WorkSuccessionRead) and
-/// `workgraph_register_read` a
-/// [`WorkRegisterReadback`](crate::WorkRegisterReadback).
+/// `workgraph_register_read` a [`WorkRegisterReadback`](crate::WorkRegisterReadback)
+/// or an explicit ruling trace or topic selection from that same read.
 pub async fn handle_work_register_tools_call(
     service: &WorkRegisterService,
     name: &str,
@@ -778,6 +798,13 @@ pub async fn handle_work_register_tools_call(
         }
         WorkRegisterToolContract::Read => {
             let args: WorkRegisterReadArgs = parse(arguments)?;
+            if args.ruling_id.is_some() && args.topic.is_some() {
+                return Err(WorkGraphToolError::new(
+                    WorkGraphToolErrorCode::InvalidArguments,
+                    "invalid WorkGraph arguments: pass at most one of `ruling_id` and `topic`",
+                )
+                .into());
+            }
             let read = match (args.responsibility_id, args.work_id) {
                 (Some(id), None) => service.readback(&id).await?,
                 (None, Some(work)) => service.readback_for_work(&work).await?,
@@ -789,6 +816,14 @@ pub async fn handle_work_register_tools_call(
                     .into());
                 }
             };
+            if let Some(id) = args.ruling_id {
+                return Ok(json!({"ruling_id": id, "trace": read.decision_trace_by_id(&id)}));
+            }
+            if let Some(topic) = args.topic {
+                let work = &read.responsibility.work;
+                let operative: Vec<_> = read.operative_for_action(work, &topic).collect();
+                return Ok(json!({"work_id": work, "topic": topic, "operative": operative}));
+            }
             return encode(&read);
         }
     };

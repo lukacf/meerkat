@@ -1813,6 +1813,19 @@ pub struct WorkRulingRead {
     pub inherited_from: Option<WorkResponsibilityId>,
 }
 
+/// One decision and the proposal it answers, as visible to this reader.
+/// The grant records the source of the decider's authority at commit.
+/// A participant's interpretation stays on its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct WorkDecisionTrace<'a> {
+    /// The exact ruling requested, including its inheritance and current state.
+    pub decision: &'a WorkRulingRead,
+    /// Only a uniquely linked proposal of this responsibility. Inherited
+    /// rulings do not expose the parent responsibility's deliberations.
+    pub proposal: Option<&'a WorkProposal>,
+}
+
 /// A piece of work delegated under a responsibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1885,6 +1898,25 @@ impl WorkRegisterReadback {
             .filter(|row| &row.ruling.id == id);
         let ruling = matches.next()?;
         matches.next().is_none().then_some(ruling)
+    }
+
+    /// Trace the exact ruling and its local proposal in this snapshot.
+    /// Missing or ambiguous rulings have no trace. An absent or inconsistent
+    /// proposal leaves the recorded decision intact. This never follows a
+    /// replacement, resolves another responsibility or grants authority.
+    pub fn decision_trace_by_id(&self, id: &WorkRulingId) -> Option<WorkDecisionTrace<'_>> {
+        let decision = self.ruling_by_id(id)?;
+        let ruling = &decision.ruling;
+        let mut candidates = self.proposals.iter().filter(|p| p.id == ruling.proposal);
+        let proposal = candidates.next().filter(|p| {
+            decision.inherited_from.is_none()
+                && ruling.responsibility == self.responsibility.id
+                && p.responsibility == ruling.responsibility
+                && p.state == WorkProposalState::Ruled
+                && p.ruling.as_ref() == Some(id)
+                && candidates.next().is_none()
+        });
+        Some(WorkDecisionTrace { decision, proposal })
     }
 
     /// The operative rulings that explicitly affect `work` and name `topic`,

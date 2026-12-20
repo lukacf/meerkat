@@ -143,6 +143,13 @@ The optional `row.ruling.reason` belongs to that decider. A proposal answer's
 optional `interpretation` records the participant's reading of an exact
 passage. See [the structured fields](/reference/workgraph-reference#record-an-interpretation).
 
+Use `decisionTraceById(snapshot, rulingId)` to read that decision alongside its
+proposal from the same snapshot. A missing or repeated ruling ID returns
+`undefined`. For inherited rulings and broken or ambiguous proposal links,
+`trace.decision` still identifies the recorded ruling and `trace.proposal`
+is `undefined`. The lookup grants no permission and never fetches a parent
+responsibility.
+
 ### Auth wrappers
 
 The SDK also exposes the auth-profile wrappers from the RPC surface:

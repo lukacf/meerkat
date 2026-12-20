@@ -3107,12 +3107,46 @@ async fn ruling_by_id_keeps_the_original_decider_after_replacement(kind: StoreKi
 
     seated.rig.host.revoke_grants();
     seated.rig.reopen();
+    let mut parent = seated
+        .rig
+        .as_actor("liaison", 3)
+        .readback(&seated.responsibility)
+        .await
+        .unwrap();
+    let trace = parent.decision_trace_by_id(&original).unwrap();
+    assert_eq!(trace.decision.ruling.decider, actor("chair", 5).record());
+    assert_eq!(trace.decision.ruling.grant, renewed_grant());
+    assert_eq!(trace.proposal.unwrap().ruling.as_ref(), Some(&original));
+    let proposal = trace.proposal.unwrap().clone();
+    let assert_unlinked = |read: &crate::WorkRegisterReadback| {
+        let trace = read.decision_trace_by_id(&original).unwrap();
+        assert_eq!(trace.decision.ruling.id, original);
+        assert_eq!(trace.proposal, None);
+    };
+    parent.proposals.push(proposal.clone());
+    assert_unlinked(&parent);
+    parent.proposals.pop();
+    parent.proposals[0].ruling = Some(replacement.clone());
+    assert_unlinked(&parent);
+    parent.proposals[0] = proposal.clone();
+    parent.proposals[0].responsibility = WorkResponsibilityId::generated();
+    assert_unlinked(&parent);
+    parent.proposals[0] = proposal;
+    parent.proposals[0].state = WorkProposalState::Open;
+    assert_unlinked(&parent);
+
     let mut child = seated
         .rig
         .as_actor("worker", 4)
         .readback_for_work(&work)
         .await
         .unwrap();
+    assert_unlinked(&child);
+    assert!(
+        child
+            .decision_trace_by_id(&WorkRulingId::generated())
+            .is_none()
+    );
     let old = child.ruling_by_id(&original).unwrap();
     assert_eq!(old.inherited_from, Some(seated.responsibility));
     assert_eq!(old.ruling.state, WorkRulingState::Superseded);
@@ -3129,6 +3163,7 @@ async fn ruling_by_id_keeps_the_original_decider_after_replacement(kind: StoreKi
 
     // A malformed snapshot cannot resolve a repeated id, even across lists.
     child.operative.push(child.superseded[0].clone());
+    assert!(child.decision_trace_by_id(&original).is_none());
     assert_eq!(child.ruling_by_id(&original), None);
     assert_eq!(child.ruling_by_id(&replacement), child.operative.first());
     child.superseded.push(child.operative.pop().unwrap());

@@ -940,9 +940,12 @@ If you have an independently reviewed recipe for a missing tool, use
 `/offer`. Select Node if prompted, then supply the recipe path,
 its independent SHA-256 and the named confirmation. For example,
 `offer excel` adds an inactive candidate and waits. Use
-`offer excel and continue` to let the same agent discover the new offer
-and request access now. This sends a model turn that can incur charges
-and use existing tools. Installation and launch still require their own
+`offer excel and continue` to let the same agent check all offers added
+since the previous task turn and request the ones it needs. For example,
+accept a Slack read first, then offer Excel with `and continue`. Check
+both requests with `/list` and decide each separately with `/review N`.
+Continuing sends a model turn that can incur charges and use existing
+tools. Installation and launch still require their own
 decisions. Use `--continue-after-approval` at startup to resume the task
 after the last approval and launch. For a local build supply `--mirror DIR`
 at startup. See [the writer walkthrough](../workbook/README.md).

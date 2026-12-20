@@ -159,12 +159,25 @@ fn show_selection(bytes: &[u8], pin: &ContentDigest, bundle: &BundleLead) -> Res
 // The publisher in the citation need not match the name in the catalog.
 // Share only the published alias and candidate ID, never the proposal text,
 // operator settings, description or the command line.
-pub(super) fn catalog_update(offer: &super::Connector) -> String {
-    format!(
-        "The operator added a candidate to the local catalog. Use find_connector with need={:?} to check candidate {}. Access is still separate. Request the newly available tools you need for the original task. Respect denials and skip requests already open.",
-        offer.tool,
-        offer.id()
-    )
+pub(super) fn continuation<'a>(
+    offers: impl Iterator<Item = &'a super::Connector>,
+    previous: usize,
+) -> Result<String> {
+    let mut message = String::new();
+    for offer in offers.skip(previous) {
+        use std::fmt::Write;
+        writeln!(
+            message,
+            "Use find_connector with need={:?} to check candidate {}.",
+            offer.tool,
+            offer.id()
+        )?;
+    }
+    if message.is_empty() {
+        return Ok("Continue the original request using the tools now available. Respect any denials and do not repeat completed work.".into());
+    }
+    message.push_str("The operator added these candidates to the local catalog. Check each one. Request access to all candidates needed for the original task before waiting for a decision. Respect denials and skip requests already open. Continue the original task with the tools available to you. Do not repeat completed work.");
+    Ok(message)
 }
 
 pub(super) enum AfterAcceptance {
@@ -509,10 +522,42 @@ mod tests {
             description: "Untrusted text from the package".into(),
             duration_ms: 600_000,
         };
-        let message = catalog_update(&offer);
+        let message = continuation(std::iter::once(&offer), 0).unwrap();
         assert!(message.contains(r#"need="excel_create_workbook""#));
         assert!(message.contains(offer.id().as_str()));
         assert!(!message.contains(&offer.description));
+    }
+
+    #[test]
+    fn continuation_identifies_every_new_offer_and_omits_earlier_ones() {
+        let connector = |name: &str| super::super::Connector {
+            manifest: ContentDigest::of_bytes(name.as_bytes()),
+            server: Id::new(name).unwrap(),
+            operation: Id::new("operation").unwrap(),
+            tool: format!("{name}_tool"),
+            effect: DeclaredEffect::Read,
+            description: "Private configuration".into(),
+            duration_ms: 600_000,
+        };
+        let offers = [
+            connector("earlier"),
+            connector("reader"),
+            connector("writer"),
+        ];
+        let message = continuation(offers.iter(), 1).unwrap();
+        assert!(!message.contains(&offers[0].tool));
+        assert!(!message.contains(offers[0].id().as_str()));
+        for offer in &offers[1..] {
+            assert!(message.contains(&format!(
+                "need={:?} to check candidate {}",
+                offer.tool,
+                offer.id()
+            )));
+            assert!(!message.contains(&offer.description));
+        }
+        let resumed = continuation(offers.iter(), offers.len()).unwrap();
+        assert!(resumed.contains("Continue the original request"));
+        assert!(!resumed.contains("find_connector"));
     }
 
     #[test]

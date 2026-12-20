@@ -368,7 +368,8 @@ async function checkNewSlackRead(page, prior) {
   check(await signedOut() === prior.instance);
   step('Restart with the additional scope and verify the protected setup is still pending');
   await stop(page);
-  await click(page, 'Review restart');
+  // The first restart returned from My deployments to the verified team.
+  // Stopping again already shows the team's model and service controls.
   const restart = await action(page, 'Review team and services', 'plan');
   const [live] = restart.services.live_reads;
   check(restart.sha256 === prior.sha256 && restart.services.ready && restart.services.live_reads.length === 1 &&

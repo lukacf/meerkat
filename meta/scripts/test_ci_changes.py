@@ -756,8 +756,13 @@ class CiChangesTests(unittest.TestCase):
             (("crates/meerkat-meta/src/memory/steward_prompt_v0.md",), text(voice), RUST_PR_LANES),
             (("crates/meerkat-meta/tests/fixtures/console_voice_v1.json",), text(""),
              RUST_PR_LANES | {"voice", "console"}),
-            # The bundles the backends embed run the browser lanes that serve them.
-            (("crates/meerkat-meta/console-dist/index.html",), no_gates, RUST_PR_LANES | {"console"}),
+            # The Live build reads the HTTP Console's embedded assets and the
+            # shared contract fixture even when no Rust source changes.
+            (("crates/meerkat-meta/console-dist/index.html",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/console-dist/console-app.js",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/assets/release-targets.json",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json",), no_gates,
+             RUST_PR_LANES | {"python", "voice"}),
             (("crates/meerkat-meta/flow-editor-dist/index.html",), no_gates, RUST_PR_LANES | {"flow_editor"}),
         ):
             with self.subTest(paths=paths):

@@ -1796,14 +1796,22 @@ fn input_to_append(input: &Input) -> Option<ConversationAppend> {
 }
 
 fn flow_step_run_renderable(flow_step: &FlowStepInput) -> CoreRenderable {
+    // Directed deliveries replay against a persisted RunStarted digest.
+    // Keep that projection stable when recovering a pre-upgrade delivery.
+    let (detail, content) = match &flow_step.content {
+        ContentInput::Blocks(blocks) if flow_step.directed_interaction_id.is_none() => {
+            (None, blocks.clone())
+        }
+        _ => (Some(flow_step.content.text_content()), Vec::new()),
+    };
     CoreRenderable::SystemNotice {
         kind: SystemNoticeKind::Generic,
         body: Some(format!("Flow step {}", flow_step.step_id)),
         blocks: vec![SystemNoticeBlock::RuntimeNotice {
             category: "flow_step".to_string(),
-            detail: Some(flow_step.content.text_content()),
+            detail,
             payload: None,
-            content: Vec::new(),
+            content,
         }],
     }
 }
@@ -3656,17 +3664,44 @@ mod tests {
             directed_interaction_id: None,
             turn_metadata: None,
         };
+        let ContentInput::Blocks(original) = flow_step.content.clone() else {
+            unreachable!();
+        };
         let input = Input::FlowStep(flow_step);
-        let projected = runtime_input_projection(&input)
-            .append
-            .expect("multimodal flow step projects a run append")
-            .content
-            .render_text();
-
+        let Some(ContentInput::Blocks(projected)) = runtime_input_run_started_content(&input)
+        else {
+            panic!("the flow step must retain its media");
+        };
         assert_eq!(
-            runtime_input_run_started_content(&input)
-                .expect("multimodal flow step starts a model-visible run"),
-            ContentInput::Text(projected),
+            projected.first(),
+            Some(&meerkat_core::types::ContentBlock::Text {
+                text: "Flow step vision-step".into(),
+            })
+        );
+        assert_eq!(&projected[1..], original.as_slice());
+    }
+
+    #[test]
+    fn directed_flow_step_keeps_the_persisted_run_started_projection() {
+        let input = crate::mob_adapter::create_tracked_flow_step_input(
+            "vision-step",
+            ContentInput::Blocks(vec![
+                meerkat_core::types::ContentBlock::Text {
+                    text: "inspect this".into(),
+                },
+                meerkat_core::types::ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "abc123".into(),
+                },
+            ]),
+            "flow",
+            None,
+            "00000000-0000-4000-8000-000000000123",
+        )
+        .expect("canonical tracked input");
+        assert_eq!(
+            directed_input_run_started_content(&input).expect("directed projection"),
+            ContentInput::Text("Flow step vision-step\ninspect this\n[image: image/png]".into())
         );
     }
 

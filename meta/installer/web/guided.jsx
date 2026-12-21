@@ -2013,7 +2013,7 @@ export function GuidedSetup({
           throw new Error(`Local setup is unavailable. ${result.local_team_unavailable} You can ask the Guide to revise this plan before trying again.`);
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
-        if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
+        if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed write requests, and plain workflow prompts without double braces.");
         if (scope === "local" && browserColony && result.local_team_browser !== true)
           throw new Error("This host could not verify browser setup for this team. Ask the guide to review the saved plan.");
         if (scope === "local" && !browserColony && result.local_team_terminal !== true)

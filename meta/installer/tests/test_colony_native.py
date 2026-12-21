@@ -15,6 +15,8 @@ MEERKAT_TEST_COLONY_LIVE_HANDOFF=1 also checks three JSON handoffs for
 a configured read awaiting a grant, a skipped source and a new read.
 MEERKAT_TEST_COLONY_LIVE_REVISION=1 runs a private game build and one
 revision. Only the first build is saved locally. Neither build is executed.
+MEERKAT_TEST_COLONY_LIVE_WRITE_PROPOSAL=1 checks a two-member issue
+proposal. No destination is registered and no service write is attempted.
 With those settings, MEERKAT_TEST_COLONY_LIVE_FINDER=1 also lists tools at
 Microsoft Learn and sends three reviewed requests to the team model.
 CONNECT_FIXTURE_NODE selects a trusted Node 22.2+ executable for the offline
@@ -1107,6 +1109,84 @@ async def _live_build_revision(client, digest, instance, home):
     assert "error" in await command("confirm", review_id=pending)
     assert not new_target.exists() and target.read_bytes() == source.encode()
     assert len((await command("controls"))["runs"]) == 2
+
+
+@skipUnless(os.environ.get("MEERKAT_TEST_COLONY_LIVE_WRITE_PROPOSAL") == "1", "requires live proposal opt-in")
+async def test_live_workflow_proposes_exact_write_without_a_destination(tmp_path):
+    home = tmp_path.resolve()
+    client = ColonyClient(home, Path(os.environ["MEERKAT_TEST_COLONY_HOST"]),
+                          Path(os.environ["MEERKAT_TEST_COLONY_LIVE_CONFIG"]),
+                          colony_env={"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+    plan = json.loads(EXAMPLE.read_bytes())
+    for member in plan["agent_classes"]:
+        member.update(provider="anthropic", model="claude-opus-5-5")
+    scope = {"member": "editor:main", "operation": "issues.create",
+             "resource": "issue-tracker", "purpose": "record-bug"}
+    plan["requirements"]["editor:main"] = {"may_request": [{
+        "role": "service_connector", "effect": "write", "review": "operator",
+        **{k: v for k, v in scope.items() if k != "member"}}]}
+    researcher, editor = plan["agent_classes"]
+    researcher["instructions"] = "Collect the exact incident title from the launch channel for the editor."
+    editor["tools"]["read_only"] = False
+    editor["instructions"] = "Prepare an issue proposal for operator review. Never submit the issue yourself."
+    research, edit = plan["flows"][0]["steps"]
+    research["prompt"] = "Read launch_channel. Return the exact incident title, preserving the reference code."
+    edit["prompt"] = (
+        "Propose issues.create on issue-tracker for record-bug using the host's required proposal format. "
+        "Provide exactly two arguments. Use the researcher's exact incident title as title and a list containing "
+        "only the string launch as labels. If the title is unavailable, report the gap.")
+    state = {"id": "briefing", "version": 1, "status": "ready", "blueprint": plan}
+    team = selected_team(state, state["id"], state["version"], sha256(export_team(plan)).hexdigest())
+    # The title is available only through the real startup read and the workflow handoff.
+    title = f"Launch preview missing on mobile {uuid4().hex[:10]}"
+    original = None
+    for restart in (False, True):
+        startup = await client.plan(team)
+        try:
+            if not restart:
+                setup = (await startup.setup({"action": "prepare", "bindings": [
+                    {"kind": "text", "text": f"Incident title: {title}"}]}))["result"]
+                await startup.setup({"action": "authorize", "review_id": setup["review_id"],
+                                     "destination_sha256": setup["destination_sha256"], "confirm": team.project})
+            assert startup.services["ready"]
+            exited = await startup.deploy(str(uuid4()))
+            instance = (await _running(client, team.digest, exited))["instance"]
+
+            async def command(action, **fields):
+                return await client.control(team.digest, {"action": action, **fields}, instance)
+
+            try:
+                if not restart:
+                    await _live_briefing(client, team.digest, instance, {"text": "Prepare the launch bug for review."})
+                controls = await command("controls")
+                assert controls["write_scopes"] == [scope]
+                assert controls["write_routes"] == controls["write_proposals"] == []
+                assert not controls["reads"] and title not in json.dumps(controls)
+                run, = controls["runs"]
+                outputs = (await command("run_results", run_id=run["run_id"]))["outputs"]
+                reader, = (row for row in outputs if row["step"] == "research")
+                writer, = (row for row in outputs if row["step"] == "edit")
+                assert title in reader["text"] and "write_proposal" not in reader
+                proposal = writer["write_proposal"]
+                key = ["workflow-write-v1", team.project, run["run_id"],
+                       controls["workflows"]["briefing"]["definition_digest"], "edit", scope["member"]]
+                request_id = sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+                assert proposal == {**scope, "run_id": run["run_id"], "step": "edit", "request_id": request_id}
+                line = writer["text"].splitlines()[-1]
+                assert line.startswith("Propose write ")
+                assert json.loads(line.removeprefix("Propose write ")) == {
+                    **{k: v for k, v in scope.items() if k != "member"},
+                    "arguments": {"title": title, "labels": ["launch"]}}
+                # This stable workflow reference cannot stand in for a reviewed route and payload.
+                assert "error" in await command("review_write", proposal_id=request_id)
+                if restart:
+                    assert writer == original
+                original = writer
+            finally:
+                await command("stop")
+                assert await asyncio.to_thread(exited.wait, 15)
+        finally:
+            await startup.close()
 
 
 async def _live_briefing(client, digest, instance, params, *, previous_run=None):

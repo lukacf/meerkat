@@ -5263,3 +5263,189 @@ test("Excel holds the writer download when a message extract ends before its cov
   assert.ok(ui.button("Download Excel workbook").disabled);
   assert.match(ui.text(), /empty gaps array/);
 });
+
+const writeScope = { member: read.identity, operation: "issues.create", resource: "tracker", purpose: "record-bug" };
+const writeSource = { identity: read.identity, tool: "issues_read", origin: "https://issues.example", account_required: true };
+const writeTool = { server: "issues", tool: "connect_write_" + "1".repeat(32), raw_operation: "create_issue" };
+const writeRoute = { ...writeScope, ...writeTool, origin: writeSource.origin, account_required: true };
+const writeProvenance = { request_id: "b".repeat(64), proposal_id: "a".repeat(64),
+  run_id: "f9b7c1d0-9305-49ba-b5c4-2ce3e5cd5fea", step: "collect" };
+const writeSnapshot = { ...controls, write_sources: [writeSource], write_scopes: [writeScope],
+  write_routes: [writeRoute], write_proposals: [{ ...writeScope, ...writeProvenance, status: "pending" }] };
+const writeSetup = { ...writeSnapshot, write_routes: [], write_proposals: [] };
+const writeSetupCommand = { action: "add_write_route", ...writeScope, identity: writeSource.identity,
+  tool: writeSource.tool, raw_operation: writeRoute.raw_operation, confirm: "inspect issues.example" };
+const writeDetails = { deployment: "digest", definition_sha256: "d".repeat(64),
+  provider_description: "<iframe>Untrusted</iframe>", input_schema_json: '{"type":"object","maximum":9007199254740993}',
+  destination: { project: "tracker", ...writeScope, ...writeTool, url: "https://issues.example/mcp", account: "subject" } };
+const writeOffer = { review_id: "54af1b67-75cf-4d1a-bb53-8135547c3a10", summary: "Host review",
+  details: { ...writeDetails, ...writeProvenance, operation: "review_write", session: "76ab11cf-3e85-449f-89a8-2546711459dc",
+    arguments_json: JSON.stringify({ title: "<img src=x>", labels: ["one", "two"], content: "before\u202eafter" }) } };
+const routeOffer = { ...writeOffer, details: { ...writeDetails, operation: "add_write_route",
+  source: { identity: writeSource.identity, tool: writeSource.tool } } };
+const reviewWrite = { action: "review_write", proposal_id: writeProvenance.proposal_id };
+const writeSection = '[aria-label="Service writes"]';
+const writeConfirm = { action: "confirm", review_id: writeOffer.review_id };
+const receiptFor = status => ({ message: "server message", write_receipt: { status,
+  request_id: writeProvenance.request_id, digest: writeProvenance.proposal_id } });
+const checkWrite = ui => act(async () => ui.document.querySelector('[aria-label="Host review"] input[type=checkbox]').click());
+
+test("write setup keeps account destinations with their own member and requires explicit inspection and approval", async t => {
+  let current = { ...writeSetup, write_sources: [writeSource, { ...writeSource, identity: "editor:main" }] };
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return current;
+    if (command.action === "add_write_route") return routeOffer;
+    current = writeSnapshot;
+    return { message: "Destination saved." };
+  });
+  const { edit, click, calls, button, document } = ui;
+  assert.doesNotMatch(document.querySelector(writeSection).textContent, /editor:main/);
+  await edit(writeSection + " select", "0");
+  await edit(writeSection + " input", "create_issue");
+  const confirmation = writeSection + " label:last-of-type input";
+  await edit(confirmation, "inspect wrong.example");
+  assert.ok(button("Inspect write destination").disabled);
+  await edit(confirmation, "inspect issues.example");
+  await click("Inspect write destination");
+  assert.deepEqual(calls.at(-1), writeSetupCommand);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.match(panel.textContent, /create_issue.*https:\/\/issues.example\/mcp.*subject.*9007199254740993/s);
+  assert.ok(!panel.querySelector("iframe") && !button("Approve one write"));
+  await click("Save write destination");
+  assert.deepEqual(calls.slice(-2), [writeConfirm, { action: "controls" }]);
+  assert.ok(button("Review proposed write"));
+});
+
+test("write approval shows the full inert call and sends only one reviewed ID even on double click", async t => {
+  const ui = await mount(t, command => command.action === "controls" ? writeSnapshot
+    : command.action === "review_write" ? writeOffer : receiptFor("acknowledged"));
+  const { click, document, button, calls, text } = ui;
+  await click("Review proposed write");
+  assert.deepEqual(calls.at(-1), reviewWrite);
+  const panel = document.querySelector('[aria-label="Host review"]');
+  assert.equal(panel.querySelector("pre").textContent, writeOffer.details.arguments_json.replace("\u202e", "\\u202e"));
+  assert.ok(!panel.querySelector("img, iframe"));
+  assert.ok(button("Approve one write").disabled);
+  await checkWrite(ui);
+  const approve = button("Approve one write");
+  await act(async () => { approve.click(); approve.click(); });
+  assert.deepEqual(calls, [{ action: "controls" }, reviewWrite, writeConfirm, { action: "controls" }]);
+  assert.match(text(), /acknowledged the call.*Verify the change/);
+  assert.ok(!button("Review proposed write") && !button("Approve one write"));
+});
+
+test("canceling a write decision preserves the proposal, rejecting it is a separate review", async t => {
+  const reject = { ...writeOffer, review_id: "12cc4fce-2c19-4036-89e6-60922c28111c",
+    details: { ...writeOffer.details, operation: "reject_write", session: null } };
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return writeSnapshot;
+    if (command.action === "review_write") return writeOffer;
+    if (command.action === "reject_write") return reject;
+    if (command.action === "cancel") return { message: "Canceled." };
+    return receiptFor("rejected");
+  });
+  await ui.click("Review proposed write");
+  await ui.click("Cancel");
+  await ui.click("Review rejection");
+  assert.ok(!ui.button("Approve one write"));
+  await ui.click("Reject proposal");
+  assert.match(ui.text(), /Rejected. No call was made/);
+  assert.deepEqual(ui.calls.slice(2), [{ action: "cancel", review_id: writeOffer.review_id }, { action: "controls" },
+    { action: "reject_write", proposal_id: writeProvenance.proposal_id },
+    { action: "confirm", review_id: reject.review_id }, { action: "controls" }]);
+});
+
+test("a lost write receipt blocks replay and refresh can recover the destination's recorded status", async t => {
+  let snapshot = writeSnapshot;
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "review_write") return writeOffer;
+    throw new Error("private-canary");
+  });
+  await ui.click("Review proposed write");
+  await checkWrite(ui);
+  await ui.click("Approve one write");
+  assert.match(ui.text(), /Outcome uncertain.*may have reached/);
+  assert.doesNotMatch(ui.text(), /private-canary/);
+  snapshot = { ...writeSnapshot, write_proposals_complete: false, write_proposals: [] };
+  await ui.click("Refresh");
+  assert.match(ui.text(), /This list is incomplete/);
+  assert.match(ui.text(), /oldest pending requests first/);
+  assert.match(ui.text(), /Outcome uncertain/);
+  assert.ok(!ui.button("Review proposed write") && !ui.button("Approve one write"));
+  snapshot = { ...writeSnapshot, write_proposals: [{ ...writeSnapshot.write_proposals[0], status: "refused" }] };
+  await ui.click("Refresh");
+  assert.match(ui.text(), /Core refused the call before dispatch/);
+  assert.doesNotMatch(ui.text(), /Outcome uncertain/);
+  assert.equal(ui.calls.filter(c => c.action === "confirm").length, 1);
+});
+
+test("a missing confirmation permits a fresh review only after the host reports the same request still pending", async t => {
+  let snapshot = writeSnapshot;
+  let review = writeOffer;
+  const ui = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "review_write") return review;
+    throw new Error("expired confirmation");
+  });
+  await ui.click("Review proposed write");
+  await checkWrite(ui);
+  await ui.click("Approve one write");
+  assert.ok(!ui.button("Review proposed write"));
+  for (const change of [{ request_id: "c".repeat(64) }, { proposal_id: "d".repeat(64) }]) {
+    snapshot = { ...writeSnapshot, write_proposals: [{ ...writeSnapshot.write_proposals[0], ...change }] };
+    await ui.click("Refresh");
+    assert.ok(!ui.button("Review proposed write"));
+  }
+  snapshot = writeSnapshot;
+  await ui.click("Refresh");
+  assert.match(ui.text(), /earlier approval may still be in progress/);
+  review = { ...writeOffer, review_id: "2a8afd30-2a54-4968-a478-4f6227e0bd5b" };
+  await ui.click("Review proposed write");
+  assert.match(ui.document.querySelector('[aria-label="Host review"]').textContent, /earlier approval may still be in progress/);
+  assert.ok(ui.button("Approve one write").disabled);
+  assert.equal(ui.calls.filter(c => c.action === "confirm").length, 1);
+});
+
+test("a recorded uncertain write cannot be re-approved from a stale pending snapshot", async t => {
+  const ui = await mount(t, command => command.action === "controls" ? writeSnapshot
+    : command.action === "review_write" ? writeOffer : receiptFor("uncertain"));
+  await ui.click("Review proposed write");
+  await checkWrite(ui);
+  await ui.click("Approve one write");
+  await ui.click("Refresh");
+  assert.match(ui.text(), /Outcome uncertain/);
+  assert.ok(!ui.button("Review proposed write") && !ui.button("Review rejection"));
+});
+
+test("write review and receipts must match the host-held proposal, destination, source and decision", async () => {
+  const { checkedWriteReview, writeReceipt, writeControls, routeCommand } = await import("./colony-writes.mjs");
+  assert.ok(checkedWriteReview(writeOffer, reviewWrite, writeSnapshot));
+  for (const change of [{ proposal_id: "f".repeat(64) }, { run_id: writeOffer.review_id }, { step: "other" },
+    { request_id: "f".repeat(64) }, { operation: "reject_write" }, { session: null }, { input_schema_json: "[]" },
+    { arguments_json: '{"x":{"_meta":{}}}' }, { arguments_json: '{"x":9007199254740993}' },
+    { arguments_json: '{"a":1.5}' }, { unexpected: true },
+    ...[{ raw_operation: "change" }, { member: "editor:main" }, { tool: "other" }, { account: null },
+      { url: "https://other.example/mcp" }].map(patch => ({ destination: { ...writeDetails.destination, ...patch } }))]) {
+    assert.throws(() => checkedWriteReview({ ...writeOffer, details: { ...writeOffer.details, ...change } },
+      reviewWrite, writeSnapshot));
+  }
+  assert.throws(() => checkedWriteReview(routeOffer, { ...writeSetupCommand, tool: "other" }, writeSetup));
+  const publicCommand = { action: "add_write_route", ...writeScope, raw_operation: writeTool.raw_operation,
+    url: writeDetails.destination.url, confirm: writeSetupCommand.confirm };
+  const direct = { ...routeOffer, details: { ...routeOffer.details, source: { url: publicCommand.url },
+    destination: { ...writeDetails.destination, account: null } } };
+  assert.ok(checkedWriteReview(direct, publicCommand, { ...writeSetup, write_sources: [] }));
+  assert.throws(() => checkedWriteReview(direct, { ...publicCommand, url: publicCommand.url + "/other" }, writeSetup));
+  const slack = { ...writeSource, origin: "https://mcp.slack.com" };
+  assert.ok(routeCommand(writeScope, slack, "post_message", "inspect mcp.slack.com"));
+  assert.equal(routeCommand(writeScope, { url: slack.origin + "/mcp" }, "post_message", "inspect mcp.slack.com"), undefined);
+  assert.equal(writeControls({ ...writeSnapshot, write_error: "unavailable" }), null);
+  assert.equal(writeControls({ ...writeSnapshot, write_proposals: [...writeSnapshot.write_proposals, ...writeSnapshot.write_proposals] }), null);
+  for (const status of ["uncertain", "refused", "acknowledged"])
+    assert.equal(writeReceipt(receiptFor(status), writeOffer.details).status, status);
+  for (const status of ["rejected", "done"]) assert.equal(writeReceipt(receiptFor(status), writeOffer.details), null);
+  const stale = receiptFor("acknowledged");
+  stale.write_receipt.digest = "f".repeat(64);
+  assert.equal(writeReceipt(stale, writeOffer.details), null);
+});

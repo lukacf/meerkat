@@ -342,11 +342,56 @@ def test_publication_rejects_other_effects_operations_and_review(publication, ch
         export_team(publication)
 
 
-def test_publication_cannot_mask_another_write(publication):
+def test_publication_cannot_mask_a_service_write_without_a_workflow(publication):
     publication["requirements"]["researcher:main"]["may_request"][0].update(
         operation="documents.update", effect="write")
     with pytest.raises(ValueError, match="operator-reviewed"):
         export_team(publication)
+
+
+@pytest.mark.parametrize("local_publication", [False, True])
+def test_service_write_intent_stays_in_reviewed_declaration_only(publication, local_publication):
+    requests = publication["requirements"]["researcher:main"]["may_request"]
+    if not local_publication:
+        requests.pop()
+    requests.append({"role": "service_connector", "operation": "issues.create", "effect": "write",
+                     "resource": "issue-tracker", "purpose": "record-bug", "review": "operator"})
+    publication["flows"] = [{"id": "triage", "name": "Triage", "steps": [
+        {"id": "report", "agent": "researcher:main", "prompt": "Propose a bug report for review."}]}]
+    original = deepcopy(publication)
+    data = export_team(publication)
+    assert data == export_team(Blueprint.model_validate(publication))
+    assert publication == original
+    team = json.loads(data)
+    assert team["schema_version"] == 3
+    assert team["requirements"] == compile_requirements(publication).model_dump(mode="json")
+    assert "issues.create" not in team["definition_toml"]
+    definition = tomllib.loads(team["definition_toml"])
+    assert definition["profiles"]["researcher"]["tools"]["read_only"] is True
+    assert definition["flows"]["triage"]["steps"]["report"]["role"] == "researcher"
+    assert not compiler.package_availability(Blueprint.model_validate(publication))["available"]
+
+
+@pytest.mark.parametrize("bucket", ["needs", "may_request"])
+def test_service_write_cannot_make_local_publication_a_read(publication, bucket):
+    requirements = publication["requirements"]["researcher:main"]
+    requirements["may_request"][-1]["operation"] = "issues.create"
+    requirements[bucket][0]["operation"] = "build.publish"
+    publication["flows"] = [{"id": "triage", "name": "Triage", "steps": [
+        {"id": "report", "agent": "researcher:main", "prompt": "Propose a bug report for review."}]}]
+    with pytest.raises(ValueError, match="Reserve build.publish"):
+        export_team(publication)
+
+
+def test_service_write_requires_the_declared_member_in_a_workflow():
+    plan = briefing_plan()
+    plan["agent_classes"][1]["tools"]["read_only"] = False
+    plan["requirements"]["editor:main"]["may_request"] = [
+        {"role": "service_connector", "operation": "issues.create", "resource": "issue-tracker",
+         "purpose": "record-bug", "review": "operator", "effect": "write"}]
+    plan["flows"][0]["steps"].pop()
+    with pytest.raises(ValueError, match="workflow step"):
+        export_team(plan)
 
 
 @pytest.mark.parametrize("effect", ["read", "write"])

@@ -195,7 +195,9 @@ pub struct PublicInspection {
 
 // Core re-names the tool for this host. The input, provider description and
 // audience must still be the same ones the operator saw before acceptance.
-pub(super) fn definition_digest(tool: &ToolDef) -> Result<ContentDigest, HttpOfferError> {
+pub(in crate::provisioning) fn definition_digest(
+    tool: &ToolDef,
+) -> Result<ContentDigest, HttpOfferError> {
     if !tool.audience.allows_model()
         || !tool.input_schema.is_object()
         || tool.description.len() > 4096

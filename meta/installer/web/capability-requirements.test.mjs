@@ -284,3 +284,34 @@ test("version 2 verifies every declared read and publication against the selecte
   rows.needs.push(write);
   assert.equal(await verifiedPortableTeam(startup, preview(compile(startup))), null);
 });
+
+test("version 3 binds reviewed service writes to workflow members and keeps private publications separate", async () => {
+  const bp = plan();
+  const member = "researcher:main";
+  bp.agent_classes[1].tools = {};
+  bp.flows.push({ id: "daily", name: "Daily", steps: [{ id: "file", agent: member, prompt: "Propose a ticket." }] });
+  const rows = bp.requirements[member];
+  const write = { role: "service_connector", operation: "issues.create", resource: "tracker",
+    purpose: "record-bug", effect: "write", review: "operator" };
+  rows.may_request.push(write, { ...write, operation: "build.publish", resource: "studio" });
+  const team = { schema_version: 3, definition_toml: "[mob]", entrypoint: bp.topology.entrypoint,
+    roster: [{ identity: "lead:main" }, { identity: member }], requirements: {
+      schema_version: 1, project: bp.project.slug, needs: rows.needs.map(row => ({ member, ...row })),
+      may_request: rows.may_request.map(row => ({ member, ...row })),
+    } };
+  const preview = value => {
+    const portable_team = JSON.stringify(value);
+    return { valid: true, portable_team, portable_team_sha256: createHash("sha256").update(portable_team).digest("hex") };
+  };
+  assert.ok(await verifiedPortableTeam(bp, preview(team)));
+  assert.equal(await verifiedPortableTeam(bp, preview({ ...team, schema_version: 2 })), null);
+  assert.equal(await verifiedPortableTeam({ ...bp, flows: [] }, preview(team)), null);
+  const html = renderToStaticMarkup(React.createElement(PortableTeamReview, {
+    plan: bp, validation: preview(team), localSetup: true, browser: true,
+  }));
+  assert.match(html, /Service write requests.*issues\.create.*Each approval permits one call/);
+  assert.match(html, /Build publication requests.*studio/);
+  assert.doesNotMatch(html, /publish an HTML build for <strong>tracker/);
+  bp.agent_classes[1].tools.read_only = true;
+  assert.equal(await verifiedPortableTeam(bp, preview(team)), null);
+});

@@ -639,6 +639,7 @@ pub(super) struct Review {
     pub daily_draft: super::daily::Draft,
     pub playtest_runner: Option<super::runner::Runner>,
     pub publications: Vec<meerkat_connect::portable::publication::PublicationRequest>,
+    pub writes: Vec<meerkat_connect::portable::publication::ServiceWriteRequest>,
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
     pub suggestions: meerkat_connect::hosted_read::HostedSuggestions,

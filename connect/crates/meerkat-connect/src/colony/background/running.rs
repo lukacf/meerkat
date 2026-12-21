@@ -39,6 +39,7 @@ pub(crate) async fn run_browser(
     accounts: Option<&http::Accounts<'_>>,
     scheduler: Option<&daily::Daily>,
     context: &IdentityFirstContext,
+    generation: &std::path::Path,
 ) -> Result<()> {
     let control = inputs.background.ok_or("Missing local colony control")?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -73,7 +74,7 @@ pub(crate) async fn run_browser(
             if let Err(message) = browser_commands::refresh_reads(&baseline, &mut review) {
                 return json!({"error":message});
             }
-            let host = browser_commands::Host {runtime,review:&review,inputs,accounts,scheduler,context};
+            let host = browser_commands::Host {runtime,review:&review,inputs,accounts,scheduler,context,generation};
             dispatch(command, &mut commands, &host, &console).await
         }) => result,
     };

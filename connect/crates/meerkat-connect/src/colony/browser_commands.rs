@@ -12,6 +12,8 @@ mod publication;
 mod receipts;
 mod runs;
 mod slack_history;
+mod write_proposals;
+mod writes;
 
 use super::{
     browser_registry::{Search, Window},
@@ -88,6 +90,13 @@ pub(super) enum Request {
     LookupAccount {
         url: String,
         confirm: String,
+    },
+    AddWriteRoute(Box<writes::Addition>),
+    ReviewWrite {
+        proposal_id: crate::ContentDigest,
+    },
+    RejectWrite {
+        proposal_id: crate::ContentDigest,
     },
     AddAccountRead(Box<accounts::Addition>),
     AddPublicRead(Box<live::Addition>),
@@ -202,6 +211,7 @@ fn selected_grant_id<'de, D: serde::Deserializer<'de>>(
 
 pub(super) struct Host<'a> {
     pub(super) runtime: &'a UnifiedRuntime,
+    pub(super) generation: &'a std::path::Path,
     pub(super) review: &'a Review,
     pub(super) inputs: &'a reload::Inputs<'a>,
     pub(super) accounts: Option<&'a Accounts<'a>>,
@@ -255,6 +265,7 @@ struct Plan<'a> {
 }
 
 enum Effect<'a> {
+    Write(Box<writes::Decision>),
     AddAccountRead(Value),
     AddPublicRead(Value),
     AddInstalledRead(Value),
@@ -439,6 +450,8 @@ impl Commands {
                 self.finder_controls(host.review, host.inputs.config, &mut controls);
                 if self.review_available() {
                     accounts::controls(host, &mut controls);
+                    Box::pin(writes::controls(host, &mut controls)).await;
+                    host.check()?;
                 }
                 Ok(controls)
             }
@@ -502,13 +515,15 @@ impl Commands {
                     self.packages.clear();
                     self.registry.clear_live();
                 }
-                let message = host.apply(effect).await?;
-                Ok(json!({"message":message}))
+                host.apply(effect).await
             }
             request => {
                 if matches!(
                     request,
-                    Request::AddAccountRead(_)
+                    Request::AddWriteRoute(_)
+                        | Request::ReviewWrite { .. }
+                        | Request::RejectWrite { .. }
+                        | Request::AddAccountRead(_)
                         | Request::AddPublicRead(_)
                         | Request::AddInstalledRead(_)
                         | Request::RetireLiveRead { .. }
@@ -886,6 +901,15 @@ impl<'a> Host<'a> {
         packages: &packages::Packages,
     ) -> Result<Plan<'a>> {
         let mut plan = match request {
+            Request::AddWriteRoute(add) => Box::pin(add.plan(self)).await?,
+            Request::ReviewWrite { proposal_id } | Request::RejectWrite { proposal_id } => {
+                Box::pin(writes::plan(
+                    self,
+                    proposal_id,
+                    matches!(request, Request::RejectWrite { .. }),
+                ))
+                .await?
+            }
             Request::AddAccountRead(add) => Box::pin(add.review(self)).await?,
             Request::AddInstalledRead(add) => Box::pin(add.review(self, packages)).await?,
             Request::AddPublicRead(add) => Box::pin(add.review(self, registry)).await?,
@@ -1087,22 +1111,24 @@ impl<'a> Host<'a> {
         })
     }
 
-    async fn apply(&self, effect: Effect<'_>) -> Result<String> {
+    async fn apply(&self, effect: Effect<'_>) -> Result<Value> {
         let message = match effect {
             Effect::SlackHistory(_) => return Err(STALE),
+            Effect::Write(decision) => return Box::pin(decision.apply(self)).await,
             Effect::AddAccountRead(row) => {
                 let slack = row["source"].get("slack").is_some();
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
                 Box::pin(live.commit(row)).await.map_err(|_| "The account read could not be confirmed. Refresh the colony before retrying.")?;
                 if slack {
-                    return Ok("Slack read saved for the next member build. Choose Review Slack secret setup under Service access, then sign in and review access separately.".into());
+                    "Slack read saved for the next member build. Choose Review Slack secret setup under Service access, then sign in and review access separately."
+                } else {
+                    "Account read saved for the next member build. Sign in and review access separately. A running member may need a rebuild."
                 }
-                return Ok("Account read saved for the next member build. Sign in and review access separately. A running member may need a rebuild.".into());
             }
             Effect::AddPublicRead(row) | Effect::AddInstalledRead(row) => {
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
                 Box::pin(live.commit(row)).await.map_err(|_| "The live addition could not be confirmed. Refresh the colony before retrying.")?;
-                return Ok("Read added to the running colony. Review access separately before the member can use it.".into());
+                "Read added to the running colony. Review access separately before the member can use it."
             }
             Effect::RetireLiveRead(row) => {
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
@@ -1133,7 +1159,7 @@ impl<'a> Host<'a> {
                         receipt.push_str(note);
                     }
                 }
-                return Ok(receipt);
+                return Ok(json!({"message":receipt}));
             }
             Effect::Revoke(row, id) => {
                 let result = self
@@ -1182,7 +1208,8 @@ impl<'a> Host<'a> {
             Effect::RunOnce(workflow, request) => {
                 // A lost reply can still mean Meta admitted this run. The
                 // review has already been consumed and must never be replayed.
-                return run_receipt(workflow, self.rpc("meta/run_flow", request).await);
+                let message = run_receipt(workflow, self.rpc("meta/run_flow", request).await)?;
+                return Ok(json!({"message":message}));
             }
             Effect::Create(spec) => {
                 self.calendar()?.create(*spec).await.map_err(|_| {
@@ -1202,7 +1229,7 @@ impl<'a> Host<'a> {
                 "Schedule removed. An admitted run can still finish."
             }
         };
-        Ok(message.to_owned())
+        Ok(json!({"message":message}))
     }
 }
 

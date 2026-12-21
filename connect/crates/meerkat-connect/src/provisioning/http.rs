@@ -231,6 +231,8 @@ mod search;
 #[cfg(feature = "meta-host")]
 pub use search::PublicSearch;
 mod public;
+#[cfg(feature = "remote-mcpb")]
+pub(super) use public::definition_digest;
 pub use public::{PublicInspection, PublicInventory, PublicResultLimit};
 
 #[cfg(test)]

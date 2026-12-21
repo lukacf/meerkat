@@ -429,6 +429,7 @@ async fn run_team(
             "startup_reads": startup,
             "workflows": workflows,
             "publication_requests": publications,
+            "write_requests": prepared.write_requests,
             "optional_reads": prepared.optional_reads.iter().map(|row|operator::report_with_destination(row, &records)).collect::<Vec<_>>(),
         });
         let report = serde_json::to_string_pretty(&report)?;
@@ -644,6 +645,7 @@ async fn serve(
         builder,
         entrypoint,
         publication_requests,
+        write_requests,
         optional_reads,
         unconfigured_reads,
         hosted_suggestions,
@@ -717,6 +719,7 @@ async fn serve(
             finder,
             names,
             publications: publication_requests,
+            writes: write_requests,
             public_reads,
             available: optional_reads,
             missing: unconfigured_reads,

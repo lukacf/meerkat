@@ -35,6 +35,8 @@ pub mod slack;
 mod slack_endpoint;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod workbook;
+#[cfg(feature = "remote-mcpb")]
+pub mod write;
 
 /// Raw operation names shared by live public discovery and research proposals.
 #[cfg(any(

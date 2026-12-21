@@ -35,6 +35,13 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Rust host can stop an executor while a retiring session finishes a
+  run. The runtime now delivers the completion and preserves retirement.
+  Previously, a stale stop flag could prevent the caller from receiving
+  the result or trigger an assertion in debug builds.
+
 ## [0.9.30] - 2026-12-21
 
 ### Breaking

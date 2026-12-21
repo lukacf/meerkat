@@ -4101,6 +4101,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             residency_owner: Enum<SessionResidencyOwner>,
             current_run_id: Option<RunId>,
             pre_run_phase: Option<Enum<PreRunPhase>>,
+            // Only an active run or attachment can defer a stop. Returning
+            // to Idle or Retired clears this flag, while a return to Attached
+            // preserves it. The emitted stop still closes on RuntimeExecutorExited.
             runtime_stop_deferred: bool,
             turn_phase: TurnPhase,
             primitive_kind: Option<Enum<TurnPrimitiveKind>>,
@@ -27341,6 +27344,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
         }
@@ -27366,6 +27370,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
         }
@@ -27402,6 +27407,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Retired
         }
@@ -29104,6 +29110,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
         }
@@ -29148,6 +29155,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Retired
         }
@@ -29180,6 +29188,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
             emit RecordTerminalOutcome
@@ -29242,6 +29251,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Retired
             emit RecordTerminalOutcome
@@ -29277,6 +29287,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
             emit RecordTerminalOutcome
@@ -29337,6 +29348,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Retired
             emit RecordTerminalOutcome
@@ -29368,6 +29380,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Idle
         }
@@ -29418,6 +29431,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
             }
             to Retired
         }
@@ -29468,6 +29482,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
                 self.resumable_run_id = Some(run_id);
                 if self.cancel_after_boundary == true || self.boundary_cancel_dispatch_pending == true {
                     self.run_stop_requested = Some(run_id);
@@ -29560,6 +29575,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.input_live_boundary_join_phase = EmptyMap;
                 self.current_run_id = None;
                 self.pre_run_phase = None;
+                self.runtime_stop_deferred = false;
                 self.resumable_run_id = Some(run_id);
                 self.turn_phase = TurnPhase::Ready;
                 self.turn_no_action_reason = None;
@@ -49336,6 +49352,167 @@ mod live_close_classification_tests {
                     "{name}: RESIDUE field {field} must be reset by unregister"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod deferred_stop_tests {
+    use super::{
+        InputId, MeerkatMachineAuthority as Authority, MeerkatMachineEffect as Effect,
+        MeerkatMachineInput as Input, MeerkatMachineMutator as Mutator,
+        MeerkatMachineSignal as Signal, MeerkatMachineTransition as Transition,
+        MeerkatPhase as Phase, RunId, RunSuspensionCause, RuntimeEffectKind, SessionId, TurnPhase,
+        UnregisterQueuedInputsDisposition,
+    };
+
+    fn apply(machine: &mut Authority, input: Input) -> Transition {
+        Mutator::apply(machine, input).expect("admitted transition")
+    }
+
+    fn session() -> SessionId {
+        SessionId("sessionid_2".into())
+    }
+
+    fn run() -> RunId {
+        RunId("runid_1".into())
+    }
+
+    // The Idle commit row is the five-step Deep counterexample. Reach the
+    // other return phases and turn outcomes through the same authority.
+    fn check_exit(phase: Phase, setup: Option<Input>, exit: Input) {
+        let mut machine = Authority::new();
+        machine
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        apply(
+            &mut machine,
+            Input::RegisterSession {
+                session_id: session(),
+                runtime_epoch_id: None,
+                initial_run_start_holds: Default::default(),
+            },
+        );
+        if phase == Phase::Attached {
+            apply(
+                &mut machine,
+                Input::EnsureSessionWithExecutor {
+                    session_id: session(),
+                },
+            );
+        }
+        apply(
+            &mut machine,
+            Input::Prepare {
+                session_id: session(),
+                run_id: run(),
+            },
+        );
+        if phase == Phase::Retired {
+            apply(
+                &mut machine,
+                Input::Retire {
+                    session_id: session(),
+                },
+            );
+        }
+        if let Some(input) = setup {
+            apply(&mut machine, input);
+        }
+        let stop = apply(
+            &mut machine,
+            Input::StopRuntimeExecutor {
+                reason: "alpha".into(),
+            },
+        );
+        assert!(stop.effects().contains(&Effect::RuntimeEffectFact {
+            kind: RuntimeEffectKind::StopRuntimeExecutor,
+            reason: "alpha".into(),
+        }));
+        assert!(machine.state().runtime_stop_deferred);
+        apply(&mut machine, exit);
+        let state = machine.state();
+        assert_eq!(state.lifecycle_phase, phase);
+        assert_eq!(state.current_run_id, None);
+        assert_eq!(state.pre_run_phase, None);
+        assert_eq!(state.runtime_stop_deferred, phase == Phase::Attached);
+
+        let mut recovered =
+            Authority::recover_from_state(state.clone()).expect("recover after run");
+        apply(&mut recovered, Input::RuntimeExecutorExited);
+        assert!(!recovered.state().runtime_stop_deferred);
+        assert_eq!(
+            recovered.state().lifecycle_phase,
+            if phase == Phase::Retired {
+                Phase::Retired
+            } else {
+                Phase::Stopped
+            }
+        );
+    }
+
+    #[test]
+    fn run_exit_defers_stop_only_when_returning_to_an_attachment() {
+        for phase in [Phase::Idle, Phase::Attached, Phase::Retired] {
+            check_exit(
+                phase,
+                None,
+                Input::Commit {
+                    input_id: InputId("inputid_1".into()),
+                    run_id: run(),
+                },
+            );
+            check_exit(phase, None, Input::RollbackRun { run_id: run() });
+            check_exit(
+                phase,
+                Some(Input::BudgetExhausted { run_id: run() }),
+                Input::Fail { run_id: run() },
+            );
+            check_exit(
+                phase,
+                Some(Input::RunCancelled { run_id: run() }),
+                Input::CancelRun { run_id: run() },
+            );
+            check_exit(
+                phase,
+                Some(Input::RunCompleted { run_id: run() }),
+                Input::ServiceTurnCommitted { run_id: run() },
+            );
+        }
+        check_exit(
+            Phase::Idle,
+            Some(Input::BudgetExhausted { run_id: run() }),
+            Input::CloseStandaloneTurn {
+                session_id: session(),
+                run_id: run(),
+                terminal_phase: TurnPhase::Failed,
+            },
+        );
+    }
+
+    #[test]
+    fn suspended_run_defers_stop_only_when_returning_to_an_attachment() {
+        for phase in [Phase::Idle, Phase::Attached] {
+            let suspend = |cause| Input::SuspendRunForStop {
+                run_id: run(),
+                durable_session: true,
+                cause,
+            };
+            check_exit(phase, None, suspend(RunSuspensionCause::FenceGap));
+            check_exit(
+                phase,
+                Some(Input::BeginUnregisterSession {
+                    session_id: session(),
+                    agent_runtime_id: None,
+                    fence_token: None,
+                    generation: None,
+                    runtime_epoch_id: None,
+                    queued_inputs: UnregisterQueuedInputsDisposition::Requeue,
+                    requeue_max_age_ms: 1,
+                }),
+                suspend(RunSuspensionCause::RequeueStop),
+            );
         }
     }
 }

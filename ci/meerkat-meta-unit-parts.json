@@ -121,6 +121,7 @@
       "rpc::storage_methods::tests",
       "rpc::verdict_methods::tests",
       "rpc_gateway::dispatch_end_admission_tests",
+      "rpc_gateway::paired_live_fixture",
       "rpc_gateway::prepared_application_tests",
       "rpc_gateway::steward_context_tests",
       "runtime::console_ingress::access_priming_tests",

@@ -15027,88 +15027,95 @@ fn gateway_strict_live_binding_authority(
     })
 }
 
-/// The hosted voice fixture uses the gateway's registration parser and real
-/// member binding authority. Only the provider is directed to loopback.
-#[cfg(all(test, feature = "openai-live"))]
+#[cfg(test)]
+#[cfg(feature = "openai-live")]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
-#[allow(clippy::expect_used)]
-pub(crate) fn paired_live_for_test(
-    runtime: &UnifiedRuntime,
-    machine: Arc<meerkat_runtime::MeerkatMachine>,
-    factory: &AgentFactory,
-    ctx: &crate::live_wiring::GatewayLiveContext,
-    provider_url: &str,
-    publisher: Arc<dyn meerkat::experimental_gpt_live::ExperimentalLivePublicObservationPublisher>,
-) -> (
-    crate::public_live_config::PublicLiveRegistration,
-    crate::live_wiring::ExternalLivePeer,
-) {
-    use meerkat::experimental_gpt_live::{
-        ExperimentalGptLiveOpenAuthority, ExperimentalGptLiveWebrtcTransport,
-        PublicGptLiveOpenAuthorityConfig,
-    };
-    let options = parse_gateway_runtime_options(
-        &json!({"runtime_options":{
-            "auth_config":{"provider":"jwt","shared_secret":"console-test-signing",
-                "email_allowlist":["voice@example.com"]},
-            "console_voice":{
-                "principal":"voice@example.com","realm":"voice","voice":"marin",
-                "auth_binding":{"realm":"voice","binding":"openai"},
-                "webrtc_camera":true,
-                "session_instructions":"Console only.",
-                "external_live":{"session_instructions":"Shared room."}
-            }
-        }}),
-        None,
-    )
-    .expect("paired host");
-    let peer = options.openai_live.expect("external registration");
-    let public = peer.registration;
-    let transport = Arc::new(ExperimentalGptLiveWebrtcTransport::new());
-    let authority =
-        ExperimentalGptLiveOpenAuthority::new_public(PublicGptLiveOpenAuthorityConfig {
-            agent_factory: factory.clone(),
-            config_source: ctx.experimental_live_config_source(),
-            binding_authority: gateway_strict_live_binding_authority(
-                runtime,
-                machine,
-                &public.principal,
-                &public.binding,
-            ),
-            execution_identity: meerkat_core::SessionLlmIdentity {
-                model: public.live_model().to_owned(),
-                provider: meerkat_core::Provider::OpenAI,
-                self_hosted_server_id: None,
-                provider_params: None,
-                auth_binding: Some(public.binding),
+pub(crate) mod paired_live_fixture {
+    use super::*;
+
+    /// Use the gateway's registration parser and real member binding
+    /// authority. Only the provider is directed to loopback.
+    #[allow(clippy::expect_used)]
+    pub(crate) fn registration(
+        runtime: &UnifiedRuntime,
+        machine: Arc<meerkat_runtime::MeerkatMachine>,
+        factory: &AgentFactory,
+        ctx: &crate::live_wiring::GatewayLiveContext,
+        provider_url: &str,
+        publisher: Arc<
+            dyn meerkat::experimental_gpt_live::ExperimentalLivePublicObservationPublisher,
+        >,
+    ) -> (
+        crate::public_live_config::PublicLiveRegistration,
+        crate::live_wiring::ExternalLivePeer,
+    ) {
+        use meerkat::experimental_gpt_live::{
+            ExperimentalGptLiveOpenAuthority, ExperimentalGptLiveWebrtcTransport,
+            PublicGptLiveOpenAuthorityConfig,
+        };
+        let options = parse_gateway_runtime_options(
+            &json!({"runtime_options":{
+                "auth_config":{"provider":"jwt","shared_secret":"console-test-signing",
+                    "email_allowlist":["voice@example.com"]},
+                "console_voice":{
+                    "principal":"voice@example.com","realm":"voice","voice":"marin",
+                    "auth_binding":{"realm":"voice","binding":"openai"},
+                    "webrtc_camera":true,
+                    "session_instructions":"Console only.",
+                    "external_live":{"session_instructions":"Shared room."}
+                }
+            }}),
+            None,
+        )
+        .expect("paired host");
+        let peer = options.openai_live.expect("external registration");
+        let public = peer.registration;
+        let transport = Arc::new(ExperimentalGptLiveWebrtcTransport::new());
+        let authority =
+            ExperimentalGptLiveOpenAuthority::new_public(PublicGptLiveOpenAuthorityConfig {
+                agent_factory: factory.clone(),
+                config_source: ctx.experimental_live_config_source(),
+                binding_authority: gateway_strict_live_binding_authority(
+                    runtime,
+                    machine,
+                    &public.principal,
+                    &public.binding,
+                ),
+                execution_identity: meerkat_core::SessionLlmIdentity {
+                    model: public.live_model().to_owned(),
+                    provider: meerkat_core::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params: None,
+                    auth_binding: Some(public.binding),
+                },
+                realm: public.realm.clone(),
+                transport: Arc::clone(&transport),
+                voice: public.voice,
+                session_instructions: public.session_instructions,
+                session_instructions_preface: None,
+            })
+            .and_then(|authority| authority.with_public_playback_policy(peer.playback_policy))
+            .expect("public authority")
+            .with_test_base_url(provider_url);
+        let capability = crate::live_wiring::LiveCapabilityProvider::public(
+            Arc::new(factory.clone()),
+            public.realm,
+            Arc::new(authority),
+            transport,
+            runtime
+                .mob_runtime()
+                .agent_mob_mcp_state()
+                .expect("Mob MCP"),
+            publisher,
+        );
+        (
+            options.console_voice.expect("Console registration"),
+            crate::live_wiring::ExternalLivePeer {
+                capability,
+                ordinary_live: matches!(options.live, GatewayLiveOption::Enabled { .. }),
             },
-            realm: public.realm.clone(),
-            transport: Arc::clone(&transport),
-            voice: public.voice,
-            session_instructions: public.session_instructions,
-            session_instructions_preface: None,
-        })
-        .and_then(|authority| authority.with_public_playback_policy(peer.playback_policy))
-        .expect("public authority")
-        .with_test_base_url(provider_url);
-    let capability = crate::live_wiring::LiveCapabilityProvider::public(
-        Arc::new(factory.clone()),
-        public.realm,
-        Arc::new(authority),
-        transport,
-        runtime
-            .mob_runtime()
-            .agent_mob_mcp_state()
-            .expect("Mob MCP"),
-        publisher,
-    );
-    (
-        options.console_voice.expect("Console registration"),
-        crate::live_wiring::ExternalLivePeer {
-            capability,
-            ordinary_live: matches!(options.live, GatewayLiveOption::Enabled { .. }),
-        },
-    )
+        )
+    }
 }
 
 #[cfg(feature = "openai-live")]

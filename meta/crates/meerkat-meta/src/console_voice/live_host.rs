@@ -1837,7 +1837,7 @@ pub(crate) mod tests {
             String::new(),
             None,
         ));
-        let (registration, peer) = crate::rpc_gateway::paired_live_for_test(
+        let (registration, peer) = crate::rpc_gateway::paired_live_fixture::registration(
             &runtime,
             Arc::clone(&machine),
             &factory,

@@ -15182,9 +15182,8 @@ schedule = true
             outcome.failure_detail,
             Some(format!(
                 "internal error: runtime admission failed before any durable binding for \
-                 stable key schedule:{}:occurrence:{occurrence} (internal error: \
-                 {NATIVE_ADMISSION_REFUSAL}; redrive: internal error: \
-                 {NATIVE_ADMISSION_REFUSAL})",
+                 stable key schedule:{}:occurrence:{occurrence} \
+                 ({NATIVE_ADMISSION_REFUSAL}; redrive: {NATIVE_ADMISSION_REFUSAL})",
                 outcome.schedule_id
             ))
         );
@@ -15286,9 +15285,8 @@ schedule = true
             outcome.failure_detail,
             Some(format!(
                 "internal error: runtime admission failed before any durable binding for \
-                 stable key schedule:{}:occurrence:{occurrence} (internal error: \
-                 {NATIVE_ADMISSION_REFUSAL}; redrive: internal error: \
-                 {NATIVE_ADMISSION_REFUSAL})",
+                 stable key schedule:{}:occurrence:{occurrence} \
+                 ({NATIVE_ADMISSION_REFUSAL}; redrive: {NATIVE_ADMISSION_REFUSAL})",
                 outcome.schedule_id
             ))
         );

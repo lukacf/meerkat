@@ -833,7 +833,7 @@ pub struct InMemoryRuntimeStore {
     tool_grants: Arc<StdMutex<ToolGrantTables>>,
     // Ordinary writers share this lock. A retirement holds it exclusively
     // through the read and staging, across clones of the same memory store.
-    tool_grant_writers: Arc<tokio::sync::RwLock<()>>,
+    tool_grant_writers: Arc<crate::tokio::sync::RwLock<()>>,
     /// Test support: while set, every scoped tool grant method fails with
     /// this cause and writes nothing.
     #[cfg(any(test, feature = "test-support"))]
@@ -1309,7 +1309,7 @@ impl InMemoryRuntimeStore {
             #[cfg(any(test, feature = "test-support"))]
             service_call_audit_faults: Arc::new(StdMutex::new(ServiceCallAuditFaults::default())),
             tool_grants: Arc::new(StdMutex::new(ToolGrantTables::default())),
-            tool_grant_writers: Arc::new(tokio::sync::RwLock::new(())),
+            tool_grant_writers: Arc::new(crate::tokio::sync::RwLock::new(())),
             #[cfg(any(test, feature = "test-support"))]
             tool_grant_failure: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]

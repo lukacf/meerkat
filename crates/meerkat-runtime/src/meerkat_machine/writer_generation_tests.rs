@@ -286,6 +286,25 @@ async fn stored_row(store: &SpiRuntimeStore, runtime_id: &LogicalRuntimeId) -> s
     serde_json::to_value(&stored).expect("the operations row serializes")
 }
 
+/// The runtime loop can persist the completion's injection cursor after
+/// `end_operation` returns. Advance under the store's scope lock first, so
+/// the baseline includes every write the old generation was allowed to make.
+/// Only then change operations that should exist in memory alone.
+async fn advance_and_read_row(
+    store: &SpiRuntimeStore,
+    runtime_id: &LogicalRuntimeId,
+    completed: &OperationId,
+) -> serde_json::Value {
+    advance(store, runtime_id).await;
+    let row = stored_row(store, runtime_id).await;
+    assert_eq!(
+        status_in(&row, completed),
+        Some(serde_json::to_value(OperationStatus::Completed).unwrap()),
+        "the store holds the earlier end"
+    );
+    row
+}
+
 /// The stored status of `id` in a stored row.
 fn status_in(row: &serde_json::Value, id: &OperationId) -> Option<serde_json::Value> {
     let key = serde_json::to_value(id).expect("an operation id serializes");
@@ -322,15 +341,8 @@ async fn an_end_after_an_advance_is_not_written(
     end_operation(registry, &earlier)
         .await
         .expect("an end in the registration's own generation is written");
+    let before = advance_and_read_row(store, runtime_id, &earlier).await;
     let later = a_running_operation(registry, session_id, "ended after the advance");
-    let before = stored_row(store, runtime_id).await;
-    assert_eq!(
-        status_in(&before, &earlier),
-        Some(serde_json::to_value(OperationStatus::Completed).unwrap()),
-        "the store holds the earlier end"
-    );
-
-    advance(store, runtime_id).await;
     let ended = end_operation(registry, &later).await;
     assert!(
         ended.is_err(),
@@ -742,11 +754,10 @@ async fn a_reload_after_an_advance_recovers_from_the_stored_row_plus_the_kept_op
     end_operation(&rig.registry, &stored_end)
         .await
         .expect("an end in the registration's own generation is written");
+    let before = advance_and_read_row(store, &rig.runtime_id, &stored_end).await;
     let refused_end = a_running_operation(&rig.registry, &rig.session_id, "its end is refused");
     let (kept, request) = a_kept_operation(&rig);
-    let before = stored_row(store, &rig.runtime_id).await;
 
-    advance(store, &rig.runtime_id).await;
     let ended = end_operation(&rig.registry, &refused_end).await;
     assert!(
         ended.is_err(),
@@ -834,14 +845,13 @@ async fn a_reload_after_an_advance_keeps_an_operation_the_stored_row_holds_runni
     end_operation(&rig.registry, &other)
         .await
         .expect("an end in the registration's own generation is written");
-    let before = stored_row(store, &rig.runtime_id).await;
+    let before = advance_and_read_row(store, &rig.runtime_id, &other).await;
     assert_eq!(
         status_in(&before, &kept),
         Some(serde_json::to_value(OperationStatus::Running).unwrap()),
         "the row's premise: the stored row holds the kept operation, running"
     );
 
-    advance(store, &rig.runtime_id).await;
     let reloaded = reload(&rig, Some(request.clone())).await;
     assert_eq!(
         reloaded.ok(),
@@ -872,17 +882,16 @@ async fn a_reload_after_an_advance_keeps_its_operation_as_the_registration_held_
     end_operation(&rig.registry, &other)
         .await
         .expect("an end in the registration's own generation is written");
+    let before = advance_and_read_row(store, &rig.runtime_id, &other).await;
     rig.registry
         .provisioning_succeeded(&kept)
         .expect("the kept operation runs");
-    let before = stored_row(store, &rig.runtime_id).await;
     assert_eq!(
         status_in(&before, &kept),
         Some(serde_json::to_value(OperationStatus::Provisioning).unwrap()),
         "the row's premise: the stored row holds the kept operation as it stood before it ran"
     );
 
-    advance(store, &rig.runtime_id).await;
     let reloaded = reload(&rig, Some(request.clone())).await;
     assert_eq!(
         reloaded.ok(),

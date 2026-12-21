@@ -5277,21 +5277,55 @@ fn declaring_script(
         log.record(request);
         let last = last_user_text(request);
         if last.contains(DECLARE_PROMPT) {
-            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
-                asked_again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return ScriptedTurn::Text(ANSWER_IN_FORM.to_string());
-            }
-            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return ScriptedTurn::ToolCall {
-                id: format!("declare-{call}"),
-                name: "no_action".to_string(),
-                args: json!({ "reason": "nothing_to_do" }),
-            };
+            return declaration_reply(request, &calls, &asked_again);
         }
         if last.contains(ANSWER_PROMPT) {
             return ScriptedTurn::Text(EARLIER_ANSWER.to_string());
         }
         ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string())
+    }
+}
+
+fn declaration_reply(
+    request: &LlmRequest,
+    calls: &std::sync::atomic::AtomicUsize,
+    asked_again: &std::sync::atomic::AtomicUsize,
+) -> ScriptedTurn {
+    if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+        asked_again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return ScriptedTurn::Text(ANSWER_IN_FORM.to_string());
+    }
+    let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ScriptedTurn::ToolCall {
+        id: format!("declare-{call}"),
+        name: "no_action".to_string(),
+        args: json!({ "reason": "nothing_to_do" }),
+    }
+}
+
+/// A tracked flow delivers a runtime notice, not a user turn. Count only
+/// requests carrying the exact step, including the turn after a refusal.
+fn declaring_flow_script(
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+    asked_again: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    move |request| {
+        let is_step = request.messages.iter().any(|message| {
+            let Message::SystemNotice(notice) = message else {
+                return false;
+            };
+            notice.kind == SystemNoticeKind::Generic
+                && notice.body.as_deref() == Some("Flow step decide")
+                && matches!(notice.blocks.as_slice(),
+                    [SystemNoticeBlock::RuntimeNotice { category, detail: Some(prompt), .. }]
+                    if category == "flow_step" && prompt == DECLARE_PROMPT)
+        });
+        if !is_step {
+            return ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string());
+        }
+        requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        declaration_reply(request, &calls, &asked_again)
     }
 }
 
@@ -5411,10 +5445,12 @@ async fn recorded_reason(fixture: &CouncilFixture, member: &str) -> Option<Strin
 /// the reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_flow_step_whose_member_declares_no_action_completes() {
-    let log = RequestLog::default();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let fixture =
-        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    let fixture = CouncilFixture::new_runtime_backed(declaring_flow_script(
+        Arc::clone(&requests),
+        Arc::clone(&asked_again),
+    ));
     seed_declaring_member(
         &fixture,
         vec![(
@@ -5441,8 +5477,7 @@ async fn a_text_flow_step_whose_member_declares_no_action_completes() {
         run.step_ledger
     );
     assert_eq!(
-        log.matching(|request| request.last_user.contains(DECLARE_PROMPT))
-            .len(),
+        requests.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the model is asked once"
     );
@@ -5467,10 +5502,12 @@ async fn a_text_flow_step_whose_member_declares_no_action_completes() {
 /// declared end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_json_flow_step_refuses_a_declaration_and_gets_its_answer() {
-    let log = RequestLog::default();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let fixture =
-        CouncilFixture::new_runtime_backed(declaring_script(log.clone(), Arc::clone(&asked_again)));
+    let fixture = CouncilFixture::new_runtime_backed(declaring_flow_script(
+        Arc::clone(&requests),
+        Arc::clone(&asked_again),
+    ));
     seed_declaring_member(
         &fixture,
         vec![(
@@ -5500,6 +5537,12 @@ async fn a_json_flow_step_refuses_a_declaration_and_gets_its_answer() {
         asked_again.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the refused declaration is answered and the model is asked again, once"
+    );
+
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the model declares once and answers the refusal once"
     );
 
     // The declaring call's own answer in the member's transcript is the

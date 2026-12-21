@@ -4,6 +4,25 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.30
+
+### Upgrade
+
+- With a 0.9.30 gateway, closing the last blocker can make another item
+  ready without changing its revision. Use `await mob.workgraph_ready()`
+  to check what is ready to claim. On hosts using the optional attention
+  ledger, a qualifying close can prompt a new paid turn on an existing
+  `pursue` binding. Check for work already underway before resubmitting.
+- Back up the store before upgrading an opted-in host. Once it records
+  dependency progress on a pursuit, a 0.9.29 gateway cannot resume that
+  binding. Restore the pre-upgrade state, declare the restore and reconcile
+  the ledger with the host stopped. Keep the separate continuity witness
+  current.
+- `AgentToolsPage.session_id` identifies the session that answered a live
+  read. Check each `AgentToolEntry` for `active` and `usable`. The SDK
+  returns `None` for missing observations. A saved change can still be
+  waiting for the previous run to finish.
+
 ## 0.9.29
 
 ### Added

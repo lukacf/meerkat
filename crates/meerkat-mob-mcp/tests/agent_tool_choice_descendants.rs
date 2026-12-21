@@ -807,12 +807,9 @@ async fn a_delegate_helper_that_takes_a_single_tool_its_parent_added_is_reported
 }
 
 /// Row: a helper of an agent that handed a tool back is built without the
-/// tool. The agent's row adds one built-in tool and its member is built
-/// with it; the row then hands the tool back. The member is not built
-/// again, so its model is still offered the tool. It delegates now, with
-/// the call's default tooling, and so does its sibling: its helper is
-/// offered what its sibling's helper is, and not the tool, which the row
-/// no longer gives.
+/// tool. Save the edit while the parent is already running on its old
+/// build. The model saw the added tool, but its delegate must receive
+/// only the tools that the sibling's delegate receives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegate_helper_is_built_without_a_tool_its_parent_handed_back() {
     let scene = Scene::new(one_builtin_tool()).await;
@@ -821,13 +818,30 @@ async fn a_delegate_helper_is_built_without_a_tool_its_parent_handed_back() {
         built_with.contains(ADDED_TOOL),
         "the agent is built with the tool its row adds: {built_with:?}"
     );
-    scene.hand_back(one_builtin_tool()).await;
-    assert_eq!(
-        scene.mounted(CHOSEN).await,
-        built_with,
-        "the hand-back builds nothing: the agent keeps its tools until its next build"
-    );
-    scene.turn(CHOSEN, "delegate").await;
+    // An idle edit releases the build. Stop this turn after the model sees
+    // its tools but before its delegate call can reach the dispatcher.
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (resume, saved) = std::sync::mpsc::channel();
+    *scene.before_the_act.lock().unwrap() = Some((
+        CHOSEN.to_string(),
+        Box::new(move || {
+            entered.send(()).expect("the editor is waiting");
+            tokio::task::block_in_place(|| {
+                saved
+                    .recv_timeout(Duration::from_mins(2))
+                    .expect("the edit committed");
+            });
+        }),
+    ));
+    let edit = async {
+        tokio::time::timeout(Duration::from_mins(2), ready)
+            .await
+            .expect("the delegate call starts")
+            .expect("the parent reached the delegate call");
+        scene.hand_back(one_builtin_tool()).await;
+        resume.send(()).expect("the parent is waiting");
+    };
+    tokio::join!(scene.turn(CHOSEN, "delegate"), edit);
     scene.turn(PLAIN, "delegate").await;
     // What the agent's model is offered in the turn it delegates in.
     let still_held = scene.choice(ADDED_TOOL).await;

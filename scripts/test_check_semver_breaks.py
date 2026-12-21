@@ -501,6 +501,42 @@ Failed in:
         declared = "`LlmDoneOutcome::Success` is `#[non_exhaustive]`."
         self.assertEqual(gate.check_named(parsed, section(declared)), [])
 
+    def test_receiver_change_requires_method_and_both_receiver_types(self) -> None:
+        lint = "method_receiver_type_changed"
+        method = "MeerkatMachine::current_executor_attachment_witness"
+        message = f"{method} now takes &Self, not &Arc<Self>"
+        for prefix in ("meerkat_runtime::", "meerkat_runtime::meerkat_machine::"):
+            item = gate.strip_location(f"{prefix}{message}, in crates/runtime/src/lib.rs:6668")
+            symbols, structural = gate.extract_symbols(lint, item)
+            self.assertTrue(structural)
+            self.assertEqual(
+                symbols,
+                ("MeerkatMachine", "current_executor_attachment_witness", "&Self", "&Arc<Self>"),
+            )
+            parsed = gate.ReportParse(
+                findings=[gate.Finding(lint, "runtime", item, symbols, structural)]
+            )
+
+            def errors(body: str) -> list[str]:
+                section = gate.Section(
+                    "## [9.9.9] - 2026-01-01", "9.9.9", " - 2026-01-01",
+                    f"\n### Breaking\n\n- {body}\n",
+                )
+                return gate.check_named(parsed, section)
+
+            self.assertEqual(errors(message), [])
+            for symbol in symbols:
+                self.assertTrue(errors(message.replace(symbol, "")), symbol)
+
+        for malformed in (
+            f"{method} now takes &Self",
+            f"{method} now takes &Self, not &Self",
+            f"{method} now takes &Self, not &Unknown<Self>",
+            f"{message} with a new restriction",
+            "unqualified now takes &Self, not &Arc<Self>",
+        ):
+            self.assertFalse(gate.extract_symbols(lint, malformed)[1], malformed)
+
     def test_unrecognized_shape_fails_closed_naming_the_lint(self) -> None:
         item = "type Widget is now sealed by trait Sealed"
         symbols, structural = gate.extract_symbols("some_future_lint", item)

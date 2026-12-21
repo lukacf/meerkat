@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.9.30
+
+### Upgrade
+
+- With a 0.9.30 gateway, closing the last blocker can make another item
+  ready without changing its revision. Use `await mob.workgraphReady()`
+  to check what is ready to claim. On hosts using the optional attention
+  ledger, a qualifying close can prompt a new paid turn on an existing
+  `pursue` binding. Check for work already underway before resubmitting.
+- Back up the store before upgrading an opted-in host. Once it records
+  dependency progress on a pursuit, a 0.9.29 gateway cannot resume that
+  binding. Restore the pre-upgrade state, declare the restore and reconcile
+  the ledger with the host stopped. Keep the separate continuity witness
+  current.
+- When constructing an `AgentToolsPage`, include `sessionId`. Each
+  `AgentToolEntry` now requires `active` and `usable`. Use `null` for
+  missing observations. Check the session and the individual tool
+  after a change. A running agent can still have its previous tools.
+
 ## 0.9.29
 
 ### Added

@@ -7,6 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-21
+
+### Added
+
+- Open **Work orders → Diagnostics** to compare open handoffs, waits
+  and visible member activity. Choose **Check handoffs** for a fresh
+  WorkGraph snapshot. Opening Diagnostics uses the data already loaded.
+  **Review** opens an order without changing it.
+- When the roster and Today are available, Diagnostics shows each visible
+  member’s coordination share and estimated cost since local midnight.
+  The share counts tool calls. Check how many turns were priced across
+  the member’s loaded timeline. An individual order has no cost breakdown.
+- In a conversation, expand a completed `workgraph_register_read` and use
+  **Find a ruling** when several are present. Inspect the recorded decider,
+  grant, reason, scope, exceptions and replacements. An exact trace can
+  include a linked proposal and participant interpretations. The original
+  speaker remains unavailable in this view. **Copy ruling reference**
+  copies the IDs for a fresh read in the same team. It grants no access.
+- A trusted Rust host can retire one live, grant-gated MCP attachment
+  between turns without replacing the member’s session. Keep the original
+  session ID and attachment attempt for
+  `ControllerPinSource::try_retire_live_mcp_server`. All matching member
+  and session grants must end first. Saved configuration stays in place.
+- In **Roster**, open an agent and choose **Edit** to review its model,
+  standing instructions and tools together. On supported hosts you can
+  change just this agent’s model or return to its profile default. Choose
+  **Review changes** to see which settings will change before saving.
+  Resume or restart the agent separately if needed.
+- In **Agent Details**, choose **Check model and tools** to compare saved
+  settings with the running session. Check whether instructions have
+  reached it. Policy can still block a visible tool. A saved edit can still be
+  pending while the previous turn finishes.
+- In the local Forge browser workflow built from these sources, review
+  optional reads under **Manage colony** or from a workflow result.
+  Where the host offers it, add a public server read, an installed package
+  read or an account read while the colony runs. Grant access separately
+  under **Service access**. Check the receipt for any required member
+  rebuild. Existing deployments keep their original options. Standalone
+  Forge and the Connect and Forge companion are distributed separately.
+- In Forge’s local Excel workflow, choose **JSON array for multiline
+  messages** to check complete records against the original messages.
+  Forge keeps the message ID and full text with each number. The check
+  runs in the browser. Reported gaps prevent a table, and the rows
+  still need review because dates and links can contain digits.
+- For an optional Slack read, choose **Review Slack history** to check
+  one public channel and its threads before exporting numbers to Excel.
+  With your approval and an active grant, the host follows pages for a
+  fresh browser preview. If it cannot verify coverage, Forge withholds
+  the workbook. Member reads still return one page at a time.
+- In a running colony, **Help me choose a package** lets Finder compare
+  up to 16 registry records you review before sharing with the model.
+  Keeping a suggestion leaves installation up to you. On supported hosts,
+  you can also inspect an eligible npm server and its dependencies.
+  **Listing tools runs the package unsandboxed with your file and network
+  access.** Review the code and archive digest first. Grant access separately.
+- In **Service writes**, review a completed step’s proposed change,
+  including the account, destination, operation and arguments. Choose
+  **Approve one write** or reject the proposal. Core checks permission
+  for that call. The member keeps its read-only profile.
+- Choose **Review game studio plan** to schedule daily prototypes and
+  improvements for a private player. Set a release limit and approval
+  period, compare two versions by replay rate and roll back a promotion.
+  Stopping the player leaves schedules active. Remove them separately
+  to prevent further scheduled model charges.
+
+### Breaking
+
+- **Rollback for hosts using the WorkGraph attention ledger.** Back up
+  the store and review active pursuits before upgrading. A new turn
+  can incur model charges. After a qualifying dependency clears, the
+  affected pursuit’s ledger record keeps a `dependency` field even after
+  the turn completes. Meta 0.9.29 cannot resume that binding. To roll back,
+  stop the host, restore the pre-upgrade state, keep the separate continuity
+  witness current and follow the restore and reconciliation procedure.
+- **Downgrading after an agent edit.** A same-profile model change,
+  including a reset, or an outstanding release after a model or tool
+  change can make that agent's record unreadable to 0.9.29. Back up
+  the state before upgrading. Restore a consistent copy to roll back.
+- **TypeScript.** Code constructing an `AgentToolsPage` must provide
+  `sessionId`. Each `AgentToolEntry` now requires `active` and `usable`.
+  Use `null` for unavailable observations.
+
+### Fixed
+
+- Closing the last blocker can make a dependent ready without changing
+  its revision. With the WorkGraph attention ledger enabled, a close by
+  another identified member or an authenticated operator can prompt a
+  new turn on an existing `pursue` binding. The host checks readiness,
+  the claim and the ledger before starting. Repeated notifications of
+  the same close cannot start the turn twice. The ledger remains off
+  by default.
+- When an agent edit needs approval, Console checks the completion
+  receipt against the original request and agent before reporting the
+  result. This keeps edits for agents with the same name on different
+  teams separate.
+- Forge accepts the standalone Meta 0.9.30 SDK wheel when validating
+  local installation inputs. The supported native Meta and Toolkit
+  pairings are unchanged.
+
 ## [0.9.29] - 2026-12-20
 
 ### Added

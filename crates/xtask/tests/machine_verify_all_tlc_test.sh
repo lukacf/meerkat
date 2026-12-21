@@ -908,7 +908,7 @@ if [[ ! -x "${empty_resume_residency_audit}" ]]; then
   echo "error: empty-resume residency audit runner is missing from workspace runfiles: ${empty_resume_residency_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running bounded empty-resume residency TLC audit"
   TLC_WORKERS="${tlc_workers}" "${empty_resume_residency_audit}" "${EMPTY_RESUME_RESIDENCY_AUDIT_MAX_STEPS:-6}" --mutants
 fi
@@ -1119,7 +1119,7 @@ if [[ ! -x "${switch_turn_withdrawal_audit}" ]]; then
   echo "error: switch-turn withdrawal audit runner is missing from workspace runfiles: ${switch_turn_withdrawal_audit}" >&2
   exit 1
 fi
-if run_part audits-t; then
+if run_part audits-aj; then
   echo "running bounded switch-turn withdrawal TLC audit"
   TLC_WORKERS="${tlc_workers}" "${switch_turn_withdrawal_audit}" "${SWITCH_TURN_WITHDRAWAL_AUDIT_MAX_STEPS:-10}" --mutants
 fi
@@ -1131,7 +1131,7 @@ if [[ ! -x "${finite_admission_audit}" ]]; then
   echo "error: finite admission audit runner is missing from workspace runfiles: ${finite_admission_audit}" >&2
   exit 1
 fi
-if run_part audits-t; then
+if run_part audits-ap; then
   echo "running bounded finite admission TLC audit"
   TLC_WORKERS="${tlc_workers}" "${finite_admission_audit}" "${FINITE_ADMISSION_AUDIT_MAX_STEPS:-12}" --mutants
 fi
@@ -1985,7 +1985,7 @@ if [[ ! -x "${durable_tail_classification_audit}" ]]; then
   echo "error: durable-tail classification audit runner is missing from workspace runfiles: ${durable_tail_classification_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running bounded durable-tail classification TLC audit"
   TLC_WORKERS="${tlc_workers}" "${durable_tail_classification_audit}" --mutants
 fi
@@ -2014,7 +2014,7 @@ if [[ ! -x "${member_dispatch_admission_audit}" ]]; then
   echo "error: member dispatch admission audit runner is missing from workspace runfiles: ${member_dispatch_admission_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running member dispatch admission TLC audit"
   TLC_WORKERS="${tlc_workers}" "${member_dispatch_admission_audit}" --mutants
 fi
@@ -2431,9 +2431,10 @@ run_machine_verify() {
 # 60 s locally with 4 TLC workers, not yet measured on a hosted runner,
 # about 70-230 s at the 1.2-3.8x below): about 455-785 s, whose upper end
 # is past the 720 s target below;
-# audits-e = member lifecycle with --mutants 441-522, empty-resume residency
-# with --mutants 52-64, durable-tail classification with --mutants 36-48, the
-# MobMachine arm coverage gate under 1: 558-646 s;
+# audits-e = member lifecycle with --mutants and the MobMachine arm coverage
+# gate. On run 50781230460, job 156708661629 spent 815 s on lifecycle and
+# under 1 s on arm coverage. The three audits moved to audits-as took
+# another 338 s, taking the old shard past the pull request budget.
 # audits-f = requeue-across-stop 222-303, live media health 125-176,
 # live-context causal-tail batch with --mutants 86-125: 618-742 s with the
 # generation high-water audit with --mutants (102-126), which moved to
@@ -2526,22 +2527,17 @@ run_machine_verify() {
 # audits-au, audits-ao and audits-ap = the work order lifecycle audit's
 # plain run at 5 steps in three parts (--part 1/3, 2/3 and 3/3: the
 # whole-space run with the first twenty-two witness runs, then twenty-two
-# and twenty-two), each alone. The whole plain run (sixty-seven TLC runs) took
-# 877 s locally with 4 TLC workers on a loaded host, about 13 s a run; the
-# three parts took 340 s, 339 s and 275 s there, run side by side. None
-# has run on a hosted runner. Estimates, not measurements: about 375-630 s,
-# 375-630 s and 300-510 s at 1.1-1.85x (the instruction boundary audit with
-# --mutants took 38 s on that host and 41-70 s hosted); each shard's first
-# hosted run replaces its estimate, and a part that stays past the 720 s
-# target below is cut again without touching the runner (it cuts any K/N;
-# a new shard's name still goes into every list).
+# and twenty-two). On run 50807193620 the three jobs took 410, 285
+# and 295 s. The third part now shares audits-ap with finite admission
+# (--mutants), which took 244 s in audits-t, about 539 s together.
 # The work order lifecycle audit's seeded defects (--mutants) are in no shard;
 # audits-aq = the session guidance audit: the whole space, the reachability
 # witnesses, and each seeded defect with its target invariant (--mutants).
-# audits-as = the completion carry audit with --mutants (seventeen runs
-# of the same model: its whole space, seven witnesses and nine seeded
-# defects), alone: 104-155 s locally with 16 TLC workers on a loaded
-# host, not yet measured on a hosted runner;
+# audits-as = empty-resume residency, completion carry, durable-tail
+# classification and member dispatch admission, all with --mutants.
+# On run 50781230460, job 156708662413 spent 145 s on completion carry.
+# The other three took 142, 47 and 148 s respectively in job 156708661629.
+# Together that projects to about 483 s of audits before runner setup.
 # audits-at = member residency's seeded defects (--mutants --part mutants),
 # alone: seventy-two TLC runs, 400 s locally with 4 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:
@@ -2616,13 +2612,14 @@ run_machine_verify() {
 # audits-ai = its quiet-world run and the first group of its witnesses
 # (--part quiet, --part witnesses-a; 57 runs): 173 s locally, about
 # 325-405 s estimated; audits-aj = the second group (--part
-# witnesses-b; 56 runs): 155 s locally, about 320-405 s estimated;
+# witnesses-b; 56 runs) and switch-turn withdrawal (--mutants). On run
+# 50807193620 the witnesses' job took 232 s and switch-turn withdrawal
+# took 246 s in audits-t, about 478 s together.
 # audits-ak, audits-al and audits-am = its three groups of seeded defects
 # (--part mutants-a, mutants-b, mutants-c; 85, 85 and 84 runs):
 # 255, 211 and 221 s locally, about 475-600, 410-515 and 445-560 s
-# estimated. None of the eight is measured on a hosted runner yet; the
-# estimates take a run of 5 s or more locally at that factor and every other
-# run at 4-5 s;
+# estimated. The estimates take a run of 5 s or more locally at that
+# factor and every other run at 4-5 s;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each then alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and
@@ -2692,12 +2689,10 @@ run_machine_verify() {
 # 190 s. The tool grant gate audit moved to audits-ab: about 490-605 s,
 # and about 750 s at the pace of the shard's slowest run since that
 # sampling (1049 s);
-# audits-t = its archive, unlist, placement and recovered runs: 228-335,
-# the shard 320-364 s, and the switch-turn withdrawal audit with --mutants
-# (eleven runs, not yet measured hosted; the empty-resume residency audit's
-# seven runs take 52-64 s): about 400-460 s, and its owned edges run
-# (0.9.11; 115 s locally with 4 TLC workers, about 130-190 s at that
-# factor): about 530-650 s;
+# audits-t = its archive, unlist, placement, recovered and owned edges runs.
+# On run 50807193620 job 156796340512 took 1131 s. Moving switch-turn
+# withdrawal and finite admission to audits-aj and audits-ap respectively
+# leaves about 641 s including setup.
 # audits-u = its preparation and prepverdicts runs 161-237 and the tool
 # grant expiry audit with --mutants 13-16 (the shard 228-264 s), and the
 # removal run, from audits-s: about 454-497 s, and its downgrade cycle run

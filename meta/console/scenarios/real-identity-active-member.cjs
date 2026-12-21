@@ -264,10 +264,24 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   await openAgent(name);
   await page.getByTestId(`roster-detail:${name}`).getByRole("button", { name: "Details", exact: true }).click();
   const panel = page.getByTestId(`inspect-panel:${name}`);
+  // The direct gateway reads above can finish before the Console observes
+  // the completed turn. Refresh both roster and Details first. A change in
+  // either source intentionally invalidates a session check in flight.
+  const [experience] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/console/experience"),
+    panel.getByTestId(`inspect-refresh:${name}`).click(),
+  ]);
+  assert.equal(experience.status(), 200);
+  const roster = (await experience.json()).agent_sidebar.live_snapshot.agents;
+  const reviewer = roster.find(row => row.identity === name);
+  assert.equal(reviewer?.session_id, start.session_id);
+  assert(reviewer.last_activity_ms >= next.timestamp_ms, "the roster has observed the completed turn");
+  await panel.locator(`[data-testid="inspect-refresh:${name}"]:enabled`).waitFor();
   await panel.getByTestId(`inspect-check:${name}`).click();
-  for (const field of ["model", "charter", "tools"]) {
-    await panel.locator(`[data-testid="inspect-${field}:${name}"][data-state="in-use"]`).waitFor();
-  }
+  // Require all three settings in the same observation.
+  const inUse = ["model", "charter", "tools"]
+    .map(field => `:has([data-testid="inspect-${field}:${name}"][data-state="in-use"])`).join("");
+  await panel.locator(`[data-testid="inspect-model-tools:${name}"]${inUse}`).waitFor();
   await fs.mkdir(evidence, { recursive: true });
   await page.screenshot({ path: path.join(evidence, "real-identity-active-member.png"), fullPage: true });
   await page.locator('[data-testid^="pane:"]').filter({ has: panel }).locator('[data-testid^="pane-close:"]').click();

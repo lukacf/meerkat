@@ -35,6 +35,132 @@ them.
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-21
+
+### Breaking
+
+- **Rust runtime attachment lookup.** The receiver of
+  `MeerkatMachine::current_executor_attachment_witness` changed from
+  `&Arc<Self>` to `&Self` so a scheduler can check a borrowed runtime.
+  Ordinary calls through an `Arc` still work. Update function references
+  and wrappers that require the old receiver type.
+- **Rust panic boundaries.** The runtime now synchronizes tool grant
+  changes and attachment teardown. The following types no longer implement
+  `UnwindSafe` or `RefUnwindSafe`. Keep these values and references outside
+  closures passed to `catch_unwind`. Isolate the fallible work and return
+  its result to the runtime.
+  - `InMemoryRuntimeStore` and `HandleDslAuthority`
+  - `RuntimeCommsDrainHandle`, `RuntimeExternalToolSurfaceHandle`,
+    `RuntimeInteractionStreamHandle`, `RuntimeMcpServerLifecycleHandle`,
+    `RuntimeModelRoutingHandle`, `RuntimePeerCommsHandle`,
+    `RuntimePeerInteractionHandle`, `RuntimeSessionAdmissionHandle`,
+    `RuntimeSessionContextHandle` and `RuntimeTurnStateHandle`
+- **WorkGraph attention ledger (behavior and storage).** Hosts already
+  opted in with `[tools].workgraph_attention_ledger_enabled = true` can now
+  start paid model turns when another member or an authenticated operator
+  clears a final blocker. Review existing `pursue` bindings and back up
+  the store before upgrading. The default remains off. Older ledger rows
+  load, but 0.9.29 rejects a row once it records `dependency` progress,
+  even after completion. For rollback, stop writers, restore a consistent
+  pre-upgrade backup, keep the current witness separate and reconcile
+  before restarting. See the [upgrade guide](/guides/upgrading).
+- **Generated Rust attention types.** Update exhaustive matches in
+  `meerkat_machine_schema::catalog::dsl::work_attention_lifecycle` and
+  `meerkat_machine_kernels::generated::work_attention_lifecycle`.
+  - `WorkAttentionLifecycleInput`, `WorkAttentionLifecycleInputVariant`,
+    `Input` and `InputKind` add `ObserveDependencyReady` and
+    `RestoreUnadmittedDependency`. The implicit discriminants of
+    `WorkAttentionLifecycleInput::*`, `WorkAttentionLifecycleInputVariant::*`,
+    `Input::*` and `InputKind::*` at positions 7–17 move to 9–19.
+    The corresponding `WorkAttentionLifecycleInputVariant` ordering
+    positions move with them.
+  - `TransitionId` adds `ReconsiderReleasedDependency`,
+    `RestoreReleasedDependencyActive`, `RestoreReleasedDependencyPaused`,
+    `RestoreReleasedDependencySuperseded` and
+    `RestoreReleasedDependencyStopped`. The implicit discriminants of
+    `TransitionId::*` at positions 61–137 move to 66–142.
+    Rebuild numeric tables. Decode any externally stored ordinals with
+    their original schema before migrating them.
+- **Stored agent settings.** Back up the store before changing an
+  existing member's model or tools. A same-profile model change writes
+  `model_updated`, even when returning to the profile default. Pending
+  changes can record `build_release_owed` and `build_release_registration`.
+  A 0.9.29 reader rejects a `CreatedIdentityRecord` with any of these
+  fields. Restore a consistent backup for rollback. Editing a sealed
+  record by hand invalidates its digest.
+- **Custom MCP surfaces.** For a live attachment, implement
+  `ExternalToolSurfaceHandle::try_hold_live_attachment` to prevent
+  replacement of the registration until removal. The default refuses
+  the hold.
+- **Rust machine consumers.** Update exhaustive matches in the Meerkat
+  and Mob schemas and generated kernels.
+  - `MeerkatMachineInput`, `MeerkatMachineInputVariant`,
+    `Input` and `InputKind` add
+    `ClassifyBuildReleaseIngress`. `MeerkatMachineEffect`,
+    `MeerkatMachineEffectVariant`, `Effect` and `EffectKind` add
+    `BuildReleaseIngressClassified`. In `meerkat` and `meerkat_typed`,
+    `TransitionId` adds `ClassifyBuildReleaseIngressIdle`.
+  - In `MobMachineInput::ClassifyMemberRelease` and
+    `mob::inputs::ClassifyMemberRelease`, supply `has_dependents_for_edit`.
+    Use `false` for ordinary releases. For a live edit, account for
+    dependent members and unfinished operations. Handle
+    `MemberReleaseVerdict::OperationOwnerInUse`.
+  - `MobMachineInput`, `MobMachineInputVariant`, `MobMachineCatalogInput`,
+    `Input` and `InputKind` add `ClassifyMemberBuildDelivery`.
+    `MobMachineEffect`, `MobMachineEffectVariant`, `Effect` and `EffectKind`
+    add `MemberBuildDeliveryClassified`. In `mob`, `TransitionId` adds
+    `ClassifyMemberBuildDeliveryPending`, `ClassifyMemberBuildDeliveryClear`,
+    `ClassifyMemberBuildDeliveryInactiveStopped`,
+    `ClassifyMemberBuildDeliveryInactiveCompleted` and
+    `ClassifyMemberBuildDeliveryInactiveDestroyed`.
+
+### Added
+
+- Inspect a WorkGraph decision by ID or check which rulings apply today.
+  Pass `ruling_id` or `topic` to `workgraph_register_read`. Rust, Python
+  and TypeScript can trace a ruling back to its linked proposal and
+  participants’ answers in a register snapshot.
+- Authorized Rust hosts can look up the original speaker and message
+  behind an approved instruction by session, slot, work and topic with
+  `cite_current_operator_instruction_for_action_with_origin`. The host
+  checks current source access each time. A citation grants no authority.
+- A trusted Rust host can retire an exact live, grant-gated MCP connection
+  between turns with `try_retire_live_mcp_server`, keeping the member's
+  session. Use the original session and attachment attempt after matching
+  grants have expired or their owners have revoked them. Removal leaves
+  saved configuration and grants unchanged.
+- Rust hosts can build a short WorkGraph decision reference for a work
+  item and topic with `WorkRegisterReadback::decision_digest_for_action`.
+  It names the recorded decider separately from the proposer and counts
+  omitted rulings, rejections and exceptions within 2,048 bytes. The host
+  controls who can see it. A reference alone cannot authorize an action.
+- A durable local member can finish accepted work before switching to
+  saved model or tool settings on the same session. If a new input gets
+  `RuntimeDriverError::BuildReleasePending` or
+  `MemberWakeRefusal::BuildReleasePending`, it did not enter the queue.
+  Retry with the same delivery identity after the old registration drains.
+
+### Fixed
+
+- Closing a final WorkGraph blocker now records `item_ready` for each
+  qualifying direct dependent in the close event. The dependent keeps its
+  revision. On an opted-in host, an eligible external close can resume an
+  existing pursuit even after a restart. Duplicate notifications for that
+  close cannot start extra turns.
+- When hosts race to settle a WorkGraph wait, each delivery pass reports
+  only the wakes it recorded as delivered or undeliverable.
+- Local runtime sessions now receive workflow steps as typed `flow_step`
+  notices with their run and step IDs preserved at dispatch. Ordinary
+  steps retain attached images and other content blocks. Directed
+  deliveries keep their existing text representation for replay.
+- GPT Live now preserves words and spacing in `request_transcript` when
+  the assistant speaks briefly in the middle of a delegated request.
+  For example, “Marig” and “old” stay together as “Marigold”.
+- The input state machine now rejects rollback unless the input is
+  staged and the destination matches its recorded recovery lane. A
+  terminal input that still names a run cannot be marked applied and
+  replayed by that run.
+
 ## [0.9.29] - 2026-12-20
 
 ### Breaking
@@ -64344,7 +64470,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.29...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.30...HEAD
+[0.9.30]: https://github.com/lukacf/meerkat/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/lukacf/meerkat/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/lukacf/meerkat/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/lukacf/meerkat/compare/v0.9.26...v0.9.27

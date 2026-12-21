@@ -266,6 +266,9 @@ CROSS_AREA_READS = {
     ("installer/", "console/"): set(),
     ("installer/", "packages/"): set(),
     ("installer/", "sdk/python/"): set(),
+    # The macOS and Slack harnesses call scripts/colony-macos-live.py.
+    # The Forge path test below checks each individual script they read.
+    ("installer/", "scripts/"): set(),
     ("installer/", "skippable"): set(),
     # A dependency's examples/* workspace metadata in Forge's lockfile names
     # examples but does not load this repository's example applications.
@@ -998,6 +1001,7 @@ class CiChangesTests(unittest.TestCase):
         file or a directory above it."""
         patterns = forge_pull_request_paths(ROOT)
         self.assertIn("installer/**", patterns)
+        self.assertTrue(path_filter_matches(patterns, "scripts/colony-macos-live.py"))
         uncovered = set()
         for (reader, _), found in cross_area_reads(ROOT).items():
             if not reader.startswith("installer/"):

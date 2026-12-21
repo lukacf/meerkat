@@ -54,7 +54,7 @@ name: Meta CI
 #                              request also runs the bin tests and
 #                              meta-extension-state's suite)
 #   rust-conformance         - pull requests: meta-store-conformance's suite
-#   rust-integration (x4)    - pull requests: Meta's integration tests,
+#   rust-integration (x6)    - pull requests: Meta's integration tests,
 #                              sharded by test target name
 #   rust-features-check      - the no-default-features check
 #   rust-extension-state     - the extension-state feature's integration
@@ -1131,13 +1131,13 @@ jobs:
 
   # meerkat-meta's integration tests with default features, on a pull
   # request that reaches the integration lane (the root CI's closure-tests
-  # rows run them on the push), in four shards by test target name: each
-  # shard compiles the meerkat-meta library (337 s on 4 CPUs of the machine
-  # the budget was sized on) and its own targets, so the shards split the
-  # link time as well as the run time. Each class holds about a quarter of
-  # the targets' measured build and test time (170 targets: 1092 s of builds
-  # and 1017 s of tests, four at a time); identity_first_* alone held a
-  # third, so its targets are split in two. Selecting meerkat-meta alone, as
+  # rows run them on the push), in six shards by test target name. Each
+  # shard builds the library and links only its own targets. In run
+  # 50781230369 the former four shards spent 102, 590, 159 and 1038 s
+  # running tests alone. Give the gateway, Meta and WorkGraph groups
+  # separate workers. Keep meta_machines and decision_notice_at_opening
+  # together on shard 4 for the checker and the SDK seeds.
+  # Selecting meerkat-meta alone, as
   # rust-unit does, keeps Core's crates the root CI's sccache objects. Every
   # integration test target of meerkat-meta matches exactly one pattern
   # (scripts/test_ci_workflow.py checks it). The idle CPU gate asserts an
@@ -1145,7 +1145,7 @@ jobs:
   # runners cannot meet (HOSTED_RUNNER_EXCLUDED_BINARIES in the root plan);
   # it runs locally and in the release-gate protocol.
   rust-integration:
-    name: rust-integration (${{ matrix.shard }}/4)
+    name: rust-integration (${{ matrix.shard }}/6)
     needs: changes
     if: needs.changes.outputs.integration == 'true' && github.event_name == 'pull_request'
     strategy:
@@ -1153,13 +1153,17 @@ jobs:
       matrix:
         include:
           - shard: 1
-            tests: "identity_first_[a-h]* [ejkqt]*"
+            tests: "[ci]*"
           - shard: 2
-            tests: "[bcglnv]*"
+            tests: "g*"
           - shard: 3
-            tests: "identity_first_[i-z]* identity_reset_* idle* i[!d]* [afhpuxyz]*"
+            tests: "[abfhlnsuvxyz]*"
           - shard: 4
-            tests: "[dmorsw]*"
+            tests: "[dor]* m[!e]* me[!t]* meta_[j-z]*"
+          - shard: 5
+            tests: "meta_[a-i]* [ejkpqt]*"
+          - shard: 6
+            tests: "w*"
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).

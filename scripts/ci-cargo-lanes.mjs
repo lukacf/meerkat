@@ -393,7 +393,13 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // before raising it. When the measured path has no room, split the crate's
 // unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
 // lowers each row's build; another hash partition does not.
-export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
+// On run 50781230460 the packed meerkat+6 row spent 1020 s compiling
+// and 258 s running 1690 tests. Build the facade separately and split its
+// tests between two rows. Both rows retain the ordinary packing cap.
+export const PARTITIONED_UNIT_PACKAGES = [
+  { package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 },
+  { package: "meerkat", partitions: 2 },
+];
 // Packages whose unit tests never build in one row with a crate that builds
 // `builds`: a packed row holding `keep` gives `builds` itself and every
 // other member whose own unit build compiles `builds` (read from cargo's

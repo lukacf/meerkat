@@ -6,8 +6,11 @@ download includes the Forge UI, Python dependencies and native tools.
 Forge needs **CPython 3.12** on the same architecture as the download.
 You can run the native tools independently.
 
-The browser workflow targets 0.9.29. Adding reads while a colony runs
-is in development for 0.9.30. On 0.9.28, follow the
+This guide targets 0.9.30. You can
+[add a tool to a running colony](#add-a-read-without-stopping),
+[review a write](#review-one-service-write) or
+[run a private game studio](#run-a-private-game-studio).
+For older versions, use the guide in your download or the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/release/colony/README.md).
 
 ## Choose a download
@@ -208,6 +211,32 @@ The team does not inherit keys saved for the Guide. The browser can save
 provider keys separately for this team in a private local file. Model calls
 can incur charges and send prompts and tool results to a provider. Keep
 credentials out of chat, team exports, workflow inputs and excerpts.
+
+### Review one service write
+
+Look for **Service write requests** in the plan. After deployment, open
+**Manage colony** → **Service writes**. Each request names a member,
+operation, resource and purpose. Members can propose changes. Only the
+host can send an approved call.
+
+1. Select the destination for the declared operation. Verify its address
+   and exact MCP operation with the publisher. For an account service,
+   confirm the member’s sign-in under **Service access** first.
+2. Enter the operation and type `inspect` followed by a space and the
+   displayed domain. Choose **Inspect write destination**. Check the
+   account and input schema before **Save write destination**. Saving
+   binds this operation to the request without sending a write.
+3. Run the workflow and refresh. Choose **Review proposed write** and
+   check the originating run, member, endpoint, account and every argument,
+   including recipients. To send that call once, tick the confirmation
+   and choose **Approve one write**. To decline permanently, choose
+   **Review rejection** and **Reject proposal**. Cancel leaves it pending.
+
+Refresh after each decision. The list shows up to 32 proposals, oldest
+pending first. Verify the actual result at the destination even if the
+service acknowledged the call. **If the outcome is uncertain, check the
+destination before taking any further action.** Repeating the workflow
+creates a new request and can duplicate a successful change.
 
 ### Use a fixed excerpt
 
@@ -532,8 +561,8 @@ details before copying it. Only **Send to model** sends the reviewed
 question to the provider. Copy a suggested keyword into the registry form
 and check it before searching. Web search is off.
 
-If the registry returns MCPB packages and the host offers package setup,
-choose **Help me choose a package**. Review the public request and up to
+If the host offers package setup for MCPB or npm results, choose
+**Help me choose a package**. Review the public request and up to
 16 displayed records before sending them to the model. Check the suggested
 release and choose **Keep suggested package for setup** to use it in the
 next review. This leaves the software on the publisher’s server. Verify the
@@ -566,14 +595,33 @@ If the listing expires, list the tools again.
 
 **Local Node package**
 
-Choose **Set up a package without stopping**. Follow the
-[software review](#installing-software-for-an-optional-read) through
-**Install and allow launch**. This allows unsandboxed software to run.
+For a Node MCPB archive, choose **Set up a package without stopping**.
+Follow the [software review](#installing-software-for-an-optional-read)
+through **Install and allow launch**.
+
+For an npm result, choose **Keep npm package for setup**. Check the
+publisher and version independently. Use a public package with one
+JavaScript executable, no credentials, no extra settings or arguments,
+and a trusted Node.js 22.2+ runtime compatible with the package.
+Packages requiring install scripts or native builds are unsupported.
+
+1. Choose **Set up a package without stopping**. Type `registry.npmjs.org`
+   and choose **Download and inspect npm package**. This contacts the
+   registry for the release and dependencies without running their code.
+2. Review the files, dependency versions, hashes, entry point and Node
+   executable. Only enter an archive SHA-256 you have independently
+   approved. **Launch once to list tools** runs unsandboxed code with
+   your file and network access. If the registry selection expires,
+   close setup, remove the selection and search again.
+3. Check the actual operation and input schema. Select a read and choose
+   **Review installation**, then **Install and allow launch** if approved.
+
+For either format, installation allows unsandboxed software to run.
 Enter fixed public arguments and confirm the read is limited to the
-intended resource. Within five minutes of installation choose **Review
-installed read**, check the member, receipt, operation and arguments,
-and choose **Add installed read**. Canceling the read leaves the
-installation on disk.
+intended resource. Tick the confirmation and choose **Review installed
+read** for the intended member. Check the installation receipt, operation
+and arguments. Choose **Add installed read** within five minutes of
+installation. Canceling the read leaves the installation on disk.
 
 **Service with sign-in**
 
@@ -760,6 +808,49 @@ To remove a locally saved model key, choose **Check saved keys** under
 **My deployments**. Match the provider and team fingerprint, then confirm
 removal. A running team keeps its current settings until you stop it.
 
+### Run a private game studio
+
+1. On a fresh Forge welcome screen, connect the Guide if needed. With
+   the message box empty, choose **Review game studio plan**. Describe the
+   games you want. Keep the producer, independent reviewer, `prototype`
+   and `improve` workflows, usage read and publishing request. Review the
+   plan before accepting it.
+2. In **Service setup**, choose **Game studio usage** as the source.
+   The producer and its model can read aggregate play counts and the
+   selected game’s source. Review service access and deploy the colony.
+3. In **Manage colony** → **Game studio**, start with **This computer only**.
+   The private network option uses unencrypted HTTP. Anyone with the link
+   and network access can play and affect the results. Keep the link private.
+4. Set the number of days, release limit, visits per version and minimum
+   replay-rate gain in percentage points. Allow time for both daily runs
+   and budget for new games and revisions. Choose **Review studio access**.
+   Check existing schedules and the publishing scope before choosing
+   **Approve and start studio**. Approval also covers eligible schedules
+   added later.
+5. Under **Daily schedules**, use **Set up daily prototype** and then
+   **Set up daily improve**. Review and confirm each schedule separately.
+   Leave time for play between them. Check the time zone and expiry.
+6. Choose **Show player link and metrics** → **Open private player**.
+   Play a new game and try replaying it. Use **Refresh studio** and
+   **Recent deliveries** to check the results. A skipped improvement can
+   mean no game qualified. The host selects the game with the highest total visit
+   count among current versions played in the last day with no active
+   comparison. A tie skips improvement.
+
+A reviewed revision competes with the current version. Each launch counts
+as a visit. At most one replay within two minutes counts per visit. After
+both versions reach the sample size and the replay window closes, the host
+promotes the revision only if it meets the minimum gain. Check **Recent
+comparisons**. Use **Review ending trial** during a comparison or **Review
+rollback** after promotion to inspect the versions before restoring one.
+
+**Review studio stop** → **Stop studio** stops the player and automatic
+publishing. It preserves games, metrics and schedules. Remove each schedule
+separately to stop future model charges. After a host restart, review studio
+access again before expecting automatic publication.
+
+### Save or revise a private file manually
+
 For a private game build, use a workflow with a producer and an independent
 reviewer. Check the completed run, source and review before deciding whether
 to save the file privately. Chat alone cannot authorize a build. Forge
@@ -828,8 +919,8 @@ the launch command. This also selects terminal review. Type `/find`
 at the tool name prompt and review the public description before sending
 it. Verify the suggested service, endpoint and scope independently.
 
-This host supports fixed teams, scoped reads and reviewed private file
-delivery. It does not install custom applications or publish websites.
+The browser also offers individual write reviews and a private game
+player. The host does not install custom applications or publish websites.
 In a terminal, check `/schedules` before adding another schedule.
 
 ## Give one agent a tool during a conversation
@@ -886,6 +977,29 @@ sharing them with the model.
 Use `/review` for the separate access request. Inspect the operation
 and exact arguments before granting access. Check any spreadsheet against
 the source data, especially when the model copied text or numbers.
+
+### Find a local npm tool with an agent
+
+Start a fresh agent with public registry search enabled.
+
+```sh
+./bin/meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" --registry-search
+```
+
+Ask the agent to find a local npm stdio server for a task such as
+converting hours to minutes. Use a public query. In `/setup`, select an
+**Unverified npm stdio server**. Check the publisher and the exact
+version independently.
+
+Confirm the displayed `fetch npm PACKAGE@VERSION` to download the package
+and dependencies. Apply the [same software checks](#add-a-read-without-stopping)
+as in Forge. Enter the approved archive hash and select a trusted Node
+executable. **Listing tools runs unsandboxed code as your user.** If you
+trust the software, confirm the one-time launch. Choose a listed operation
+or type `agent` and review what the model will receive before asking for
+its recommendation. Check the schema and classify the effect across all
+arguments. Accept the proposal and wait for the agent’s access request.
+Use `/review` for installation, launch and access decisions.
 
 ## Open an exported team
 

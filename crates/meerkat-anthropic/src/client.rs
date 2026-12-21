@@ -8434,7 +8434,7 @@ mod tests {
                     },
                 ) => {}
                 (Some(reason), LlmDoneOutcome::Success { stop_reason, .. }) => {
-                    assert_eq!(reason, *stop_reason)
+                    assert_eq!(reason, *stop_reason);
                 }
                 _ => panic!("{ending}: {events:?}"),
             }

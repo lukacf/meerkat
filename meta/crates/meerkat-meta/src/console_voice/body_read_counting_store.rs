@@ -981,6 +981,13 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
         self.inner.list_tool_grants(subject_key).await
     }
 
+    async fn fence_tool_grants(
+        &self,
+        subjects: &[String],
+    ) -> Result<FencedToolGrants, RuntimeStoreError> {
+        self.inner.fence_tool_grants(subjects).await
+    }
+
     async fn put_tool_grant_if_absent(
         &self,
         grant_id: &str,
@@ -1031,6 +1038,27 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_counting_store_forwards_the_tool_grant_fence_without_reading_bodies() {
+        let store = BodyReadCountingRuntimeStore {
+            inner: Arc::new(InMemoryRuntimeStore::new()),
+            body_reads: Arc::new(AtomicUsize::new(0)),
+        };
+        let subjects = [String::from("member-a"), String::from("member-b")];
+        let fenced = store
+            .fence_tool_grants(&subjects)
+            .await
+            .expect("grant fence");
+        assert_eq!(fenced.rows.len(), subjects.len());
+        for subject in &subjects {
+            assert!(fenced.rows[subject].is_empty());
+        }
+        assert_eq!(
+            store.body_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
 
     /// The counting store forwards the 0.9 runtime-store methods whose trait
     /// defaults refuse, answer none or route around the inner store. A

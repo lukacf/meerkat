@@ -11,6 +11,8 @@ on:
   pull_request:
     paths:
       - 'meta/installer/**'
+      # Shared launcher used by the macOS and Slack installer harnesses.
+      - 'meta/scripts/colony-macos-live.py'
       - 'connect/crates/meerkat-connect/examples/workbook/xlsx.mjs'
       - 'meta/console/**'
       - 'meta/packages/console-core/**'

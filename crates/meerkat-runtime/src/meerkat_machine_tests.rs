@@ -21204,59 +21204,53 @@ async fn meerkat_machine_spine_snapshot_clears_completion_waiters_after_destroy_
     }
 }
 
+struct SnapshotBlockingExecutor {
+    apply_calls: Arc<AtomicUsize>,
+    control_calls: Arc<AtomicUsize>,
+    apply_started: Arc<Notify>,
+    apply_finished: Arc<Notify>,
+    allow_finish: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for SnapshotBlockingExecutor {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        self.apply_calls.fetch_add(1, Ordering::SeqCst);
+        let allowed_to_finish = self.allow_finish.notified();
+        self.apply_started.notify_one();
+        allowed_to_finish.await;
+        self.apply_finished.notify_one();
+
+        Ok(CoreApplyOutput::with_untyped_snapshot(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: RunApplyBoundary::RunStart,
+                contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            None,
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        self.control_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        self.control_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immediate_processing() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -21268,7 +21262,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immedia
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -21385,57 +21379,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immedia
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -21447,7 +21390,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completio
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -21652,57 +21595,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completio
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_completion_after_wait_all_settles()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -21714,7 +21606,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_comple
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -21925,57 +21817,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_comple
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_destroy_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -21987,7 +21828,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_destroy_splits_c
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -33332,57 +33173,6 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_retir
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recover_with_runtime_loop()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -33394,7 +33184,7 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recov
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -33527,57 +33317,6 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recov
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recycle_with_runtime_loop()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -33589,7 +33328,7 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recyc
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -34807,57 +34546,6 @@ async fn meerkat_machine_spine_snapshot_recycle_splits_completion_and_wait_all_l
 
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_runtime_loop() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -34869,7 +34557,7 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_ru
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -35094,57 +34782,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_ru
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -35156,7 +34793,7 @@ async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_complet
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -35393,57 +35030,6 @@ async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_complet
 
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_runtime_loop() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -35455,7 +35041,7 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_ru
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -35651,57 +35237,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_ru
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_recycle_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -35713,7 +35248,7 @@ async fn meerkat_machine_spine_snapshot_recycle_with_runtime_loop_splits_complet
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -39121,57 +38656,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_retire_with_run
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_retire_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -39183,7 +38667,7 @@ async fn meerkat_machine_spine_snapshot_retire_with_runtime_loop_splits_completi
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),

@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.30
+
 ### Upgrade
 
 - With a 0.9.30 gateway, closing the last blocker can make another item

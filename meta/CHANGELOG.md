@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-21
+
 ### Added
 
 - Open **Work orders → Diagnostics** to compare open handoffs, waits

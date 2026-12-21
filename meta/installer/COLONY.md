@@ -1,7 +1,6 @@
 # Run Forge and Connect from source
 
-The browser workflow targets 0.9.29. Adding and retiring reads while a colony
-runs are in development for 0.9.30. For 0.9.28, use the
+This guide targets 0.9.30. For 0.9.28, use the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,
@@ -1049,6 +1048,14 @@ To remove a locally saved model key, choose **Check saved keys** under
 **My deployments**. Match the provider and team fingerprint, then confirm
 removal. A running team keeps its current settings until you stop it.
 
+### Operate a private game studio
+
+Follow the [browser walkthrough](release/colony/README.md#run-a-private-game-studio)
+for the editable studio plan, usage source, publishing approval, daily
+schedules, replay comparison and rollback.
+
+### Save or revise a private file manually
+
 For a private game build, use a workflow with a producer and an independent
 reviewer. Check the completed run, source and review before deciding whether
 to save the file privately. Chat alone cannot authorize a build. Forge
@@ -1108,9 +1115,9 @@ its original state directory (on Linux, `XDG_STATE_HOME` or the default
 under `HOME`). Changing only `--home` cannot recover missing identities.
 The Guide checks each member before reporting ready.
 
-This local path supports fixed teams, scoped reads and reviewed private
-deliveries. It does not publish a website. Check the destination and
-the next scheduled run before relying on recurring delivery.
+Check the destination and the next scheduled run before relying on
+recurring delivery. The studio player is private. It does not publish
+a public website.
 
 ## Build the standalone commands
 

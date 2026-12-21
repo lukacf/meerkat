@@ -1301,6 +1301,7 @@ impl From<crate::traits::RuntimeDriverError> for LiveBridgeOutcomeBindingError {
         use crate::traits::RuntimeDriverError as E;
         match error {
             E::NotReady { .. }
+            | E::BuildReleasePending { .. }
             | E::ControllerReadinessUnavailable { .. }
             | E::RecoveryBackoff { .. }
             | E::UnregisterFinalizationOutcomeUnknown { .. }

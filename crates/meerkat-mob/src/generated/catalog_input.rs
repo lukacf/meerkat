@@ -275,6 +275,7 @@ pub enum MobMachineCatalogInput {
     RecordExplicitResumeMemberOperationOwnerEndedDormant,
     BeginPlacedMemberRetirementQuiesce,
     ResolvePlacedMemberRetirementQuiesce,
+    ClassifyMemberBuildDelivery,
 }
 
 impl MobMachineCatalogInput {
@@ -550,6 +551,7 @@ impl MobMachineCatalogInput {
         Self::RecordExplicitResumeMemberOperationOwnerEndedDormant,
         Self::BeginPlacedMemberRetirementQuiesce,
         Self::ResolvePlacedMemberRetirementQuiesce,
+        Self::ClassifyMemberBuildDelivery,
     ];
 
     #[must_use]
@@ -828,6 +830,7 @@ impl MobMachineCatalogInput {
             Self::RecordExplicitResumeMemberOperationOwnerEndedDormant => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordExplicitResumeMemberOperationOwnerEndedDormant,
             Self::BeginPlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginPlacedMemberRetirementQuiesce,
             Self::ResolvePlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePlacedMemberRetirementQuiesce,
+            Self::ClassifyMemberBuildDelivery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyMemberBuildDelivery,
         }
     }
 
@@ -1135,6 +1138,7 @@ impl MobMachineCatalogInput {
             }
             Self::BeginPlacedMemberRetirementQuiesce => "BeginPlacedMemberRetirementQuiesce",
             Self::ResolvePlacedMemberRetirementQuiesce => "ResolvePlacedMemberRetirementQuiesce",
+            Self::ClassifyMemberBuildDelivery => "ClassifyMemberBuildDelivery",
         }
     }
 }

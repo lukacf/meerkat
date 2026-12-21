@@ -2939,14 +2939,23 @@ async fn submit_internal_bridge_work(
                 .bound(
                     "deliver.submit_host_human_input",
                     member_id,
-                    handle.submit_host_human_input_with_options_bounded(
-                        entry.agent_runtime_id,
-                        entry.fence_token,
-                        spec,
-                        handling_mode,
-                        options,
-                        delivery_identity,
-                        deadline.deadline.into_std(),
+                    crate::host_human_admission::admit(
+                        handle,
+                        member_id,
+                        Some(expected_session),
+                        deadline.deadline,
+                        || {
+                            handle.submit_host_human_input_with_session_bounded(
+                                entry.agent_runtime_id.clone(),
+                                entry.fence_token,
+                                Some(expected_session.clone()),
+                                spec.clone(),
+                                handling_mode,
+                                options.clone(),
+                                delivery_identity.clone(),
+                                deadline.deadline.into_std(),
+                            )
+                        },
                     ),
                 )
                 .await?
@@ -2955,14 +2964,23 @@ async fn submit_internal_bridge_work(
                 .bound(
                     "deliver.start_host_human_input",
                     member_id,
-                    handle.start_host_human_input_with_options_bounded(
-                        entry.agent_runtime_id,
-                        entry.fence_token,
-                        spec,
-                        handling_mode,
-                        options,
-                        delivery_identity,
-                        deadline.deadline.into_std(),
+                    crate::host_human_admission::admit(
+                        handle,
+                        member_id,
+                        Some(expected_session),
+                        deadline.deadline,
+                        || {
+                            handle.start_host_human_input_with_session_bounded(
+                                entry.agent_runtime_id.clone(),
+                                entry.fence_token,
+                                Some(expected_session.clone()),
+                                spec.clone(),
+                                handling_mode,
+                                options.clone(),
+                                delivery_identity.clone(),
+                                deadline.deadline.into_std(),
+                            )
+                        },
                     ),
                 )
                 .await?

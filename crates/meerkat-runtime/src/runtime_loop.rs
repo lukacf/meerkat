@@ -1273,6 +1273,7 @@ impl InteractionTerminalPublicationError {
         let detail = format!("{context}: {error}");
         match error {
             crate::RuntimeDriverError::NotReady { .. }
+            | crate::RuntimeDriverError::BuildReleasePending { .. }
             | crate::RuntimeDriverError::NotFound { .. }
             | crate::RuntimeDriverError::Destroyed
             | crate::RuntimeDriverError::MaterializationRegistrationNotCurrent { .. }
@@ -1324,6 +1325,7 @@ impl InteractionTerminalPublicationError {
                 Self::Retryable(format!("{context}: {error}"))
             }
             crate::RuntimeDriverError::NotReady { .. }
+            | crate::RuntimeDriverError::BuildReleasePending { .. }
             | crate::RuntimeDriverError::NotFound { .. }
             | crate::RuntimeDriverError::Destroyed
             | crate::RuntimeDriverError::StaleAuthority { .. } => {

@@ -88,3 +88,20 @@ fn a_surfaced_not_found_answer_is_an_ordinary_failed_turn_tool_error() {
     );
     assert!(error.data.is_none(), "no typed data: {:?}", error.data);
 }
+
+#[test]
+fn build_release_pending_live_resume_retries_only_on_an_unused_reservation() {
+    let id = meerkat::SessionId::new();
+    let busy = SessionError::Busy { id: id.clone() };
+    let error = crate::refused_live_turn_busy_error(&busy, true).expect("retryable refusal");
+    assert_eq!(
+        error.code,
+        meerkat_contracts::ErrorCode::SessionBusy.jsonrpc_code()
+    );
+    assert_eq!(
+        error.data,
+        Some(serde_json::json!({ "session_id": id, "retryable": true }))
+    );
+    assert!(crate::refused_live_turn_busy_error(&busy, false).is_none());
+    assert!(crate::refused_live_turn_busy_error(&SessionError::NotFound { id }, true).is_none());
+}

@@ -14283,6 +14283,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await
         {
             Ok(identity) => identity,
+            Err(meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }) => {
+                return Err(MachineCommittedLiveTurnFailure::without_terminal(
+                    SessionError::Busy { id: id.clone() },
+                    Some(admission),
+                ));
+            }
             Err(error) => {
                 return Err(MachineCommittedLiveTurnFailure::without_terminal(
                     runtime_driver_error_to_session_error(error),
@@ -57044,6 +57050,56 @@ mod tests {
                 .expect("status should succeed after rejection"),
             "rejection happens before live state is mutated or evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn build_release_pending_returns_the_direct_turn_reservation_before_actor_start() {
+        let store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let builder = BlockingRunBuilder::new();
+        let service = PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&store),
+            memory_blob_store(),
+        );
+        let session = service
+            .create_session(create_request(
+                "hello",
+                meerkat_core::service::InitialTurnPolicy::Defer,
+            ))
+            .await
+            .unwrap()
+            .session_id;
+        let machine = meerkat_runtime::MeerkatMachine::persistent_without_blobs(store).unwrap();
+        let _bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+        let registration = machine
+            .current_session_registration_witness(&session)
+            .await
+            .unwrap();
+        let permit = service
+            .reserve_runtime_turn_admission(&session)
+            .await
+            .unwrap();
+        let edit = machine
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .unwrap();
+        let mut turn = Box::pin(service.run_machine_committed_live_turn(
+            MachineServiceTurnCommitProtocol::from_machine(&machine),
+            &session,
+            start_turn_request("must not start"),
+            permit,
+        ));
+        assert!(futures::poll!(&mut turn).is_pending());
+        edit.commit();
+        let (error, returned) = tokio::time::timeout(std::time::Duration::from_secs(2), turn)
+            .await
+            .expect("a pending build refuses before the blocking actor runs")
+            .unwrap_err();
+        assert!(matches!(error, SessionError::Busy { id } if id == session));
+        assert!(returned.is_some());
+        assert_eq!(builder.entered_runs.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

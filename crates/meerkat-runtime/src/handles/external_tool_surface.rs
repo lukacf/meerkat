@@ -17,6 +17,20 @@ use meerkat_core::tool_scope::{
 use super::HandleDslAuthority;
 use crate::meerkat_machine::dsl as mm_dsl;
 
+/// A release can be waiting for this attempt after the last run has
+/// settled. Drop the hold before notifying it, even on connection failure.
+struct LiveAttachmentHold {
+    hold: Option<crate::tokio::sync::OwnedRwLockReadGuard<()>>,
+    releases: crate::tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for LiveAttachmentHold {
+    fn drop(&mut self) {
+        drop(self.hold.take());
+        self.releases.send_replace(());
+    }
+}
+
 /// Runtime-backed [`ExternalToolSurfaceHandle`] impl.
 #[derive(Debug)]
 pub struct RuntimeExternalToolSurfaceHandle {
@@ -241,6 +255,21 @@ impl ExternalToolSurfaceHandle for RuntimeExternalToolSurfaceHandle {
             mm_dsl::MeerkatMachineInput::SurfaceStageAdd { surface_id, now_ms },
             "ExternalToolSurfaceHandle::stage_add",
         )
+    }
+
+    fn try_hold_live_attachment(&self) -> Result<Box<dyn Send + Sync>, DslTransitionError> {
+        const CONTEXT: &str = "ExternalToolSurfaceHandle::try_hold_live_attachment";
+        let gate = &self.dsl.teardown_gate;
+        let hold = Arc::clone(&gate.live_attachments)
+            .try_read_owned()
+            .map_err(|_| {
+                DslTransitionError::guard_rejected(CONTEXT, "build release in progress")
+            })?;
+        gate.ensure_open(CONTEXT)?;
+        Ok(Box::new(LiveAttachmentHold {
+            hold: Some(hold),
+            releases: gate.attachment_releases.clone(),
+        }))
     }
 
     fn stage_gated_add(

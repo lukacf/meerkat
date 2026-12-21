@@ -8421,6 +8421,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             // Append internal inputs to keep published discriminants stable.
             ObserveBoundaryCancellation { run_id: RunId },
             PlanBoundaryCompletion { run_id: RunId },
+            // The registration's owner committed a build replacement for
+            // this exact incarnation. Which inputs may still arrive?
+            ClassifyBuildReleaseIngress {
+                input_kind: Enum<AdmissionInputKind>,
+                input_origin: Enum<AdmissionInputOriginKind>,
+                has_correlation: bool,
+                continuation_kind: Enum<AdmissionContinuationKind>,
+            },
         }
 
         surface_only [
@@ -9896,6 +9904,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             TurnBoundaryCompletionPlanned { run_id: RunId, run_hooks: bool },
             TurnExtractionEntered { run_id: RunId },
+            BuildReleaseIngressClassified { existing_only: bool },
         }
 
         // =====================================================================
@@ -10214,6 +10223,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // transition, as it reads `LiveProviderTurnStarted`.
         disposition LiveHeldProviderTurnAbandoned => local seam OwnerRealizationOnly,
         disposition TurnBoundaryCompletionPlanned => local seam SurfaceResultAlignment,
+        disposition BuildReleaseIngressClassified => local seam SurfaceResultAlignment,
         disposition TurnExtractionEntered => local seam SurfaceResultAlignment,
 
         // =====================================================================
@@ -20720,6 +20730,27 @@ macro_rules! meerkat_catalog_machine_dsl {
             update {}
             to Idle
             emit StoredInputStateSeedAuthorized { input_id: input_id }
+        }
+
+        // A build replacement stops *new* content. Its predecessor still
+        // owns the turn, responses to its peer requests, operations, job
+        // and wait notifications and ordinary continuations. An attention
+        // turn starts new content. A correlated system prompt carries a
+        // scheduled occurrence or wake. The driver still proves the
+        // original admission before acknowledging a retry.
+        transition ClassifyBuildReleaseIngress {
+            per_phase [Idle]
+            on input ClassifyBuildReleaseIngress { input_kind, input_origin, has_correlation, continuation_kind }
+            update {}
+            to Idle
+            emit BuildReleaseIngressClassified {
+                existing_only: (input_kind == AdmissionInputKind::Prompt && (input_origin != AdmissionInputOriginKind::System || has_correlation))
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep
+                    || (input_kind == AdmissionInputKind::Continuation && continuation_kind == AdmissionContinuationKind::WorkgraphAttention)
+            }
         }
 
         // ClassifyRuntimeLifecycleState: generated lifecycle/admission fact

@@ -3531,6 +3531,13 @@ fn only_a_typed_answer_that_nothing_was_delivered_is_reported_as_a_refusal() {
         Reported::Refused(MobError::AdmissionClosed { .. })
     ));
 
+    assert!(matches!(
+        report(not_admitted(RuntimeDriverError::BuildReleasePending {
+            state: meerkat_runtime::RuntimeState::Running,
+        })),
+        Reported::Refused(MobError::MemberInputRefused { .. })
+    ));
+
     for kind in [
         meerkat_core::OperationRefusalKind::ReprepareRequired,
         meerkat_core::OperationRefusalKind::Denied,
@@ -3569,6 +3576,9 @@ fn only_a_typed_answer_that_nothing_was_delivered_is_reported_as_a_refusal() {
     }
     for failure in [
         not_admitted(RuntimeDriverError::Destroyed),
+        not_admitted(RuntimeDriverError::NotReady {
+            state: meerkat_runtime::RuntimeState::Running,
+        }),
         not_admitted(RuntimeDriverError::ControllerInUse),
         not_admitted(RuntimeDriverError::ValidationFailed {
             reason: "the input is not valid".to_string(),

@@ -892,6 +892,7 @@ fn is_definite_refusal(error: &RuntimeDriverError) -> bool {
         RuntimeDriverError::ValidationFailed { .. }
             | RuntimeDriverError::InputRefused { .. }
             | RuntimeDriverError::NotReady { .. }
+            | RuntimeDriverError::BuildReleasePending { .. }
             | RuntimeDriverError::NotFound { .. }
             | RuntimeDriverError::Destroyed
             | RuntimeDriverError::StaleAuthority { .. }

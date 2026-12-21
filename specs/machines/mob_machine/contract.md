@@ -596,7 +596,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveMemberHostPreparation`(agent_identity: AgentIdentity)
 - `BeginMemberRotation`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, session_id: SessionId, peer_endpoint: Option<MemberPeerEndpoint>, session_archived: Bool, target: RotationTarget, profile_name: String)
 - `CommitMemberRotation`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, session_id: Option<SessionId>, disposal: MemberSessionDisposal, next_agent_runtime_id: AgentRuntimeId, next_fence_token: FenceToken, next_generation: Generation, runtime_mode: SpawnPolicyRuntimeMode, external_addressable: Bool, kickoff_owed: Bool, kickoff_objective_id: String, definition_wiring_exempt: Bool)
-- `ClassifyMemberRelease`(agent_identity: AgentIdentity, scope_agent_runtime_id: Option<AgentRuntimeId>, scope_fence_token: Option<FenceToken>, scope_session_id: Option<SessionId>)
+- `ClassifyMemberRelease`(agent_identity: AgentIdentity, scope_agent_runtime_id: Option<AgentRuntimeId>, scope_fence_token: Option<FenceToken>, scope_session_id: Option<SessionId>, has_dependents_for_edit: Bool)
 - `AdoptLegacyIdentityEntry`(agent_identity: AgentIdentity, generation: Generation, durable_identity_marker: Bool, own_identity_label: Bool, listed: Bool, intent_row: Bool)
 - `ResolveAgentLaneMemberAdmission`(agent_identity: AgentIdentity)
 - `DeclareIdentityEntry`(agent_identity: AgentIdentity, profile_name: String, runtime_mode: SpawnPolicyRuntimeMode, placement: EntryPlacementKind, held_creation: Bool, declared_migration_from: Option<String>, intent_managed: Bool, session_memory_only: Bool, resume_session_role: Option<String>, first_boot: FirstBootRequestKind, created_custody: Bool, preparation_required: Bool, legacy_marker: Bool, legacy_label: Bool, legacy_generation: Generation)
@@ -640,6 +640,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordExplicitResumeMemberOperationOwnerEndedDormant`(attempt: ResumeAttemptId, agent_identity: AgentIdentity, binding: ResumeMemberBinding)
 - `BeginPlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
 - `ResolvePlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce)
+- `ClassifyMemberBuildDelivery`(agent_identity: AgentIdentity, build_release_owed: Bool, registered: Bool)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -971,6 +972,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MemberWakeRefusedOperationOwnerEnded`(agent_identity: AgentIdentity, cause: MemberWakeCause)
 - `ExplicitResumeMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
 - `SpawnMemberWorkOrdersNotDeclared`(agent_identity: AgentIdentity, host_id: HostId)
+- `MemberBuildDeliveryClassified`(agent_identity: AgentIdentity, release_pending: Bool)
 
 ## Helpers
 - `mob_machine_placed_carrier_binding_active`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, host_binding_generations: Map<HostId, u64>, agent_identity: AgentIdentity) -> `Bool`
@@ -998,7 +1000,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `member_boot_materialization`(policy: MemberRestorePolicyKind, composition_authoritative: Bool, host_pending: Bool, origin_open: Bool, obligation: MemberRecoveryObligationKind, kickoff_pending: Bool, network_transport: Bool, orchestrator_notified: Bool, has_durable_endpoint: Bool, host_required: Bool, session_unborn: Bool, owner_ended: Bool) -> `BootMaterializationKind`
 - `peer_notice_disposition`(recipient_phase: Option<MemberMaterializationPhase>, sender_phase: Option<MemberMaterializationPhase>, notice_class: PeerInputClass) -> `PeerNoticeDisposition`
 - `member_registration_releasable`(residency: Option<MemberMaterializationPhase>, placed: Bool, sealed: Bool, has_endpoint: Bool, epoch_recorded: Bool, wired_to_placed: Bool) -> `Bool`
-- `member_release_verdict`(seated: Bool, placed: Bool, residency: Option<MemberMaterializationPhase>, releasable: Bool, wired_to_placed: Bool) -> `MemberReleaseVerdict`
+- `member_release_verdict`(seated: Bool, placed: Bool, residency: Option<MemberMaterializationPhase>, releasable: Bool, wired_to_placed: Bool, has_dependents_for_edit: Bool) -> `MemberReleaseVerdict`
 - `operator_instruction_target_applies`(kind: InstructionTargetKind, profile: String, member: Option<AgentIdentity>, member_profile: Option<String>, agent_identity: AgentIdentity, lineage_root: Option<AgentIdentity>) -> `Bool`
 - `operator_instruction_write_well_formed`(revision: u64, digest: String, kind: InstructionTargetKind, profile: String, member: Option<AgentIdentity>) -> `Bool`
 
@@ -17049,9 +17051,43 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `ExplicitResumeMemberHeld`
 - To: `Stopped`
 
+### `ClassifyMemberBuildDeliveryPending`
+- From: `Running`
+- On: `ClassifyMemberBuildDelivery`(agent_identity, build_release_owed, registered)
+- Guards:
+  - `edited_registration`
+- Emits: `MemberBuildDeliveryClassified`
+- To: `Running`
+
+### `ClassifyMemberBuildDeliveryClear`
+- From: `Running`
+- On: `ClassifyMemberBuildDelivery`(agent_identity, build_release_owed, registered)
+- Guards:
+  - `no_edited_registration`
+- Emits: `MemberBuildDeliveryClassified`
+- To: `Running`
+
+### `ClassifyMemberBuildDeliveryInactiveStopped`
+- From: `Stopped`
+- On: `ClassifyMemberBuildDelivery`(agent_identity, build_release_owed, registered)
+- Emits: `MemberBuildDeliveryClassified`
+- To: `Stopped`
+
+### `ClassifyMemberBuildDeliveryInactiveCompleted`
+- From: `Completed`
+- On: `ClassifyMemberBuildDelivery`(agent_identity, build_release_owed, registered)
+- Emits: `MemberBuildDeliveryClassified`
+- To: `Completed`
+
+### `ClassifyMemberBuildDeliveryInactiveDestroyed`
+- From: `Destroyed`
+- On: `ClassifyMemberBuildDelivery`(agent_identity, build_release_owed, registered)
+- Emits: `MemberBuildDeliveryClassified`
+- To: `Destroyed`
+
 ### `ClassifyMemberReleaseRunning`
 - From: `Running`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_current`
 - Emits: `MemberReleaseClassified`
@@ -17059,7 +17095,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseStopped`
 - From: `Stopped`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_current`
 - Emits: `MemberReleaseClassified`
@@ -17067,7 +17103,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseCompleted`
 - From: `Completed`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_current`
 - Emits: `MemberReleaseClassified`
@@ -17075,7 +17111,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseDestroyed`
 - From: `Destroyed`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_current`
 - Emits: `MemberReleaseClassified`
@@ -17083,7 +17119,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseStaleRunning`
 - From: `Running`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_stale`
 - Emits: `MemberReleaseClassified`
@@ -17091,7 +17127,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseStaleStopped`
 - From: `Stopped`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_stale`
 - Emits: `MemberReleaseClassified`
@@ -17099,7 +17135,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseStaleCompleted`
 - From: `Completed`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_stale`
 - Emits: `MemberReleaseClassified`
@@ -17107,7 +17143,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyMemberReleaseStaleDestroyed`
 - From: `Destroyed`
-- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id)
+- On: `ClassifyMemberRelease`(agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit)
 - Guards:
   - `scope_stale`
 - Emits: `MemberReleaseClassified`
@@ -22001,6 +22037,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `mob_identity_preparation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/identity_preparation.rs` — MobMachine host preparation realized by the shell: an identity never seated whose host's rule requires its preparation is unseated for it (a roster-owned one by the declared apply, derived again at each apply, a store-owned one by its create, from its row at a start), and a delivery to it is refused retryable; a settle without a construction commits its receipt and its row and leaves the entry owed its seat, which the shell seats Dormant from its spec or embodies for an owed kickoff, and a `constructed` preparation refuses that settle; a host asks for a held construction of the identity, an attempt the mob owns whose spawn ladder alone may open for the entry, and a settle naming that attempt, decided before its deadline and binding the identity's spec, accepts its activation, journaled by the settle's receipt; from then on no abort, expiry or newer attempt replaces it, and only the membership commit that publishes the construction or its failed publication ends it; an abort, the deadline or a refused construction ends a held attempt with the entry still pending, and an identity holds at most one attempt, emitting the construction resolved, settle resolved and construction ended effects
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
+- `mob_build_delivery_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine fences new deliveries to the exact live registration that owes release after a build edit
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
 - `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
 - `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome

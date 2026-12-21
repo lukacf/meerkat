@@ -945,6 +945,44 @@ async fn the_retired_member_carries_the_registration_it_held() {
     let _ = fixture.runtime.shutdown().await;
 }
 
+/// A reply that was already on its way when an idle member was released
+/// belongs to the old dispatcher, even after a wake on the same session.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_tools_do_not_survive_a_release_and_wake_on_the_same_session() {
+    use crate::identity_creation::Mounted;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start(&dir, "retired-hook-tools").await;
+    let runtime = fixture.identities();
+    let before = fixture.status(&fixture.kept).await;
+    let session = before.session_id.as_ref().expect("the member's session");
+    let registration = fixture_machine(&fixture)
+        .current_session_registration_witness(session)
+        .await
+        .expect("the original registration");
+    let Mounted::Live(tools) = runtime.mounted_tools(&fixture.kept, Some(session)).await else {
+        panic!("the original registration answers its live tools");
+    };
+    runtime
+        .retire_tracked(&fixture.kept)
+        .await
+        .expect("release");
+    runtime.materialize(&fixture.kept).await.expect("wake");
+    let after = fixture.status(&fixture.kept).await;
+    assert_eq!(before.session_id, after.session_id);
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(
+        runtime.checked_live_tools(&registration, tools).await,
+        Mounted::None,
+        "the old read cannot be published for this session's new registration"
+    );
+    assert!(matches!(
+        runtime.mounted_tools(&fixture.kept, Some(session)).await,
+        Mounted::Live(_)
+    ));
+    let _ = fixture.runtime.shutdown().await;
+}
+
 /// A later registration made before the hook returns (here the hook's own
 /// materialization of the released identity, on the same session at the
 /// same generation) is another registration than the one the hook was

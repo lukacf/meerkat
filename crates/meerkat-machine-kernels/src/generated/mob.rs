@@ -6048,6 +6048,8 @@ pub enum MemberReleaseVerdict {
     PinnedByPlacedPeer,
     #[serde(rename = "Stale")]
     Stale,
+    #[serde(rename = "OperationOwnerInUse")]
+    OperationOwnerInUse,
 }
 impl MemberReleaseVerdict {
     pub fn as_str(&self) -> &'static str {
@@ -6060,6 +6062,7 @@ impl MemberReleaseVerdict {
             Self::NotYetReleasable => "NotYetReleasable",
             Self::PinnedByPlacedPeer => "PinnedByPlacedPeer",
             Self::Stale => "Stale",
+            Self::OperationOwnerInUse => "OperationOwnerInUse",
         }
     }
 }
@@ -6075,6 +6078,7 @@ impl std::convert::TryFrom<&str> for MemberReleaseVerdict {
             "NotYetReleasable" => Ok(Self::NotYetReleasable),
             "PinnedByPlacedPeer" => Ok(Self::PinnedByPlacedPeer),
             "Stale" => Ok(Self::Stale),
+            "OperationOwnerInUse" => Ok(Self::OperationOwnerInUse),
             other => Err(format!("invalid MemberReleaseVerdict value `{other}`")),
         }
     }
@@ -12795,6 +12799,7 @@ pub mod inputs {
         pub scope_agent_runtime_id: Option<AgentRuntimeId>,
         pub scope_fence_token: Option<FenceToken>,
         pub scope_session_id: Option<SessionId>,
+        pub has_dependents_for_edit: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AdoptLegacyIdentityEntry {
@@ -13036,6 +13041,12 @@ pub mod inputs {
         pub agent_identity: AgentIdentity,
         pub agent_runtime_id: AgentRuntimeId,
         pub outcome: PlacedRetirementQuiesce,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyMemberBuildDelivery {
+        pub agent_identity: AgentIdentity,
+        pub build_release_owed: bool,
+        pub registered: bool,
     }
 }
 
@@ -13324,6 +13335,7 @@ pub enum Input {
     ),
     BeginPlacedMemberRetirementQuiesce(inputs::BeginPlacedMemberRetirementQuiesce),
     ResolvePlacedMemberRetirementQuiesce(inputs::ResolvePlacedMemberRetirementQuiesce),
+    ClassifyMemberBuildDelivery(inputs::ClassifyMemberBuildDelivery),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13693,6 +13705,7 @@ impl Input {
             Self::ResolvePlacedMemberRetirementQuiesce(_) => {
                 InputKind::ResolvePlacedMemberRetirementQuiesce
             }
+            Self::ClassifyMemberBuildDelivery(_) => InputKind::ClassifyMemberBuildDelivery,
         }
     }
 }
@@ -13969,6 +13982,7 @@ pub enum InputKind {
     RecordExplicitResumeMemberOperationOwnerEndedDormant,
     BeginPlacedMemberRetirementQuiesce,
     ResolvePlacedMemberRetirementQuiesce,
+    ClassifyMemberBuildDelivery,
 }
 
 pub mod signals {
@@ -16183,6 +16197,11 @@ pub mod effects {
         pub agent_identity: AgentIdentity,
         pub host_id: HostId,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberBuildDeliveryClassified {
+        pub agent_identity: AgentIdentity,
+        pub release_pending: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16411,6 +16430,7 @@ pub enum Effect {
     MemberWakeRefusedOperationOwnerEnded(effects::MemberWakeRefusedOperationOwnerEnded),
     ExplicitResumeMemberOperationOwnerEnded(effects::ExplicitResumeMemberOperationOwnerEnded),
     SpawnMemberWorkOrdersNotDeclared(effects::SpawnMemberWorkOrdersNotDeclared),
+    MemberBuildDeliveryClassified(effects::MemberBuildDeliveryClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16630,6 +16650,7 @@ pub enum EffectKind {
     MemberWakeRefusedOperationOwnerEnded,
     ExplicitResumeMemberOperationOwnerEnded,
     SpawnMemberWorkOrdersNotDeclared,
+    MemberBuildDeliveryClassified,
 }
 
 pub mod command_capabilities {
@@ -18880,6 +18901,11 @@ pub enum TransitionId {
     RevokeHostNotRunningStopped,
     RevokeHostNotRunningCompleted,
     BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders,
+    ClassifyMemberBuildDeliveryPending,
+    ClassifyMemberBuildDeliveryClear,
+    ClassifyMemberBuildDeliveryInactiveStopped,
+    ClassifyMemberBuildDeliveryInactiveCompleted,
+    ClassifyMemberBuildDeliveryInactiveDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

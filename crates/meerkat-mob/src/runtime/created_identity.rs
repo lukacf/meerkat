@@ -115,6 +115,7 @@ fn last_bound_sessions(mob_id: &MobId, events: &[MobEvent]) -> BTreeMap<AgentIde
 #[derive(Debug, Default)]
 pub(super) struct RecoveredCreatedRows {
     pub(super) specs: BTreeMap<AgentIdentity, crate::identity::CreatedIdentitySpec>,
+    pub(super) build_releases: BTreeMap<AgentIdentity, uuid::Uuid>,
     pub(super) role_migrations_owed: std::collections::BTreeSet<AgentIdentity>,
     pub(super) label_restamps_owed: std::collections::BTreeSet<AgentIdentity>,
     /// The present identities whose row an adoption from a roster spec
@@ -166,6 +167,13 @@ pub(super) async fn recover_created_identity_entries(
                 && let Some(spec) = &record.spec
             {
                 recovered.specs.insert(identity.clone(), spec.clone());
+                if record.build_release_owed
+                    && let Some(registration) = record.build_release_registration
+                {
+                    recovered
+                        .build_releases
+                        .insert(identity.clone(), registration);
+                }
                 if record.pending_role_migration.is_some() {
                     recovered.role_migrations_owed.insert(identity.clone());
                 }
@@ -390,6 +398,108 @@ fn owed_created_seats(state: &mob_dsl::MobMachineState) -> Vec<(AgentIdentity, O
         owed.push((AgentIdentity::from(identity.0.as_str()), archived));
     }
     owed
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl super::actor::MobActor {
+    /// A cold build no longer owes a release. A surviving registration
+    /// keeps the debt for its own retryable boot wake.
+    pub(super) async fn recover_build_releases(
+        &mut self,
+        handle: &super::MobHandle,
+        releases: BTreeMap<AgentIdentity, uuid::Uuid>,
+    ) {
+        if !handle.composition_is_authoritative() || self.dsl_authority.state().destroy_admitted {
+            return;
+        }
+        for identity in releases.into_keys() {
+            if let Err(error) = handle.settle_store_owned_restamps(&identity, false).await {
+                tracing::warn!(agent_identity = %identity, %error, "could not settle a recovered build edit");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl super::MobHandle {
+    /// A stale controller's registration cannot be rebound to this one.
+    /// Before the ordinary attachment takeover, let its admitted work
+    /// finish on the same executor. A busy answer retries the member's
+    /// wake and leaves the rest of the mob available.
+    pub(super) async fn drain_recovered_build_for_wake(
+        &self,
+        identity: &AgentIdentity,
+        session: &SessionId,
+    ) -> Result<(), MobError> {
+        use meerkat_runtime::RuntimeSessionQuiescentClose;
+        let (Some(adapter), Some(store)) = (&self.runtime_adapter, &self.identity_member) else {
+            return Ok(());
+        };
+        let Some(registration) = adapter.current_session_registration_witness(session).await else {
+            return Ok(());
+        };
+        let pending = || MobError::LifecycleOperationPending {
+            intent: format!("the previous registration of '{identity}' is draining a build edit"),
+        };
+        let Some(CreatedIdentityObservation::Created(row)) = store
+            .observe_created_identity(self.mob_id(), identity)
+            .await
+            .map_err(|_| pending())?
+        else {
+            return Ok(());
+        };
+        if !row.build_release_owed {
+            return Ok(());
+        }
+        if row.build_release_registration != Some(registration.incarnation_id()) {
+            return Err(pending());
+        }
+        if !self.composition_is_authoritative()
+            || !self.session_service.supports_persistent_sessions()
+        {
+            return Err(pending());
+        }
+        let bound = self.session_ops_adapter.sessions_reporting_to(session);
+        {
+            let roster = self.roster.read().await;
+            let state = self.machine_state_watch_rx.borrow();
+            if roster.list_all().any(|entry| {
+                let member_session = entry.member_ref.bridge_session_id();
+                super::actor::operation_owner::owner_end_marks_member(
+                    super::member_runtime_is_host_owned(&state, &entry.agent_identity),
+                    member_session,
+                    member_session.is_some_and(|session| bound.contains(session)),
+                    roster
+                        .member_seat(&entry.agent_identity)
+                        .as_ref()
+                        .and_then(crate::MemberSeat::operation_owner_session),
+                    session,
+                )
+            }) {
+                return Err(pending());
+            }
+        }
+        let _guard = adapter
+            .try_hold_build_update(&registration)
+            .await
+            .ok_or_else(pending)?;
+        // The turn may have drained while its background operations or
+        // detached waits still belong to the surviving registration. Fence
+        // them through teardown just as a live build edit does.
+        match adapter
+            .unregister_session_registration_for_build_update(&registration)
+            .await
+        {
+            Ok(
+                RuntimeSessionQuiescentClose::Closed
+                | RuntimeSessionQuiescentClose::ClosedOrphanedDrain,
+            ) => self
+                .settle_store_owned_restamps(identity, false)
+                .await
+                .map_err(|_| pending()),
+            _ => Err(pending()),
+        }
+    }
 }
 
 impl super::MobHandle {

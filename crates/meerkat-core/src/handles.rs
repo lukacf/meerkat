@@ -1837,6 +1837,17 @@ pub trait ExternalToolSurfaceHandle: Send + Sync {
 
     fn stage_add(&self, surface_id: String, now_ms: u64) -> Result<(), DslTransitionError>;
 
+    /// Hold this registration against an implicit release for a model or
+    /// tool edit. A live attachment cannot be reconstructed by its name,
+    /// so its router keeps the hold from staging through removal. The
+    /// default refuses on a surface with no registration fence.
+    fn try_hold_live_attachment(&self) -> Result<Box<dyn Send + Sync>, DslTransitionError> {
+        Err(DslTransitionError::no_matching(
+            "try_hold_live_attachment",
+            "no registration fence for a live attachment",
+        ))
+    }
+
     /// Stage `surface_id` as a grant-time live attach of a gated MCP server
     /// stages it (`SurfaceStageGatedAdd`): the ordinary add stage, admitted
     /// only for a server the build's scoped tool grant gate gates. It is the

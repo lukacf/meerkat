@@ -1,6 +1,58 @@
 use super::*;
 use meerkat_core::time_compat::Instant;
 
+use crate::accept::AdmissionRequirement;
+
+impl SessionMutationGate {
+    /// Only a committed build handoff changes the ingress contract. Leave
+    /// ordinary cancellation, operation settlement and queue processing on
+    /// their own paths. Neither the hook nor the shell infers a replay:
+    /// the driver proves it under the live and durable idempotency locks.
+    pub(super) fn build_release_requires_replay(
+        &self,
+        input: &Input,
+    ) -> Result<bool, RuntimeDriverError> {
+        self.build_release_requires_replay_for(
+            input.kind().into(),
+            (&input.header().source).into(),
+            input.header().correlation_id.is_some(),
+            input.continuation_kind().into(),
+        )
+    }
+
+    pub(super) fn build_release_requires_replay_for(
+        &self,
+        input_kind: dsl::AdmissionInputKind,
+        input_origin: dsl::AdmissionInputOriginKind,
+        has_correlation: bool,
+        continuation_kind: dsl::AdmissionContinuationKind,
+    ) -> Result<bool, RuntimeDriverError> {
+        if !self.has_committed_build_release() {
+            return Ok(false);
+        }
+        let transition = dsl::MeerkatMachineMutator::apply(
+            &mut projection_authority(),
+            dsl::MeerkatMachineInput::ClassifyBuildReleaseIngress {
+                input_kind,
+                input_origin,
+                has_correlation,
+                continuation_kind,
+            },
+        )
+        .map_err(|error| {
+            RuntimeDriverError::Internal(format!("build release ingress classification: {error}"))
+        })?;
+        match transition.effects() {
+            [dsl::MeerkatMachineEffect::BuildReleaseIngressClassified { existing_only }] => {
+                Ok(*existing_only)
+            }
+            _ => Err(RuntimeDriverError::Internal(
+                "missing build release ingress classification".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveBoundaryAttachmentRevalidation {
     CurrentRun,
@@ -2720,6 +2772,13 @@ impl MeerkatMachine {
                             return Err(error);
                         }
                     };
+                    let build_replay = admission_requirement == AdmissionRequirement::Any
+                        && gate.build_release_requires_replay(&input)?;
+                    let admission_requirement = if build_replay {
+                        AdmissionRequirement::ExistingOnly
+                    } else {
+                        admission_requirement
+                    };
                     let resolved = resolved
                         .with_replay_policy(replay_policy)
                         .with_admission_requirement(admission_requirement)
@@ -2815,6 +2874,17 @@ impl MeerkatMachine {
                             ) && let Some(custody) = admission_custody.as_mut()
                             {
                                 custody.settle(crate::input_admission_custody::NativeInputAdmissionSettlement::NotAdmitted);
+                            }
+                            if build_replay
+                                && matches!(err, RuntimeDriverError::NoExistingAdmission { .. })
+                            {
+                                let error = RuntimeDriverError::BuildReleasePending { state };
+                                crate::hook_observation::dispatch_runtime_input_error(
+                                    &post_commit_hooks,
+                                    &hook_input,
+                                    &error,
+                                );
+                                return Err(error);
                             }
                             return Err(err);
                         }
@@ -3274,6 +3344,12 @@ impl MeerkatMachine {
                             return Err(error);
                         }
                     };
+                    let build_replay = mutation_gate.build_release_requires_replay(&input)?;
+                    let resolved = if build_replay {
+                        resolved.with_admission_requirement(AdmissionRequirement::ExistingOnly)
+                    } else {
+                        resolved
+                    };
                     let preview = self
                         .preview_session_dsl_input(
                             &session_id,
@@ -3310,6 +3386,15 @@ impl MeerkatMachine {
                     let _driver_guard = answered.driver;
                     let result = match answered.result.map_err(Self::normalize_destroyed_error) {
                         Ok(r) => r,
+                        Err(RuntimeDriverError::NoExistingAdmission { .. }) if build_replay => {
+                            let error = RuntimeDriverError::BuildReleasePending { state };
+                            crate::hook_observation::dispatch_runtime_input_error(
+                                &post_commit_hooks,
+                                &hook_input,
+                                &error,
+                            );
+                            return Err(error);
+                        }
                         Err(err) => return Err(err),
                     };
                     Self::wake_displaced_input_observers(

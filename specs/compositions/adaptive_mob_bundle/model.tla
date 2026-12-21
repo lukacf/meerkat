@@ -1674,7 +1674,7 @@ control_mob__operator_instruction_write_well_formed(revision, digest, kind, prof
 
 control_mob__operator_instruction_target_applies(kind, profile, member, member_profile, agent_identity, lineage_root) == (IF (kind = "Mob") THEN TRUE ELSE (IF ((kind = "Profile") /\ (member_profile = Some(profile))) THEN TRUE ELSE (IF ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (member = Some(agent_identity))) THEN TRUE ELSE ((kind = "MemberAndForks") /\ (lineage_root # None) /\ (lineage_root = member)))))
 
-control_mob__member_release_verdict(seated, placed, residency, releasable, wired_to_placed) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized"))))))
+control_mob__member_release_verdict(seated, placed, residency, releasable, wired_to_placed, has_dependents_for_edit) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (has_dependents_for_edit = TRUE)) THEN "OperationOwnerInUse" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized")))))))
 
 control_mob__member_registration_releasable(residency, placed, sealed, has_endpoint, epoch_recorded, wired_to_placed) == ((residency = Some("Live")) /\ (placed = FALSE) /\ (IF (sealed = FALSE) THEN TRUE ELSE (has_endpoint = TRUE)) /\ (epoch_recorded = TRUE) /\ (wired_to_placed = FALSE))
 
@@ -46802,7 +46802,114 @@ control_mob_AuthorizeExplicitResumeMemberHeldStopped(arg_attempt, arg_agent_iden
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberBuildDeliveryPending(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ ((packet.payload.build_release_owed = TRUE) /\ (packet.payload.registered = TRUE) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live")))
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_3dad7a10ce8215d6
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryPending"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberBuildDeliveryPending", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyMemberBuildDeliveryClear(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (IF (packet.payload.build_release_owed = FALSE) THEN TRUE ELSE (IF (packet.payload.registered = FALSE) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) # Some("Live"))))
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_3dad7a10ce8215d6
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryClear"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberBuildDeliveryClear", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyMemberBuildDeliveryInactiveStopped(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_3dad7a10ce8215d6
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyMemberBuildDeliveryInactiveCompleted(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_3dad7a10ce8215d6
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyMemberBuildDeliveryInactiveDestroyed(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_3dad7a10ce8215d6
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46810,6 +46917,7 @@ control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_run
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Running"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -46819,13 +46927,13 @@ control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_run
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseRunning"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseRunning"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberReleaseRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46833,6 +46941,7 @@ control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_run
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Stopped"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -46842,13 +46951,13 @@ control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_run
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberReleaseStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46856,6 +46965,7 @@ control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_r
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Completed"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -46865,13 +46975,13 @@ control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_r
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseCompleted"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseCompleted"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberReleaseCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46879,6 +46989,7 @@ control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_r
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Destroyed"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -46888,13 +46999,13 @@ control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_r
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseDestroyed"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> control_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), control_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN control_mob_member_placement), control_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN control_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization_epoch), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN control_mob_member_placement : control_mob__mob_machine_wiring_contains_pair(control_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseDestroyed"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyMemberReleaseDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46902,6 +47013,7 @@ control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agen
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Running"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -46917,7 +47029,7 @@ control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agen
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46925,6 +47037,7 @@ control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agen
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Stopped"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -46940,7 +47053,7 @@ control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agen
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46948,6 +47061,7 @@ control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_ag
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Completed"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -46963,7 +47077,7 @@ control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_ag
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+control_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -46971,6 +47085,7 @@ control_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_ag
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Destroyed"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -61383,7 +61498,7 @@ layer_mob__operator_instruction_write_well_formed(revision, digest, kind, profil
 
 layer_mob__operator_instruction_target_applies(kind, profile, member, member_profile, agent_identity, lineage_root) == (IF (kind = "Mob") THEN TRUE ELSE (IF ((kind = "Profile") /\ (member_profile = Some(profile))) THEN TRUE ELSE (IF ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (member = Some(agent_identity))) THEN TRUE ELSE ((kind = "MemberAndForks") /\ (lineage_root # None) /\ (lineage_root = member)))))
 
-layer_mob__member_release_verdict(seated, placed, residency, releasable, wired_to_placed) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized"))))))
+layer_mob__member_release_verdict(seated, placed, residency, releasable, wired_to_placed, has_dependents_for_edit) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (has_dependents_for_edit = TRUE)) THEN "OperationOwnerInUse" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized")))))))
 
 layer_mob__member_registration_releasable(residency, placed, sealed, has_endpoint, epoch_recorded, wired_to_placed) == ((residency = Some("Live")) /\ (placed = FALSE) /\ (IF (sealed = FALSE) THEN TRUE ELSE (has_endpoint = TRUE)) /\ (epoch_recorded = TRUE) /\ (wired_to_placed = FALSE))
 
@@ -106513,7 +106628,114 @@ layer_mob_AuthorizeExplicitResumeMemberHeldStopped(arg_attempt, arg_agent_identi
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberBuildDeliveryPending(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ ((packet.payload.build_release_owed = TRUE) /\ (packet.payload.registered = TRUE) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live")))
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_533563365dfc6c42
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> TRUE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryPending"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberBuildDeliveryPending", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyMemberBuildDeliveryClear(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (IF (packet.payload.build_release_owed = FALSE) THEN TRUE ELSE (IF (packet.payload.registered = FALSE) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) # Some("Live"))))
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_533563365dfc6c42
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryClear"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberBuildDeliveryClear", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyMemberBuildDeliveryInactiveStopped(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_533563365dfc6c42
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyMemberBuildDeliveryInactiveCompleted(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_533563365dfc6c42
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyMemberBuildDeliveryInactiveDestroyed(arg_agent_identity, arg_build_release_owed, arg_registered) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyMemberBuildDelivery"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.build_release_owed = arg_build_release_owed
+       /\ packet.payload.registered = arg_registered
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_533563365dfc6c42
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberBuildDeliveryClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, release_pending |-> FALSE], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberBuildDeliveryInactiveDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberBuildDeliveryInactiveDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106521,6 +106743,7 @@ layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runti
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Running"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -106530,13 +106753,13 @@ layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runti
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseRunning"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseRunning"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberReleaseRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106544,6 +106767,7 @@ layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runti
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Stopped"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -106553,13 +106777,13 @@ layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runti
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberReleaseStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106567,6 +106791,7 @@ layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_run
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Completed"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -106576,13 +106801,13 @@ layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_run
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseCompleted"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseCompleted"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberReleaseCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106590,6 +106815,7 @@ layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_run
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Destroyed"
        /\ (IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id)))
@@ -106599,13 +106825,13 @@ layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_run
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)))], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseDestroyed"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "MemberReleaseClassified", payload |-> [agent_identity |-> packet.payload.agent_identity, verdict |-> layer_mob__member_release_verdict((packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), (IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), layer_mob__member_registration_releasable((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None), (packet.payload.agent_identity \in DOMAIN layer_mob_member_placement), layer_mob_boot_plan_sealed, (packet.payload.agent_identity \in DOMAIN layer_mob_member_peer_endpoints), (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization_epoch), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id))), (\E placed_id \in DOMAIN layer_mob_member_placement : layer_mob__mob_machine_wiring_contains_pair(layer_mob_wiring_edges, packet.payload.agent_identity, placed_id)), packet.payload.has_dependents_for_edit)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyMemberReleaseDestroyed"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyMemberReleaseDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106613,6 +106839,7 @@ layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Running"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -106628,7 +106855,7 @@ layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106636,6 +106863,7 @@ layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Stopped"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -106651,7 +106879,7 @@ layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106659,6 +106887,7 @@ layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agen
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Completed"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -106674,7 +106903,7 @@ layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agen
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id) ==
+layer_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyMemberRelease"
@@ -106682,6 +106911,7 @@ layer_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agen
        /\ packet.payload.scope_agent_runtime_id = arg_scope_agent_runtime_id
        /\ packet.payload.scope_fence_token = arg_scope_fence_token
        /\ packet.payload.scope_session_id = arg_scope_session_id
+       /\ packet.payload.has_dependents_for_edit = arg_has_dependents_for_edit
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Destroyed"
        /\ ((packet.payload.scope_agent_runtime_id # None) /\ (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_agent_runtime_id) THEN TRUE ELSE (IF ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_fence_token) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) # packet.payload.scope_session_id))))
@@ -121094,7 +121324,7 @@ control_mob__entry_packet__operator_instruction_write_well_formed(revision, dige
 
 control_mob__entry_packet__operator_instruction_target_applies(kind, profile, member, member_profile, agent_identity, lineage_root) == (IF (kind = "Mob") THEN TRUE ELSE (IF ((kind = "Profile") /\ (member_profile = Some(profile))) THEN TRUE ELSE (IF ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (member = Some(agent_identity))) THEN TRUE ELSE ((kind = "MemberAndForks") /\ (lineage_root # None) /\ (lineage_root = member)))))
 
-control_mob__entry_packet__member_release_verdict(seated, placed, residency, releasable, wired_to_placed) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized"))))))
+control_mob__entry_packet__member_release_verdict(seated, placed, residency, releasable, wired_to_placed, has_dependents_for_edit) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (has_dependents_for_edit = TRUE)) THEN "OperationOwnerInUse" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized")))))))
 
 control_mob__entry_packet__member_registration_releasable(residency, placed, sealed, has_endpoint, epoch_recorded, wired_to_placed) == ((residency = Some("Live")) /\ (placed = FALSE) /\ (IF (sealed = FALSE) THEN TRUE ELSE (has_endpoint = TRUE)) /\ (epoch_recorded = TRUE) /\ (wired_to_placed = FALSE))
 
@@ -123031,6 +123261,11 @@ EntryPacketAdmissible_control_mob(packet) ==
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (control_mob_phase = "Running") /\ ((control_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((control_mob_explicit_resume_cancel_requested = FALSE)) /\ ((control_mob_explicit_resume_preparation_pending = FALSE)) /\ ((control_mob_explicit_resume_readiness_pending = FALSE)) /\ (((control_mob_explicit_resume_topology_pending = FALSE) /\ (control_mob_explicit_resume_topology_settled = FALSE))) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_host_preparation_causes) = FALSE)) /\ ((control_mob_definition_epoch = packet.payload.binding.definition_epoch)) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.session_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Waking"))) /\ (((packet.payload.agent_identity \in control_mob_member_operation_owner_ended) = FALSE))
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (control_mob_phase = "Running") /\ ((control_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((control_mob_explicit_resume_cancel_requested = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_host_preparation_causes) = TRUE))
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (control_mob_phase = "Stopped") /\ ((control_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((control_mob_explicit_resume_cancel_requested = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_host_preparation_causes) = TRUE))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (control_mob_phase = "Running") /\ (((packet.payload.build_release_owed = TRUE) /\ (packet.payload.registered = TRUE) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (control_mob_phase = "Running") /\ ((IF (packet.payload.build_release_owed = FALSE) THEN TRUE ELSE (IF (packet.payload.registered = FALSE) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) # Some("Live")))))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (control_mob_phase = "Stopped")
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (control_mob_phase = "Completed")
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (control_mob_phase = "Destroyed")
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (control_mob_phase = "Running") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (control_mob_phase = "Stopped") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (control_mob_phase = "Completed") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_session_bindings THEN control_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
@@ -123587,7 +123822,7 @@ layer_mob__entry_packet__operator_instruction_write_well_formed(revision, digest
 
 layer_mob__entry_packet__operator_instruction_target_applies(kind, profile, member, member_profile, agent_identity, lineage_root) == (IF (kind = "Mob") THEN TRUE ELSE (IF ((kind = "Profile") /\ (member_profile = Some(profile))) THEN TRUE ELSE (IF ((IF (kind = "Member") THEN TRUE ELSE (kind = "MemberAndForks")) /\ (member = Some(agent_identity))) THEN TRUE ELSE ((kind = "MemberAndForks") /\ (lineage_root # None) /\ (lineage_root = member)))))
 
-layer_mob__entry_packet__member_release_verdict(seated, placed, residency, releasable, wired_to_placed) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized"))))))
+layer_mob__entry_packet__member_release_verdict(seated, placed, residency, releasable, wired_to_placed, has_dependents_for_edit) == (IF (seated = FALSE) THEN "NotAMember" ELSE (IF (placed = TRUE) THEN "HostOwned" ELSE (IF ((residency = Some("Live")) /\ (has_dependents_for_edit = TRUE)) THEN "OperationOwnerInUse" ELSE (IF ((residency = Some("Live")) /\ (releasable = TRUE)) THEN "Release" ELSE (IF ((residency = Some("Live")) /\ (wired_to_placed = TRUE)) THEN "PinnedByPlacedPeer" ELSE (IF (residency = Some("Live")) THEN "NotYetReleasable" ELSE (IF (residency = Some("Waking")) THEN "WakeInFlight" ELSE "NothingMaterialized")))))))
 
 layer_mob__entry_packet__member_registration_releasable(residency, placed, sealed, has_endpoint, epoch_recorded, wired_to_placed) == ((residency = Some("Live")) /\ (placed = FALSE) /\ (IF (sealed = FALSE) THEN TRUE ELSE (has_endpoint = TRUE)) /\ (epoch_recorded = TRUE) /\ (wired_to_placed = FALSE))
 
@@ -125524,6 +125759,11 @@ EntryPacketAdmissible_layer_mob(packet) ==
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (layer_mob_phase = "Running") /\ ((layer_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((layer_mob_explicit_resume_cancel_requested = FALSE)) /\ ((layer_mob_explicit_resume_preparation_pending = FALSE)) /\ ((layer_mob_explicit_resume_readiness_pending = FALSE)) /\ (((layer_mob_explicit_resume_topology_pending = FALSE) /\ (layer_mob_explicit_resume_topology_settled = FALSE))) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_host_preparation_causes) = FALSE)) /\ ((layer_mob_definition_epoch = packet.payload.binding.definition_epoch)) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.binding.session_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Waking"))) /\ (((packet.payload.agent_identity \in layer_mob_member_operation_owner_ended) = FALSE))
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (layer_mob_phase = "Running") /\ ((layer_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((layer_mob_explicit_resume_cancel_requested = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_host_preparation_causes) = TRUE))
     \/ /\ (packet.variant = "AuthorizeExplicitResumeMember") /\ (layer_mob_phase = "Stopped") /\ ((layer_mob_explicit_resume_attempt = Some(packet.payload.attempt))) /\ ((layer_mob_explicit_resume_cancel_requested = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_explicit_resume_member_work) = FALSE)) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_host_preparation_causes) = TRUE))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (layer_mob_phase = "Running") /\ (((packet.payload.build_release_owed = TRUE) /\ (packet.payload.registered = TRUE) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (layer_mob_phase = "Running") /\ ((IF (packet.payload.build_release_owed = FALSE) THEN TRUE ELSE (IF (packet.payload.registered = FALSE) THEN TRUE ELSE ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) # Some("Live")))))
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (layer_mob_phase = "Stopped")
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (layer_mob_phase = "Completed")
+    \/ /\ (packet.variant = "ClassifyMemberBuildDelivery") /\ (layer_mob_phase = "Destroyed")
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (layer_mob_phase = "Running") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (layer_mob_phase = "Stopped") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
     \/ /\ (packet.variant = "ClassifyMemberRelease") /\ (layer_mob_phase = "Completed") /\ ((IF (packet.payload.scope_agent_runtime_id = None) THEN TRUE ELSE (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_agent_runtime_id) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_fence_token) /\ ((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_session_bindings THEN layer_mob_member_session_bindings[packet.payload.agent_identity] ELSE "None")) ELSE None) = packet.payload.scope_session_id))))
@@ -127696,14 +127936,19 @@ CoreNext ==
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : control_mob_AuthorizeExplicitResumeMemberJoinRunning(arg_attempt, arg_agent_identity, arg_binding)
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : control_mob_AuthorizeExplicitResumeMemberHeldRunning(arg_attempt, arg_agent_identity, arg_binding)
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : control_mob_AuthorizeExplicitResumeMemberHeldStopped(arg_attempt, arg_agent_identity, arg_binding)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : control_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
+    \/ \E arg_agent_identity \in AgentIdentityValues : control_mob_ClassifyMemberBuildDeliveryPending(arg_agent_identity, TRUE, TRUE)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : control_mob_ClassifyMemberBuildDeliveryClear(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : control_mob_ClassifyMemberBuildDeliveryInactiveStopped(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : control_mob_ClassifyMemberBuildDeliveryInactiveCompleted(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : control_mob_ClassifyMemberBuildDeliveryInactiveDestroyed(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : control_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : control_mob_CommitMemberRotationLiveKickoffRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : control_mob_CommitMemberRotationLiveKickoffStopped(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : control_mob_CommitMemberRotationRetiredKickoffRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)
@@ -129798,14 +130043,19 @@ CoreNext ==
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : layer_mob_AuthorizeExplicitResumeMemberJoinRunning(arg_attempt, arg_agent_identity, arg_binding)
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : layer_mob_AuthorizeExplicitResumeMemberHeldRunning(arg_attempt, arg_agent_identity, arg_binding)
     \/ \E arg_attempt \in ResumeAttemptIdValues : \E arg_agent_identity \in AgentIdentityValues : \E arg_binding \in ResumeMemberBindingValues : layer_mob_AuthorizeExplicitResumeMemberHeldStopped(arg_attempt, arg_agent_identity, arg_binding)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
-    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : layer_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id)
+    \/ \E arg_agent_identity \in AgentIdentityValues : layer_mob_ClassifyMemberBuildDeliveryPending(arg_agent_identity, TRUE, TRUE)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : layer_mob_ClassifyMemberBuildDeliveryClear(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : layer_mob_ClassifyMemberBuildDeliveryInactiveStopped(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : layer_mob_ClassifyMemberBuildDeliveryInactiveCompleted(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_build_release_owed \in BOOLEAN : \E arg_registered \in BOOLEAN : layer_mob_ClassifyMemberBuildDeliveryInactiveDestroyed(arg_agent_identity, arg_build_release_owed, arg_registered)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseStaleRunning(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseStaleStopped(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseStaleCompleted(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_scope_agent_runtime_id \in OptionAgentRuntimeIdValues : \E arg_scope_fence_token \in OptionFenceTokenValues : \E arg_scope_session_id \in OptionSessionIdValues : \E arg_has_dependents_for_edit \in BOOLEAN : layer_mob_ClassifyMemberReleaseStaleDestroyed(arg_agent_identity, arg_scope_agent_runtime_id, arg_scope_fence_token, arg_scope_session_id, arg_has_dependents_for_edit)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : layer_mob_CommitMemberRotationLiveKickoffRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : layer_mob_CommitMemberRotationLiveKickoffStopped(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : \E arg_generation \in GenerationValues : \E arg_session_id \in OptionSessionIdValues : \E arg_disposal \in MemberSessionDisposalValues : \E arg_next_agent_runtime_id \in AgentRuntimeIdValues : \E arg_next_fence_token \in FenceTokenValues : \E arg_next_generation \in GenerationValues : \E arg_runtime_mode \in SpawnPolicyRuntimeModeValues : \E arg_external_addressable \in BOOLEAN : \E arg_kickoff_objective_id \in StringValues : \E arg_definition_wiring_exempt \in BOOLEAN : layer_mob_CommitMemberRotationRetiredKickoffRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token, arg_generation, arg_session_id, arg_disposal, arg_next_agent_runtime_id, arg_next_fence_token, arg_next_generation, arg_runtime_mode, arg_external_addressable, TRUE, arg_kickoff_objective_id, arg_definition_wiring_exempt)

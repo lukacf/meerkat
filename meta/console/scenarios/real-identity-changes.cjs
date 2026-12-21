@@ -332,10 +332,10 @@ async function teamToolStory({ page, fixture, agent, openAgent, outcome, call })
  * a person must decide waits and is withdrawn. The fixture keeps its
  * decisions in a state directory, as a host that can hold a change does.
  */
-async function statefulStory({ individualTools = false } = {}) {
+async function statefulStory({ identityToolChoices = false, story } = {}) {
   requirePrebuilt();
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "meta-identity-story-"));
-  const fixture = await startFixture({ mode: "identity", identityPolicy: true, identityToolChoices: individualTools, person: true, stateDir, allowExtraMembers: true });
+  const fixture = await startFixture({ mode: "identity", identityPolicy: true, identityToolChoices, person: true, stateDir, allowExtraMembers: true });
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(20_000);
@@ -344,7 +344,7 @@ async function statefulStory({ individualTools = false } = {}) {
   const call = async (method, params = {}) => (await rpc(fixture.baseUrl, method, params)).body;
   try {
     let outside = 0;
-    if (individualTools) {
+    if (story) {
       const origin = new URL(fixture.baseUrl).origin;
       assert.equal(new URL(origin).hostname, "127.0.0.1");
       await page.route("**/*", route => {
@@ -398,9 +398,8 @@ async function statefulStory({ individualTools = false } = {}) {
       throw new Error(`not among the archived agents: ${name}`);
     };
     await agent(router).waitFor();
-    if (individualTools) {
-      const story = individualTools === "team" ? teamToolStory : individualToolStory;
-      await story({ page, fixture, agent, openAgent, outcome, call });
+    if (story) {
+      await story({ page, fixture, agent, openAgent, outcome, call, archivedRow, sent, evidence });
       assert.equal(outside, 0);
       assert.deepEqual(errors, []);
       return;
@@ -776,10 +775,10 @@ async function statefulStory({ individualTools = false } = {}) {
     assert.equal(new Set(ids).size, ids.length);
     assert.deepEqual(errors, []);
   } catch (error) {
-    if (individualTools) throw error;
+    const failure = story?.name ?? "full-story";
     await fs.mkdir(evidence, { recursive: true });
-    await page.screenshot({ path: path.join(evidence, "real-identity-full-story-failure.png"), fullPage: true }).catch(() => {});
-    await fs.writeFile(path.join(evidence, "real-identity-full-story-failure.json"), JSON.stringify({
+    await page.screenshot({ path: path.join(evidence, `real-identity-${failure}-failure.png`), fullPage: true }).catch(() => {});
+    await fs.writeFile(path.join(evidence, `real-identity-${failure}-failure.json`), JSON.stringify({
       error: String(error && error.stack || error), errors,
       identity: fixture.observations.filter(item => item.request && item.request.includes("meta/identity/")),
       recent: fixture.observations.slice(-40).map(item => ({ method: item.method, path: item.path, status: item.status, request: (item.request || "").slice(0, 160) })),
@@ -1042,11 +1041,16 @@ async function noRuleCoversTheCaller() {
   }
 }
 
+const { activeMemberStory, immediateMemberStory, queuedMemberStory } = require("./real-identity-active-member.cjs");
+
 const scenarios = [
+  { id: "real-identity-active-member", family: "real-console", backend: "real", run: () => statefulStory({ identityToolChoices: "team", story: activeMemberStory }) },
+  { id: "real-identity-immediate-send", family: "real-console", backend: "real", run: () => statefulStory({ identityToolChoices: "team", story: immediateMemberStory }) },
+  { id: "real-identity-queued-send", family: "real-console", backend: "real", run: () => statefulStory({ identityToolChoices: "team", story: queuedMemberStory }) },
   { id: "real-identity-reads-and-refusals", family: "real-console", backend: "real", run: readsAndRefusals },
   { id: "real-identity-full-story", family: "real-console", backend: "real", run: statefulStory },
-  { id: "real-identity-model-and-tools", family: "real-console", backend: "real", run: () => statefulStory({ individualTools: "team" }) },
-  { id: "real-identity-individual-tools", family: "real-console", backend: "real", run: () => statefulStory({ individualTools: true }) },
+  { id: "real-identity-model-and-tools", family: "real-console", backend: "real", run: () => statefulStory({ identityToolChoices: "team", story: teamToolStory }) },
+  { id: "real-identity-individual-tools", family: "real-console", backend: "real", run: () => statefulStory({ identityToolChoices: true, story: individualToolStory }) },
   { id: "real-identity-waiting-agent", family: "real-console", backend: "real", run: waitingAgent },
   { id: "real-identity-no-rule-covers-the-caller", family: "real-console", backend: "real", run: noRuleCoversTheCaller },
 ];

@@ -174,10 +174,11 @@ pub use schedule_host::{
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
     WakePromptDelivery, WakeSessionStanding,
     accept_fenced_schedule_runtime_input_with_reconciliation,
-    accept_schedule_runtime_input_with_reconciliation, async_completion_dispatch,
-    async_completion_dispatch_with_admission_outcome, build_dispatch_from_accepted,
-    immediate_completed_dispatch, immediate_completed_dispatch_with_admission_outcome,
-    immediate_delivery_failure, mob_member_schedule_identity, parse_mob_member_schedule_identity,
+    accept_schedule_runtime_input_with_reconciliation, accept_scheduled_runtime_input,
+    async_completion_dispatch, async_completion_dispatch_with_admission_outcome,
+    build_dispatch_from_accepted, immediate_completed_dispatch,
+    immediate_completed_dispatch_with_admission_outcome, immediate_delivery_failure,
+    mob_member_schedule_identity, parse_mob_member_schedule_identity,
     recover_mob_member_identity_from_session_target, runtime_delivery_dispatch_from_admission,
     schedule_delivery_idempotency_key, schedule_host_supported, schedule_runtime_correlation_id,
     schedule_runtime_delivery_idempotency_key, scheduled_turn_context, spawn_schedule_host,
@@ -3059,6 +3060,26 @@ pub async fn emit_mcp_lifecycle_events(
                 "[system-notice] MCP server '{target}' removal forced after drain timeout."
             ));
         }
+    }
+}
+
+/// A member's registration is finishing work from its previous build.
+/// This refusal admitted no input. A caller can retry with the same key.
+pub fn build_release_busy_error(
+    error: &meerkat_runtime::RuntimeDriverError,
+) -> Option<meerkat_contracts::WireError> {
+    match error {
+        meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. } => Some(
+            meerkat_contracts::WireError::new(
+                meerkat_contracts::ErrorCode::SessionBusy,
+                error.to_string(),
+            )
+            .with_details(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })),
+        ),
+        _ => None,
     }
 }
 

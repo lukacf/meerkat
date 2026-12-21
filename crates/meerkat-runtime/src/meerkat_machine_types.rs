@@ -1822,6 +1822,9 @@ meerkat_machine_later_runtime_internal_inputs!(
     RunExecutionLifecycle => [
         PlanBoundaryCompletion,
     ],
+    InputQueueLifecycle => [
+        ClassifyBuildReleaseIngress,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

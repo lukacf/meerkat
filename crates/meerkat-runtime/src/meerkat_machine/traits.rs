@@ -1801,7 +1801,14 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> Result<super::MachineServiceTurnIdentity, RuntimeDriverError> {
-        let driver = {
+        // Identity capture admits a fresh direct prompt. Its session turn
+        // boundary stays held through execution, while M orders this one
+        // decision against the edit. A captured turn keeps its terminal
+        // commit lease even if the owner edits the build as it runs.
+        let _held = self
+            .lock_current_durability_ready_session_mutation_gate(session_id)
+            .await?;
+        let (driver, gate) = {
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(session_id)
@@ -1813,8 +1820,18 @@ impl MeerkatMachine {
                     state: RuntimeState::Destroyed,
                 });
             }
-            Arc::clone(&entry.driver)
+            (Arc::clone(&entry.driver), entry.mutation_gate.clone())
         };
+        if gate.build_release_requires_replay_for(
+            dsl::AdmissionInputKind::Prompt,
+            dsl::AdmissionInputOriginKind::Operator,
+            false,
+            dsl::AdmissionContinuationKind::Ordinary,
+        )? {
+            return Err(RuntimeDriverError::BuildReleasePending {
+                state: driver.lock().await.runtime_state(),
+            });
+        }
         Ok(super::MachineServiceTurnIdentity {
             session_id: session_id.clone(),
             driver,

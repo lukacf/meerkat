@@ -1999,6 +1999,290 @@ fn new_agent_model_policy_is_opt_in_and_part_of_the_host_revision() {
 }
 
 #[test]
+fn existing_agent_model_changes_and_resets_on_the_same_session_without_a_profile_move() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] =
+        json!({"worker": ["gpt-5.4-mini", "gpt-5.4", "gemini-3.8-flash", "unknown"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create("create", json!([
+        {"name": "scout", "profile": "worker", "instructions": ["Keep this."], "labels": {"team":"ops"}, "peers": ["ledger"]},
+        {"name": "ledger", "profile": "worker"}
+    ]));
+    let configured = gateway.get(HOST_A);
+    assert!(configured.get("model_choices").is_none());
+    assert!(configured.get("build_release_owed").is_none());
+    let before = gateway.get("scout");
+    assert_eq!(before["build_release_owed"], false);
+    assert_eq!(before["model_choices"], json!(["gpt-5.4-mini", "gpt-5.4"]));
+    assert_eq!(before["profile_model"], "gpt-5.5");
+    gateway.turn("scout", "remember the number 42");
+    let routing = |gateway: &mut Gateway| {
+        gateway.ok("meta/identity/routing_status", json!({"identity":"scout"}))
+    };
+    let initial = routing(&mut gateway);
+    assert_eq!(initial["effective_model"], "gpt-5.5", "{initial:#}");
+    assert!(initial["session_id"].is_string());
+    let update = json!({
+        "request_id":"pin", "name":"scout",
+        "expected_spec_digest":before["spec_digest"], "set":{"model":"gpt-5.4-mini"}
+    });
+    let mut plan = update.clone();
+    plan["change"] = json!("update");
+    let preview = gateway.ok("meta/identity/plan", plan.clone());
+    assert_eq!(preview["change"], "capability");
+    assert_eq!(preview["outcome"], "allow");
+    assert!(
+        preview["rendering"]
+            .as_str()
+            .unwrap()
+            .contains("gpt-5.4-mini")
+    );
+    plan["set"]["model"] = json!("gpt-5.4");
+    let other = gateway.ok("meta/identity/plan", plan.clone());
+    for digest in ["request_digest", "subject_digest"] {
+        assert_ne!(preview[digest], other[digest]);
+    }
+    assert_eq!(gateway.digest("scout"), before["spec_digest"]);
+    let outcome = gateway.ok("meta/identity/update", update.clone());
+    assert_eq!(outcome["outcome"], "done", "{outcome:#}");
+    assert_eq!(gateway.ok("meta/identity/update", update.clone()), outcome);
+    let mut different = update;
+    different["set"]["model"] = json!("gpt-5.4");
+    assert_eq!(
+        gateway.refused("meta/identity/update", different)["kind"],
+        "operation_reused"
+    );
+    let after = gateway.get("scout");
+    assert_ne!(after["spec_digest"], before["spec_digest"]);
+    assert_eq!(after["model"], "gpt-5.4-mini");
+    assert_eq!(after["model_override"], "gpt-5.4-mini");
+    for field in [
+        "profile",
+        "profile_model",
+        "instructions",
+        "labels",
+        "peers",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(gateway.get("ledger")["model"], "gpt-5.5");
+    assert_eq!(gateway.get("ledger")["readiness"], "dormant");
+    plan["request_id"] = json!("stale");
+    assert_eq!(
+        gateway.refused("meta/identity/plan", plan.clone())["kind"],
+        "stale_spec"
+    );
+    plan.as_object_mut().unwrap().remove("change");
+    assert_eq!(
+        gateway.refused("meta/identity/update", plan)["kind"],
+        "stale_spec"
+    );
+    gateway.turn("scout", "continue here");
+    let pinned = routing(&mut gateway);
+    assert_eq!(pinned["session_id"], initial["session_id"]);
+    assert_eq!(pinned["effective_model"], "gpt-5.4-mini", "{pinned:#}");
+    drop(gateway);
+    // Removing the host offer never prevents the return to inheritance.
+    policy.as_object_mut().unwrap().remove("model_choices");
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    let restarted = gateway.get("scout");
+    assert_eq!(restarted["model_choices"], json!([]));
+    assert_eq!(restarted["model_override"], "gpt-5.4-mini");
+    let mut clear = json!({
+        "request_id":"clear", "change":"update", "name":"scout",
+        "expected_spec_digest":after["spec_digest"], "set":{"clear_model":true}
+    });
+    let preview = gateway.ok("meta/identity/plan", clear.clone());
+    assert!(
+        preview["rendering"]
+            .as_str()
+            .unwrap()
+            .contains("profile default")
+    );
+    clear.as_object_mut().unwrap().remove("change");
+    assert_eq!(gateway.ok("meta/identity/update", clear)["outcome"], "done");
+    let reset = gateway.get("scout");
+    assert!(reset.get("model_override").is_none());
+    assert_eq!(reset["model"], "gpt-5.5");
+    assert_eq!(reset["readiness"], restarted["readiness"]);
+    gateway.turn("scout", "continue on the profile model");
+    let resumed = routing(&mut gateway);
+    assert_eq!(resumed["session_id"], initial["session_id"]);
+    assert_eq!(resumed["effective_model"], "gpt-5.5", "{resumed:#}");
+}
+
+#[test]
+fn existing_agent_model_requires_an_allowed_capability_and_an_explicit_valid_choice() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini", "gemini-3.8-flash"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create("create", json!([{"name":"scout","profile":"worker"}]));
+    let digest = gateway.digest("scout");
+    let refused = |gateway: &mut Gateway, set: Value, kind: &str| {
+        let update = json!({"request_id":"rejected", "name":"scout", "expected_spec_digest":digest, "set":set});
+        let mut plan = update.clone();
+        plan["change"] = json!("update");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/update", update),
+        ] {
+            assert_eq!(refusal["kind"], kind, "{refusal:#}");
+        }
+    };
+    for set in [
+        json!({"model":null, "display_name":"Do not write"}),
+        json!({"model":" padded"}),
+        json!({"model":false}),
+        json!({"model":""}),
+        json!({"model":"gpt-5.4-mini", "clear_model":true}),
+        json!({"model":"gpt-5.4-mini", "profile":"reviewer"}),
+        json!({"clear_model":true, "profile":"reviewer"}),
+        json!({"clear_model":true}),
+    ] {
+        refused(&mut gateway, set, "invalid_request");
+    }
+    for model in ["gpt-5.4", "gemini-3.8-flash"] {
+        refused(&mut gateway, json!({"model":model}), "change_denied");
+    }
+    assert_eq!(gateway.digest("scout"), digest);
+    assert_eq!(gateway.get("scout")["readiness"], "dormant");
+    drop(gateway);
+    policy["approval"]["rules"][0]["change"] = json!(["create", "descriptive", "profile"]);
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    assert!(gateway.get("scout").get("model_choices").is_none());
+    refused(
+        &mut gateway,
+        json!({"model":"gpt-5.4-mini", "display_name":"Do not write"}),
+        "change_denied",
+    );
+    assert_eq!(gateway.digest("scout"), digest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_agent_model_is_bound_to_approval_and_rechecked_after_restart() {
+    for withdrawn in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mob_id = fresh_mob_id();
+        let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+        let mut config = worker_policy();
+        config["model_choices"] = json!({"worker":["gpt-5.4-mini"]});
+        config["approval"]["rules"][0]["change"] = json!(["create"]);
+        config["approval"]["rules"].as_array_mut().unwrap().push(json!({
+            "change":["capability"],"requester":{"kind":"host","surface":"rpc"},
+            "target":{"profile":["worker"]},"outcome":{"kind":"require_approval","approver":{"id":APPROVERS}}
+        }));
+        let attach = |runtime: &UnifiedRuntime, config: &Value| {
+            assert!(runtime.attach_identity_policy(
+                Arc::new(IdentityCreationPolicy::parse(config).unwrap().unwrap()),
+                IdentityFamilyOptions::new()
+            ));
+        };
+        attach(&runtime, &config);
+        let host = ChangeRequester::host("rpc");
+        let created = family_change(
+            &runtime,
+            &host,
+            "create",
+            create_of(json!([{"name":"scout", "profile":"worker"}])),
+        )
+        .await;
+        assert_eq!(created.token(), "done", "{created:?}");
+        let family = runtime.identity_family().unwrap();
+        let mob = runtime.mob_handle();
+        let before = family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        let operation = OperationId::for_request(&host.recorded(), "change-model").unwrap();
+        let update = IdentityChangeSpec::Update(
+            serde_json::from_value(json!({
+                "name": "scout",
+                "expected_spec_digest": before.record.agent.spec_digest,
+                "set": {"model": "gpt-5.4-mini"},
+            }))
+            .unwrap(),
+        );
+        let call = IdentityChangeCall::new(operation, update);
+        let IdentityReadAnswer::Plan(preview) = family
+            .read(&mob, &host, IdentityRead::Plan(Box::new(call.clone())))
+            .await
+            .unwrap()
+        else {
+            panic!("missing plan")
+        };
+        let decision = decision_of(&family.change(&mob, &host, call).await);
+        let row = runtime
+            .durable_decisions()
+            .owner()
+            .get(&meerkat_core::approval::decision::DecisionId::new(decision.as_str()).unwrap())
+            .unwrap();
+        assert_eq!(
+            row.descriptor.subject_digest.as_str(),
+            preview.subject_digest.as_str()
+        );
+        assert_eq!(
+            row.descriptor.request_digest.as_str(),
+            preview.request_digest.as_str()
+        );
+        let current = family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        assert_eq!(
+            before.record.agent.spec_digest,
+            current.record.agent.spec_digest
+        );
+        drop(family);
+        drop(mob);
+        let runtime = if withdrawn {
+            ended_for_a_reopen(runtime, temp.path()).await;
+            let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+            config.as_object_mut().unwrap().remove("model_choices");
+            attach(&runtime, &config);
+            runtime
+        } else {
+            runtime
+        };
+        approve(&runtime, &decision).await;
+        let outcome = tokio::time::timeout(TURN_BOUND, async {
+            loop {
+                if let OperationState::Outcome(outcome) =
+                    operation_state(&runtime, &host, "change-model").await
+                    && outcome.token() != "pending_decision"
+                {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the approved update settles");
+        let read = runtime
+            .identity_family()
+            .unwrap()
+            .get_with_model(&runtime.mob_handle(), &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        if withdrawn {
+            assert_eq!(
+                refusal_of(&outcome),
+                ("change_denied".into(), Some("set.model".into()))
+            );
+            assert_eq!(
+                read.record.agent.spec_digest,
+                before.record.agent.spec_digest
+            );
+        } else {
+            assert_eq!(outcome.token(), "done", "{outcome:?}");
+            assert_eq!(read.selection.unwrap().model.unwrap(), "gpt-5.4-mini");
+        }
+        let _ = runtime.shutdown().await;
+    }
+}
+
+#[test]
 fn new_agent_model_survives_a_turn_and_tool_edits_but_does_not_follow_a_profile_move() {
     let scratch = tempfile::tempdir().unwrap();
     let mut policy = worker_policy();
@@ -12547,19 +12831,10 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     }
 }
 
-/// One agent's single added tool reaches that agent's next build without
-/// the rest of its family, and never its sibling, through the real gateway
-/// process with no provider key. Two agents of one profile that has no
-/// built-in tools, a target and a sibling. One tool of the built-in family
-/// is added to the target: stored at once as that tool alone (the family's
-/// own switch stays as the profile has it), its running member unchanged;
-/// after an archive, an unarchive and a turn its new member has that tool
-/// and no other tool of the family. The sibling is then built anew too:
-/// its new member has none of the family, the added tool included. The
-/// tool is handed back: stored at once, the target's running member still
-/// with it; after the same again its member has none of the family, as
-/// before. The sibling's record and the family's read of it are the same
-/// at every step.
+/// One agent's single added tool reaches its next turn in the same
+/// session, without the rest of its family. The hand-back takes it
+/// away on the next turn. Neither save sends work. A sibling on the
+/// same profile keeps its own tools through both changes.
 ///
 /// The reads are those of the row before this one: READBACK, the family's
 /// read of each agent's tools (`meta/identity/tools`), here with the
@@ -12773,6 +13048,8 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
             "title": ADDED,
             "description": "Get the current date and time.",
             "profile": "off",
+            "active": live("off"),
+            "usable": {"state":"no"},
             "add": {"allowed": true},
             "hand_back": {"allowed": true},
         }),
@@ -12790,8 +13067,9 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
     let state = scratch.path().join("state");
     assert_saved_choices(&mut gateway, &state, 0);
 
-    // ADD: stored at once, as that tool alone; the running member keeps
-    // what it has.
+    let session = gateway.status(TARGET)["session_id"].clone();
+    assert!(session.is_string());
+    // The save records the one tool and leaves the idle member dormant.
     change(
         &mut gateway,
         TARGET,
@@ -12818,14 +13096,14 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
             "{tool} is not stored: {added:#}"
         );
     }
-    assert_eq!(added["active"], live("off"), "{added:#}");
-    assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
+    assert_ne!(added["active"]["source"], "live", "{added:#}");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     assert_eq!(sibling_record(&mut gateway), sibling, "after the add");
     assert_saved_choices(&mut gateway, &state, 1);
 
-    // THE NEXT BUILD: the target's new member has the added tool, and no
-    // other tool of its family.
-    built_anew(&mut gateway, TARGET, "after-add");
+    // Normal delivery takes the choice. No archive, reload or explicit wake.
+    gateway.turn(TARGET, "after add");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     let on = unit(&mut gateway, TARGET);
     assert_eq!(on["active"], live("on"), "{on:#}");
     assert_eq!(on["usable"]["state"], json!("yes"), "{on:#}");
@@ -12875,7 +13153,7 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
             .any(|tool| tool == ADDED)
     );
 
-    // HAND BACK: stored at once; the running member still has the tool.
+    // Returning the tool leaves the session in place.
     change(
         &mut gateway,
         TARGET,
@@ -12892,17 +13170,12 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
         entry(&handed_back, ADDED).get("stored").is_none(),
         "{handed_back:#}"
     );
-    assert_eq!(handed_back["active"], live("on"), "{handed_back:#}");
-    assert!(
-        offered(&mut gateway, TARGET)
-            .iter()
-            .any(|tool| tool == ADDED)
-    );
-
+    assert_ne!(handed_back["active"]["source"], "live", "{handed_back:#}");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     assert_saved_choices(&mut gateway, &state, 0);
 
-    // THE NEXT BUILD AGAIN: the target has none of the family, as before.
-    built_anew(&mut gateway, TARGET, "after-hand-back");
+    gateway.turn(TARGET, "after hand-back");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     let back = unit(&mut gateway, TARGET);
     assert_eq!(back, before, "the target is as it was before the add");
     assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
@@ -13234,15 +13507,16 @@ fn observe_isolation(row: &str) {
 ///
 /// Target and sibling of one profile, which has no built-in tools. One
 /// tool of the built-in family ([`OUTCOME_TOOL`], read-only) is added to
-/// the target's record, and the target is built anew. Then, a marked turn
-/// each: the target calls the added tool, which is offered and answers
+/// the running target's record. Its next ordinary turn uses the tool on
+/// the original session. In successive marked turns,
+/// the target calls the added tool, which is offered and answers
 /// with its own result; the target calls another tool of the family
 /// ([`OUTCOME_OTHER_TOOL`]), which is not offered, and the call is refused
 /// with the typed code `access_denied` (the build holds the rest of the
 /// family back from the member); the sibling calls the added tool and the
 /// other one, neither offered, both answered `tool_not_found` (it has
-/// none of the family). The tool is handed back and the target built
-/// anew: its call of the tool is answered as not there again, as before
+/// none of the family). The tool is handed back and the next turn
+/// again receives the missing-tool response, as before
 /// the add. Beside the outcomes stands the family's read of the same
 /// agent.
 #[test]
@@ -13273,22 +13547,6 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         let answer = gateway.ok(method, params);
         let outcome = answer["outcome"].clone();
         assert_eq!(outcome, json!("done"), "{method} {request_id}: {answer:#}");
-    }
-    // The target's next build: archived and unarchived; its next turn
-    // builds its member.
-    fn rebuilt(gateway: &mut Gateway, step: &str) {
-        change(
-            gateway,
-            "meta/identity/archive",
-            &format!("{step}-archive"),
-            None,
-        );
-        change(
-            gateway,
-            "meta/identity/unarchive",
-            &format!("{step}-unarchive"),
-            None,
-        );
     }
     // One marked turn of an agent, and what its call came to. The tag
     // says which tool the scripted model calls ([`outcome_tool`]).
@@ -13396,8 +13654,10 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
     assert_eq!(sibling_before, not_there);
     assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
 
-    // THE ADD AND THE TARGET'S NEXT BUILD: the record holds the one tool
-    // and no family.
+    let session = gateway.status(TARGET)["session_id"].clone();
+    assert!(session.is_string());
+    let sibling_session = gateway.status(SIBLING)["session_id"].clone();
+    // The record holds the one tool and no family.
     change(
         &mut gateway,
         "meta/identity/update",
@@ -13409,7 +13669,7 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         json!({"tools": [OUTCOME_TOOL]}),
         "the record holds the one tool and no family"
     );
-    rebuilt(&mut gateway, "add");
+    assert_eq!(model.requests().len(), 4, "the save sent no work");
     // The target calls the added tool: it runs and answers.
     let target_added = called(&mut gateway, &model, TARGET, "added-target");
     // The target calls another tool of the same family: refused.
@@ -13440,16 +13700,20 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         "the sibling's record holds no tool"
     );
 
-    // THE HAND-BACK AND THE TARGET'S NEXT BUILD: not there again.
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
+    assert_eq!(gateway.status(SIBLING)["session_id"], sibling_session);
+    // The hand-back also takes effect on a normal delivery.
     change(
         &mut gateway,
         "meta/identity/update",
         "hand-back-1",
         Some(json!({"tool_overrides": {}})),
     );
-    rebuilt(&mut gateway, "hand-back");
+    assert_eq!(model.requests().len(), 12, "the hand-back sent no work");
     let target_back = called(&mut gateway, &model, TARGET, "back-target");
     assert_eq!(target_back, not_there);
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
+    assert_eq!(gateway.status(SIBLING)["session_id"], sibling_session);
     assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
 
     // Two requests a call, seven calls. Each carries exactly the headers
@@ -13457,6 +13721,18 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
     // target is the one path with no query.
     let requests = model.requests();
     assert_eq!(requests.len(), 14);
+    // The same transcript crosses both release boundaries. The sibling's
+    // marked prompts never enter this member's context.
+    let contains = |index: usize, tag: &str| {
+        requests[index].body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| chat_text(message).contains(&format!("{OUTCOME_MARK}{tag}")))
+    };
+    assert!(contains(4, "before-target"));
+    assert!(contains(12, "before-target") && contains(12, "added-target"));
+    assert!(!contains(12, "before-sibling") && !contains(12, "added-sibling"));
     for request in &requests {
         assert_eq!(
             request.header_names, MODEL_REQUEST_HEADERS,

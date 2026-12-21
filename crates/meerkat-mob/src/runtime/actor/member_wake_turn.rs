@@ -2460,6 +2460,11 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
             candidate.machine_session_id.0, candidate.entry.agent_identity
         ))
     })?;
+    Box::pin(
+        tool_handle
+            .drain_recovered_build_for_wake(&candidate.entry.agent_identity, &bridge_session_id),
+    )
+    .await?;
     // This member's own liveness observation (the wake path's drift
     // observation): a session actor still live in this process is kept.
     let mut active_ids = HashSet::new();

@@ -2376,7 +2376,10 @@ macro_rules! mob_catalog_machine_dsl {
             // incarnation it means (runtime id, fence and session, all three
             // or none): a scope that is not the current incarnation on its
             // current session answers Stale.
-            ClassifyMemberRelease { agent_identity: AgentIdentity, scope_agent_runtime_id: Option<AgentRuntimeId>, scope_fence_token: Option<FenceToken>, scope_session_id: Option<SessionId> },
+            // A live edit observes whether another member still reports to
+            // this session or it still owns unfinished operations. Other
+            // releases keep their owner end protocol and supply false.
+            ClassifyMemberRelease { agent_identity: AgentIdentity, scope_agent_runtime_id: Option<AgentRuntimeId>, scope_fence_token: Option<FenceToken>, scope_session_id: Option<SessionId>, has_dependents_for_edit: bool },
             // The adoption of one legacy member as an identity entry, once:
             // in the first declaration after an upgrade that lists the
             // identity, or at the seal of a complete roster that does not
@@ -2661,6 +2664,10 @@ macro_rules! mob_catalog_machine_dsl {
             // the host's answer, or that the host does not serve it, or that
             // no host answered it. Requested is no outcome.
             ResolvePlacedMemberRetirementQuiesce { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce },
+            // Before admitting a new delivery, the actor observes the debt on
+            // the committed row and whether that exact registration is still
+            // present. Already admitted work and its completions can drain.
+            ClassifyMemberBuildDelivery { agent_identity: AgentIdentity, build_release_owed: bool, registered: bool },
         }
 
         surface_only [
@@ -3484,6 +3491,7 @@ macro_rules! mob_catalog_machine_dsl {
             // admission kind keeps the values it was released with.
             // Declared after the effect above.
             SpawnMemberWorkOrdersNotDeclared { agent_identity: AgentIdentity, host_id: HostId },
+            MemberBuildDeliveryClassified { agent_identity: AgentIdentity, release_pending: bool },
         }
 
         // The same symbolic definitions drive Rust, TLA and the guard
@@ -5141,13 +5149,17 @@ macro_rules! mob_catalog_machine_dsl {
             placed: bool,
             residency: Option<Enum<MemberMaterializationPhase>>,
             releasable: bool,
-            wired_to_placed: bool
+            wired_to_placed: bool,
+            has_dependents_for_edit: bool
         ) -> Enum<MemberReleaseVerdict> {
             if seated == false {
                 MemberReleaseVerdict::NotAMember
             } else {
             if placed == true {
                 MemberReleaseVerdict::HostOwned
+            } else {
+            if residency == Some(MemberMaterializationPhase::Live) && has_dependents_for_edit == true {
+                MemberReleaseVerdict::OperationOwnerInUse
             } else {
             if residency == Some(MemberMaterializationPhase::Live) && releasable == true {
                 MemberReleaseVerdict::Release
@@ -5162,7 +5174,7 @@ macro_rules! mob_catalog_machine_dsl {
                 MemberReleaseVerdict::WakeInFlight
             } else {
                 MemberReleaseVerdict::NothingMaterialized
-            }}}}}}
+            }}}}}}}
         }
 
         // Operator instructions: whether a record's target selects a
@@ -5414,6 +5426,7 @@ macro_rules! mob_catalog_machine_dsl {
         disposition PeerNoticeClassified => local seam SurfaceResultAlignment,
         disposition MemberMaterializationReleased => local seam SurfaceResultAlignment,
         disposition MemberReleaseClassified => local seam SurfaceResultAlignment,
+        disposition MemberBuildDeliveryClassified => local seam SurfaceResultAlignment,
         disposition RuntimeBindingRefusalStale => local seam SurfaceResultAlignment,
         disposition OwedMemberWakesRecorded => local seam OwnerRealizationOnly,
         disposition OwedEdgeRepairsRecorded => local seam OwnerRealizationOnly,
@@ -31445,6 +31458,42 @@ macro_rules! mob_catalog_machine_dsl {
             emit ExplicitResumeMemberHeld { agent_identity: agent_identity, cause: self.member_host_preparation_causes.get_cloned(agent_identity).get("value") }
         }
 
+        // Only the live registration named by the edit must drain before
+        // accepting new work. A missing registration may be rebuilt and a
+        // successor may serve even before the old debt is cleared. The
+        // ordinary wake and work verdicts still govern delivery itself.
+        transition ClassifyMemberBuildDeliveryPending {
+            on input ClassifyMemberBuildDelivery { agent_identity, build_release_owed, registered }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "edited_registration" {
+                build_release_owed == true && registered == true
+                && self.member_materialization.get_cloned(agent_identity) == Some(MemberMaterializationPhase::Live)
+            }
+            update {}
+            to Running
+            emit MemberBuildDeliveryClassified { agent_identity: agent_identity, release_pending: true }
+        }
+
+        transition ClassifyMemberBuildDeliveryClear {
+            on input ClassifyMemberBuildDelivery { agent_identity, build_release_owed, registered }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "no_edited_registration" {
+                build_release_owed == false || registered == false
+                || self.member_materialization.get_cloned(agent_identity) != Some(MemberMaterializationPhase::Live)
+            }
+            update {}
+            to Running
+            emit MemberBuildDeliveryClassified { agent_identity: agent_identity, release_pending: false }
+        }
+
+        transition ClassifyMemberBuildDeliveryInactive {
+            per_phase [Stopped, Completed, Destroyed]
+            on input ClassifyMemberBuildDelivery { agent_identity, build_release_owed, registered }
+            update {}
+            to Stopped
+            emit MemberBuildDeliveryClassified { agent_identity: agent_identity, release_pending: false }
+        }
+
         // The release verdict for one member (the shell's release_member
         // answers through it, never from a shell phase read). A pure verdict
         // in every lifecycle phase; the Live -> Dormant demotion itself is
@@ -31453,7 +31502,7 @@ macro_rules! mob_catalog_machine_dsl {
         // (ResolveMemberReleaseClosed).
         transition ClassifyMemberRelease {
             per_phase [Running, Stopped, Completed, Destroyed]
-            on input ClassifyMemberRelease { agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id }
+            on input ClassifyMemberRelease { agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit }
             // An unscoped release, or one whose scope is the current
             // incarnation (runtime id and fence) on its current session.
             guard "scope_current" {
@@ -31479,7 +31528,8 @@ macro_rules! mob_catalog_machine_dsl {
                         exists(placed_id in self.member_placement.keys(),
                             mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id))),
                     exists(placed_id in self.member_placement.keys(),
-                        mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)))
+                        mob_machine_wiring_contains_pair(self.wiring_edges, agent_identity, placed_id)),
+                    has_dependents_for_edit)
             }
         }
 
@@ -31489,7 +31539,7 @@ macro_rules! mob_catalog_machine_dsl {
         // in every lifecycle phase.
         transition ClassifyMemberReleaseStale {
             per_phase [Running, Stopped, Completed, Destroyed]
-            on input ClassifyMemberRelease { agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id }
+            on input ClassifyMemberRelease { agent_identity, scope_agent_runtime_id, scope_fence_token, scope_session_id, has_dependents_for_edit }
             guard "scope_stale" {
                 scope_agent_runtime_id != None
                 && (self.identity_to_runtime.get_cloned(agent_identity) != scope_agent_runtime_id
@@ -43917,6 +43967,9 @@ pub enum MemberReleaseVerdict {
     /// A scoped release whose scope is not the current incarnation on its
     /// current session: nothing is released.
     Stale,
+    /// A live edit cannot close the registration while it owns
+    /// unfinished operations or other members still report work to it.
+    OperationOwnerInUse,
 }
 
 /// A runtime registration epoch, as the composition route carries it.

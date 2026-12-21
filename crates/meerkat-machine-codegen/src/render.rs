@@ -1214,6 +1214,7 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ObserveBoundaryCancellationInertDestroyed",
     "PlanBoundaryCompletion",
     "EnterExtractionCancelled",
+    "ClassifyBuildReleaseIngressIdle",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -2065,6 +2066,11 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // before it. In the catalog it sits in the opener's chain,
             // behind the MCP refusal.
             "BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders",
+            "ClassifyMemberBuildDeliveryPending",
+            "ClassifyMemberBuildDeliveryClear",
+            "ClassifyMemberBuildDeliveryInactiveStopped",
+            "ClassifyMemberBuildDeliveryInactiveCompleted",
+            "ClassifyMemberBuildDeliveryInactiveDestroyed",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

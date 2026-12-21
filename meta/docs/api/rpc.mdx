@@ -2961,7 +2961,7 @@ recorded and grants or limits nothing.
 | `meta/identity/directory` | What the caller may name in a create or an update: profiles and peers |
 | `meta/identity/plan` | The outcome and the rendering a change would get; nothing is held or written |
 | `meta/identity/settle_preparation` | Settle the preparation of an agent that waits for its host: the agent is seated |
-| `meta/identity/tools` | An agent's tools: for each tool family what is stored for it, what its next build mounts, what it has mounted now, and whether that can be used; for each single tool whether the caller can add it to the agent or hand it back |
+| `meta/identity/tools` | An agent's stored tools and next build, live reachability and callability by family and by tool, and which tools the caller can add or hand back |
 
 `meta/delete_identity` and `meta/identity/remove` are different things.
 `meta/delete_identity` gives an agent a fresh life and keeps it: its name,
@@ -3200,9 +3200,35 @@ without one and send it its first input through the host's governed ingress.
 | `request_id` | `string` | yes | The caller's id of the operation |
 | `name` | `string` | yes | The agent |
 | `expected_spec_digest` | `string` | yes | Its `spec_digest` as the caller read it |
-| `set` | `object` | no | `{display_name?, instructions?, context?, labels?, labels_remove?, profile?, addressability?, runtime_mode_override?, tool_overrides?}`. An absent member is unchanged |
+| `set` | `object` | no | `{display_name?, instructions?, context?, labels?, labels_remove?, profile?, model?, clear_model?, addressability?, runtime_mode_override?, tool_overrides?}`. An absent member is unchanged |
 | `peers_add`, `peers_remove` | `string[]` | no | Peers to add and to remove, by name |
 | `proposer`, `source_evidence` | | no | Recorded, never authority |
+
+From 0.9.30, an update can change the model for one agent on its current
+profile. Read `meta/identity/get` for its `spec_digest` and choices.
+`meta/identity/plan` accepts the same fields for a preview.
+
+- Set `set.model` to an exact ID from that agent's `model_choices`.
+  Selecting an ID pins it even if it matches today's profile default.
+- Send `{"set": {"clear_model": true}}` as part of the update to remove
+  an override and follow `profile_model`.
+- Omit both fields to keep the current choice. A profile move clears
+  the override. Submit a model change separately from `set.profile`.
+
+Selecting and clearing are `capability` changes for a host or person.
+An agent's delegated permissions do not cover them. The gateway checks
+the choice again after approval. It refuses an empty or null model,
+selecting and clearing together, repeating an override or clearing
+one that does not exist.
+The model must be a supported catalog model on the same local profile,
+provider, server and authentication binding. An existing session must
+be durable and the runtime must be able to release the member safely.
+
+Changing the model alone records the choice without interrupting current
+work or waking a dormant agent. Once the member is idle and released, a later
+delivery can rebuild it on the same session. Check
+[`meta/identity/routing_status`](#meta%2Fidentity%2Frouting_status)
+for the effective model.
 
 `set.labels` sets each key it names and keeps the agent's other labels;
 `set.labels_remove` removes keys. A reserved label the agent carries (one
@@ -3621,6 +3647,22 @@ Since 0.9.24, `get` returns the configured `model` when known. Only
 an agent with its own model choice also returns `model_override`.
 A running session may be using a different model.
 
+On a store-owned agent, `build_release_owed: true` means the host still
+has a pending release of the previous runtime. A missing or false value
+does not establish which model or tools the agent uses. Check the session.
+An update receipt can include `agents[].build_release` when the host
+deferred the switch (`deferred`) or could not make it (`blocked`).
+That describes the save attempt. On replay or after approval, read the
+current record and check the session again.
+
+From 0.9.30, `profile_model` gives the profile default when known.
+Use this agent's `model_choices` for an
+[update](#meta%2Fidentity%2Fupdate). The directory lists choices for
+creation. If `model_choices` is absent, offer no model edit. An empty
+list offers no new selection but still allows a request to clear an
+existing override. The gateway checks the actual request against policy
+and the session.
+
 `addressability` and `runtime_mode_override` read back what a create or an
 update set, each only when it is not the default: `addressability` is
 written as `internal_only` and left out for an addressable agent, and
@@ -3849,8 +3891,16 @@ and writes nothing.
 | `name` | `string` | one of the two | The agent |
 | `profile` | `string` | one of the two | A profile of the mob: what a new agent of it would get. With `name` too, the agent is read as it would stand on this profile |
 
-It answers `{profile, spec_digest?, spec_revision?, can_change,
+It answers `{profile, spec_digest?, spec_revision?, session_id?, can_change,
 change_refusal?, access_configured, removal, units}`.
+
+`spec_digest` and `spec_revision` describe the saved record. A live read
+also names the session that answered in `session_id`. Check the session
+and the entry for the tool you want to use. The same session can be
+rebuilt with different tools, and a saved change can still be waiting
+for the current turn to finish. If a session is unavailable, changes
+during the read or takes too long to answer, the page omits
+`session_id` and the entries' live fields.
 
 `access_configured` says whether anybody can add a tool or hand one
 back on the Console. `false` means the host lists no administrator:
@@ -3881,21 +3931,22 @@ An entry is one tool of the family, and it is the unit a person adds to
 an agent or hands back. A family lists every tool of its vocabulary that
 its switch mounts in this build; a tool a build has outside the switch
 (`memory_handover`, which comes with compaction) has no entry and shows
-in the unit's `tools`. An entry is no promise that the host offers the
-tool, and whether an agent has a tool is said by `profile`, by `stored`
-and by the unit's `resolved`:
+in the unit's `tools`. The following fields distinguish the stored
+choice from what the model can reach in this session.
 
 | Member | Values | Meaning |
 |--------|--------|---------|
 | `name` | the tool's name | The tool, by the name a save lists in `tools` |
 | `title` | text | The tool's name for people. For now it equals `name` |
-| `description` | text | What the tool is for. Absent for now |
+| `description` | text | What the tool is for, where known |
 | `profile` | `on`, `off`, `not_known` | Whether the profile gives the tool: the profile's switch for the tool's family, the same on every entry of a unit |
 | `stored` | `"add"` | The agent's record holds the tool as one added for this agent. Absent where it does not |
+| `active` | `{state, source}` | Live reads only. The source is `live`. The state is `on` if the model can reach the tool directly or through the deferred catalog, and `off` if it cannot |
+| `usable` | `{state, reason?}` | Live reads only. Whether the tool is callable, as `yes`, `no` or `not_known`. A call still goes through the dispatch policy |
 | `add` | `{allowed, reason?}` | Whether this caller can add the tool to this agent, and why not where `allowed` is `false`. Where the agent's record already holds the tool, or enables its family, `allowed` is `false` and no `reason` is given: there is nothing to add |
 | `hand_back` | `{allowed, reason?}` | Whether this caller may hand a tool back on this agent, and why not where `allowed` is `false`. It speaks of the caller's right at this read, so it is `true` also on an entry the record holds nothing for. It is `false` only where the launch or the surface refuses the caller |
 
-A `reason` of an entry is one of the ten reason tokens of
+A `reason` in an entry's `add` or `hand_back` is one of the ten reason tokens of
 [Tool overrides](#tool-overrides), which says where each one appears. The
 set is closed. The family's own rules answer an entry's `add` in this
 order, and the first that applies decides:
@@ -3918,17 +3969,17 @@ Console, its access check), every entry's `add` and `hand_back` carry the
 surface's reason in place of these: `access_denied`, or
 `no_access_configuration` where the host lists no administrator.
 
-A read of an agent, cut down to the two page members above and one unit
-with two of its entries (the unit's other members are left out here). The
-first tool can be added, and the second was added before and can be
-handed back. `hand_back.allowed` is `true` on both: it speaks of the
-caller's right, not of what the record holds:
+This example shows two entries from a live read. The caller can add
+`apply_patch`. The record already includes `view_image`, and the session
+reports it as callable. The caller can hand it back. Both entries say
+`hand_back.allowed` because that field describes the caller's rights.
 
 ```json
 {
   "profile": "worker",
   "spec_digest": "sha256:9a40...",
   "spec_revision": 4,
+  "session_id": "01994f2d-a78f-77ab-b7fa-92f32fc2a485",
   "can_change": true,
   "access_configured": true,
   "removal": "not_supported",
@@ -3941,6 +3992,8 @@ caller's right, not of what the record holds:
           "name": "apply_patch",
           "title": "apply_patch",
           "profile": "off",
+          "active": {"state": "off", "source": "live"},
+          "usable": {"state": "no"},
           "add": {"allowed": true},
           "hand_back": {"allowed": true}
         },
@@ -3949,6 +4002,8 @@ caller's right, not of what the record holds:
           "title": "view_image",
           "profile": "off",
           "stored": "add",
+          "active": {"state": "on", "source": "live"},
+          "usable": {"state": "yes"},
           "add": {"allowed": false},
           "hand_back": {"allowed": true}
         }
@@ -3958,16 +4013,13 @@ caller's right, not of what the record holds:
 }
 ```
 
-The four states are four facts with four sources, and none stands in for
-another. A family is on for an agent only where `active.state` is `on`
-from a `live` source and `usable.state` is `yes`. A stored `enable` is not
-that, a resolved `on` is not that, and a recorded build is not that.
-`resolved` says what the configuration of the agent's next build mounts;
-whether the host can serve a family that configuration mounts is decided
-when the member is built. A
-stored override reaches `active` at the agent's next build: until then a
-running agent keeps what it has mounted. Saving an override revokes no
-grant that was issued and stops no call in flight.
+A family can be usable even when only one of its tools is. For a
+specific tool, look for `active.state` equal to `on` from a `live`
+source and `usable.state` equal to `yes` on that entry. If a service
+reports only names, callability remains `not_known`. The family's
+`resolved` describes what the saved choice and profile request for the
+next build. A busy member keeps its current tools until it is released
+and built again. See [Tool overrides](#tool-overrides).
 
 The read does not ask a host's own record of a member's tools. A host that
 records the tool surface of its members (the host of an installed
@@ -3975,8 +4027,8 @@ application does) builds a member it holds a record for with the native
 tools that record names and no others, so there a tool the stored choice
 gives and that record does not name is left out of the build, while
 `resolved` still says what the stored choice and the profile give.
-`active` says what a build has, and it is given for the family: the read
-does not say, for a single added tool, whether a build has it.
+A recorded build gives `active` for the family alone. A live session
+also reports each entry's `active` and `usable`.
 `not_offered_by_host` is another fact: it is about the families the mob's
 definition offers. See [Tool overrides](#tool-overrides).
 
@@ -4184,18 +4236,19 @@ the profile's tool grant gate, the host's answer on agent memory, or a
 definition that no longer offers the family: restating it is no write, and
 a new `enable` there is still refused.
 
-A saved change reaches a running agent only when its member is next built.
-Two things an operator can do build it anew: archive and unarchive the
-agent (it is built the next time it runs), and restart the gateway. The
-runtime also builds a member anew on occasions of its own, among them:
-when it wakes an agent from dormancy, when a member is respawned or resumed, when a move
-to another profile is followed by a run, and when a reload has to rebuild
-a member (a reload of a healthy member rebuilds nothing). Until its next
-build a running agent keeps the tools it has mounted. Saving an override
-revokes no grant that was issued and stops no call in flight.
-[`meta/identity/tools`](#meta%2Fidentity%2Ftools) says, for each family,
-what is stored, what the next build mounts and what the agent has mounted
-now.
+When a save changes the tools of an eligible running agent on the same
+profile, the runtime releases its loaded member once idle. Work in
+progress keeps its tools and finishes normally. The next delivery
+rebuilds the member on the same session with the saved choices. A dormant
+member stays dormant until a delivery wakes it. Saving an override
+revokes no grant and stops no call in flight.
+
+A live change requires a durable session that the runtime can release.
+The runtime refuses a change that would require releasing a pinned or
+placed member, a session with live MCP attachments, or an owner with
+dependent members. Check the result of the update, then read
+[`meta/identity/tools`](#meta%2Fidentity%2Ftools) after the next delivery
+to check what the session offers.
 
 After its next build an agent that was given one tool of the built-in
 family can call that tool. Its call of another tool of that family is
@@ -4221,8 +4274,8 @@ yet, for one), that member is built as this section says. A host that
 records no tool surface builds as this section says.
 [`meta/identity/tools`](#meta%2Fidentity%2Ftools)
 does not ask the host's record: its `resolved` says what the stored
-choice and the profile give, and its `active` says what a build has, for
-the family and not for a single tool.
+choice and the profile give. On a live read, each tool's `active` says
+whether the model can reach it after the host's restrictions apply.
 
 Single tools are added from the task tools and the utility tools. Where
 the profile has built-ins off, the build that mounts the added tools

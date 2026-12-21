@@ -695,6 +695,11 @@ fn closed_refusal(row: &StoredDecision) -> IdentityRefusal {
                 .execution_refusal
                 .as_ref()
                 .map_or("refused", DecisionReference::as_str);
+            match token {
+                UPDATE_MODEL_DENIED => return super::model_choice::update_denied(false),
+                CLEAR_MODEL_DENIED => return super::model_choice::update_denied(true),
+                _ => {}
+            }
             if let Some(index) = token
                 .strip_prefix(MODEL_DENIED_REFERENCE)
                 .and_then(|index| index.parse::<u8>().ok())
@@ -1376,6 +1381,8 @@ struct IdentityDecisionExecutor {
 // Only a numeric position travels in the reference. No model, agent
 // name or diagnostic text is copied to the decision's refusal token.
 const MODEL_DENIED_REFERENCE: &str = "change_denied:model:";
+const UPDATE_MODEL_DENIED: &str = "change_denied:set.model";
+const CLEAR_MODEL_DENIED: &str = "change_denied:set.clear_model";
 
 impl IdentityDecisionExecutor {
     fn refused(reason: &str) -> DecisionExecution {
@@ -1408,6 +1415,17 @@ impl IdentityDecisionExecutor {
             .and_then(|index| index.parse::<u8>().ok())
         {
             Self::refused(&format!("{MODEL_DENIED_REFERENCE}{index}"))
+        } else if matches!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: super::ChangeClass::Capability
+            }
+        ) {
+            Self::refused(match refusal.field.as_deref() {
+                Some("set.model") => UPDATE_MODEL_DENIED,
+                Some("set.clear_model") => CLEAR_MODEL_DENIED,
+                _ => refusal.kind_token(),
+            })
         } else {
             Self::refused(refusal.kind_token())
         }

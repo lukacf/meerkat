@@ -1394,6 +1394,16 @@ fn durable_hold_session_id(error: &SessionError) -> Option<SessionId> {
     }
 }
 
+fn runtime_input_error_to_api(error: meerkat_runtime::RuntimeDriverError) -> ApiError {
+    match meerkat::surface::build_release_busy_error(&error) {
+        Some(busy) => ApiError::SessionBusyWithData {
+            message: busy.message.into_owned(),
+            details: busy.details.unwrap_or(Value::Null),
+        },
+        None => ApiError::Internal(error.to_string()),
+    }
+}
+
 fn runtime_executor_attach_error_to_api(error: meerkat_runtime::RuntimeDriverError) -> ApiError {
     if let Some(held) = error
         .durable_hold_session_error()
@@ -4967,6 +4977,9 @@ async fn admit_runtime_input_via_webhook(
             })),
         )
             .into_response()),
+        Err(error @ meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }) => {
+            Err(runtime_input_error_to_api(error).into_response())
+        }
         Err(meerkat_runtime::RuntimeDriverError::NotReady { state }) => Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -8500,7 +8513,7 @@ async fn continue_session_inner(
                     state,
                     &session_id,
                     runtime_was_registered,
-                    ApiError::Internal(err.to_string()),
+                    runtime_input_error_to_api(err),
                 )
                 .await;
                 drop(caller_event_tx);
@@ -8990,7 +9003,7 @@ async fn continue_session_inner(
                     state,
                     &session_id,
                     runtime_was_registered,
-                    ApiError::Internal(err.to_string()),
+                    runtime_input_error_to_api(err),
                 )
                 .await;
                 drop(caller_event_tx);
@@ -10364,6 +10377,30 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn build_release_pending_is_a_retryable_session_busy_error() {
+        let busy =
+            runtime_input_error_to_api(meerkat_runtime::RuntimeDriverError::BuildReleasePending {
+                state: meerkat_runtime::RuntimeState::Running,
+            })
+            .into_response();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(busy.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["code"], "SESSION_BUSY");
+        assert_eq!(
+            answer["details"],
+            json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })
+        );
+        assert!(matches!(
+            runtime_input_error_to_api(meerkat_runtime::RuntimeDriverError::Destroyed),
+            ApiError::Internal(_)
+        ));
+    }
 
     /// A WorkGraph write whose attention mark could not be made is answered
     /// with the service's own text and nothing of this door's: an internal

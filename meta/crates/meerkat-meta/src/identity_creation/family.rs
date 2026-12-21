@@ -243,6 +243,16 @@ pub struct AgentSet {
     /// The profile: the agent moves to it, on the same conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Select one model from the choices offered for this agent's profile.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::model_choice::present_model"
+    )]
+    pub model: Option<super::AgentModelChoice>,
+    /// Remove the model override and follow the profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_model: bool,
     /// Who reaches it: `addressable` or `internal_only`, as on a create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addressability: Option<AgentAddressability>,
@@ -332,6 +342,8 @@ impl UpdateAgent {
             labels,
             labels_remove,
             profile,
+            model,
+            clear_model,
             addressability,
             runtime_mode_override,
             tool_overrides,
@@ -392,6 +404,7 @@ impl UpdateAgent {
             expected_spec_digest: self.expected_spec_digest.clone(),
             set: UpdateSetSpec {
                 profile: profile.as_deref().map(ProfileName::from),
+                model: super::AgentModelChange::requested(model.as_ref(), *clear_model)?,
                 addressability: *addressability,
                 runtime_mode_override: *runtime_mode_override,
                 display_name,
@@ -1082,6 +1095,11 @@ pub struct AgentRecord {
     /// against does not, so a change of them alone is not seen there.
     #[serde(skip_serializing_if = "AgentToolOverrides::is_inherit")]
     pub tool_overrides: AgentToolOverrides,
+    /// Core's record of a release still owed after a model or tool edit.
+    /// False means no release is owed, with no assertion about what is running.
+    /// Omitted for a family or agent without a store-owned row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_release_owed: Option<bool>,
 }
 
 impl AgentRecord {
@@ -1095,6 +1113,7 @@ impl AgentRecord {
             labels: BTreeMap::new(),
             peers: Vec::new(),
             tool_overrides: AgentToolOverrides::default(),
+            build_release_owed: None,
         }
     }
 }

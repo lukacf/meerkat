@@ -365,6 +365,7 @@ fn golden_update() -> IdentityRequest {
         action: RequestAction::Update(Box::new(UpdatedSpec {
             identity: "helper".to_owned(),
             expected_spec_digest: helper_spec_digest(),
+            model: None,
             profile: Some(ProfileChange {
                 from: ProfileName::from("assistant"),
                 to: ProfileName::from("analyst"),
@@ -3018,6 +3019,41 @@ fn a_changed_semantic_field_cannot_be_approved_by_an_old_tap() {
 }
 
 #[test]
+fn model_changes_need_capability_and_an_offer_even_for_an_allowed_profile() {
+    let host = RequesterFacts::host("gateway");
+    let current = entry();
+    let mut config = policy_json();
+    config["model_choices"] = json!({"assistant": ["gpt-5.4-mini"]});
+    let offered = parse(&config);
+    let change = update_of(
+        &current,
+        json!({"model": {"kind":"select", "model":"gpt-5.4-mini"}}),
+    );
+    let selected =
+        update_with(&offered, &host, &current, &change).expect("host may request selection");
+    assert_eq!(selected.plan.change, ChangeClass::Capability);
+    assert_eq!(selected.plan.kind(), ApprovalKind::RequireApproval);
+    for refusal in [
+        update_with(&offered, &lead(), &current, &change).unwrap_err(),
+        update(&host, &current, &change).unwrap_err(),
+    ] {
+        assert_eq!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Capability
+            }
+        );
+        assert_eq!(refusal.field.as_deref(), Some("set.model"));
+    }
+    let reset = update_of(&current, json!({"model": {"kind":"profile_default"}}));
+    assert_eq!(
+        update(&host, &current, &reset).unwrap().plan.change,
+        ChangeClass::Capability
+    );
+    assert!(update_with(&offered, &lead(), &current, &reset).is_err());
+}
+
+#[test]
 fn a_changed_update_or_remove_field_cannot_be_approved_by_an_old_tap() {
     type Change = fn(&mut IdentityRequest);
     fn change(change: Change) -> Change {
@@ -3034,6 +3070,12 @@ fn a_changed_update_or_remove_field_cannot_be_approved_by_an_old_tap() {
         change(|request| updated_mut(request).profile = None),
         change(|request| updated_mut(request).profile = migration("assistant", "lead")),
         change(|request| updated_mut(request).profile = migration("lead", "analyst")),
+        change(|request| updated_mut(request).model = Some(AgentModelChange::ProfileDefault)),
+        change(|request| {
+            updated_mut(request).model = Some(AgentModelChange::Select {
+                model: AgentModelChoice::try_from("gpt-5.4-mini".to_owned()).unwrap(),
+            });
+        }),
         change(|request| updated_mut(request).addressability = None),
         change(|request| {
             updated_mut(request).addressability = Some(AgentAddressability::Addressable);
@@ -4553,4 +4595,41 @@ fn presentation_group_is_in_the_decision_and_conflicting_changes_are_refused() {
     let err = change(json!({"presentation_group": "News", "clear_presentation_group": true}))
         .unwrap_err();
     assert_eq!(err.to_data()["field"], "set.clear_presentation_group");
+}
+
+#[test]
+fn saved_build_edit_reports_only_a_direct_deferred_or_blocked_application() {
+    use meerkat_mob::{DeclaredEntryOutcome, MobError};
+    let operation_id =
+        OperationId::for_request(&RequesterFacts::host("rpc").requester, "edit").unwrap();
+    let committed = IdentityOutcome::Done {
+        operation_id,
+        agents: vec![AgentOutcome::new("helper", AgentChangeState::Committed)],
+    };
+    for (observed, expected) in [
+        (None, None),
+        (Some(DeclaredEntryOutcome::Kept), None),
+        (
+            Some(DeclaredEntryOutcome::Deferred {
+                reason: MobError::Internal("private detail".into()),
+            }),
+            Some("deferred"),
+        ),
+        (
+            Some(DeclaredEntryOutcome::Failed {
+                error: MobError::Internal("private detail".into()),
+            }),
+            Some("blocked"),
+        ),
+    ] {
+        let mut outcome = committed.clone();
+        outcome.record_build_release("helper", observed.as_ref());
+        let wire = outcome.to_json();
+        assert_eq!(wire["outcome"], "done");
+        assert_eq!(
+            wire["agents"][0].get("build_release"),
+            expected.map(Value::from).as_ref()
+        );
+        assert!(!wire.to_string().contains("private detail"));
+    }
 }

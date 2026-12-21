@@ -40,8 +40,11 @@
 //! tools for (it holds no record for that member yet, for one) the host's
 //! record leaves nothing out of the build.
 //!
-//! A change of the overrides reaches `active` at the agent's next build.
-//! Saving it revokes no grant and stops no call in flight (see
+//! The page names the session only for a live read. Each tool entry then
+//! reports its own reachability and callability from the same observation.
+//! Neither the saved revision nor a sibling tool proves either fact.
+//! A change reaches the member when it builds from that choice. Saving it
+//! revokes no grant and stops no call in flight (see
 //! [`super::tool_overrides`]).
 
 use meerkat_mob::{MobDefinition, ToolConfig};
@@ -286,6 +289,14 @@ pub struct ToolEntry {
     /// nothing, and on a read of a profile alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stored: Option<StoredEntry>,
+    /// Whether this tool is visible or deferred in the page's live session.
+    /// Absent without a live observation, even for a recorded build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<UnitActive>,
+    /// Callability of this tool in that observation. Individual calls still
+    /// pass through dispatch policy. Absent without a live observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable: Option<UnitUsable>,
     /// Whether the caller may add it.
     pub add: EntryAnswer,
     /// Whether the caller may hand an addition of it back. It speaks for
@@ -453,6 +464,10 @@ pub struct ToolsPage {
     /// The revision of the agent's row, when its record counts one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_revision: Option<u64>,
+    /// The session that answered the live read. The digest and revision
+    /// identify the stored row, independently of what this session reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<meerkat_core::SessionId>,
     /// Whether the caller may change these tools.
     #[serde(flatten)]
     pub change: ToolsChange,
@@ -578,6 +593,8 @@ pub(crate) struct UnitFacts<'a> {
     /// What the agent's member has mounted; `None` on a read of a profile
     /// alone.
     pub(crate) mounted: Option<&'a Mounted>,
+    /// The seated member's profile, independent of any previewed profile.
+    pub(crate) live_profile: Option<&'a ToolConfig>,
 }
 
 /// The tool names by which a family is recognized among a member's
@@ -651,6 +668,62 @@ pub(crate) fn family_units(facts: UnitFacts<'_>) -> Vec<ToolUnit> {
         .into_iter()
         .map(|family| family_unit(family, facts, resolved.as_ref()))
         .collect()
+}
+
+/// A family is reachable if any of its tools is, and callable if at least
+/// one reachable tool is callable. The same rule for a single name gives
+/// the entry's answer. A profile can restrict a call, never prove one.
+fn live_status(
+    family: ToolFamily,
+    profile: Option<&ToolConfig>,
+    live: &[LiveTool],
+    names: &[&str],
+    lock: Option<&str>,
+) -> (UnitActive, UnitUsable) {
+    let matches = || {
+        live.iter()
+            .filter(|tool| names.contains(&tool.name.as_str()))
+    };
+    let reached = || matches().filter(|tool| tool.reached);
+    let allowed =
+        || reached().filter(|tool| profile.is_none_or(|tools| !tools.deny.contains(&tool.name)));
+    let active = UnitActive {
+        state: UnitState::of((!names.is_empty()).then(|| reached().next().is_some())),
+        source: ActiveSource::Live,
+        as_of_ms: None,
+    };
+    let unavailable = |tool: &LiveTool| match &tool.callable {
+        LiveCallable::No(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    let (state, reason) = if names.is_empty() {
+        (UsableState::NotKnown, None)
+    } else if active.state == UnitState::Off {
+        (
+            UsableState::No,
+            matches()
+                .find_map(unavailable)
+                .or_else(|| lock.map(str::to_owned)),
+        )
+    } else if allowed().next().is_none() {
+        (UsableState::No, Some(LOCK_PROFILE_DENIES.to_owned()))
+    } else if profile.is_some_and(|tools| tools.read_only) {
+        // Read-only is enforced per call. Shell tools cannot meet it and
+        // the catalog does not report mutation classes for other tools.
+        let state = if family == ToolFamily::Shell {
+            UsableState::No
+        } else {
+            UsableState::NotKnown
+        };
+        (state, Some(LOCK_PROFILE_READ_ONLY.to_owned()))
+    } else if allowed().any(|tool| tool.callable == LiveCallable::Yes) {
+        (UsableState::Yes, None)
+    } else if allowed().any(|tool| tool.callable == LiveCallable::NotKnown) {
+        (UsableState::NotKnown, None)
+    } else {
+        (UsableState::No, allowed().find_map(unavailable))
+    };
+    (active, UnitUsable { state, reason })
 }
 
 fn family_unit(
@@ -760,80 +833,19 @@ fn family_unit(
             )
         }
         Some(Mounted::Live(live)) => {
-            let reached: Vec<&LiveTool> = live
-                .iter()
-                .filter(|tool| tool.reached && vocabulary.contains(&tool.name.as_str()))
-                .collect();
             tools = live
                 .iter()
                 .filter(|tool| tool.reached && listed.contains(&tool.name.as_str()))
                 .map(|tool| tool.name.clone())
                 .collect();
-            let allowed: Vec<&LiveTool> = reached
-                .iter()
-                .copied()
-                .filter(|tool| !denied(&tool.name))
-                .collect();
-            let usable = if vocabulary.is_empty() {
-                UnitUsable {
-                    state: UsableState::NotKnown,
-                    reason: None,
-                }
-            } else if reached.is_empty() {
-                UnitUsable {
-                    state: UsableState::No,
-                    reason: lock.map(str::to_owned),
-                }
-            } else if allowed.is_empty() {
-                UnitUsable {
-                    state: UsableState::No,
-                    reason: Some(LOCK_PROFILE_DENIES.to_owned()),
-                }
-            } else if read_only {
-                // A read-only profile admits a call only where its tool is
-                // read-only, which no shell tool is; of the other
-                // families' tools this read has no such fact.
-                UnitUsable {
-                    state: if family == ToolFamily::Shell {
-                        UsableState::No
-                    } else {
-                        UsableState::NotKnown
-                    },
-                    reason: Some(LOCK_PROFILE_READ_ONLY.to_owned()),
-                }
-            } else if allowed
-                .iter()
-                .any(|tool| tool.callable == LiveCallable::Yes)
-            {
-                UnitUsable {
-                    state: UsableState::Yes,
-                    reason: None,
-                }
-            } else if allowed
-                .iter()
-                .any(|tool| tool.callable == LiveCallable::NotKnown)
-            {
-                UnitUsable {
-                    state: UsableState::NotKnown,
-                    reason: None,
-                }
-            } else {
-                UnitUsable {
-                    state: UsableState::No,
-                    reason: allowed.iter().find_map(|tool| match &tool.callable {
-                        LiveCallable::No(reason) => Some(reason.clone()),
-                        _ => None,
-                    }),
-                }
-            };
-            (
-                Some(UnitActive {
-                    state: UnitState::of((!vocabulary.is_empty()).then_some(!reached.is_empty())),
-                    source: ActiveSource::Live,
-                    as_of_ms: None,
-                }),
-                Some(usable),
-            )
+            let (active, usable) = live_status(
+                family,
+                facts.live_profile,
+                live,
+                &vocabulary,
+                lock.filter(|_| facts.live_profile == facts.profile),
+            );
+            (Some(active), Some(usable))
         }
     };
     // Every tool of the family, with the answers a save of it would get
@@ -842,7 +854,7 @@ fn family_unit(
     // gives restates it and would be left out; one of a family that has no
     // table is no tool a record may hold.
     let adds = facts.overrides.map(AgentToolOverrides::tools);
-    let entries = family_tool_names(family)
+    let entries = vocabulary
         .into_iter()
         .map(|name| {
             let stored = adds.is_some_and(|adds| adds.contains(name));
@@ -855,7 +867,17 @@ fn family_unit(
             } else {
                 EntryAnswer::yes()
             };
+            let (active, usable) = match facts.mounted {
+                Some(Mounted::Live(live)) => {
+                    let (active, usable) =
+                        live_status(family, facts.live_profile, live, &[name], None);
+                    (Some(active), Some(usable))
+                }
+                _ => (None, None),
+            };
             ToolEntry {
+                active,
+                usable,
                 name: name.to_owned(),
                 title: name.to_owned(),
                 description: match family {
@@ -950,6 +972,7 @@ mod tests {
             memory_bound: false,
             overrides: Some(stored),
             mounted: Some(mounted),
+            live_profile: Some(profile),
         }))
     }
 
@@ -1007,6 +1030,7 @@ mod tests {
             memory_bound: false,
             overrides: None,
             mounted: None,
+            live_profile: None,
         });
         let ids: Vec<&str> = units.iter().map(|unit| unit.id).collect();
         assert_eq!(
@@ -1095,6 +1119,7 @@ mod tests {
             memory_bound: false,
             overrides: None,
             mounted: None,
+            live_profile: None,
         }));
         assert_eq!(
             units["comms"]["switchable"],
@@ -1282,6 +1307,99 @@ mod tests {
             }]),
         );
         assert_eq!(unsaid["comms"]["usable"], json!({ "state": "not_known" }));
+        let send = unsaid["comms"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["name"] == "send_message")
+            .expect("send_message");
+        assert_eq!(send["active"], json!({"state":"on", "source":"live"}));
+        assert_eq!(send["usable"], json!({"state":"not_known"}));
+    }
+
+    #[test]
+    fn saved_and_live_entries_are_independent_even_within_one_family() {
+        let saved = AgentToolOverrides::default().with_tools(["datetime"]);
+        let recorded = Mounted::Recorded {
+            names: vec!["datetime".to_owned()],
+            as_of_ms: 10,
+        };
+        for mounted in [Mounted::None, recorded] {
+            let units = agent_units(&comms_profile(), &saved, &mounted);
+            for entry in units["builtins"]["entries"].as_array().expect("entries") {
+                assert!(entry.get("active").is_none() && entry.get("usable").is_none());
+            }
+        }
+        let mounted = Mounted::Live(vec![
+            live("blob_inspect"),
+            LiveTool {
+                name: "datetime".to_owned(),
+                reached: false,
+                callable: LiveCallable::Yes,
+            },
+            LiveTool {
+                name: "apply_patch".to_owned(),
+                reached: true,
+                callable: LiveCallable::No("temporarily_unavailable".to_owned()),
+            },
+        ]);
+        let units = agent_units(&comms_profile(), &saved, &mounted);
+        let family = &units["builtins"];
+        let entry = |name: &str| {
+            family["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .expect("entry")
+        };
+        assert!(is_on(family));
+        assert!(is_on(entry("blob_inspect")));
+        assert!(entry("blob_inspect").get("stored").is_none());
+        let hidden = entry("datetime");
+        assert_eq!(hidden["stored"], "add");
+        assert_eq!(hidden["active"], json!({"state":"off", "source":"live"}));
+        assert_eq!(hidden["usable"], json!({"state":"no"}));
+        let unavailable = entry("apply_patch");
+        assert_eq!(
+            unavailable["active"],
+            json!({"state":"on", "source":"live"})
+        );
+        assert_eq!(
+            unavailable["usable"],
+            json!({"state":"no", "reason":"temporarily_unavailable"})
+        );
+    }
+
+    #[test]
+    fn a_preview_cannot_lift_the_live_members_read_only_restriction() {
+        let read_only = ToolConfig {
+            read_only: true,
+            ..comms_profile()
+        };
+        let preview = comms_profile();
+        let mounted = Mounted::Live(vec![live("datetime")]);
+        let units = keyed(family_units(UnitFacts {
+            profile: Some(&preview),
+            definition: &offering_everything(&preview),
+            memory_bound: false,
+            overrides: Some(&AgentToolOverrides::default()),
+            mounted: Some(&mounted),
+            live_profile: Some(&read_only),
+        }));
+        let family = &units["builtins"];
+        let entry = family["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["name"] == "datetime")
+            .expect("datetime");
+        assert_eq!(entry["active"], json!({"state":"on", "source":"live"}));
+        assert_eq!(
+            entry["usable"],
+            json!({"state":"not_known", "reason":"profile_read_only"})
+        );
+        assert_eq!(family["usable"], entry["usable"]);
     }
 
     /// The profile's locks hold whatever the row enables, and each is
@@ -1395,6 +1513,7 @@ mod tests {
             memory_bound: false,
             overrides: Some(&stored),
             mounted: Some(&Mounted::None),
+            live_profile: None,
         }));
         assert_eq!(
             units["shell"]["resolved"],
@@ -1427,6 +1546,7 @@ mod tests {
             memory_bound: false,
             overrides: Some(&stored),
             mounted: Some(&Mounted::None),
+            live_profile: None,
         }));
         assert_eq!(units["schedule"]["preset"], "not_known");
         assert_eq!(
@@ -1461,6 +1581,7 @@ mod tests {
             memory_bound: true,
             overrides: Some(stored),
             mounted: Some(&Mounted::None),
+            live_profile: None,
         }))
     }
 
@@ -1568,6 +1689,7 @@ mod tests {
                         memory_bound: false,
                         overrides: Some(&held),
                         mounted: Some(&Mounted::None),
+                        live_profile: None,
                     }));
                     let unit = &units[family.token()];
                     let built = held.to_core().resolve_tools(profile, &definition);
@@ -1637,6 +1759,7 @@ mod tests {
                 memory_bound: false,
                 overrides: Some(held),
                 mounted: Some(&Mounted::None),
+                live_profile: None,
             }))
         };
         for (family, reason) in [
@@ -1730,10 +1853,12 @@ mod tests {
     /// and a read of a profile alone carries neither.
     #[test]
     fn the_answer_pairs_can_change_with_its_refusal() {
+        let session_id = meerkat_core::SessionId::new();
         let page = |change: ToolsChange| ToolsPage {
             profile: "worker".to_owned(),
             spec_digest: Some(Sha256Digest::of(b"row")),
             spec_revision: Some(4),
+            session_id: Some(session_id.clone()),
             change,
             access_configured: true,
             removal: REMOVAL_NOT_SUPPORTED,
@@ -1743,6 +1868,7 @@ mod tests {
         assert_eq!(allowed["can_change"], json!(true));
         assert!(allowed.get("change_refusal").is_none(), "{allowed:#}");
         assert_eq!(allowed["spec_revision"], json!(4));
+        assert_eq!(allowed["session_id"], session_id.to_string());
         assert_eq!(
             allowed["spec_digest"],
             serde_json::to_value(Sha256Digest::of(b"row")).expect("a digest"),
@@ -1799,6 +1925,7 @@ mod tests {
             profile: "worker".to_owned(),
             spec_digest: None,
             spec_revision: None,
+            session_id: None,
             change: ToolsChange::Allowed,
             access_configured: true,
             removal: REMOVAL_NOT_SUPPORTED,
@@ -1807,6 +1934,7 @@ mod tests {
         .expect("page");
         assert!(profile_alone.get("spec_digest").is_none());
         assert!(profile_alone.get("spec_revision").is_none());
+        assert!(profile_alone.get("session_id").is_none());
     }
 
     /// Under a closed gate on tool choices no unit takes a switch. A unit
@@ -1823,6 +1951,7 @@ mod tests {
             memory_bound: false,
             overrides: None,
             mounted: None,
+            live_profile: None,
         });
         let before = keyed(units.clone());
         without_choices(&mut units);
@@ -2056,6 +2185,7 @@ mod entry_rows {
             profile: "worker".to_owned(),
             spec_digest: None,
             spec_revision: None,
+            session_id: None,
             change: ToolsChange::Allowed,
             access_configured: true,
             removal: REMOVAL_NOT_SUPPORTED,
@@ -2065,6 +2195,7 @@ mod entry_rows {
                 memory_bound: false,
                 overrides: stored,
                 mounted: None,
+                live_profile: None,
             }),
         }
     }

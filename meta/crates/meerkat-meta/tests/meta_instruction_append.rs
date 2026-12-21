@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meerkat_client::{LlmError, LlmEvent, LlmRequest};
+use meerkat_contracts::{
+    WireInstructionPendingReason, WireInstructionSlotState, WireMemberInstructionSlot,
+};
 use meerkat_core::Message;
 use meerkat_core::types::StopReason;
 use meerkat_meta::UnifiedRuntimeBuilder;
@@ -535,13 +538,25 @@ impl Rig {
             .and_then(|records| records.first().cloned())
     }
 
+    /// The session's view of this agent's own standing instructions.
+    async fn instruction_slot(&self, name: &str) -> WireMemberInstructionSlot {
+        let status = self.status(name).await;
+        let member = &status["members"][0];
+        assert_eq!(member["identity"], name, "{status:#}");
+        assert_eq!(member["effective_read"]["status"], "ok", "{status:#}");
+        let [slot]: [WireMemberInstructionSlot; 1] =
+            serde_json::from_value(member["slots"].clone()).expect("the one requested slot");
+        assert_eq!(slot.namespace.as_str(), NAMESPACE);
+        assert_eq!(slot.key.as_str(), name);
+        slot
+    }
+
     /// Wait until `name`'s session recorded the mob's current snapshot.
     async fn recorded(&self, name: &str) {
         let deadline = tokio::time::Instant::now() + TURN_BOUND;
         loop {
             let status = self.status(name).await;
-            let delivery = status["members"][0]["delivery"].to_string();
-            if delivery.contains("\"current\"") {
+            if status["members"][0]["delivery"]["state"]["state"] == "current" {
                 return;
             }
             assert!(
@@ -592,7 +607,7 @@ impl Rig {
                 .into_iter()
                 .flatten()
                 .filter(|row| row["identity"] == member)
-                .any(|row| row["delivery"].to_string().contains("\"current\""));
+                .any(|row| row["delivery"]["state"]["state"] == "current");
             if current {
                 return;
             }
@@ -1301,6 +1316,36 @@ async fn the_same_change_twice_is_recorded_and_appended_once() {
     rig.shutdown().await;
 }
 
+/// Two store commits can complete before the earlier caller takes the
+/// lifecycle lock for its instruction step. That late step must not replace
+/// the newer charter with the earlier text at a higher slot revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_instruction_step_cannot_restore_a_superseded_charter() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot(temp.path(), &fresh_mob_id(), vec![configured_spec(&[])]).await;
+    let alpha = &["Keep ALPHA records."];
+    let beta = &["Keep BETA records."];
+    let gamma = &["Keep GAMMA records."];
+    rig.create(alpha).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    rig.update("update-one", alpha, beta).await;
+    rig.update("update-two", beta, gamma).await;
+    assert_eq!(
+        rig.after_update(beta, gamma).await,
+        InstructionOutcome::AppliesAtNextRun
+    );
+    let latest = rig.record(CREATED).await.expect("the newer charter");
+    let late = rig.after_update(alpha, beta).await;
+    assert_eq!(rig.record(CREATED).await, Some(latest));
+    assert_eq!(late, InstructionOutcome::Unchanged);
+    rig.recorded(CREATED).await;
+    rig.turn(CREATED, "NEXT-TURN").await;
+    let appended = entries(&rig.request_messages("NEXT-TURN"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], gamma));
+    rig.shutdown().await;
+}
+
 /// The first change supersedes nothing; a second change is the record's
 /// next revision, and its entry supersedes the first entry's revision. Both
 /// entry rows stay in the transcript.
@@ -1872,6 +1917,13 @@ async fn a_removal_revokes_the_record_and_an_archive_keeps_it() {
         json!(2),
         "a replay of the removal's step revokes nothing again"
     );
+    assert_eq!(
+        rig.after_update(&["Keep ALPHA records."], &["Keep BETA records."])
+            .await,
+        InstructionOutcome::Unchanged,
+        "a late update cannot offer instructions to a removed agent"
+    );
+    assert_eq!(rig.record(CREATED).await, Some(record));
     rig.shutdown().await;
 }
 
@@ -4746,6 +4798,14 @@ async fn a_team_configuration_change_keeps_the_session_and_the_run_in_flight() {
     assert_ne!(current, digest);
     assert_eq!(&applied["result"]["agents"][0]["spec_digest"], current);
 
+    let pending = rig.instruction_slot(CREATED).await;
+    assert!(matches!(
+        pending.state,
+        WireInstructionSlotState::Pending { .. }
+    ));
+    assert!(pending.effective.is_none());
+    assert!(!rig.dormant(CREATED));
+
     let stale = rig
         .rpc(
             "meta/identity/update",
@@ -4775,6 +4835,72 @@ async fn a_team_configuration_change_keeps_the_session_and_the_run_in_flight() {
     assert_eq!(rig.transcript(CREATED).await[..before.len()], before);
     let verified = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
     assert_eq!(&verified["result"]["spec_digest"], current);
+    let active = rig.instruction_slot(CREATED).await;
+    assert_eq!(active.state, WireInstructionSlotState::Effective);
+    assert_eq!(active.effective.unwrap().revision, pending.desired.revision);
+    rig.shutdown().await;
+}
+
+/// An idle release can precede delivery of a charter edit. The edit and
+/// its status reads must leave the session dormant until actual work arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_members_charter_stays_pending_until_its_next_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot_with_identity_methods(temp.path(), &["Keep ALPHA records."]).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    let before = rig.transcript(CREATED).await;
+    let calls = rig.requests.lock().unwrap().len();
+    let mob = rig.mob();
+    let member = Rig::member(CREATED);
+    let session = mob.resolve_bridge_session_id(&member).await.unwrap();
+    tokio::time::timeout(TURN_BOUND, async {
+        loop {
+            match mob.release_member(&member).await {
+                Ok(()) if rig.dormant(CREATED) => break,
+                Ok(()) | Err(meerkat_mob::MobError::LifecycleOperationPending { .. }) => {}
+                Err(error) => panic!("release the idle member: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the member goes dormant");
+
+    let read = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    let updated = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "update-resting", "name": CREATED,
+                "expected_spec_digest": read["result"]["spec_digest"],
+                "set": {"instructions": ["Keep BETA records."]},
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["outcome"], "done", "{updated:#}");
+    rig.recorded(CREATED).await;
+    let pending = rig.instruction_slot(CREATED).await;
+    assert_eq!(
+        pending.state,
+        WireInstructionSlotState::Pending {
+            reason: WireInstructionPendingReason::AwaitingRunStart
+        }
+    );
+    assert_eq!(pending.recorded, Some(pending.desired));
+    assert!(pending.effective.is_none());
+    assert_eq!(rig.transcript(CREATED).await, before);
+    assert!(rig.dormant(CREATED));
+    assert_eq!(rig.requests.lock().unwrap().len(), calls);
+
+    rig.turn(CREATED, "AFTER-RELEASE").await;
+    let active = rig.instruction_slot(CREATED).await;
+    assert_eq!(active.state, WireInstructionSlotState::Effective);
+    assert_eq!(active.effective.unwrap().revision, pending.desired.revision);
+    assert_eq!(mob.resolve_bridge_session_id(&member).await, Some(session));
+    assert_eq!(rig.transcript(CREATED).await[..before.len()], before);
+    let appended = entries(&rig.request_messages("AFTER-RELEASE"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], &["Keep BETA records."]));
     rig.shutdown().await;
 }
 

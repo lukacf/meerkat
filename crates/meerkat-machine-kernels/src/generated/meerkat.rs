@@ -20353,6 +20353,13 @@ pub mod inputs {
     pub struct PlanBoundaryCompletion {
         pub run_id: RunId,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyBuildReleaseIngress {
+        pub input_kind: AdmissionInputKind,
+        pub input_origin: AdmissionInputOriginKind,
+        pub has_correlation: bool,
+        pub continuation_kind: AdmissionContinuationKind,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20839,6 +20846,7 @@ pub enum Input {
     RecordOperationLeftAtOwnerReload(inputs::RecordOperationLeftAtOwnerReload),
     ObserveBoundaryCancellation(inputs::ObserveBoundaryCancellation),
     PlanBoundaryCompletion(inputs::PlanBoundaryCompletion),
+    ClassifyBuildReleaseIngress(inputs::ClassifyBuildReleaseIngress),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21507,6 +21515,7 @@ impl Input {
             }
             Self::ObserveBoundaryCancellation(_) => InputKind::ObserveBoundaryCancellation,
             Self::PlanBoundaryCompletion(_) => InputKind::PlanBoundaryCompletion,
+            Self::ClassifyBuildReleaseIngress(_) => InputKind::ClassifyBuildReleaseIngress,
         }
     }
 }
@@ -21980,6 +21989,7 @@ pub enum InputKind {
     RecordOperationLeftAtOwnerReload,
     ObserveBoundaryCancellation,
     PlanBoundaryCompletion,
+    ClassifyBuildReleaseIngress,
 }
 
 pub mod signals {
@@ -23870,6 +23880,10 @@ pub mod effects {
     pub struct TurnExtractionEntered {
         pub run_id: RunId,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BuildReleaseIngressClassified {
+        pub existing_only: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24168,6 +24182,7 @@ pub enum Effect {
     LiveHeldProviderTurnAbandoned(effects::LiveHeldProviderTurnAbandoned),
     TurnBoundaryCompletionPlanned(effects::TurnBoundaryCompletionPlanned),
     TurnExtractionEntered(effects::TurnExtractionEntered),
+    BuildReleaseIngressClassified(effects::BuildReleaseIngressClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24453,6 +24468,7 @@ pub enum EffectKind {
     LiveHeldProviderTurnAbandoned,
     TurnBoundaryCompletionPlanned,
     TurnExtractionEntered,
+    BuildReleaseIngressClassified,
 }
 
 pub mod command_capabilities {
@@ -28215,6 +28231,7 @@ pub enum TransitionId {
     ObserveBoundaryCancellationInertDestroyed,
     PlanBoundaryCompletion,
     EnterExtractionCancelled,
+    ClassifyBuildReleaseIngressIdle,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

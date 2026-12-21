@@ -1,4 +1,4 @@
-//! Model selection on a create. A model identifier is a request, not
+//! Model selection on a create or update. A model identifier is a request, not
 //! authority to use that model. In particular the model catalogue is not
 //! the list of choices a host offers for a profile.
 
@@ -63,7 +63,7 @@ impl CreateWithModels {
     }
 }
 
-/// A model requested for one new agent. An absent choice follows the
+/// A model requested for one agent. An absent choice follows the
 /// profile. An empty or noncanonical id never means inheritance.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -87,6 +87,84 @@ impl TryFrom<String> for AgentModelChoice {
     }
 }
 
+/// A change to one agent's model. A missing change keeps the current choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentModelChange {
+    /// Pin the exact model offered for this agent's current profile.
+    Select {
+        /// The selected model.
+        model: AgentModelChoice,
+    },
+    /// Remove the pin and follow the profile.
+    ProfileDefault,
+}
+
+impl AgentModelChange {
+    pub(super) fn requested(
+        model: Option<&AgentModelChoice>,
+        clear: bool,
+    ) -> Result<Option<Self>, IdentityRefusal> {
+        match (model, clear) {
+            (None, false) => Ok(None),
+            (None, true) => Ok(Some(Self::ProfileDefault)),
+            (Some(model), false) => Ok(Some(Self::Select {
+                model: model.clone(),
+            })),
+            (Some(_), true) => Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Conflicting,
+            })
+            .at("set.clear_model")),
+        }
+    }
+
+    /// Member grants name profiles and tools only. They do not authorize
+    /// an agent to replace another member's model on a retained session.
+    pub(super) fn check_offer(
+        &self,
+        policy: &super::IdentityCreationPolicy,
+        requester: &super::Requester,
+        name: &str,
+    ) -> Result<(), IdentityRefusal> {
+        if requester.agent_identity().is_some() {
+            return Err(IdentityRefusal::new(IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Capability,
+            })
+            .at(match self {
+                Self::Select { .. } => "set.model",
+                Self::ProfileDefault => "set.clear_model",
+            })
+            .with_detail("An agent's grant does not authorize changing another agent's model."));
+        }
+        if let Self::Select { model } = self
+            && !policy.model_choices(name).contains(model)
+        {
+            return Err(update_denied(false));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        mut spec: meerkat_mob::CreatedIdentitySpec,
+    ) -> meerkat_mob::CreatedIdentitySpec {
+        match self {
+            Self::Select { model } => spec.with_model_override(model.as_str()),
+            Self::ProfileDefault => {
+                spec.clear_model_override();
+                spec
+            }
+        }
+    }
+}
+
+/// Explicit null is neither a selection nor a reset. Only omission means unchanged.
+pub(super) fn present_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AgentModelChoice>, D::Error> {
+    AgentModelChoice::deserialize(deserializer).map(Some)
+}
+
 /// What the profile declares and what can be chosen instead. No model
 /// here asserts that a session has been created or is using that model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -107,7 +185,13 @@ pub struct AgentModelSelection {
     /// The configured model when one is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Present only for a model the agent itself was given at creation.
+    /// The current profile default, independent of any per-agent choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_model: Option<String>,
+    /// Offered overrides on a supported update. A plan judges the actual change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_choices: Option<Vec<AgentModelChoice>>,
+    /// Present only for an explicit choice on the agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_override: Option<AgentModelChoice>,
 }
@@ -327,6 +411,31 @@ impl ModelRead<'_> {
         }
     }
 
+    /// Check the same builder route for a new request and a held one.
+    pub(super) async fn check_update(
+        &self,
+        name: &str,
+        change: &AgentModelChange,
+    ) -> Result<(), IdentityRefusal> {
+        let profile = self.members.profile(self.mob, name).await;
+        let allowed = match (profile, change) {
+            (Some(profile), AgentModelChange::Select { model }) => self.compatible(&profile, model),
+            (Some(profile), AgentModelChange::ProfileDefault) => {
+                AgentModelChoice::try_from(profile.model.clone())
+                    .is_ok_and(|model| self.compatible(&profile, &model))
+            }
+            (None, _) => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(update_denied(matches!(
+                change,
+                AgentModelChange::ProfileDefault
+            )))
+        }
+    }
+
     async fn check(
         &self,
         policy: &super::IdentityCreationPolicy,
@@ -386,6 +495,21 @@ impl super::IdentityRequest {
                 }
                 _ => None,
             })
+    }
+}
+
+pub(super) fn update_denied(clear: bool) -> IdentityRefusal {
+    let refusal = IdentityRefusal::new(IdentityRefusalKind::ChangeDenied {
+        change: ChangeClass::Capability,
+    });
+    if clear {
+        refusal
+            .at("set.clear_model")
+            .with_detail("The profile's default model is unavailable for this agent.")
+    } else {
+        refusal
+            .at("set.model")
+            .with_detail("The host does not offer this model for this agent's profile.")
     }
 }
 

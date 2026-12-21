@@ -146,7 +146,7 @@ covered_actions=(
 # reach the not-running verdict, the runtime destroy observation of a
 # completed mob, the destroy admission with a runtime destroy observation
 # after it, and the RetireAbsent arms of a completed and a destroyed mob;
-# each must fire in the scope run.
+# the inactive delivery verdicts must also fire in the scope run.
 scope_covered_actions=(
   BeginPlacedCompletionLifecycleQuiesceFresh
   MarkCompleted
@@ -156,6 +156,9 @@ scope_covered_actions=(
   DestroyMob
   RetireAbsentCompleted
   RetireAbsentDestroyed
+  ClassifyMemberBuildDeliveryInactiveStopped
+  ClassifyMemberBuildDeliveryInactiveCompleted
+  ClassifyMemberBuildDeliveryInactiveDestroyed
   RetireAtScopeCurrentRunning
   RetireAtScopeCurrentStopped
   RetireAtScopeNoCurrentIncarnationRunning
@@ -290,6 +293,7 @@ INVARIANTS
 INVARIANTS
   AuditRetireAtScopeCoherent
   AuditRetireAtScopeExactlyOne
+  AuditInactiveBuildDelivery
   AuditRetireAbsentAnsweredInEveryPhase${invariants}" "${cfg}"
       if [[ -n "${properties}" ]]; then
         echo "error: the scope run takes no action properties" >&2

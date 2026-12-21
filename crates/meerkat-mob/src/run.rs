@@ -683,6 +683,7 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::BeginMemberRotation { .. }
             | mob_dsl::MobMachineInput::CommitMemberRotation { .. }
             | mob_dsl::MobMachineInput::ClassifyMemberRelease { .. }
+            | mob_dsl::MobMachineInput::ClassifyMemberBuildDelivery { .. }
             | mob_dsl::MobMachineInput::AdoptLegacyIdentityEntry { .. }
             | mob_dsl::MobMachineInput::ResolveAgentLaneMemberAdmission { .. }
             | mob_dsl::MobMachineInput::DeclareIdentityEntry { .. }
@@ -2014,6 +2015,7 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::BeginMemberRotation { .. }
             | mob_dsl::MobMachineInput::CommitMemberRotation { .. }
             | mob_dsl::MobMachineInput::ClassifyMemberRelease { .. }
+            | mob_dsl::MobMachineInput::ClassifyMemberBuildDelivery { .. }
             | mob_dsl::MobMachineInput::AdoptLegacyIdentityEntry { .. }
             | mob_dsl::MobMachineInput::ResolveAgentLaneMemberAdmission { .. }
             | mob_dsl::MobMachineInput::DeclareIdentityEntry { .. }

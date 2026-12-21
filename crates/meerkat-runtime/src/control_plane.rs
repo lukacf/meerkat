@@ -64,6 +64,7 @@ impl RunlessTerminalConvergenceError {
     fn from_driver(context: &'static str, error: RuntimeDriverError) -> Self {
         match error {
             error @ (RuntimeDriverError::NotReady { .. }
+            | RuntimeDriverError::BuildReleasePending { .. }
             | RuntimeDriverError::NotFound { .. }
             | RuntimeDriverError::Destroyed
             | RuntimeDriverError::MaterializationRegistrationNotCurrent { .. }
@@ -113,6 +114,7 @@ impl RunlessTerminalConvergenceError {
             error @ (RuntimeDriverError::ControllerReadinessUnavailable { .. }
             | RuntimeDriverError::ControllerInUse) => Self::Retryable { context, error },
             error @ (RuntimeDriverError::NotReady { .. }
+            | RuntimeDriverError::BuildReleasePending { .. }
             | RuntimeDriverError::NotFound { .. }
             | RuntimeDriverError::Destroyed
             | RuntimeDriverError::StaleAuthority { .. }) => Self::StaleAuthority { context, error },

@@ -4,9 +4,9 @@ use async_trait::async_trait;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
-    ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery,
-    accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
+    ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -586,7 +586,7 @@ fn scheduled_materialization_preload_skills(
 #[async_trait]
 impl SurfaceScheduleSessionHost for RestScheduleTargetAdapter {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -898,13 +898,14 @@ async fn deliver_scheduled_prompt(
     ));
     prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         Input::Prompt(prompt_input),
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime
@@ -966,13 +967,14 @@ async fn deliver_scheduled_event(
     });
     // The wake's typed facts, as a scheduled prompt's turn gets them.
     let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         input,
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime

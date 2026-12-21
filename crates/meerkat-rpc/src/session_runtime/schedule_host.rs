@@ -2,9 +2,9 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use meerkat::surface::{
-    NoopScheduleMobHost, ScheduledEventDispatch, ScheduledPromptDispatch,
+    NoopScheduleMobHost, ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    WakePromptDelivery, accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt,
     recover_mob_member_identity_from_session_target, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
     spawn_schedule_host,
@@ -87,7 +87,7 @@ impl RpcScheduleTargetAdapter {
 #[async_trait]
 impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -563,13 +563,14 @@ impl SessionRuntime {
         ));
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             meerkat_runtime::Input::Prompt(prompt_input),
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| {
                 self.runtime_adapter
                     .accept_input_with_completion(session_id, input)
@@ -623,13 +624,14 @@ impl SessionRuntime {
         // The wake's typed facts, as a scheduled prompt's turn gets them.
         let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
 
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             input,
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| {
                 self.runtime_adapter
                     .accept_queued_external_event_with_turn_context(

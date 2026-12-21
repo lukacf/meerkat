@@ -188,6 +188,50 @@ impl InstructionCheck<'_> {
             Self::Reconcile { .. } | Self::FreshLife { .. } => false,
         }
     }
+
+    /// The text a post-commit step or a registration observed can be stale
+    /// by the time it acquires the lifecycle lock. Before writing a new
+    /// slot revision, check a store-owned agent's text against its row
+    /// under that lock. A later edit of unrelated fields is harmless.
+    async fn still_current(
+        self,
+        mob: &MobHandle,
+        member: &meerkat_mob::AgentIdentity,
+    ) -> Result<bool, InstructionNextSessionReason> {
+        use InstructionNextSessionReason::RecordUnavailable;
+        use meerkat_mob::{CreatedIdentityObservation, CreatedIdentityPresence, IdentityEntryRead};
+
+        match self {
+            // The fresh life already adopted its spec under this lock.
+            Self::FreshLife { .. } => return Ok(true),
+            // An after-commit step always refers to a store-owned agent.
+            Self::Changed { .. } => {}
+            Self::Registered { .. } | Self::Reconcile { .. } => match mob.identity_entry(member) {
+                Ok(IdentityEntryRead::Entry(entry))
+                    if IdentityRuntime::entry_record_is_row(&entry) => {}
+                Ok(IdentityEntryRead::Entry(_) | IdentityEntryRead::NotAnEntry { .. }) => {
+                    return Ok(true);
+                }
+                Ok(IdentityEntryRead::Removed) => return Ok(false),
+                _ => return Err(RecordUnavailable),
+            },
+        }
+        let Ok(Some(CreatedIdentityObservation::Created(row))) = mob.identity_record(member).await
+        else {
+            return Err(RecordUnavailable);
+        };
+        if &row.mob_id != mob.mob_id() || &row.agent_identity != member {
+            return Err(RecordUnavailable);
+        }
+        if row.presence == CreatedIdentityPresence::Removed {
+            return Ok(false);
+        }
+        let spec = row
+            .spec
+            .filter(|spec| &spec.identity == member)
+            .ok_or(RecordUnavailable)?;
+        Ok(sections(&spec.additional_instructions) == sections(self.current()))
+    }
 }
 
 /// The sections of an instructions text that count: the non-empty ones, in
@@ -403,6 +447,19 @@ impl IdentityRuntime {
             Some(lifecycle_lock.lock().await)
         };
 
+        let member = crate::member_comms_id::roster_member_id_for_identity(identity.as_str());
+        match check.still_current(mob, &member).await {
+            Ok(true) => {}
+            Ok(false) => return InstructionOutcome::Unchanged,
+            Err(reason) => {
+                tracing::warn!(
+                    %identity,
+                    "cannot verify the agent's current instructions before recording them"
+                );
+                return InstructionOutcome::AppliesAtNextSession { reason };
+            }
+        }
+
         // What the mob holds for the agent.
         let record = match instruction_record(mob, &slot).await {
             Ok(record) => record,
@@ -427,7 +484,6 @@ impl IdentityRuntime {
         let held = record
             .as_ref()
             .filter(|record| record.effect == InstructionEffect::Active);
-        let member = crate::member_comms_id::roster_member_id_for_identity(identity.as_str());
         // The session that holds the agent's conversation, if a build
         // created one; an agent with no seated member (archived, or dropped
         // from its host's configuration) has the one its retirement kept.
@@ -588,7 +644,9 @@ impl IdentityRuntime {
 
     /// After the store commit of an update of a store-owned agent that
     /// changed its instructions: the comparison, with both texts in hand.
-    /// A repeat finds the record current and writes nothing.
+    /// A repeat finds the record current and writes nothing. If another
+    /// update has replaced the text or the agent has been removed, this
+    /// step leaves the instruction slot unchanged.
     pub async fn after_update(
         &self,
         mob: &MobHandle,

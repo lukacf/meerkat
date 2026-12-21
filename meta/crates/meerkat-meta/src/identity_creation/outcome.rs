@@ -97,6 +97,28 @@ impl IdentityOutcome {
         }
     }
 
+    /// A direct application attempt can report a release it could not
+    /// finish. A replay of a receipt has no such observation.
+    pub(super) fn record_build_release(
+        &mut self,
+        name: &str,
+        applied: Option<&meerkat_mob::DeclaredEntryOutcome>,
+    ) {
+        use meerkat_mob::DeclaredEntryOutcome;
+        let status = match applied {
+            Some(DeclaredEntryOutcome::Deferred { .. }) => BuildRelease::Deferred,
+            Some(DeclaredEntryOutcome::Failed { .. } | DeclaredEntryOutcome::Refused { .. }) => {
+                BuildRelease::Blocked
+            }
+            _ => return,
+        };
+        if let Self::Done { agents, .. } = self
+            && let Some(agent) = agents.iter_mut().find(|agent| agent.name == name)
+        {
+            agent.build_release = Some(status);
+        }
+    }
+
     /// Record what became of the instructions change of the committed
     /// update of the agent `name`: what the instruction step answers after
     /// the commit ([`super::InstructionStep::after_update`]). An outcome
@@ -221,6 +243,10 @@ pub struct AgentOutcome {
     /// (it was archived or removed since).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat: Option<AgentSeat>,
+    /// A model or tool edit committed, but Core could not release the
+    /// previous build in this attempt. Absence makes no claim about use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_release: Option<BuildRelease>,
     /// What became of an update's instructions change. Present on an
     /// update's outcome only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,10 +269,22 @@ impl AgentOutcome {
             spec_revision: None,
             session_id: None,
             seat: None,
+            build_release: None,
             instructions: None,
             schedules: None,
         }
     }
+}
+
+/// Core's report of an outstanding release on the immediate update.
+/// The durable record reports whether a release is still owed later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildRelease {
+    /// Core deferred application for a retryable cause.
+    Deferred,
+    /// Core refused or failed to apply the committed change.
+    Blocked,
 }
 
 /// What a committed change did to one agent.

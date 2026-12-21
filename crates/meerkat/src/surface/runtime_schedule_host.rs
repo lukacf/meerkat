@@ -5,9 +5,8 @@ use async_trait::async_trait;
 #[cfg(feature = "comms")]
 use super::configure_peer_ingress;
 use super::schedule_host::{
-    ScheduleAdmissionFence, accept_fenced_schedule_runtime_input_with_reconciliation,
-    schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    scheduled_turn_context,
+    ScheduleAdmissionFence, accept_scheduled_runtime_input, schedule_runtime_correlation_id,
+    schedule_runtime_delivery_idempotency_key, scheduled_turn_context,
 };
 use super::{
     NoopScheduleMobHost, PersistentRuntimeExecutor, ScheduleAdmissionOutcome,
@@ -436,7 +435,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             // already-serving attachment, but must never reconstruct or
             // replace it with ordinary runtime plumbing. A dormant member is
             // woken by its owner first, as a host delivery wakes it.
-            wake_session_owner_if_unserved(&self.runtime_adapter, session_id).await?;
+            let attachment = serving_mob_attachment(&self.runtime_adapter, session_id).await?;
             let incarnation = self.runtime_adapter.member_incarnation(session_id);
             if incarnation.as_ref().is_some_and(|incarnation| {
                 incarnation.mob_id != binding.mob_id
@@ -449,15 +448,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 ))
                 .into());
             }
-            let attachment = self
-                .runtime_adapter
-                .current_executor_attachment_witness(session_id)
-                .await
-                .ok_or_else(|| {
-                    ScheduleDomainError::Internal(format!(
-                        "mob-owned session {session_id} has no exact executor attachment"
-                    ))
-                })?;
             ScheduledSessionAdmission::MobOwned {
                 attachment,
                 // `None` deliberately means true PeerOnly at admission, not
@@ -626,7 +616,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             meerkat_runtime::AcceptOutcome,
             Option<meerkat_runtime::CompletionHandle>,
         ),
-        ScheduleDomainError,
+        meerkat_runtime::RuntimeDriverError,
     > {
         match admission {
             ScheduledSessionAdmission::Ordinary => {
@@ -647,7 +637,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                     .await
             }
         }
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
     }
 
     /// [`Self::accept_scheduled_input`] for a scheduled event: the event is
@@ -664,7 +653,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             meerkat_runtime::AcceptOutcome,
             Option<meerkat_runtime::CompletionHandle>,
         ),
-        ScheduleDomainError,
+        meerkat_runtime::RuntimeDriverError,
     > {
         match admission {
             ScheduledSessionAdmission::Ordinary => {
@@ -685,7 +674,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 )
                 .await,
         }
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
     }
 
     async fn ensure_schedule_peer_ingress(
@@ -847,7 +835,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
     for RuntimeBackedScheduleSessionHost<B>
 {
     /// Its prompt and event deliveries admit through
-    /// `accept_fenced_schedule_runtime_input_with_reconciliation` on the
+    /// `accept_scheduled_runtime_input` on the
     /// calling task, under the fence of their own admission.
     fn decides_existing_admission(&self) -> bool {
         true
@@ -1007,7 +995,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
         ));
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-        accept_fenced_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
@@ -1054,10 +1042,10 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             .await
         {
             Ok(accepted) => accepted,
-            Err(_) => {
-                self.accept_scheduled_input(session_id, redrive, &admission)
-                    .await?
-            }
+            Err(_) => self
+                .accept_scheduled_input(session_id, redrive, &admission)
+                .await
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?,
         };
         match outcome {
             meerkat_runtime::AcceptOutcome::Accepted { .. } => Ok(
@@ -1119,7 +1107,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             render_metadata: dispatch.render_metadata,
         });
 
-        accept_fenced_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
@@ -1270,25 +1258,52 @@ impl ScheduledSessionUnready {
     }
 }
 
-/// A scheduled delivery to a session no runtime registration serves asks the
-/// session's owner first: a mob that holds the session's member dormant
-/// wakes it ([`meerkat_core::session_owner_wake`]), and the delivery then
-/// uses the attachment that wake published. A session no owner holds, or
-/// one its owner no longer binds, proceeds as before.
-async fn wake_session_owner_if_unserved(
-    runtime_adapter: &MeerkatMachine,
+/// Obtain the attachment from the same read that says this member is
+/// served. An owner wake is for an unregistered session only. A handoff
+/// already in progress leaves the occurrence for the scheduler to retry.
+async fn serving_mob_attachment(
+    runtime_adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
-) -> Result<(), ScheduleDomainError> {
-    if runtime_adapter.contains_session(session_id).await {
-        return Ok(());
-    }
-    match meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
-        .wake(session_id)
-        .await
-    {
-        None | Some(Ok(_)) => Ok(()),
-        Some(Err(error)) => Err(session_owner_wake_schedule_error(session_id, error)),
-    }
+) -> Result<meerkat_runtime::RuntimeExecutorAttachmentWitness, ScheduleDomainError> {
+    use meerkat_core::session_owner_wake::{SessionOwnerWakeOutcome, SessionOwnerWakeRegistry};
+    use meerkat_runtime::{RuntimeDetachedUnregister, RuntimeSessionAttachmentState};
+
+    let registry = SessionOwnerWakeRegistry::global();
+    let retry = match runtime_adapter.session_attachment_state(session_id).await {
+        RuntimeSessionAttachmentState::Attached(attachment)
+        | RuntimeSessionAttachmentState::ReloadRequired {
+            attachment: Some(attachment),
+            ..
+        } => return Ok(attachment),
+        RuntimeSessionAttachmentState::Unregistered => {
+            let wake = registry
+                .wake(session_id)
+                .await
+                .transpose()
+                .map_err(|error| session_owner_wake_schedule_error(session_id, error))?;
+            if let Some(attachment) = runtime_adapter
+                .current_executor_attachment_witness(session_id)
+                .await
+            {
+                return Ok(attachment);
+            }
+            matches!(wake, Some(SessionOwnerWakeOutcome::Ready))
+        }
+        RuntimeSessionAttachmentState::Detached { unregister, .. } => match unregister {
+            RuntimeDetachedUnregister::InFlight => true,
+            RuntimeDetachedUnregister::NotStarted => registry.owned(session_id),
+            RuntimeDetachedUnregister::Failed(error) => return Err(schedule_internal(error)),
+        },
+        RuntimeSessionAttachmentState::ReloadRequired {
+            attachment: None, ..
+        } => false,
+    };
+    let detail = format!("mob-owned session {session_id} has no exact executor attachment");
+    Err(if retry {
+        ScheduleDomainError::DeliveryRepairDeferred { detail }
+    } else {
+        ScheduleDomainError::Internal(detail)
+    })
 }
 
 /// A refused owner wake, as a scheduled delivery reports it. A retryable
@@ -3683,7 +3698,7 @@ mod tests {
                 .await?,
             ));
             prompt.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
-            accept_fenced_schedule_runtime_input_with_reconciliation(
+            accept_scheduled_runtime_input(
                 self.runtime.as_ref(),
                 session_id,
                 occurrence,
@@ -3717,6 +3732,108 @@ mod tests {
                 "this host delivers prompts only".to_string(),
             ))
         }
+    }
+
+    /// The member releases its attachment between capture and the first
+    /// admission. The same occurrence can still reach its successor once.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn build_release_defers_a_stale_fence_then_delivers_one_input_on_recovery() {
+        use meerkat_schedule::{RuntimeDeliveryOutcome, ScheduleTargetDelivery as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (service, runtime, session) = live_peer_only_mob_session(&temp, "release-fence").await;
+        let stale_attachment = serving_mob_attachment(&runtime, &session).await.unwrap();
+        let occurrence = exact_session_occurrence(&session, 1);
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let targets = |host: Arc<dyn SurfaceScheduleSessionHost>| {
+            SharedScheduleTargetAdapter::new(
+                ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new())),
+                host,
+                Arc::new(NoopScheduleMobHost::new("mob targets unused here")),
+            )
+        };
+        let stale = targets(Arc::new(StaleFenceHost {
+            runtime: Arc::clone(&runtime),
+            stale_attachment: stale_attachment.clone(),
+        }));
+
+        service.discard_live_session(&session).await.unwrap();
+        runtime.unregister_session(&session).await.unwrap();
+        assert!(matches!(
+            stale.deliver_occurrence(&occurrence, &identity).await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert_eq!(
+            durable_admission(&runtime, &session, &occurrence).await,
+            None
+        );
+        assert!(
+            matches!(
+                serving_mob_attachment(&runtime, &session).await,
+                Err(ScheduleDomainError::Internal(_))
+            ),
+            "a missing owner cannot cause indefinite deferral"
+        );
+
+        let stored = service
+            .load_committed_session_tolerating_tail(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = make_runtime_backed_request("release-fence-next", true);
+        request.build.as_mut().unwrap().mob_member_binding =
+            stored.session_metadata().unwrap().mob_member_binding;
+        Box::pin(materialize_session(&service, &runtime, stored, request, {
+            let service = Arc::clone(&service);
+            let runtime = Arc::clone(&runtime);
+            move |id| default_persistent_executor(service, runtime, id)
+        }))
+        .await
+        .unwrap();
+        let serving = serving_mob_attachment(&runtime, &session).await.unwrap();
+        assert_ne!(serving, stale_attachment);
+        let host = targets(Arc::new(RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime),
+            SessionBuildOptions::default(),
+            None,
+        )));
+        let first = host
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionAccepted)
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), first.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        let admitted = durable_admission(&runtime, &session, &occurrence)
+            .await
+            .unwrap();
+        let replay = host
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionDeduplicated)
+        );
+        assert_eq!(
+            durable_admission(&runtime, &session, &occurrence).await,
+            Some(admitted)
+        );
+
+        service.discard_live_session(&session).await.unwrap();
+        runtime.unregister_session(&session).await.unwrap();
     }
 
     /// A redelivery whose fence no longer holds admits nothing and answers

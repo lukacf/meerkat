@@ -465,7 +465,6 @@ pub use meerkat_authorization_contracts::work_association::{
     ASSOCIATION_DIGEST_VERSION, AssociationDigest, AssociationDigestError,
 };
 pub use meerkat_core::types::HandlingMode;
-pub use meerkat_machine::McpObservationRefusal;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_machine::ProviderAuthRuntimeAuthority;
 #[cfg(feature = "test-support")]
@@ -500,6 +499,7 @@ pub use meerkat_machine::{
     classify_runtime_lifecycle_state, classify_runtime_loop_queue_admission,
     standalone_session_runtime_authorities, standalone_tool_visibility_owner,
 };
+pub use meerkat_machine::{BuildUpdateGuard, McpObservationRefusal};
 pub use meerkat_machine::{
     ColdPredecessorSettlement, MachinePredecessorSettlementLease, PredecessorOwnerLoss,
     PredecessorPublication, PredecessorPublicationRefused, PredecessorSettlementRefusal,

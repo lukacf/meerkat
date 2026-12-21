@@ -559,6 +559,8 @@ struct AgentFacts {
     spec_digest: Sha256Digest,
     /// Its spec revision, when its record counts one.
     revision: Option<u64>,
+    /// Only a store-owned row records whether it still owes a build release.
+    build_release_owed: Option<bool>,
     /// Whether its host's configuration declares it: a run-time change does
     /// not write a host's configuration.
     configured: bool,
@@ -640,6 +642,7 @@ impl AgentFacts {
             labels: self.spec.labels.clone(),
             peers: self.peers.clone(),
             tool_overrides: row_tool_overrides(&self.spec),
+            build_release_owed: self.build_release_owed,
         }
     }
 }
@@ -934,6 +937,11 @@ fn class_of(change: &IdentityChangeSpec) -> ChangeClass {
         }
         IdentityChangeSpec::Update(update) if update.set.profile.is_some() => ChangeClass::Profile,
         IdentityChangeSpec::Update(update)
+            if update.set.model.is_some() || update.set.clear_model =>
+        {
+            ChangeClass::Capability
+        }
+        IdentityChangeSpec::Update(update)
             if !update.peers_add.is_empty() || !update.peers_remove.is_empty() =>
         {
             ChangeClass::Peers
@@ -958,6 +966,8 @@ fn names_tools_alone(update: &UpdateAgent) -> bool {
         && set.labels.is_none()
         && set.labels_remove.is_empty()
         && set.profile.is_none()
+        && set.model.is_none()
+        && !set.clear_model
         && set.addressability.is_none()
         && set.runtime_mode_override.is_none()
         && update.peers_add.is_empty()
@@ -1480,6 +1490,16 @@ impl IdentityGate {
             return false;
         }
         match change {
+            IdentityChangeSpec::Update(update) => {
+                let RequestAction::Update(saved) = &held.action else {
+                    return false;
+                };
+                super::AgentModelChange::requested(
+                    update.set.model.as_ref(),
+                    update.set.clear_model,
+                )
+                .is_ok_and(|model| model == saved.model)
+            }
             IdentityChangeSpec::Create(_) => held.selected_models().next().is_none(),
             IdentityChangeSpec::CreateWithModels(request) => {
                 let selected: BTreeMap<_, _> = held.selected_models().collect();
@@ -2072,6 +2092,7 @@ impl IdentityGate {
             name,
             spec_digest,
             revision: Some(record.revision),
+            build_release_owed: Some(record.build_release_owed),
             configured: false,
             readiness,
             archived,
@@ -2119,6 +2140,7 @@ impl IdentityGate {
             spec,
             spec_digest,
             revision: None,
+            build_release_owed: None,
             configured: true,
             readiness,
             archived,
@@ -2296,6 +2318,35 @@ impl IdentityGate {
         .at(member))
     }
 
+    /// The plan and execution of a held choice both check the live builder
+    /// and the route of the retained session before anything is committed.
+    async fn check_model_update(
+        &self,
+        mob: &MobHandle,
+        target: &AgentFacts,
+        change: &super::AgentModelChange,
+    ) -> Result<(), IdentityRefusal> {
+        self.models
+            .on(mob)
+            .check_update(target.spec.profile.as_str(), change)
+            .await?;
+        let spec = change.apply(target.spec.clone());
+        if spec.model_override() == target.spec.model_override() {
+            return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Empty,
+            })
+            .at(if spec.model_override().is_some() {
+                "set.model"
+            } else {
+                "set.clear_model"
+            })
+            .with_detail("The agent already has this model selection."));
+        }
+        mob.check_identity_model_update(&spec)
+            .await
+            .map_err(read_failed)
+    }
+
     /// Normalize the change `call` asks, asked by `requester`, against
     /// `policy`. The call says whether the caller's surface refuses it
     /// every change of tools, and the caller's view, where the family is
@@ -2455,11 +2506,15 @@ impl IdentityGate {
                 // with an unknown-identity error.
                 if !target.configured
                     && let RequestAction::Update(update) = &normalized.request().action
-                    && let Some(profile) = &update.profile
                 {
-                    mob.check_identity_model_move(&target.spec.identity, &profile.to)
-                        .await
-                        .map_err(read_failed)?;
+                    if let Some(profile) = &update.profile {
+                        mob.check_identity_model_move(&target.spec.identity, &profile.to)
+                            .await
+                            .map_err(read_failed)?;
+                    }
+                    if let Some(model) = &update.model {
+                        self.check_model_update(mob, &target, model).await?;
+                    }
                 }
                 Ok(Judged::of(normalized, &target))
             }
@@ -2567,7 +2622,23 @@ impl IdentityGate {
                 BTreeSet::from([ChangeClass::Create])
             }
             RequestAction::Update(update) => {
-                let current = self.agent(mob, &update.identity).await.ok().flatten()?;
+                let current = match self.agent(mob, &update.identity).await {
+                    Ok(Some(current)) => current,
+                    Ok(None) => return None,
+                    Err(error) => return Some(error),
+                };
+                if !current.configured
+                    && let Some(model) = &update.model
+                {
+                    if let Err(refusal) =
+                        model.check_offer(policy, &request.requester, current.spec.profile.as_str())
+                    {
+                        return Some(refusal);
+                    }
+                    if let Err(refusal) = self.check_model_update(mob, &current, model).await {
+                        return Some(refusal);
+                    }
+                }
                 let labels_now = current.authority_labels(policy);
                 selected.push((
                     current.name.clone(),
@@ -2713,7 +2784,32 @@ impl IdentityGate {
                 if matches!(
                     refusal.kind,
                     IdentityRefusalKind::StaleSpec { .. } | IdentityRefusalKind::IdentityUnknown
-                ) => {}
+                ) =>
+            {
+                if let IdentityChangeSpec::Update(update) = &call.change
+                    && (update.set.model.is_some() || update.set.clear_model)
+                {
+                    let target = self.target(mob, requester, &update.name).await?;
+                    let spec = update.to_update_spec(policy, &target.spec.labels)?;
+                    let mut facts = self.requester_facts(mob, policy, requester).await?;
+                    facts.tools_by_surface = call.tools_by_surface;
+                    facts.tools_view = self.seen.clone().map(ToolsView);
+                    let digest = super::request::replay_update_digest(
+                        policy,
+                        &RequestContext {
+                            requester: &facts,
+                            profiles: &Self::profiles(mob),
+                            peers: &self.peer_facts(mob, policy, &update.peers_add).await?,
+                        },
+                        update.envelope(),
+                        &target.entry(policy),
+                        &spec,
+                    );
+                    if digest.is_none_or(|digest| digest.as_str() != receipt.request_digest) {
+                        return Err(reused());
+                    }
+                }
+            }
             Err(refusal) => return Err(refusal),
         }
         match committed_outcome(mob, &call.operation_id).await {
@@ -3294,10 +3390,16 @@ impl IdentityGate {
                 IdentityRefusal::new(IdentityRefusalKind::ProfileUnknown { profile }).at("profile"),
             );
         };
+        let change = self
+            .tools_change(mob, requester, agent.as_ref(), &profile)
+            .await?;
         let overrides = agent.as_ref().map(|agent| row_tool_overrides(&agent.spec));
-        let mounted = match &agent {
-            Some(agent) => Some(self.mounted(&agent.name).await),
-            None => None,
+        let (mounted, seat) = match &agent {
+            Some(agent) => {
+                let (mounted, seat) = self.mounted(mob, &agent.name).await;
+                (Some(mounted), seat)
+            }
+            None => (None, None),
         };
         let mut units = family_units(UnitFacts {
             // A profile bound by reference to a realm profile is not read
@@ -3307,15 +3409,17 @@ impl IdentityGate {
             memory_bound: self.memory_bound(definition, &profile),
             overrides: overrides.as_ref(),
             mounted: mounted.as_ref(),
+            live_profile: seat
+                .as_ref()
+                .and_then(|seat| definition.profiles.get(&seat.profile))
+                .and_then(|binding| binding.as_inline())
+                .map(|profile| &profile.tools),
         });
         // While the gate on tool choices is closed no unit takes a switch,
         // whoever asks.
         if self.tool_choice_gate.is_closed() {
             without_choices(&mut units);
         }
-        let change = self
-            .tools_change(mob, requester, agent.as_ref(), &profile)
-            .await?;
         let refused = match &change {
             ToolsChange::Refused(refusal) => Some(entry_reason(refusal)),
             ToolsChange::Allowed | ToolsChange::Held => None,
@@ -3324,6 +3428,7 @@ impl IdentityGate {
             profile,
             spec_digest: agent.as_ref().map(|agent| agent.spec_digest.clone()),
             spec_revision: agent.as_ref().and_then(|agent| agent.revision),
+            session_id: seat.and_then(|seat| seat.session_id),
             change,
             access_configured: true,
             removal: REMOVAL_NOT_SUPPORTED,
@@ -3348,15 +3453,57 @@ impl IdentityGate {
         Ok(page)
     }
 
-    /// What the member of the agent `name` has mounted, as the identity
-    /// runtime reads it; nothing once the runtime is gone.
-    async fn mounted(&self, name: &str) -> Mounted {
-        let (Some(identities), Ok(identity)) =
-            (self.identities.upgrade(), AgentIdentity::parse(name))
-        else {
-            return Mounted::None;
+    /// Only a live observation carries a seat. Check the binding on both
+    /// sides of the session read, which may wait behind a running turn.
+    /// A revived member can reuse a session across generations.
+    async fn mounted(
+        &self,
+        mob: &MobHandle,
+        name: &str,
+    ) -> (Mounted, Option<meerkat_mob::SeatedMember>) {
+        let (Some(identities), Ok(identity), Some(member)) = (
+            self.identities.upgrade(),
+            AgentIdentity::parse(name),
+            core_member_name(name),
+        ) else {
+            return (Mounted::None, None);
         };
-        identities.mounted_tools(&identity).await
+        let binding = || {
+            let IdentityEntryRead::Entry(view) = mob.identity_entry(&member).ok()? else {
+                return None;
+            };
+            if readiness_of(mob, &view) != AgentReadiness::Live
+                || view.rotation_in_flight.is_some()
+                || view.host_preparation.is_some()
+            {
+                return None;
+            }
+            let EntryStanding::Seated(seat) = view.standing else {
+                return None;
+            };
+            Some((mob.identity_life(&member).ok()?, seat))
+        };
+        let before = binding();
+        let session = before
+            .as_ref()
+            .and_then(|(_, seat)| seat.session_id.as_ref());
+        let Ok(mounted) = tokio::time::timeout(
+            // The live catalog is optional evidence. A running turn can
+            // hold its lock, while the saved choices remain editable.
+            std::time::Duration::from_millis(250),
+            identities.mounted_tools(&identity, session),
+        )
+        .await
+        else {
+            return (Mounted::None, None);
+        };
+        if matches!(mounted, Mounted::Live(_)) {
+            if before != binding() {
+                return (Mounted::None, None);
+            }
+            return (mounted, before.map(|(_, seat)| seat));
+        }
+        (mounted, None)
     }
 
     /// Whether `requester` may change the tool overrides of `agent`, or
@@ -3724,15 +3871,51 @@ impl IdentityFamily for IdentityGate {
             .map(|id| super::AgentModelChoice::try_from(id.to_owned()))
             .transpose()
             .map_err(|error| read_failed(MobError::Internal(error.to_owned())))?;
-        let model = match &model_override {
-            Some(choice) => Some(choice.as_str().to_owned()),
-            None => self
-                .models
-                .profile(mob, agent.spec.profile.as_str())
-                .await
-                .map(|profile| profile.model)
-                .filter(|model| !model.is_empty()),
+        // Creation and editing can have different rights. Ask the capability
+        // rules for this exact agent and expose only the host's compatible
+        // offers. Absence is distinct from support with an empty offer list.
+        let name = agent.spec.profile.as_str();
+        let offered = if !agent.configured
+            && !agent.archived
+            && agent.spec.binding.is_none()
+            && agent.spec.backend.is_none()
+            && mob.supports_identity_model_update(&agent.spec, None)
+            && self.models.config.is_some()
+            && let Some(policy) = self.policy.as_deref()
+            && !matches!(requester, ChangeRequester::Agent { .. })
+        {
+            let facts = self.requester_facts(mob, policy, requester).await?;
+            let target = PlanTarget {
+                identity: &agent.name,
+                profile: name,
+                authority_labels: &agent.authority_labels(policy),
+            };
+            let plan = plan_approval(
+                policy.approval(),
+                &facts,
+                &PlanRequest {
+                    classes: &BTreeSet::from([ChangeClass::Capability]),
+                    targets: &[target],
+                    raise: false,
+                    authority_field: None,
+                },
+            );
+            plan.ok().map(|_| policy.model_choices(name))
+        } else {
+            None
         };
+        let mut choices = self
+            .models
+            .on(mob)
+            .choices(name, offered.unwrap_or_default())
+            .await;
+        choices.model_choices.retain(|choice| {
+            mob.supports_identity_model_update(&agent.spec, Some(choice.as_str()))
+        });
+        let model = model_override
+            .as_ref()
+            .map(|choice| choice.as_str().to_owned())
+            .or_else(|| choices.model.clone());
         Ok(super::AgentWithModel {
             record: Box::new(
                 self.shown_record(mob, requester, agent.record(), &held)
@@ -3740,6 +3923,8 @@ impl IdentityFamily for IdentityGate {
             ),
             selection: Some(super::AgentModelSelection {
                 model,
+                profile_model: choices.model,
+                model_choices: offered.map(|_| choices.model_choices),
                 model_override,
             }),
         })
@@ -4722,6 +4907,7 @@ mod tests {
             spec_digest: digest_of(&spec).expect("a digest"),
             spec,
             revision: Some(1),
+            build_release_owed: Some(false),
             configured: false,
             readiness: AgentReadiness::Dormant,
             archived: false,

@@ -1171,8 +1171,11 @@ impl MobActor {
         let spec = self
             .warm_revival_resume_spec(&work.entry, &work.session_id)
             .await?;
-        let RebuildToolProfile { profile, handoff } =
-            inputs.compose(&self.definition, spec.inherited_tool_filter.as_ref())?;
+        let RebuildToolProfile {
+            profile,
+            handoff,
+            model_updated,
+        } = inputs.compose(&self.definition, spec.inherited_tool_filter.as_ref())?;
         self.authorize_spawn_profile_material(
             &work.entry.agent_identity,
             &work.entry.role,
@@ -1274,6 +1277,7 @@ impl MobActor {
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             system_prompt_override: None,
             resume_from_role: None,
+            model_updated,
             model_reset: None,
             resume_id: work.session_id.clone(),
             prompt: ContentInput::from(

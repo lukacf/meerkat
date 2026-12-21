@@ -548,7 +548,7 @@ impl IdentityCreationPolicy {
         &self.revision.digest
     }
 
-    /// The host's upper bound, before applying the caller's create rules
+    /// The host's upper bound, before applying the caller's create or capability rules
     /// and the profile's build constraints. An omitted list permits none.
     pub fn model_choices(&self, profile: &str) -> &[super::AgentModelChoice] {
         self.revision

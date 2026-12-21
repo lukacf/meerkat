@@ -11555,6 +11555,7 @@ mod tests {
                     scope_agent_runtime_id: None,
                     scope_fence_token: None,
                     scope_session_id: None,
+                    has_dependents_for_edit: false,
                 },
             )
             .expect("the release verdict answers in every phase");
@@ -11666,6 +11667,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")
@@ -12141,6 +12143,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")
@@ -13613,6 +13616,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_live_registration_named_by_a_build_edit_fences_delivery() {
+        let mut authority = MobMachineAuthority::new();
+        let member = seat_live_member_with_endpoint(&mut authority, "build-delivery", 39);
+        let before = authority.state().clone();
+        for build_release_owed in [false, true] {
+            for registered in [false, true] {
+                let verdict = MobMachineMutator::apply(
+                    &mut authority,
+                    MobMachineInput::ClassifyMemberBuildDelivery {
+                        agent_identity: member.identity.clone(),
+                        build_release_owed,
+                        registered,
+                    },
+                )
+                .expect("build delivery answers every registration observation");
+                assert!(matches!(
+                    verdict.effects(),
+                    [MobMachineEffect::MemberBuildDeliveryClassified {
+                        agent_identity,
+                        release_pending,
+                    }] if agent_identity == &member.identity
+                        && *release_pending == (build_release_owed && registered)
+                ));
+                assert_eq!(authority.state(), &before);
+            }
+        }
+    }
+
     /// A scoped release names the incarnation it means: a scope that is the
     /// member's current incarnation on its current session gets the member's
     /// release verdict, and any other (a retired incarnation's, a stale
@@ -13621,44 +13653,50 @@ mod tests {
     fn a_scoped_release_of_another_incarnation_is_stale() {
         let mut authority = MobMachineAuthority::new();
         let member = seat_live_member_with_endpoint(&mut authority, "scoped-release", 38);
-        let verdict =
-            |authority: &mut MobMachineAuthority,
-             scope: Option<(AgentRuntimeId, FenceToken, SessionId)>| {
-                let (runtime_id, fence_token, session_id) = match scope {
-                    Some((runtime_id, fence_token, session_id)) => {
-                        (Some(runtime_id), Some(fence_token), Some(session_id))
-                    }
-                    None => (None, None, None),
-                };
-                MobMachineMutator::apply(
-                    authority,
-                    MobMachineInput::ClassifyMemberRelease {
-                        agent_identity: member.identity.clone(),
-                        scope_agent_runtime_id: runtime_id,
-                        scope_fence_token: fence_token,
-                        scope_session_id: session_id,
-                    },
-                )
-                .expect("the release verdict answers every scope")
-                .effects()
-                .iter()
-                .find_map(|effect| match effect {
-                    MobMachineEffect::MemberReleaseClassified { verdict, .. } => Some(*verdict),
-                    _ => None,
-                })
-                .expect("the verdict is emitted")
+        let verdict = |authority: &mut MobMachineAuthority,
+                       scope: Option<(AgentRuntimeId, FenceToken, SessionId)>,
+                       has_dependents_for_edit| {
+            let (runtime_id, fence_token, session_id) = match scope {
+                Some((runtime_id, fence_token, session_id)) => {
+                    (Some(runtime_id), Some(fence_token), Some(session_id))
+                }
+                None => (None, None, None),
             };
-        let unscoped = verdict(&mut authority, None);
+            MobMachineMutator::apply(
+                authority,
+                MobMachineInput::ClassifyMemberRelease {
+                    agent_identity: member.identity.clone(),
+                    scope_agent_runtime_id: runtime_id,
+                    scope_fence_token: fence_token,
+                    scope_session_id: session_id,
+                    has_dependents_for_edit,
+                },
+            )
+            .expect("the release verdict answers every scope")
+            .effects()
+            .iter()
+            .find_map(|effect| match effect {
+                MobMachineEffect::MemberReleaseClassified { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .expect("the verdict is emitted")
+        };
+        let unscoped = verdict(&mut authority, None, false);
         assert_ne!(unscoped, MemberReleaseVerdict::Stale);
+        let current = (
+            member.runtime_id.clone(),
+            member.fence_token,
+            member.session_id.clone(),
+        );
+        let before = authority.state().clone();
         assert_eq!(
-            verdict(
-                &mut authority,
-                Some((
-                    member.runtime_id.clone(),
-                    member.fence_token,
-                    member.session_id.clone()
-                ))
-            ),
+            verdict(&mut authority, Some(current.clone()), true),
+            MemberReleaseVerdict::OperationOwnerInUse,
+            "a live edit cannot end other members' operation owner"
+        );
+        assert_eq!(authority.state(), &before);
+        assert_eq!(
+            verdict(&mut authority, Some(current), false),
             unscoped,
             "the current incarnation's scope gets the member's own verdict"
         );
@@ -13679,10 +13717,13 @@ mod tests {
                 SessionId::from("scoped-release-other-session"),
             ),
         ] {
-            assert_eq!(
-                verdict(&mut authority, Some((runtime_id, fence_token, session_id))),
-                MemberReleaseVerdict::Stale
-            );
+            for dependents in [false, true] {
+                let scope = (runtime_id.clone(), fence_token, session_id.clone());
+                assert_eq!(
+                    verdict(&mut authority, Some(scope), dependents),
+                    MemberReleaseVerdict::Stale
+                );
+            }
         }
     }
 
@@ -23004,6 +23045,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")

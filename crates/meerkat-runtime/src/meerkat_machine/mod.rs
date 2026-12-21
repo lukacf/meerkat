@@ -1462,10 +1462,12 @@ mod session_management;
 mod session_mutation_gate;
 mod terminal_receipt;
 mod tool_grants;
+pub use tool_grants::BuildUpdateGuard;
 mod traits;
 mod visibility;
 
 pub(crate) use durability_health::{DurabilityHealthHandle, DurabilityReloadRequired};
+pub use session_mutation_gate::BuildReleaseIngressGuard;
 pub(crate) use session_mutation_gate::{
     SessionMutationGate, SettledGateWait, WeakSessionMutationGate,
 };
@@ -2836,6 +2838,14 @@ impl RuntimeSessionRegistrationWitness {
 
     pub fn epoch_id(&self) -> &meerkat_core::RuntimeEpochId {
         &self.epoch_id
+    }
+
+    /// A comparison key unique to this registration, even across rebuilds
+    /// that retain its durable epoch. It grants no authority. A caller
+    /// recovering an obligation must still acquire a current witness and
+    /// submit it through the ordinary registration-checked operation.
+    pub fn incarnation_id(&self) -> uuid::Uuid {
+        self.registration_gate.incarnation_id
     }
 
     /// Whether this exact registration has ended for good: its runtime entry

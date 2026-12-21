@@ -501,7 +501,11 @@ impl MobActor {
         tool_discovery: &crate::build::MemberToolDiscovery,
         continuity_intent: crate::runtime::SpawnContinuityIntent,
     ) -> Result<Box<DeferredResumeProvision>, MobError> {
-        let super::super::identity_change::RebuildToolProfile { profile, handoff } = tooling;
+        let super::super::identity_change::RebuildToolProfile {
+            profile,
+            handoff,
+            model_updated,
+        } = tooling;
         let entry = &work.rebuild.entry;
         self.authorize_spawn_profile_material(
             &entry.agent_identity,
@@ -585,6 +589,7 @@ impl MobActor {
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             system_prompt_override: None,
             resume_from_role: resume_from_role.clone(),
+            model_updated,
             model_reset: work.model_reset.clone(),
             resume_id: work.rebuild.bridge_session_id.clone(),
             prompt: ContentInput::from(

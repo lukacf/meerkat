@@ -1947,7 +1947,8 @@ pub(super) fn hand_over_error(error: MobError) -> meerkat::AttentionTurnHandOver
     if matches!(
         &error,
         MobError::MemberInputRefused {
-            error: meerkat_runtime::RuntimeDriverError::InputRefused { .. },
+            error: meerkat_runtime::RuntimeDriverError::InputRefused { .. }
+                | meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. },
             ..
         } | MobError::MemberWakeRefused { .. }
             | MobError::StaleDeliveryScope { .. }

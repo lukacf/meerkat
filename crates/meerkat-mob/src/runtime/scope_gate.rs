@@ -494,7 +494,8 @@ impl MobCommand {
             // The release of a member from an operation owner that ended is
             // its host's word: the agent lane never runs it, for any member.
             Self::ReleaseMember {
-                kind: super::state::MemberReleaseKind::FromOperationOwner,
+                kind: super::state::MemberReleaseKind::FromOperationOwner
+                    | super::state::MemberReleaseKind::BuildUpdate(_),
                 ..
             } => AgentLaneAdmission::HostOnly,
             Self::Retire { agent_identity, .. }
@@ -1686,7 +1687,7 @@ mod tests {
             MemberReleaseKind::Resting,
             MemberReleaseKind::FromOperationOwner,
         ] {
-            let (command, _reply_rx) = release(kind);
+            let (command, _reply_rx) = release(kind.clone());
             assert_eq!(
                 command.required_control_scope(),
                 Some(ControlScope::Retire),

@@ -1268,10 +1268,9 @@ export type AgentToolState = "on" | "off" | "not_known";
  * hand-back speaks for the caller's right at the read: it is allowed on
  * every entry, also one the record holds nothing for, and the reasons a
  * tool is not added (`tool_given_by_profile`, `tool_family_has_no_table`,
- * `tool_grant_required`, `tool_not_offered_by_host`) never sit on it. An
- * entry is no promise that the host offers its tool: whether an agent has a
- * tool is said by the entry's `profile` and `stored` and by its unit's
- * states.
+ * `tool_grant_required`, `tool_not_offered_by_host`) never sit on it.
+ * For current availability, check the entry's `active` and `usable` on a
+ * page that names a live session.
  *
  * Where the caller may not change the agent's tools at all, both choices of
  * every entry read that one reason, in place of any other. `access_denied`
@@ -1304,7 +1303,7 @@ export interface AgentToolChoice {
  *
  * `name` is the tool's name, what a stored choice names. `title` is what
  * to show for it (today the tool's name) and `description` says what it
- * does where the gateway gives one (today it gives none, so it is `null`).
+ * does where the gateway gives one.
  * `profile` says whether the agent's profile gives the tool. `stored` is
  * `add` where the agent's record adds the tool beyond its profile and
  * `null` where it stores nothing for it: no record takes a tool away. A
@@ -1312,6 +1311,8 @@ export interface AgentToolChoice {
  * the profile is left out of the record, and the tool reads
  * `tool_given_by_profile`. `add` and `handBack` say whether the caller may
  * add the tool to the agent and hand it back ({@link AgentToolChoice}).
+ * On a live read, `active` reports whether the model can reach this tool
+ * and `usable` reports callability. Both are `null` without a live observation.
  */
 export interface AgentToolEntry {
   readonly name: string;
@@ -1319,6 +1320,8 @@ export interface AgentToolEntry {
   readonly description: string | null;
   readonly profile: AgentToolState | (string & {});
   readonly stored: "add" | (string & {}) | null;
+  readonly active: AgentToolActive | null;
+  readonly usable: AgentToolUsable | null;
   readonly add: AgentToolChoice;
   readonly handBack: AgentToolChoice;
 }
@@ -1333,7 +1336,7 @@ export interface AgentToolResolved {
 }
 
 /**
- * What the agent's member has mounted of one family now, read from `source`
+ * What the member has mounted of a tool or family now, read from `source`
  * (`live`, its session; `recorded`, its last recorded build, published at
  * `asOfMs`; `none`).
  */
@@ -1343,7 +1346,7 @@ export interface AgentToolActive {
   readonly asOfMs: number | null;
 }
 
-/** Whether one family can be called now, and why not where a reason is known. */
+/** Whether a tool or family can be called now, and why not where a reason is known. */
 export interface AgentToolUsable {
   readonly state: "yes" | "no" | "not_known" | (string & {});
   readonly reason: string | null;
@@ -1455,6 +1458,8 @@ export interface AgentToolsChangeRefusal {
  */
 export interface AgentToolsPage {
   readonly profile: string;
+  /** The live session that answered this read. Its tools may differ from the saved revision. */
+  readonly sessionId: string | null;
   readonly specDigest: string | null;
   readonly specRevision: number | null;
   readonly canChange: boolean;
@@ -1475,6 +1480,29 @@ function parseAgentToolChoice(raw: unknown, what: string): AgentToolChoice {
   return { allowed: flag(data, "allowed", what), reason: optionalText(data, "reason") };
 }
 
+function parseToolAvailability(data: Record<string, unknown>, what: string) {
+  let active: AgentToolActive | null = null;
+  if (data.active !== undefined && data.active !== null) {
+    const label = `${what}'s active`;
+    const mounted = object(data.active, label);
+    active = {
+      state: text(mounted, "state", label),
+      source: text(mounted, "source", label),
+      asOfMs: optionalInteger(mounted, "as_of_ms"),
+    };
+  }
+  let usable: AgentToolUsable | null = null;
+  if (data.usable !== undefined && data.usable !== null) {
+    const label = `${what}'s usable`;
+    const callable = object(data.usable, label);
+    usable = {
+      state: text(callable, "state", label),
+      reason: optionalText(callable, "reason"),
+    };
+  }
+  return { active, usable };
+}
+
 function parseAgentToolEntry(raw: unknown): AgentToolEntry {
   const what = "a tool entry";
   const data = object(raw, what);
@@ -1484,6 +1512,7 @@ function parseAgentToolEntry(raw: unknown): AgentToolEntry {
     description: optionalText(data, "description"),
     profile: text(data, "profile", what),
     stored: optionalText(data, "stored"),
+    ...parseToolAvailability(data, what),
     add: parseAgentToolChoice(data.add, "a tool entry's add"),
     handBack: parseAgentToolChoice(data.hand_back, "a tool entry's hand_back"),
   };
@@ -1497,23 +1526,6 @@ function parseAgentToolUnit(raw: unknown): AgentToolUnit {
   }
   const resolved = object(data.resolved, "a tool unit's resolved");
   const switchable = object(data.switchable, "a tool unit's switchable");
-  let active: AgentToolActive | null = null;
-  if (data.active !== undefined && data.active !== null) {
-    const mounted = object(data.active, "a tool unit's active");
-    active = {
-      state: text(mounted, "state", "a tool unit's active"),
-      source: text(mounted, "source", "a tool unit's active"),
-      asOfMs: optionalInteger(mounted, "as_of_ms"),
-    };
-  }
-  let usable: AgentToolUsable | null = null;
-  if (data.usable !== undefined && data.usable !== null) {
-    const callable = object(data.usable, "a tool unit's usable");
-    usable = {
-      state: text(callable, "state", "a tool unit's usable"),
-      reason: optionalText(callable, "reason"),
-    };
-  }
   return {
     kind: text(data, "kind", what),
     id: text(data, "id", what),
@@ -1523,8 +1535,7 @@ function parseAgentToolUnit(raw: unknown): AgentToolUnit {
       state: text(resolved, "state", "a tool unit's resolved"),
       lock: optionalText(resolved, "lock"),
     },
-    active,
-    usable,
+    ...parseToolAvailability(data, what),
     switchable: {
       enable: flag(switchable, "enable", "a tool unit's switchable"),
       disable: flag(switchable, "disable", "a tool unit's switchable"),
@@ -1556,6 +1567,7 @@ export function parseAgentToolsPage(raw: unknown): AgentToolsPage {
     profile: text(data, "profile", what),
     specDigest: optionalText(data, "spec_digest"),
     specRevision: optionalInteger(data, "spec_revision"),
+    sessionId: optionalText(data, "session_id"),
     canChange: flag(data, "can_change", what),
     changeRefusal,
     accessConfigured: flag(data, "access_configured", what),

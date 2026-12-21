@@ -1428,6 +1428,9 @@ async fn commit_update(
         }
         spec.profile = profile.to.clone();
     }
+    if let Some(change) = &update.model {
+        spec = change.apply(spec);
+    }
     if let Some(addressability) = update.addressability {
         spec.addressability = match addressability {
             AgentAddressability::Addressable => IdentityAddressability::Addressable,
@@ -1524,6 +1527,9 @@ async fn commit_update(
         Some(&current.tool_overrides),
         &spec.tool_overrides,
     );
+    let build_changed = current.profile == spec.profile
+        && (current.model_override() != spec.model_override()
+            || current.tool_overrides != spec.tool_overrides);
     let mut change = StoreOwnedIdentityUpdate::new(
         operation,
         requester,
@@ -1538,7 +1544,15 @@ async fn commit_update(
         .update_store_owned_identity(change, commit.consent)
         .await
     {
-        Ok(updated) => core_commit::committed(commit, &updated.change)?,
+        Ok(updated) => {
+            let mut answer = core_commit::committed(commit, &updated.change)?;
+            if build_changed && !answer.replayed {
+                answer
+                    .outcome
+                    .record_build_release(&update.identity, updated.applied.as_ref());
+            }
+            answer
+        }
         // Core's receipt is read first: an update Core committed although
         // its call erred is answered as committed, and it has changed the
         // agent's instructions all the same, so the step runs for it too.

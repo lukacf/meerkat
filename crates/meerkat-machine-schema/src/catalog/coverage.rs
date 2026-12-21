@@ -649,6 +649,15 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         .effects(&["TurnCheckCompaction"]),
                 ),
                 machine_anchor(
+                    "meerkat_build_release_ingress",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs",
+                    "SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.",
+                    CoverageClaims::none()
+                        .transitions(&["ClassifyBuildReleaseIngressIdle"])
+                        .effects(&["BuildReleaseIngressClassified"]),
+                ),
+                machine_anchor(
                     "meerkat_turn_boundary_cancellation",
                     "MeerkatMachine",
                     "crates/meerkat-core/src/agent/state.rs",
@@ -1323,6 +1332,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "rotation_target_recorded_with_its_intent",
                             "same_session_rotation_keeps_its_binding",
                         ]),
+                ),
+                machine_anchor(
+                    "mob_build_delivery_authority",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/member_wake.rs",
+                    "MobMachine fences new deliveries to the exact live registration that owes release after a build edit",
+                    CoverageClaims::none().transitions(&[
+                        "ClassifyMemberBuildDeliveryPending",
+                        "ClassifyMemberBuildDeliveryClear",
+                        "ClassifyMemberBuildDeliveryInactiveStopped",
+                        "ClassifyMemberBuildDeliveryInactiveCompleted",
+                        "ClassifyMemberBuildDeliveryInactiveDestroyed",
+                    ]),
                 ),
                 machine_anchor(
                     "mob_scoped_release_authority",

@@ -460,6 +460,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordRecoveryDiscardedCursorInp
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordOperationLeftAtOwnerReload " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveBoundaryCancellation " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PlanBoundaryCompletion " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyBuildReleaseIngress " \o IF ((AdmissionContinuationKindValues) # {} /\ (AdmissionInputKindValues) # {} /\ (AdmissionInputOriginKindValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:Initialize " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BoundaryApplied " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:DrainQueuedRun " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -5824,6 +5825,9 @@ GuardEnabled_AuthorizeStoredInputStateSeedIdle(arg_phase, terminal_kind, superse
     /\ (IF ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned")) THEN TRUE ELSE (recovery_lane = None))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+
+GuardEnabled_ClassifyBuildReleaseIngressIdle ==
+    /\ phase = "Idle"
 
 GuardEnabled_ClassifyRuntimeLifecycleInitializingIdle(state) ==
     /\ phase = "Idle"
@@ -26689,6 +26693,10 @@ Checked_AuthorizeStoredInputStateSeedIdle(input_id, arg_phase, terminal_kind, su
     /\ AuthorizeStoredInputStateSeedIdle(input_id, arg_phase, terminal_kind, superseded_by, aggregate_id, abandon_reason, abandon_attempt_count, attempt_count, run_id, boundary_sequence, admission_sequence, recovery_lane)
     /\ ambiguous_transition' = FALSE
 
+Checked_ClassifyBuildReleaseIngressIdle(input_kind, input_origin, has_correlation, continuation_kind) ==
+    /\ ClassifyBuildReleaseIngressIdle(input_kind, input_origin, has_correlation, continuation_kind)
+    /\ ambiguous_transition' = FALSE
+
 Checked_ClassifyRuntimeLifecycleInitializingIdle(state) ==
     /\ GuardEnabled_ClassifyRuntimeLifecycleInitializingIdle(state)
     /\ IF ((GuardEnabled_ClassifyRuntimeLifecycleIdleIdle(state)) \/ (GuardEnabled_ClassifyRuntimeLifecycleAttachedIdle(state)) \/ (GuardEnabled_ClassifyRuntimeLifecycleRunningIdle(state)) \/ (GuardEnabled_ClassifyRuntimeLifecycleRetiredIdle(state)) \/ (GuardEnabled_ClassifyRuntimeLifecycleStoppedIdle(state)) \/ (GuardEnabled_ClassifyRuntimeLifecycleDestroyedIdle(state)))
@@ -43362,6 +43370,7 @@ ExclusivityNext ==
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E abandon_reason \in OptionInputAbandonReasonValues : Checked_ClassifyInputTerminalityCoalescedIdle(input_id, arg_phase, terminal_kind, abandon_reason)
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E abandon_reason \in OptionInputAbandonReasonValues : Checked_ClassifyInputTerminalityAbandonedIdle(input_id, arg_phase, terminal_kind, abandon_reason)
     \/ (phase = "Idle") /\ \E input_id \in StringValues : \E arg_phase \in RecoveredInputObservedPhaseValues : \E terminal_kind \in OptionInputTerminalKindValues : \E superseded_by \in OptionStringValues : \E aggregate_id \in OptionStringValues : \E abandon_reason \in OptionInputAbandonReasonValues : \E abandon_attempt_count \in 0..2 : \E attempt_count \in 0..2 : \E run_id \in OptionRunIdValues : \E boundary_sequence \in OptionU64Values : \E admission_sequence \in OptionU64Values : \E recovery_lane \in OptionInputLaneValues : Checked_AuthorizeStoredInputStateSeedIdle(input_id, arg_phase, terminal_kind, superseded_by, aggregate_id, abandon_reason, abandon_attempt_count, attempt_count, run_id, boundary_sequence, admission_sequence, recovery_lane)
+    \/ (phase = "Idle") /\ \E input_kind \in AdmissionInputKindValues : \E input_origin \in AdmissionInputOriginKindValues : \E has_correlation \in BOOLEAN : \E continuation_kind \in AdmissionContinuationKindValues : Checked_ClassifyBuildReleaseIngressIdle(input_kind, input_origin, has_correlation, continuation_kind)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : Checked_ClassifyRuntimeLifecycleInitializingIdle(state)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : Checked_ClassifyRuntimeLifecycleIdleIdle(state)
     \/ (phase = "Idle") /\ \E state \in RuntimeLifecycleObservedStateValues : Checked_ClassifyRuntimeLifecycleAttachedIdle(state)

@@ -3147,6 +3147,23 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
         .or_else(|| provider_auth_tool_error(error))
 }
 
+/// Only a returned reservation proves a busy direct turn did not start.
+fn refused_live_turn_busy_error(
+    error: &SessionError,
+    reservation_returned: bool,
+) -> Option<ToolCallError> {
+    let SessionError::Busy { id } = error else {
+        return None;
+    };
+    reservation_returned.then(|| {
+        ToolCallError::new(
+            meerkat_contracts::error::session_transport_error_code(error).jsonrpc_code(),
+            error.to_string(),
+            Some(json!({ "session_id": id, "retryable": true })),
+        )
+    })
+}
+
 /// The typed answer of a live turn whose run ended in a machine-owned
 /// terminal failure, read from the run's typed turn error. `error` is the
 /// turn's error as the session service hands it on: a terminal failure
@@ -7505,6 +7522,7 @@ async fn handle_meerkat_resume(
                 {
                     return Err(help_session_not_resumable_tool_error(refusal));
                 }
+                let reservation_returned = returned_admission.is_some();
                 match live_turn_failure(error, returned_admission) {
                     LiveTurnFailure::Rebuild(admission) => {
                         let outcome = materialize_resume(Some(admission)).await?;
@@ -7514,7 +7532,8 @@ async fn handle_meerkat_resume(
                     LiveTurnFailure::Surface(error) => {
                         live_turn_typed_answer = terminal
                             .as_ref()
-                            .and_then(|turn_error| failed_live_turn_tool_error(&error, turn_error));
+                            .and_then(|turn_error| failed_live_turn_tool_error(&error, turn_error))
+                            .or_else(|| refused_live_turn_busy_error(&error, reservation_returned));
                         Err(error)
                     }
                 }

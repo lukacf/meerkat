@@ -18105,17 +18105,35 @@ pub(crate) async fn send_console_human_on_mob(
     } else {
         meerkat_mob::MemberTurnOptions::new().with_skill_references(skill_references.to_vec())
     };
-    handle
-        .submit_host_human_input_with_options_bounded(
-            runtime_id,
-            fence_token,
-            spec,
-            handling_mode,
-            options,
-            delivery,
-            deadline.into_std(),
-        )
-        .await?;
+    // A session captured at Console acceptance takes precedence over any
+    // later status read. Only a send with no captured session may use the
+    // binding observed for this dispatch.
+    let expected_session = accepted
+        .session_id
+        .as_deref()
+        .map(meerkat_core::SessionId::parse)
+        .transpose()
+        .map_err(|_| MobRuntimeError::InvalidInput("invalid console session binding"))?
+        .or(status.current_session_id);
+    crate::host_human_admission::admit(
+        handle,
+        &member.agent_identity,
+        expected_session.as_ref(),
+        deadline,
+        || {
+            handle.submit_host_human_input_with_session_bounded(
+                runtime_id.clone(),
+                fence_token,
+                expected_session.clone(),
+                spec.clone(),
+                handling_mode,
+                options.clone(),
+                delivery.clone(),
+                deadline.into_std(),
+            )
+        },
+    )
+    .await?;
     Ok(accepted.session_id.clone().unwrap_or_default())
 }
 

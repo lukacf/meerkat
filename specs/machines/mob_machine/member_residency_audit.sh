@@ -1307,6 +1307,11 @@ for fold in folds:
   mutate wake release_verdict_misses_waking \
     "Assumption .* is false" \
     'replace_in_operator("member_release_verdict", "(residency = Some(\"Waking\"))", "FALSE")' "$@"
+  # A configuration edit can no longer close the registration that
+  # other members report to, even when it would otherwise be releasable.
+  mutate wake edit_ends_operation_owner \
+    "Assumption .* is false" \
+    'replace_in_operator("member_release_verdict", "(has_dependents_for_edit = TRUE)", "FALSE")' "$@"
   # The routed binding refusal without its attempt fence: a late refusal of
   # an earlier attempt's request ends a newer wake.
   mutate wake binding_refusal_unfenced \

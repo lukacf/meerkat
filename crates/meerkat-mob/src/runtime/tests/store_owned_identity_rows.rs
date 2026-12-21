@@ -1849,7 +1849,16 @@ async fn selected_model_explicit_lift_retains_fork_inputs_only_after_acceptance(
                 .with_host_required_members([id("alpha")])
                 .with_spawn_member_customizer(host.clone())
         };
-        let (mut mob, session) = selected_successor(true, None, configure).await;
+        // On cold restart only the new host needs the member. The old
+        // host must leave the predecessor at rest for the cold lift.
+        let (mut mob, session) = selected_successor(true, None, |builder| {
+            if reopen {
+                builder.with_spawn_member_customizer(host.clone())
+            } else {
+                configure(builder)
+            }
+        })
+        .await;
         mob.handle.stop().await.unwrap();
         if reopen {
             mob.restart_configured(MobCompositionAuthority::Authoritative, configure)
@@ -1868,11 +1877,21 @@ async fn selected_model_explicit_lift_retains_fork_inputs_only_after_acceptance(
         };
         let before = retained().await;
         assert!(!before.0 && before.2 != Some(true));
-        assert_eq!(
-            builds_on(&mob, &session).await.len(),
-            usize::from(!reopen),
-            "cold restart retains the session, not the old service's requests"
-        );
+        let requests = builds_on(&mob, &session).await;
+        if reopen {
+            assert!(
+                requests.is_empty(),
+                "a cold service begins without requests"
+            );
+        } else {
+            // A warm host may already have satisfied its requirement.
+            // Check the original request here and every later build below.
+            assert_eq!(
+                requests[0].mob_member_binding.as_ref().unwrap().role,
+                "worker"
+            );
+            assert_eq!(requests[0].model, "gpt-5.4-mini");
+        }
         let stored = mob
             .service
             .persisted_session_clone(&session)
@@ -1880,7 +1899,12 @@ async fn selected_model_explicit_lift_retains_fork_inputs_only_after_acceptance(
             .unwrap()
             .session_metadata()
             .unwrap();
-        assert_eq!(stored.mob_member_binding.as_ref().unwrap().role, "worker");
+        let stored_role = stored.mob_member_binding.as_ref().unwrap().role.as_str();
+        if reopen {
+            assert_eq!(stored_role, "worker");
+        } else {
+            assert!(matches!(stored_role, "worker" | "lead"));
+        }
         assert_eq!(stored.model, "gpt-5.4-mini");
         host.armed.store(true, Ordering::SeqCst);
         let probe = super::super::actor::probe_explicit_resume_observations_for_test(&mob.mob_id());
@@ -1908,11 +1932,15 @@ async fn selected_model_explicit_lift_retains_fork_inputs_only_after_acceptance(
                     .effective_profile_override
                     .is_none()
             );
-            if live {
-                // A clean registration was already present. The lift may
-                // keep it, but never publish the draft it did not build.
+            // The probe holds the observation BEFORE its live check. The
+            // warm mob's independent required-member build can finish after
+            // this test sampled `live`, even after it releases the probe.
+            // Judge every such build by its actual inputs. The cold case
+            // still has no independent build to satisfy the lift.
+            if live || stored_role == "lead" || (!reopen && !new_builds.is_empty()) {
                 assert_eq!(new_builds.len(), 1);
                 let rebuilt = &new_builds[0];
+                assert_eq!(rebuilt.resume_session_id.as_ref(), Some(&session));
                 assert_eq!(rebuilt.mob_member_binding.as_ref().unwrap().role, "lead");
                 assert_eq!(rebuilt.model, "gpt-5.5");
                 assert!(!rebuilt.tool_dispatch_admission);
@@ -2364,20 +2392,820 @@ async fn selected_model_review_return_before_wake_cannot_revive_a_discarded_choi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selected_model_update_cannot_add_clear_transfer_or_replace_a_choice() {
+async fn selected_model_update_changes_then_resets_on_the_same_session_without_waking() {
+    for selected in [false, true] {
+        let (mut mob, before, session) = model_move_member("update-model", selected, |_| {}).await;
+        let generation = mob.generation("alpha").await;
+        let changed = before.clone().with_model_override("gpt-5.5");
+        assert!(
+            mob.handle
+                .supports_identity_model_update(&changed, changed.model_override())
+        );
+        mob.handle
+            .check_identity_model_update(&changed)
+            .await
+            .unwrap();
+        let edited = mob
+            .update("edit", changed.clone(), &spec_digest(&before))
+            .await
+            .unwrap();
+        assert_eq!(answer_kind(edited.applied.as_ref().unwrap()), "kept");
+        assert!(mob.seated_dormant("alpha"));
+        assert_eq!(builds_on(&mob, &session).await.len(), 1);
+        let row = mob.row("alpha").await;
+        assert!(row.model_updated && !row.build_release_owed);
+        assert_eq!(row.spec.as_ref(), Some(&changed));
+        assert!(!row.label_restamp_owed);
+        assert!(row.pending_role_migration.is_none());
+        let replay = mob
+            .update("edit", changed.clone(), &spec_digest(&before))
+            .await
+            .unwrap();
+        assert!(matches!(
+            replay.change,
+            IdentityChangeOutcome::Replayed { .. }
+        ));
+        assert_eq!(mob.row("alpha").await, row);
+        assert!(matches!(
+            refusal(
+                mob.update("stale", before.clone(), &spec_digest(&before))
+                    .await
+            ),
+            IdentityChangeRefusal::StaleSpec { .. }
+        ));
+        wake(&mob, "alpha").await.unwrap();
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[1].model, "gpt-5.5");
+        assert_eq!(
+            builds[1].session_build_intent,
+            meerkat_core::SessionBuildIntent::Resume
+        );
+        assert_eq!(
+            seat(&mob, "alpha")
+                .await
+                .effective_model_override
+                .as_deref(),
+            Some("gpt-5.5")
+        );
+        let reset = inheriting_role(&changed, "worker");
+        mob.update("clear", reset.clone(), &spec_digest(&changed))
+            .await
+            .unwrap();
+        assert!(mob.seated_dormant("alpha"));
+        let renamed = reset.clone().with_display_name("Renamed");
+        mob.update("rename", renamed.clone(), &spec_digest(&reset))
+            .await
+            .unwrap();
+        assert_eq!(builds_on(&mob, &session).await.len(), 2);
+        if selected {
+            mob.restart_as(MobCompositionAuthority::Authoritative).await;
+            assert!(mob.seated_dormant("alpha"));
+            assert!(builds_on(&mob, &session).await.is_empty());
+        }
+        let row = mob.row("alpha").await;
+        assert!(row.model_updated);
+        assert_eq!(row.spec.as_ref(), Some(&renamed));
+        wake(&mob, "alpha").await.unwrap();
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.last().unwrap().model, "gpt-5.4");
+        assert_eq!(
+            builds.last().unwrap().session_build_intent,
+            meerkat_core::SessionBuildIntent::Resume
+        );
+        assert_eq!(seat(&mob, "alpha").await.effective_model_override, None);
+        assert_eq!(mob.session("alpha").await, session);
+        assert_eq!(mob.generation("alpha").await, generation);
+    }
+}
+
+/// Crash after the identity transaction, before the actor can release
+/// the old executor. Only the retained registration
+/// needs the release. A cold rebuild must never release itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_release_recovery_preserves_the_session_and_releases_only_the_old_registration() {
+    for retained in [false, true] {
+        let (mut mob, before, session) = model_move_member("release-recovery", false, |_| {}).await;
+        let generation = mob.generation("alpha").await;
+        let adapter = mob.service.enable_runtime_adapter();
+        let old = adapter
+            .current_session_registration_witness(&session)
+            .await
+            .unwrap();
+        let expected = spec_digest(&before);
+        let changed = before.with_model_override("gpt-5.5");
+        let mut hold = crate::runtime::actor_task_sets::test_hold::hold_work_task(
+            &mob.mob_id(),
+            "store_owned_build_release",
+        );
+        tokio::select! {
+            answer = mob.update("model", changed.clone(), &expected) => panic!("release did not wait: {answer:?}"),
+            held = tokio::time::timeout(STEP, hold.wait_spawned(1)) => held.unwrap(),
+        }
+        let committed = mob.row("alpha").await;
+        assert!(committed.build_release_owed);
+        assert_eq!(
+            committed.build_release_registration,
+            Some(old.incarnation_id())
+        );
+        if retained {
+            crash_stop_and_release_routes(mob.handle.clone()).await;
+            assert_eq!(
+                adapter
+                    .current_session_registration_witness(&session)
+                    .await
+                    .as_ref(),
+                Some(&old)
+            );
+            mob.handle = MobBuilder::for_resume(mob.storage.clone())
+                .with_session_service(mob.service.clone())
+                .with_member_comms_identity_root(mob.keys.path())
+                .notify_orchestrator_on_resume(false)
+                .resume()
+                .await
+                .unwrap();
+        } else {
+            mob.restart_as(MobCompositionAuthority::Authoritative).await;
+            assert!(!mob.row("alpha").await.build_release_owed);
+        }
+        hold.release();
+        let settled = row_within(&mob, "alpha", "release settled", |row| {
+            !row.build_release_owed
+        })
+        .await;
+        assert!(settled.build_release_registration.is_none());
+        assert_eq!(settled.revision, committed.revision);
+        assert_eq!(settled.spec.as_ref(), Some(&changed));
+        wake(&mob, "alpha").await.unwrap();
+        assert_eq!(mob.session("alpha").await, session);
+        assert_eq!(mob.generation("alpha").await, generation);
+        assert_eq!(
+            builds_on(&mob, &session).await.last().unwrap().model,
+            "gpt-5.5"
+        );
+
+        // Delayed replay after the next build, before settlement was
+        // durable. Even a live successor with the same seat is untouched.
+        let current = mob.service.enable_runtime_adapter();
+        let new = current
+            .current_session_registration_witness(&session)
+            .await
+            .unwrap();
+        assert_ne!(new.incarnation_id(), old.incarnation_id());
+        write_row_as(&mob.handle, "alpha", |_| committed).await;
+        mob.handle
+            .redeclare_store_owned_identity(&id("alpha"))
+            .await
+            .unwrap();
+        assert_eq!(
+            current.current_session_registration_witness(&session).await,
+            Some(new)
+        );
+        assert_eq!(mob.row("alpha").await, settled);
+    }
+}
+
+/// A replacement controller must let the old executor drain admitted
+/// inputs and finish operations started after the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_release_recovery_preserves_the_active_turn_and_queued_input() {
+    use meerkat_core::ops_lifecycle::{
+        OperationId, OperationKind, OperationResult, OperationSpec, OperationStatus,
+        OpsLifecycleRegistry,
+    };
+
+    let (mut mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("release-recovery-queue"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let (before, session) = working_desk(&mob).await;
+    let desk = id("desk");
+    let scope = mob
+        .handle
+        .capture_member_delivery_scope(&desk)
+        .await
+        .unwrap();
+    let run = adapter.current_run(&session).await.unwrap();
+    let queued = mob
+        .handle
+        .start_host_human_input_bounded(
+            scope.runtime_id().clone(),
+            scope.fence_token(),
+            WorkSpec::new("Queued before the edit", WorkOrigin::Internal),
+            HandlingMode::Queue,
+            crate::MobDeliveryIdentity::new(
+                "release-recovery-queue",
+                "019fdcda-836e-70b4-9d89-78e629a77c32",
+            )
+            .unwrap(),
+            Instant::now() + STEP,
+        )
+        .await
+        .unwrap();
+    mob.update(
+        "change-model",
+        before.clone().with_model_override("gpt-5.4-mini"),
+        &spec_digest(&before),
+    )
+    .await
+    .unwrap();
+    assert!(mob.row("desk").await.build_release_owed);
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let registry = adapter
+        .ops_lifecycle_registry_if_current_registration(&registration)
+        .await
+        .unwrap();
+    let tool = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: tool.clone(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: session.clone(),
+            display_name: "late tool".into(),
+            source_label: "final old turn".into(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        })
+        .unwrap();
+    registry.provisioning_succeeded(&tool).unwrap();
+    crash_stop_and_release_routes(mob.handle.clone()).await;
+    mob.handle = MobBuilder::for_resume(mob.storage.clone())
+        .with_session_service(mob.service.clone())
+        .with_member_comms_identity_root(mob.keys.path())
+        .notify_orchestrator_on_resume(false)
+        .resume()
+        .await
+        .unwrap();
+    assert_eq!(adapter.current_run(&session).await, Some(run));
+    // While recovery defers a wake, the old registration can still
+    // own a running turn and queued input on a seat projected Dormant.
+    // A second edit cannot clear the first one's release obligation.
+    let prior = mob.row("desk").await;
+    assert!(prior.build_release_owed);
+    let edited = prior.spec.as_ref().unwrap();
+    let second = mob
+        .update(
+            "edit-while-recovering",
+            edited.clone().with_model_override("gpt-5.4"),
+            &spec_digest(edited),
+        )
+        .await;
+    assert!(
+        matches!(second, Err(MobError::LifecycleOperationPending { .. })),
+        "{second:?}"
+    );
+    assert_eq!(mob.row("desk").await, prior);
+    assert!(
+        mob.handle
+            .identity_operation("edit-while-recovering")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    work_ended(&mob, &session).await;
+    tokio::time::timeout(STEP, queued.wait())
+        .await
+        .expect("the previously admitted request drains")
+        .expect("the queued turn completes");
+    // Try the recovery wake's close with only the background tool left.
+    assert!(adapter.current_run(&session).await.is_none());
+    let drain = mob
+        .handle
+        .drain_recovered_build_for_wake(&desk, &session)
+        .await;
+    assert_eq!(
+        registry.snapshot(&tool).unwrap().unwrap().status,
+        OperationStatus::Running
+    );
+    assert!(matches!(
+        drain,
+        Err(MobError::LifecycleOperationPending { .. })
+    ));
+    assert_eq!(
+        adapter.current_session_registration_witness(&session).await,
+        Some(registration)
+    );
+    assert!(mob.row("desk").await.build_release_owed);
+    registry
+        .complete_operation(
+            &tool,
+            OperationResult {
+                id: tool.clone(),
+                content: "done".into(),
+                is_error: false,
+                duration_ms: 1,
+                tokens_used: 0,
+            },
+        )
+        .unwrap();
+    row_within(&mob, "desk", "release settled after the tool", |row| {
+        !row.build_release_owed
+    })
+    .await;
+    wake(&mob, "desk").await.unwrap();
+    assert_eq!(mob.session("desk").await, session);
+    assert_eq!(
+        builds_on(&mob, &session).await.last().unwrap().model,
+        "gpt-5.4-mini"
+    );
+}
+
+/// Once the edit commits, new attempts cannot keep the old build busy.
+/// A refusal takes no delivery key. Retrying after release reaches the
+/// updated build on the same scope and still deduplicates there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_build_delivery_waits_for_the_edited_registration_to_drain() {
+    use meerkat_runtime::service_ext::SessionServiceRuntimeExt;
+
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("busy-build-delivery"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let (before, session) = working_desk(&mob).await;
+    let desk = id("desk");
+    let scope = mob
+        .handle
+        .capture_member_delivery_scope(&desk)
+        .await
+        .unwrap();
+    let run = adapter.current_run(&session).await.unwrap();
+    let queued_key =
+        crate::MobDeliveryIdentity::new("already-queued", "019fdcda-836e-70b4-9d89-78e629a77c30")
+            .unwrap();
+    let enqueue = || {
+        mob.handle.start_host_human_input_with_session_bounded(
+            scope.runtime_id().clone(),
+            scope.fence_token(),
+            Some(session.clone()),
+            WorkSpec::new("Before the edit", WorkOrigin::Internal),
+            HandlingMode::Queue,
+            crate::MemberTurnOptions::default(),
+            queued_key.clone(),
+            Instant::now() + STEP,
+        )
+    };
+    let queued = enqueue()
+        .await
+        .expect("the queue accepts this input before the edit");
+    let original = adapter
+        .input_state_by_idempotency_key(&session, &queued_key.idempotency_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+        .input_id;
+    let delivery = crate::MobDeliveryIdentity::new(
+        "busy-build-delivery",
+        "019fdcda-836e-70b4-9d89-78e629a77c31",
+    )
+    .unwrap();
+    let submit_to = |fence, expected| {
+        mob.handle.submit_host_human_input_with_session_bounded(
+            scope.runtime_id().clone(),
+            fence,
+            Some(expected),
+            WorkSpec::new("After the edit", WorkOrigin::Internal),
+            HandlingMode::Queue,
+            crate::MemberTurnOptions::default(),
+            delivery.clone(),
+            Instant::now() + STEP,
+        )
+    };
+    let submit = |fence| submit_to(fence, session.clone());
+    assert!(matches!(
+        submit_to(scope.fence_token(), SessionId::new()).await,
+        Err(MobError::StaleDeliveryScope { .. })
+    ));
+    mob.update(
+        "change-model",
+        before.clone().with_model_override("gpt-5.4-mini"),
+        &spec_digest(&before),
+    )
+    .await
+    .unwrap();
+    let fence = scope.fence_token();
+    assert!(matches!(
+        submit(crate::FenceToken::new(fence.get() + 1)).await,
+        Err(MobError::StaleFenceToken { .. })
+    ));
+    for error in [
+        wake(&mob, "desk").await.unwrap_err(),
+        mob.handle
+            .wake_member_for_peer_delivery(&desk)
+            .await
+            .unwrap_err(),
+        submit(fence).await.unwrap_err(),
+        submit(fence).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": "mob_member_wake_refused",
+                "member_id": "desk",
+                "refusal": "build_release_pending",
+                "retryable": true,
+                "delivered": false,
+            })),
+            "{error:?}"
+        );
+    }
+    assert!(
+        adapter
+            .input_state_by_idempotency_key(&session, &delivery.idempotency_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A caller already holding the runtime can bypass a fresh member
+    // wake. The declaration itself must have fenced its registration.
+    let direct = meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(
+        "Direct after the edit",
+        None,
+    ));
+    assert!(matches!(
+        adapter.accept_input_with_completion(&session, direct).await,
+        Err(meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. })
+    ));
+    assert_eq!(adapter.current_run(&session).await, Some(run));
+    let release = mob.handle.wait_member_build_release(&desk, &session);
+    tokio::pin!(release);
+    // Neither the typed refusal nor a still-running registration is a
+    // release. The observer must remain parked without admitting input.
+    assert!(futures::poll!(&mut release).is_pending());
+    assert!(matches!(
+        mob.handle
+            .wait_member_build_release(&desk, &SessionId::new())
+            .await,
+        Err(MobError::StaleDeliveryScope { .. })
+    ));
+    work_ended(&mob, &session).await;
+    let completed = tokio::time::timeout(STEP, queued.wait())
+        .await
+        .expect("previously accepted work can drain")
+        .expect("the queued turn completes");
+    tokio::time::timeout(STEP, release)
+        .await
+        .expect("the running turn drains and the old registration is released")
+        .unwrap();
+    assert!(mob.handle.member_unmaterialized(&desk));
+    let receipt = submit(fence).await.unwrap();
+    assert_eq!(receipt.session_id.as_ref(), Some(&session));
+    let replay = submit(fence).await.unwrap();
+    assert_eq!(replay.work_ref, receipt.work_ref);
+    assert!(
+        adapter
+            .input_state_by_idempotency_key(&session, &delivery.idempotency_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // The original queued input remains the admission under its key,
+    // even though the old executor has gone away.
+    let old = enqueue().await.unwrap();
+    assert_eq!(old.receipt().work_ref, completed.work_ref);
+    assert_eq!(
+        adapter
+            .input_state_by_idempotency_key(&session, &queued_key.idempotency_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .input_id,
+        original
+    );
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[1].model, "gpt-5.4-mini");
+    assert_eq!(turns_with_prompt(&mob, &session, "Keep working.").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_refuses_ephemeral_or_mismatched_retained_credentials() {
+    for ephemeral in [true, false] {
+        let (mob, before, session) = model_move_member("route-check", false, |_| {}).await;
+        if ephemeral {
+            mob.service.keep_no_durable_sessions();
+        } else {
+            mob.service
+                .record_session_auth_binding(&session, other_auth_binding())
+                .await;
+        }
+        let changed = before.clone().with_model_override("gpt-5.5");
+        assert!(matches!(
+            refusal(mob.handle.check_identity_model_update(&changed).await),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert!(matches!(
+            refusal(mob.update("change", changed, &spec_digest(&before)).await),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert!(
+            mob.handle
+                .identity_operation("change")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mob.row("alpha").await.spec, Some(before));
+        assert!(!mob.seated_dormant("alpha"));
+        assert_eq!(mob.session("alpha").await, session);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_and_close_leave_nonterminal_operations_running() {
+    use meerkat_core::ops_lifecycle::{
+        OperationId, OperationKind, OperationSource, OperationSpec, OperationStatus,
+        OpsLifecycleRegistry,
+    };
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("model-with-work"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    let before = spec("alpha", "worker");
+    committed(
+        mob.create(create_with_spec("create-alpha", before.clone()), ALLOW)
+            .await,
+    );
+    wake(&mob, "alpha").await.unwrap();
+    let session = mob.session("alpha").await;
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let registry = adapter
+        .ops_lifecycle_registry_if_current_registration(&registration)
+        .await
+        .unwrap();
+    for (name, kind) in [
+        ("tool", OperationKind::BackgroundToolOp),
+        ("wait", OperationKind::DetachedJobWait),
+    ] {
+        let operation = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: operation.clone(),
+                kind,
+                owner_session_id: session.clone(),
+                display_name: name.into(),
+                source_label: "edit protection".into(),
+                operation_source: Some(OperationSource::detached_job("test", name)),
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .unwrap();
+        registry.provisioning_succeeded(&operation).unwrap();
+        let update = mob
+            .update(
+                name,
+                before.clone().with_model_override("gpt-5.4"),
+                &spec_digest(&before),
+            )
+            .await;
+        assert!(matches!(
+            refusal(update),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&before));
+        assert!(mob.handle.identity_operation(name).await.unwrap().is_none());
+        assert!(matches!(
+            adapter
+                .unregister_session_registration_for_build_update(&registration)
+                .await
+                .unwrap(),
+            meerkat_runtime::RuntimeSessionQuiescentClose::Busy
+        ));
+        assert_eq!(
+            registry.snapshot(&operation).unwrap().unwrap().status,
+            OperationStatus::Running
+        );
+        registry
+            .fail_operation(&operation, "finished".into())
+            .unwrap();
+    }
+    // The actor only tries the session mutation gate. A holder can
+    // outlive the last operation. A pending admission must leave the
+    // row and receipt untouched before retrying the same edit.
+    let edit = before.clone().with_model_override("gpt-5.4");
+    let digest = spec_digest(&before);
+    tokio::time::timeout(STEP, async {
+        loop {
+            match mob.update("edit", edit.clone(), &digest).await {
+                Ok(_) => break,
+                Err(MobError::LifecycleOperationPending { .. }) => {
+                    assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&before));
+                    assert!(
+                        mob.handle
+                            .identity_operation("edit")
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    drop(
+                        adapter
+                            .hold_session_mutation_gate_for_test(&session)
+                            .await
+                            .expect("the original session remains registered"),
+                    );
+                }
+                Err(error) => panic!("edit after operations ended: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the edit commits once the session gate is free");
+    assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&edit));
+    // A terminal notice accepted before the edit can still be draining.
+    // The committed edit owns the release without any further update.
+    let mut changes = mob.handle.machine_state_changes();
+    tokio::time::timeout(STEP, async {
+        while !mob.seated_dormant("alpha") {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the released member stays seated once prior work drains");
+    assert_eq!(mob.session("alpha").await, session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_defers_for_a_job_wait_started_by_the_last_run() {
+    use meerkat_core::ops_lifecycle::{
+        OperationId, OperationKind, OperationSource, OperationSpec, OperationStatus,
+        OpsLifecycleRegistry,
+    };
+
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("model-after-last-job"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let (before, session) = working_desk(&mob).await;
+    let desk = id("desk");
+    let changed = mob
+        .update(
+            "edit",
+            before.clone().with_model_override("gpt-5.4"),
+            &spec_digest(&before),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        changed.applied,
+        Some(crate::runtime::DeclaredEntryOutcome::Deferred { .. })
+    ));
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let registry = adapter
+        .ops_lifecycle_registry_if_current_registration(&registration)
+        .await
+        .unwrap();
+    let wait = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: wait.clone(),
+            kind: OperationKind::DetachedJobWait,
+            owner_session_id: session.clone(),
+            display_name: "late wait".into(),
+            source_label: "final old turn".into(),
+            operation_source: Some(OperationSource::detached_job("test", "late")),
+            child_session_id: None,
+            expect_peer_channel: false,
+        })
+        .unwrap();
+    registry.provisioning_succeeded(&wait).unwrap();
+    let mut settlements = adapter.subscribe_run_settlements();
+    work_ended(&mob, &session).await;
+    tokio::time::timeout(STEP, settlements.changed())
+        .await
+        .expect("the final old run settles")
+        .unwrap();
+    assert_eq!(
+        registry.snapshot(&wait).unwrap().unwrap().status,
+        OperationStatus::Running
+    );
+    assert!(!mob.handle.member_unmaterialized(&desk));
+    assert!(mob.row("desk").await.build_release_owed);
+    let mut changes = mob.handle.machine_state_changes();
+    registry.fail_operation(&wait, "job ended".into()).unwrap();
+    tokio::time::timeout(STEP, async {
+        while !mob.handle.member_unmaterialized(&desk) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the last wait ending releases the old executor without a wake");
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
+    wake(&mob, "desk").await.unwrap();
+    assert_eq!(mob.session("desk").await, session);
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[1].model, "gpt-5.4");
+    assert_eq!(turns_with_prompt(&mob, &session, "Keep working.").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_is_not_authorized_by_a_spawn_grant() {
+    let (mob, before, session) = model_move_member("model-grant", false, |_| {}).await;
+    let requester = mob.spawn_requester("requester").await;
+    let candidate = before.clone().with_model_override("gpt-5.5");
+    let grant = mob
+        .admit_for(
+            &requester,
+            "edit",
+            &IdentityGrantRequest::for_update(&before.profile, &candidate),
+        )
+        .await;
+    let update = crate::runtime::StoreOwnedIdentityUpdate::new(
+        operation("edit"),
+        IdentityChangeRequesterInput::Agent { grant },
+        candidate,
+        spec_digest(&before),
+    );
+    assert!(matches!(
+        refusal(mob.handle.update_store_owned_identity(update, ALLOW).await),
+        IdentityChangeRefusal::Unsupported { .. }
+    ));
+    assert_eq!(mob.row("alpha").await.spec, Some(before));
+    assert!(
+        mob.handle
+            .identity_operation("edit")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!mob.seated_dormant("alpha"));
+    assert_eq!(mob.session("alpha").await, session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_before_first_build_uses_the_latest_choice() {
+    let (mob, _adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("unborn-model"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let before = spec("alpha", "worker").with_model_override("gpt-5.4-mini");
+    committed(
+        mob.create(create_with_spec("create-alpha", before.clone()), ALLOW)
+            .await,
+    );
+    let session = mob.session("alpha").await;
+    let after = inheriting_role(&before, "worker");
+    mob.update("clear", after, &spec_digest(&before))
+        .await
+        .unwrap();
+    assert!(builds_on(&mob, &session).await.is_empty());
+    wake(&mob, "alpha").await.unwrap();
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].model, "gpt-5.5");
+    assert_eq!(mob.session("alpha").await, session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_cannot_transfer_or_change_route() {
     for selected in [false, true] {
         let (mob, before, session) = model_move_member("update-model", selected, |_| {}).await;
         let original = mob.row("alpha").await;
         for (op, candidate) in [
-            ("replace", before.clone().with_model_override("gpt-5.5")),
-            ("clear", inheriting_role(&before, "worker")),
+            (
+                "unresolved",
+                before.clone().with_model_override("missing-model"),
+            ),
+            (
+                "provider",
+                before.clone().with_model_override("claude-sonnet-4-6"),
+            ),
             (
                 "transfer",
                 inheriting_role(&before, "lead").with_model_override("gpt-5.4-mini"),
             ),
         ] {
-            if !selected && op == "clear" {
-                continue;
+            if op != "transfer" {
+                assert!(
+                    !mob.handle
+                        .supports_identity_model_update(&candidate, candidate.model_override())
+                );
+                assert!(matches!(
+                    refusal(mob.handle.check_identity_model_update(&candidate).await),
+                    IdentityChangeRefusal::Unsupported { .. }
+                ));
             }
             let answer = mob.update(op, candidate, &spec_digest(&before)).await;
             assert!(matches!(
@@ -4334,6 +5162,199 @@ async fn working_desk(mob: &StoreOwnedMob) -> (CreatedIdentitySpec, SessionId) {
     .expect("the create commits");
     let session = kicked_off(mob, "desk", "Keep working.").await;
     (before, session)
+}
+
+/// A kickoff can publish its seat before the actor projects RuntimeBound.
+/// The edit must leave that registration open and uncommitted so the same
+/// request can run after the binding lands, without waiting for a new turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_build_edit_before_the_binding_lands_leaves_no_receipt_or_release() {
+    const NAME: &str = "busy-edit-binding-window";
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition(NAME),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    let binding = crate::runtime::composition::ready_signal_test_hold::hold(NAME);
+    let before = spec(NAME, "worker")
+        .with_initial_message(meerkat_core::types::ContentInput::from("Begin."));
+    committed(
+        mob.create(create_with_spec("create", before.clone()), ALLOW)
+            .await,
+    );
+    let session = kicked_off(&mob, NAME, "Begin.").await;
+    adapter.wait_current_run_settled(&session).await;
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let key = crate::machines::mob_machine::AgentIdentity::from_domain(&id(NAME));
+    let mut state = mob.handle.machine_state_watch_rx.clone();
+    assert!(!mob.handle.member_unmaterialized(&id(NAME)));
+    assert!(
+        !state
+            .borrow()
+            .member_materialization_epoch
+            .contains_key(&key)
+    );
+    let original = mob.row(NAME).await;
+    let edit = before.clone().with_model_override("gpt-5.4");
+    let expected = spec_digest(&before);
+    let answer = mob.update("edit", edit.clone(), &expected).await;
+    assert!(
+        matches!(&answer, Err(MobError::LifecycleOperationPending { intent })
+            if intent == &format!("runtime binding of member '{NAME}'")),
+        "{answer:?}"
+    );
+    assert_eq!(mob.row(NAME).await, original);
+    assert!(
+        mob.handle
+            .identity_operation("edit")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        adapter.current_session_registration_witness(&session).await,
+        Some(registration)
+    );
+    binding.send(true).unwrap();
+    tokio::time::timeout(
+        STEP,
+        state.wait_for(|snapshot| snapshot.member_materialization_epoch.contains_key(&key)),
+    )
+    .await
+    .expect("the held binding lands")
+    .expect("the actor still owns the seat");
+    mob.update("edit", edit.clone(), &expected).await.unwrap();
+    assert_eq!(mob.row(NAME).await.spec.as_ref(), Some(&edit));
+    assert!(mob.seated_dormant(NAME));
+    assert_eq!(mob.session(NAME).await, session);
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
+}
+
+/// The runtime owns the release after commit, even if the caller never
+/// retries. Two edits during one busy turn require one release. No kickoff
+/// runs at release or at the next build, and the scope remains valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_build_edits_drain_once_and_keep_the_session_scope() {
+    use crate::identity::{
+        IdentityToolChoiceGate, IdentityToolFamily, IdentityToolOverrides, IdentityToolSwitch,
+    };
+    let mut definition = model_selection_definition("busy-build-edit");
+    definition
+        .profiles
+        .get_mut(&ProfileName::from("lead"))
+        .unwrap()
+        .as_inline_mut()
+        .unwrap()
+        .tools
+        .shell = true;
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        definition,
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let (before, session) = working_desk(&mob).await;
+    let desk = id("desk");
+    let scope = mob
+        .handle
+        .capture_member_delivery_scope(&desk)
+        .await
+        .unwrap();
+    let original_registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let run = adapter
+        .current_run(&session)
+        .await
+        .expect("the kickoff is running");
+    let first = before.clone().with_model_override("gpt-5.4-mini");
+    let latest = first
+        .clone()
+        .with_model_override("gpt-5.4")
+        .with_tool_overrides(IdentityToolOverrides::from_families([(
+            IdentityToolFamily::Shell,
+            IdentityToolSwitch::Enable,
+        )]));
+    for (op, from, to) in [
+        ("model", &before, &first),
+        ("model-and-tools", &first, &latest),
+    ] {
+        let result = mob
+            .update_under(
+                IdentityToolChoiceGate::opened_for_a_test_target(),
+                op,
+                to.clone(),
+                &spec_digest(from),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result.applied,
+                Some(crate::runtime::DeclaredEntryOutcome::Deferred { .. })
+            ),
+            "{result:?}"
+        );
+        let row = mob.row("desk").await;
+        assert!(row.build_release_owed);
+        assert_eq!(row.spec.as_ref(), Some(to));
+        assert_eq!(adapter.current_run(&session).await.as_ref(), Some(&run));
+        assert!(!mob.handle.member_unmaterialized(&desk));
+        assert_eq!(builds_on(&mob, &session).await.len(), 1);
+    }
+
+    let mut changes = mob.handle.machine_state_changes();
+    work_ended(&mob, &session).await;
+    tokio::time::timeout(STEP, async {
+        while !mob.handle.member_unmaterialized(&desk) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the mob releases the old registration without another update");
+    assert_eq!(
+        builds_on(&mob, &session).await.len(),
+        1,
+        "the edit never wakes the member"
+    );
+    wake(&mob, "desk").await.unwrap();
+    assert_eq!(
+        mob.handle
+            .capture_member_delivery_scope(&desk)
+            .await
+            .unwrap(),
+        scope
+    );
+    let late_release = mob
+        .handle
+        .send_member_release_at_scope(
+            &scope,
+            crate::runtime::state::MemberReleaseKind::BuildUpdate(Arc::new(original_registration)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        late_release,
+        crate::runtime::MemberReleaseDetail::Stale
+    ));
+    assert!(!mob.handle.member_unmaterialized(&desk));
+    assert_eq!(turns_with_prompt(&mob, &session, "Keep working.").await, 1);
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 2);
+    let resumed = &builds[1];
+    assert_eq!(resumed.model, "gpt-5.4");
+    assert_eq!(resumed.override_shell, ToolCategoryOverride::Enable);
+    assert_eq!(resumed.resume_session_id.as_ref(), Some(&session));
+    assert_eq!(
+        resumed.session_build_intent,
+        meerkat_core::SessionBuildIntent::Resume
+    );
 }
 
 /// Update `desk`'s labels from `before`'s to `moved` while it holds work

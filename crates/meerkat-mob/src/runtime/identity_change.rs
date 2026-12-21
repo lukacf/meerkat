@@ -1726,6 +1726,93 @@ pub(super) fn change_target_profile(
         .map(|profile| ProfileName::from(profile.as_str()))
 }
 
+/// Only the bound, born session can supply a retained model route.
+pub(super) fn retained_model_session(
+    state: &mob_dsl::MobMachineState,
+    identity: &AgentIdentity,
+) -> Result<Option<SessionId>, MobError> {
+    let key = mob_dsl::AgentIdentity::from_domain(identity);
+    let Some(bound) = state
+        .member_session_bindings
+        .get(&key)
+        .or_else(|| state.identity_entry_archived_sessions.get(&key))
+    else {
+        return Ok(None);
+    };
+    let session = SessionId::parse(&bound.0).map_err(|err| {
+        MobError::Internal(format!("invalid kept session for '{identity}': {err}"))
+    })?;
+    Ok((!super::boot_plan::domain_seat_session_never_born(state, &session)).then_some(session))
+}
+
+/// The profile and model must both be known on one catalog route. A host
+/// alias alone does not prove the route for a retained session.
+pub(super) fn model_update_route<'a>(
+    definition: &'a MobDefinition,
+    role: &ProfileName,
+    choice: Option<&'a str>,
+) -> Option<(&'a crate::Profile, meerkat_core::Provider, &'a str)> {
+    let profile = definition.resolve_inline_profile(role)?;
+    let model = choice.unwrap_or(&profile.model);
+    let catalog = meerkat_models::canonical();
+    let provider = profile
+        .provider
+        .or_else(|| catalog.infer_provider(&profile.model))?;
+    catalog.capabilities_for(provider, &profile.model)?;
+    catalog.capabilities_for(provider, model)?;
+    profile
+        .self_hosted_server_id
+        .is_none()
+        .then_some((profile, provider, model))
+}
+
+/// Same-role edits change only the model. Preview and commit both check the
+/// exact profile and, when one exists, the actual retained session. A pending
+/// migration cannot safely be confused with a build of the destination.
+pub(super) async fn check_model_update(
+    definition: &MobDefinition,
+    service: &dyn super::session_service::MobSessionService,
+    spec: &CreatedIdentitySpec,
+    session: Option<&SessionId>,
+) -> Result<(), MobError> {
+    let unsupported = || {
+        refused(IdentityChangeRefusal::Unsupported {
+            feature: "a model edit requires a local profile and its existing, resolved route"
+                .into(),
+        })
+    };
+    let (profile, provider, model) =
+        model_update_route(definition, &spec.profile, spec.model_override())
+            .filter(|_| !spec.is_hosted())
+            .ok_or_else(unsupported)?;
+    let Some(session) = session else {
+        return Ok(());
+    };
+    if !service.supports_persistent_sessions() {
+        return Err(unsupported());
+    }
+    let metadata = service
+        .load_retained_session_metadata(session)
+        .await
+        .map_err(MobError::SessionError)?
+        .and_then(|view| view.session_metadata)
+        .ok_or_else(unsupported)?;
+    if !metadata.mob_member_binding.as_ref().is_some_and(|binding| {
+        binding.mob_id == definition.id.as_str()
+            && binding.member == spec.identity.as_str()
+            && binding.role == spec.profile.as_str()
+    }) || !crate::build::selected_model_route_matches(
+        &metadata,
+        model,
+        Some(provider),
+        profile.self_hosted_server_id.as_deref(),
+        profile.auth_binding.as_ref(),
+    ) {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 /// The facts of a profile move before the row is replaced. The input comes
 /// only from a sealed explicit choice, a pending migration, or the current
 /// incarnation's journaled handoff. Never infer one from a session's model.
@@ -1748,26 +1835,13 @@ impl ModelMove {
         else {
             return Ok(None);
         };
-        let key = mob_dsl::AgentIdentity::from_domain(&before.identity);
-        let Some(bound) = state
-            .member_session_bindings
-            .get(&key)
-            .or_else(|| state.identity_entry_archived_sessions.get(&key))
-        else {
+        let Some(session) = retained_model_session(state, &before.identity)? else {
             return Ok(None);
         };
-        let session = SessionId::parse(&bound.0).map_err(|err| {
-            MobError::Internal(format!(
-                "invalid kept session for '{}': {err}",
-                before.identity
-            ))
-        })?;
-        if super::boot_plan::domain_seat_session_never_born(state, &session) {
-            return Ok(None);
-        }
         Ok(Some(Self {
             session,
-            selected_on: before.model_override().map(|_| before.profile.clone()),
+            selected_on: (before.model_override().is_some() || row.model_updated)
+                .then(|| before.profile.clone()),
             pending: row
                 .pending_role_migration
                 .as_ref()
@@ -2436,16 +2510,16 @@ pub(super) fn store_owned_update_row(
     if !tool_choice_gate.admits(Some(held), &spec.tool_overrides) {
         return Err(refused(tool_choice_not_taken()));
     }
-    // A manual choice is creation-only and scoped to its original profile.
-    if let Some(prior) = row.spec.as_ref() {
-        let kept = (prior.profile == spec.profile)
-            .then(|| prior.model_override())
-            .flatten();
-        if spec.model_override() != kept {
-            return Err(refused(IdentityChangeRefusal::Unsupported {
-                feature: "a model may be selected only at identity creation".into(),
-            }));
-        }
+    // A model is scoped to its profile. A move always drops the choice.
+    if row
+        .spec
+        .as_ref()
+        .is_some_and(|prior| prior.profile != spec.profile)
+        && spec.model_override().is_some()
+    {
+        return Err(refused(IdentityChangeRefusal::Unsupported {
+            feature: "select a model separately after changing the profile".into(),
+        }));
     }
     let expected = CreatedIdentityRowExpectation::Current {
         authority_digest: row.authority_digest.clone(),
@@ -4032,6 +4106,9 @@ pub(super) enum StoreOwnedSeatRow {
     Row {
         labels: BTreeMap<String, String>,
         label_restamp_owed: bool,
+        build_release_owed: bool,
+        build_release_registration: Option<uuid::Uuid>,
+        model_updated: bool,
         /// Whether an adoption from a roster spec wrote the row.
         adopted_from_roster: bool,
         /// A model selected on the identity, not a previous host draft.
@@ -4072,6 +4149,9 @@ pub(super) async fn store_owned_seat_row(
                         profile: spec.profile,
                         labels: spec.labels,
                         label_restamp_owed,
+                        build_release_owed: row.build_release_owed,
+                        build_release_registration: row.build_release_registration,
+                        model_updated: row.model_updated,
                         adopted_from_roster,
                         tool_overrides: spec.tool_overrides,
                     },
@@ -4091,6 +4171,7 @@ pub(super) async fn store_owned_seat_row(
 #[derive(Default)]
 pub(super) struct RowBuildChoices {
     pub(super) model: Option<(ProfileName, String)>,
+    pub(super) updated_role: Option<ProfileName>,
     pub(super) model_reset: Option<Box<crate::identity::SelectedModelReset>>,
     pub(super) tools: crate::identity::IdentityToolOverrides,
 }
@@ -4134,10 +4215,12 @@ pub(super) async fn store_owned_build_choices(
         StoreOwnedSeatRow::Row {
             profile,
             model_override,
+            model_updated,
             model_reset,
             tool_overrides,
             ..
         } => Ok(RowBuildChoices {
+            updated_role: model_updated.then(|| profile.clone()),
             model: model_override.map(|model| (profile, model)),
             model_reset,
             tools: tool_overrides,
@@ -4279,6 +4362,7 @@ impl ResumeToolHandoff {
 pub(super) struct RebuildToolProfile {
     pub(super) profile: crate::profile::Profile,
     pub(super) handoff: ResumeToolHandoff,
+    pub(super) model_updated: bool,
 }
 
 /// A same-session build can narrow a recorded ceiling, never replace it.
@@ -4329,6 +4413,7 @@ fn checked_rebuild_ceiling(
 /// the host's restriction only after the machine authorizes its attempt.
 /// Keep the profile unmodified until that restriction is known.
 pub(super) struct RebuildToolInputs {
+    model_updated: bool,
     profile: crate::profile::Profile,
     has_profile_override: bool,
     store_owned: Option<(
@@ -4339,23 +4424,48 @@ pub(super) struct RebuildToolInputs {
 
 impl RebuildToolInputs {
     pub(super) async fn read(
-        profile: crate::profile::Profile,
+        mut profile: crate::profile::Profile,
         definition: &MobDefinition,
         store: Option<&Arc<dyn crate::store::MobIdentityMemberStore>>,
         entry: &crate::roster::RosterEntry,
         service: &dyn super::MobSessionService,
         session_id: &SessionId,
     ) -> Result<Self, MobError> {
-        let store_owned =
-            match build_tool_overrides(store, &definition.id, &entry.agent_identity).await? {
-                Some(choices) => Some((
-                    choices,
-                    service.inherited_visibility_for_rebuild(session_id).await?,
-                )),
-                None => None,
-            };
+        let mut model_updated = false;
+        let store_owned = if let Some(store) = store {
+            let choices =
+                store_owned_build_choices(store.as_ref(), &definition.id, &entry.agent_identity)
+                    .await?;
+            if let Some(role) = choices.updated_role {
+                let (_, _, model) = model_update_route(
+                    definition,
+                    &role,
+                    choices.model.as_ref().map(|(_, model)| model.as_str()),
+                )
+                .filter(|(base, _, _)| {
+                    role == entry.role
+                        && profile.provider == base.provider
+                        && profile.auth_binding == base.auth_binding
+                        && profile.self_hosted_server_id == base.self_hosted_server_id
+                })
+                .ok_or_else(|| {
+                    refused(IdentityChangeRefusal::Unsupported {
+                        feature: "a model edit cannot change the member's route".into(),
+                    })
+                })?;
+                model.clone_into(&mut profile.model);
+                model_updated = true;
+            }
+            Some((
+                choices.tools,
+                service.inherited_visibility_for_rebuild(session_id).await?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             profile,
+            model_updated,
             has_profile_override: entry.effective_profile_override.is_some(),
             store_owned,
         })
@@ -4389,6 +4499,7 @@ impl RebuildToolInputs {
             ResumeToolHandoff::Direct(requested.cloned())
         };
         Ok(RebuildToolProfile {
+            model_updated: self.model_updated,
             profile: self.profile,
             handoff,
         })
@@ -4489,6 +4600,14 @@ impl super::MobHandle {
     /// construction, is in flight is refused
     /// [`MobError::LifecycleOperationPending`], retryable, and so is an
     /// update while another declared apply of the mob runs.
+    ///
+    /// A same-role model choice or reset is available to hosts and humans
+    /// on a compatible local route. It never authorizes a provider, server
+    /// or credential change. The sealed row supplies the model on later
+    /// builds, including a return to the profile default. A change to the
+    /// model or tools releases an idle executor on its durable session.
+    /// The next delivery builds it from the row. Accepted work stays with
+    /// its current executor and can defer the release.
     ///
     /// An update whose spec holds another tool choice than the identity's
     /// row (it gives one, changes it or takes it back) is refused
@@ -4632,6 +4751,33 @@ impl super::MobHandle {
         }
     }
 
+    /// Whether the static profile and model are supported for same-role
+    /// edits, without reading session state or authorizing the choice.
+    pub fn supports_identity_model_update(
+        &self,
+        spec: &CreatedIdentitySpec,
+        model: Option<&str>,
+    ) -> bool {
+        !spec.is_hosted() && model_update_route(&self.definition, &spec.profile, model).is_some()
+    }
+
+    /// Preview a same-profile model edit. The actor repeats admission on
+    /// the row it replaces. This read authorizes no write and wakes nobody.
+    pub async fn check_identity_model_update(
+        &self,
+        spec: &CreatedIdentitySpec,
+    ) -> Result<(), MobError> {
+        let session =
+            retained_model_session(&self.machine_state_watch_rx.borrow(), &spec.identity)?;
+        check_model_update(
+            &self.definition,
+            self.session_service.as_ref(),
+            spec,
+            session.as_ref(),
+        )
+        .await
+    }
+
     /// Preview only the model handoff of an otherwise authorized profile
     /// change. This grants nothing. The actor repeats it after admission
     /// against the row the transaction will replace and its own authority.
@@ -4727,7 +4873,14 @@ impl super::MobHandle {
                 .await
                 .seat_row_labels(identity)
                 .is_some_and(|seat| *seat == spec.labels);
-        if !role_settled && !labels_settled {
+        // Recheck after reading the row. Even a currently live member can
+        // have replaced the exact registration the row names. A stale
+        // answer must never clear the obligation of a later edit.
+        let released = row.build_release_owed
+            && self
+                .build_release_ended(identity, row.build_release_registration)
+                .await?;
+        if !role_settled && !labels_settled && !released {
             return Ok(());
         }
         let expected = CreatedIdentityRowExpectation::Current {
@@ -4737,6 +4890,11 @@ impl super::MobHandle {
             MobError::Internal(format!("a store-owned identity's row: {error}"))
         };
         let mut record = row;
+        if released {
+            record.build_release_owed = false;
+            record.build_release_registration = None;
+            record = record.resealed().map_err(invalid)?;
+        }
         if role_settled {
             record = record.with_pending_role_migration(None).map_err(invalid)?;
         }
@@ -4747,6 +4905,29 @@ impl super::MobHandle {
             .settle_created_identity_row(&CreatedIdentityRowWrite { record, expected })
             .await?;
         Ok(())
+    }
+
+    async fn build_release_ended(
+        &self,
+        identity: &AgentIdentity,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<bool, MobError> {
+        // A restarted mob may still be reattaching a surviving executor.
+        // Its registration is conclusive even while the seat is waking.
+        #[cfg(feature = "runtime-adapter")]
+        if let (Some(adapter), Some(expected)) = (&self.runtime_adapter, expected) {
+            let session = retained_model_session(&self.machine_state_watch_rx.borrow(), identity)?;
+            let Some(session) = session else {
+                return Ok(true);
+            };
+            return Ok(adapter
+                .current_session_registration_witness(&session)
+                .await
+                .is_none_or(|registration| registration.incarnation_id() != expected));
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        let _ = expected;
+        Ok(self.member_unmaterialized(identity))
     }
 
     /// Declare a store-owned identity again from its row's spec, under

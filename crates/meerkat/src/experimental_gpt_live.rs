@@ -14641,7 +14641,12 @@ mod tests {
                         final_transcript,
                         format!("{} {}", public_wire::SPLIT_HEAD, public_wire::SPLIT_TAIL)
                     );
-                    assert_eq!(request_transcript, final_transcript);
+                    // The transcript preserves the turn boundary. The request
+                    // sent to the executor rejoins the split contraction.
+                    assert_eq!(
+                        request_transcript,
+                        "just tell me the word count once it's saved"
+                    );
                     break represented_user_rows;
                 }
                 _ => {}

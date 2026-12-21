@@ -213,9 +213,11 @@ Known issue, noted 2026-11-14: the proxy that ships with `@rkat/web` 0.4.1 throu
 
 The Web SDK's standalone proxy (`npx @rkat/web proxy --port 8080`) exposes
 those routes. From 0.9.15 it listens on the loopback interface (`127.0.0.1`)
-by default; `--host <address>` binds another address. It answers pages from
-loopback origins only, unless `--cors-origin <origin>` names another origin.
-Put a proxy that listens on another address behind your own authentication.
+by default; `--host <address>` binds another address. If `localhost`
+resolves only to `::1`, use `127.0.0.1` in the proxy URL. The proxy accepts
+loopback page origins by default. Setting `--cors-origin` to one origin
+replaces the defaults rather than adding to them. These checks do not
+authenticate callers. Put a shared proxy behind your own authentication.
 
 ## Event Scenarios
 

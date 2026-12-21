@@ -6,31 +6,46 @@ icon: "rocket"
 
 ## Give one agent a tool
 
-In the 0.9.29 companion, `meerkat-connect agent` can ask for a missing
-tool and finish the task in the same conversation. You can leave Forge
-closed. For a source build, use the [checkout guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout).
+Use `meerkat-connect agent` from the Meerkat 0.9.29 source tree to add a
+tool and finish a task in the same conversation. You do not need Forge or a
+prebuilt download. The [standalone realm CLI](#standalone-cli) is a different
+installation.
 
-1. Follow the [download and verification guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#verify-and-unpack)
-   if [Releases](https://github.com/lukacf/meerkat/releases) lists a matching
-   `colony-v` download for your platform.
-2. From the unpacked companion, follow the [spreadsheet exercise](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#give-one-agent-a-tool-during-a-conversation).
-   You need a tool-capable model, a trusted Node.js 22.2+ installation
-   and a private output directory. The example sends the figures to the
-   model provider and can incur charges. External search stays off.
-3. Ask the agent to put three shipments in Excel and total the units.
-   North shipped 42, South 37 and Central 81. Use `/setup` to select
-   the built-in writer. Review the Node executable and output directory.
-   Check the package, then choose `offer excel and continue` to let the
-   agent request it.
-   Use `/list` and `/review N` with the candidate number for
-   `excel / save_workbook`. Review access, installation and launch
-   separately. If you approve, choose `launch excel and continue` to
-   resume the task.
-4. Open `report.xlsx` after you quit. Check each region and look for
-   **160** below the three quantities. The writer puts totals only under
-   the selected numeric columns.
+1. On Linux or macOS, set `VERSION=0.9.29` and
+   [prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#prepare-the-checkout).
+   Skip the Forge setup and [build the standalone commands](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#build-the-standalone-commands).
+   Stay in the shell where you set `CONNECT` to the built executable.
+   If you have a [verified companion download](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/release/colony/README.md#verify-and-unpack)
+   for your platform instead, set `CONNECT` to the absolute path of its
+   `bin/meerkat-connect`.
+2. Set `MODEL_CONFIG` to the absolute path of a standalone model configuration
+   without preconfigured MCP servers, governance or confinement. Keep governed
+   workloads on their native host. Set `MODEL` to a tool-capable model on that
+   route. Have a trusted Node.js 22.2 or later executable ready. The Excel
+   writer runs as your user. The model provider receives the figures and may
+   charge for the calls. This example leaves external search off.
 
-For a public service outside the catalog, try [discovery from a running agent](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#give-one-agent-a-missing-tool)
+   ```sh
+   reports=$(mktemp -d) &&
+     reports=$(cd "$reports" && pwd -P) &&
+     printf 'Private output directory: %s\n' "$reports" &&
+     "$CONNECT" agent --config "$MODEL_CONFIG" --model "$MODEL"
+   ```
+
+3. Ask for an Excel report with a total: North shipped 42 units, South 37
+   and Central 81. Type `/workbook`. Enter the absolute path of your trusted
+   Node executable. Verify the resolved path and type `use node`. Supply the
+   private directory printed above. Check the package and destination before
+   typing `offer excel and continue`. This does not install the writer.
+4. Type `/list`, then `/review N` with the candidate number for
+   `excel / save_workbook`. Check the operation, destination, duration and
+   archive digest. If you approve, enter `approve excel`, `install excel`
+   and `launch excel and continue` at their separate prompts.
+5. After the agent finishes, type `/quit` and open `report.xlsx` in the
+   printed directory. Check each region and the total of **160**. Use a new
+   directory for each run. The writer refuses to replace an existing report.
+
+For a public service outside the catalog, try [discovery from a running agent](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#give-one-agent-a-missing-tool)
 in a separate session. Registry and web searches send queries outside your
 computer. Leave private details out. Check the publisher and endpoint before
 inspection, then review the operation and inputs before granting access.

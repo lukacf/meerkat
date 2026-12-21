@@ -39,6 +39,22 @@ them.
 
 ### Breaking
 
+- **Rust runtime attachment lookup.** The receiver of
+  `MeerkatMachine::current_executor_attachment_witness` changed from
+  `&Arc<Self>` to `&Self` so a scheduler can check a borrowed runtime.
+  Ordinary calls through an `Arc` still work. Update function references
+  and wrappers that require the old receiver type.
+- **Rust panic boundaries.** The runtime now synchronizes tool grant
+  changes and attachment teardown. The following types no longer implement
+  `UnwindSafe` or `RefUnwindSafe`. Keep these values and references outside
+  closures passed to `catch_unwind`. Isolate the fallible work and return
+  its result to the runtime.
+  - `InMemoryRuntimeStore` and `HandleDslAuthority`
+  - `RuntimeCommsDrainHandle`, `RuntimeExternalToolSurfaceHandle`,
+    `RuntimeInteractionStreamHandle`, `RuntimeMcpServerLifecycleHandle`,
+    `RuntimeModelRoutingHandle`, `RuntimePeerCommsHandle`,
+    `RuntimePeerInteractionHandle`, `RuntimeSessionAdmissionHandle`,
+    `RuntimeSessionContextHandle` and `RuntimeTurnStateHandle`
 - **WorkGraph attention ledger (behavior and storage).** Hosts already
   opted in with `[tools].workgraph_attention_ledger_enabled = true` can now
   start paid model turns when another member or an authenticated operator

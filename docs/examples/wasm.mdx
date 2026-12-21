@@ -111,8 +111,9 @@ use the provider credentials it holds. Keep it on a trusted machine and
 require authentication before exposing it to a network.
 
 From 0.9.15, `npx @rkat/web proxy` listens on `127.0.0.1` by default.
-In [0.4.1 through 0.9.14](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
-it listened on every interface even though it printed `localhost`.
+In 0.4.1 through 0.9.14 it listened on every interface even though it
+printed `localhost`. See the
+[known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14).
 </Warning>
 
 Use `127.0.0.1` in the proxy URL if `localhost` resolves only to `::1`.

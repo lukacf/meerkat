@@ -2098,16 +2098,22 @@ and `POST /console/rpc`. Supply both `mob_id` and the member’s public
   "jsonrpc": "2.0",
   "id": 1,
   "method": "mob/member_tool_declaration",
-  "params": {"mob_id": "long-term-agents", "agent_identity": "scout"}
+  "params": {
+    "mob_id": "long-term-agents",
+    "agent_identity": "scout"
+  }
 }
 ```
 
-| Result field | What to check |
-| --- | --- |
-| `mob_id`, `agent_identity` | The team and member the gateway resolved. |
-| `desired_intent_revision` | Use this number as `expected_intent_revision` for `mob/apply_member_tool_declaration`. Read again after a conflict. |
-| `declaration` | The desired `category_overrides`, `callback_tools`, `execution` and `application_policy`. |
-| `convergence` | Compare `active_intent_revision` with the desired revision and check `condition`. Reconciliation can still be underway. |
+In `result`, check these fields:
+
+- `mob_id` and `agent_identity` identify the team and member.
+- Use `desired_intent_revision` as `expected_intent_revision` for
+  `mob/apply_member_tool_declaration`. Read again after a conflict.
+- `declaration` contains `category_overrides`, `callback_tools`,
+  `execution` and `application_policy`.
+- In `convergence`, compare `active_intent_revision` with the desired
+  revision and check `condition`. Reconciliation can still be underway.
 
 A declaration is not a list of usable tools. To inspect a session’s tools,
 use `meta/identity/resolved_tools` where available and check `tools_source`.

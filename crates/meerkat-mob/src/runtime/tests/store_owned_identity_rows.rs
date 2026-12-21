@@ -2566,9 +2566,14 @@ async fn build_release_recovery_preserves_the_session_and_releases_only_the_old_
 }
 
 /// A replacement controller must let the old executor drain admitted
-/// inputs. Its usual startup attachment takeover would stop them.
+/// inputs and finish operations started after the edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn build_release_recovery_preserves_the_active_turn_and_queued_input() {
+    use meerkat_core::ops_lifecycle::{
+        OperationId, OperationKind, OperationResult, OperationSpec, OperationStatus,
+        OpsLifecycleRegistry,
+    };
+
     let (mut mob, adapter) = tool_overrides::persistent_store_owned_mob(
         model_selection_definition("release-recovery-queue"),
         MobStorage::in_memory(),
@@ -2607,6 +2612,28 @@ async fn build_release_recovery_preserves_the_active_turn_and_queued_input() {
     .await
     .unwrap();
     assert!(mob.row("desk").await.build_release_owed);
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let registry = adapter
+        .ops_lifecycle_registry_if_current_registration(&registration)
+        .await
+        .unwrap();
+    let tool = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: tool.clone(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: session.clone(),
+            display_name: "late tool".into(),
+            source_label: "final old turn".into(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        })
+        .unwrap();
+    registry.provisioning_succeeded(&tool).unwrap();
     crash_stop_and_release_routes(mob.handle.clone()).await;
     mob.handle = MobBuilder::for_resume(mob.storage.clone())
         .with_session_service(mob.service.clone())
@@ -2646,7 +2673,38 @@ async fn build_release_recovery_preserves_the_active_turn_and_queued_input() {
         .await
         .expect("the previously admitted request drains")
         .expect("the queued turn completes");
-    row_within(&mob, "desk", "release settled after queued work", |row| {
+    // Try the recovery wake's close with only the background tool left.
+    assert!(adapter.current_run(&session).await.is_none());
+    let drain = mob
+        .handle
+        .drain_recovered_build_for_wake(&desk, &session)
+        .await;
+    assert_eq!(
+        registry.snapshot(&tool).unwrap().unwrap().status,
+        OperationStatus::Running
+    );
+    assert!(matches!(
+        drain,
+        Err(MobError::LifecycleOperationPending { .. })
+    ));
+    assert_eq!(
+        adapter.current_session_registration_witness(&session).await,
+        Some(registration)
+    );
+    assert!(mob.row("desk").await.build_release_owed);
+    registry
+        .complete_operation(
+            &tool,
+            OperationResult {
+                id: tool.clone(),
+                content: "done".into(),
+                is_error: false,
+                duration_ms: 1,
+                tokens_used: 0,
+            },
+        )
+        .unwrap();
+    row_within(&mob, "desk", "release settled after the tool", |row| {
         !row.build_release_owed
     })
     .await;

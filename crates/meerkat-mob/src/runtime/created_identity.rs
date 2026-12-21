@@ -483,8 +483,11 @@ impl super::MobHandle {
             .try_hold_build_update(&registration)
             .await
             .ok_or_else(pending)?;
+        // The turn may have drained while its background operations or
+        // detached waits still belong to the surviving registration. Fence
+        // them through teardown just as a live build edit does.
         match adapter
-            .unregister_session_registration_until_terminal_if_quiescent(&registration)
+            .unregister_session_registration_for_build_update(&registration)
             .await
         {
             Ok(

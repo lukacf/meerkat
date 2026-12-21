@@ -273,6 +273,28 @@ impl Served {
 const OPEN: [&str; 3] = ["read_file", "shell", "shell_job_status"];
 const CLOSED: [&str; 1] = ["read_file"];
 
+/// Reopen the store only after the current registration's teardown finishes.
+/// A plain unregister can report ongoing cleanup when its caller grace expires.
+async fn unregister_before_restart(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+    backend: Backend,
+) {
+    let mut wait = machine.test_witness_next_unregister_wait();
+    assert!(
+        machine
+            .unregister_current_session_registration_until_terminal(session_id)
+            .await
+            .unwrap(),
+        "{backend:?}: expected the current registration to be removed"
+    );
+    assert_eq!(
+        wait.try_recv().unwrap(),
+        meerkat_runtime::UnregisterTeardownWaitWitness::UntilTerminal,
+        "{backend:?}: restart must wait for terminal teardown"
+    );
+}
+
 /// The grant's row as stored, read without settling it.
 async fn stored(store: &dyn RuntimeStore, grant: &StoredToolGrant) -> StoredToolGrant {
     let bytes = store
@@ -453,7 +475,7 @@ async fn expired_grant_stays_expired_across_restart_and_clock_rollback() {
         served.boundary().await.unwrap();
         assert_eq!(served.visible(), CLOSED);
         drop(served);
-        machine.unregister_session(&session_id).await.unwrap();
+        unregister_before_restart(&machine, &session_id, backend).await;
         drop(machine);
 
         // A restarted process whose clock rolled back before the deadline.
@@ -502,7 +524,7 @@ async fn live_grant_keeps_its_deadline_across_restart() {
         served.boundary().await.unwrap();
         assert_eq!(served.visible(), OPEN);
         drop(served);
-        machine.unregister_session(&session_id).await.unwrap();
+        unregister_before_restart(&machine, &session_id, backend).await;
         drop(machine);
 
         clock.set(T0 + 30_000);

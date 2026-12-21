@@ -1040,16 +1040,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_counting_store_forwards_the_tool_grant_fence_without_reading_bodies() {
+    async fn the_counting_store_forwards_the_tool_grant_fence_without_reading_bodies()
+    -> Result<(), RuntimeStoreError> {
         let store = BodyReadCountingRuntimeStore {
             inner: Arc::new(InMemoryRuntimeStore::new()),
             body_reads: Arc::new(AtomicUsize::new(0)),
         };
         let subjects = [String::from("member-a"), String::from("member-b")];
-        let fenced = store
-            .fence_tool_grants(&subjects)
-            .await
-            .expect("grant fence");
+        let fenced = store.fence_tool_grants(&subjects).await?;
         assert_eq!(fenced.rows.len(), subjects.len());
         for subject in &subjects {
             assert!(fenced.rows[subject].is_empty());
@@ -1058,6 +1056,7 @@ mod tests {
             store.body_reads.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+        Ok(())
     }
 
     /// The counting store forwards the 0.9 runtime-store methods whose trait

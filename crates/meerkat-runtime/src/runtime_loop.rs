@@ -18813,27 +18813,32 @@ mod tests {
                 requester: None,
             },
             step_id: "step-1".into(),
-            content: meerkat_core::types::ContentInput::Blocks(blocks),
+            content: meerkat_core::types::ContentInput::Blocks(blocks.clone()),
             directed_interaction_id: None,
             turn_metadata: None,
         });
         let input_id = input.id().clone();
-        let primitive =
-            input_to_primitive(&input, input_id).expect("single input metadata cannot conflict");
+        let primitive = input_to_primitive(&input, input_id.clone())
+            .expect("single input metadata cannot conflict");
 
         let staged = match primitive {
             RunPrimitive::StagedInput(staged) => staged,
             other => return Err(format!("expected staged input, got {other:?}")),
         };
         assert_eq!(staged.appends.len(), 1);
+        let source = staged.appends[0]
+            .runtime_source
+            .as_ref()
+            .expect("the session can attribute this notice to the admitted step");
+        assert_eq!(source.input_id, input_id);
+        assert_eq!(source.append_ordinal, 0);
         match &staged.appends[0].content {
             CoreRenderable::SystemNotice { blocks: got, .. } => {
                 assert!(matches!(
-                    got.first(),
-                    Some(meerkat_core::types::SystemNoticeBlock::RuntimeNotice { category, detail, .. })
-                        if category == "flow_step"
-                            && detail.as_deref()
-                                == Some("analyze this screenshot\n[image: image/png]")
+                    got.as_slice(),
+                    [meerkat_core::types::SystemNoticeBlock::RuntimeNotice {
+                        category, detail: None, content, ..
+                    }] if category == "flow_step" && content == &blocks
                 ));
             }
             other => return Err(format!("expected typed content, got {other:?}")),

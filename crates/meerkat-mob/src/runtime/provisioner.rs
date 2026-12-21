@@ -18179,11 +18179,15 @@ impl MobProvisioner for SessionBackend {
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "start flow step")?;
         if self.runtime_adapter.is_some() {
+            // A step has the same progress guard and terminal boundary as
+            // any other turn dispatched through this session.
+            self.ops_adapter
+                .report_member_progress(member_ref, "turn dispatched")
+                .await?;
             let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
             return self
-                .admit_runtime_input(&session_id, input, req.event_tx, None, None)
-                .await
-                .map(drop);
+                .execute_runtime_input(&session_id, input, req.event_tx)
+                .await;
         }
 
         self.start_turn(member_ref, req).await
@@ -22819,6 +22823,27 @@ impl MobProvisioner for MultiBackendProvisioner {
             _ => {
                 self.session
                     .admit_turn_for_operation(member_ref, operation_id, req)
+                    .await
+            }
+        }
+    }
+
+    async fn start_flow_step(
+        &self,
+        member_ref: &MemberRef,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+        req: StartTurnRequest,
+    ) -> Result<(), MobError> {
+        // Keep flow provenance at session admission. Only a peer without a
+        // local session uses the existing bridge delivery path.
+        match member_ref {
+            MemberRef::BackendPeer {
+                session_id: None, ..
+            } => self.start_turn(member_ref, req).await,
+            _ => {
+                self.session
+                    .start_flow_step(member_ref, run_id, step_id, req)
                     .await
             }
         }

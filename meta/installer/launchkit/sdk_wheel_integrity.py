@@ -25,7 +25,7 @@ HEX = re.compile(r"[a-f0-9]{64}")
 SUPPORTED_META_VERSIONS = frozenset({"0.9.0", "0.9.1", "0.9.4", "0.9.5", "0.9.6", "0.9.7", "0.9.9", "0.9.10"})
 # Ordinary applications can also use the standalone public and source SDK
 # formats. This does not expand the set of approved native-host pairs.
-SUPPORTED_ORDINARY_META_VERSIONS = SUPPORTED_META_VERSIONS | {"0.9.25", "0.9.26", "0.9.27", "0.9.28", "0.9.29"}
+SUPPORTED_ORDINARY_META_VERSIONS = SUPPORTED_META_VERSIONS | {"0.9.25", "0.9.26", "0.9.27", "0.9.28", "0.9.29", "0.9.30"}
 SUPPORTED_TOOLKIT_VERSIONS = frozenset({"0.9.0", "0.9.4", "0.9.5", "0.9.10"})
 
 

@@ -19,7 +19,7 @@ mod writes;
 use super::{
     browser_registry::{Search, Window},
     daily,
-    http::{AccountAction, Accounts},
+    http::{AccountAction, Accounts, login},
     operator::{self, GrantWindow, Read, Review},
     reload,
 };
@@ -1222,7 +1222,7 @@ impl<'a> Host<'a> {
             Effect::Account(server, action) => {
                 let owner = self.accounts.ok_or(STALE)?;
                 match action {
-                    AccountAction::Login => login_receipt(owner.try_command(server, action).await)?,
+                    AccountAction::Login => login_receipt(owner.login(server).await)?,
                     AccountAction::Logout => owner.try_command(server, action).await?,
                     // As in startup, report the host's outcome even on prompt
                     // cancellation so the browser refreshes the account state.
@@ -1270,11 +1270,11 @@ impl<'a> Host<'a> {
 
 // A confirmed refusal can be displayed and followed by a fresh controls
 // snapshot. Uncertain outcomes must remain errors.
-fn login_receipt(outcome: Result<&'static str>) -> Result<&'static str> {
+fn login_receipt(outcome: std::result::Result<(), login::Failure>) -> Result<&'static str> {
     match outcome {
-        Ok(_) => Ok("Account authorized. Check member grants separately."),
-        Err(message) if super::http::login::confirmed_refusal(message) => Ok(message),
-        Err(error) => Err(error),
+        Ok(()) => Ok("Account authorized. Check member grants separately."),
+        Err(login::Failure::Refused(reason)) => Ok(reason.message()),
+        Err(login::Failure::Unconfirmed(message)) => Err(message),
     }
 }
 

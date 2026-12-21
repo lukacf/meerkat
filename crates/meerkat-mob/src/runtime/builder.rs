@@ -12872,7 +12872,6 @@ impl MobBuilder {
         // A refused seal fails no start: the mob runs with the plan unsealed,
         // and the actor rebuilds every wake route from machine state when it
         // starts, as it does after every seal.
-        let mut boot_plan = boot_plan;
         match super::boot_plan::seal_boot_materialization_plan(
             dsl_authority,
             "resume_seal_boot_materialization_plan",

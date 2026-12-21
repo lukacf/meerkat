@@ -364,11 +364,33 @@ impl MobActor {
                 }
                 let has_dependents = self.build_has_dependents(&session).await?;
                 let verdict = self.classify_member_release(identity, None, has_dependents)?;
-                if matches!(
-                    verdict,
-                    mob_dsl::MemberReleaseVerdict::Release
-                        | mob_dsl::MemberReleaseVerdict::NotYetReleasable
-                ) {
+                // A registration observed before its routed binding has
+                // landed cannot be released yet. There may be no work
+                // whose settlement would prompt another close attempt.
+                if verdict == mob_dsl::MemberReleaseVerdict::NotYetReleasable {
+                    return Err(MobError::LifecycleOperationPending {
+                        intent: format!("runtime binding of member '{identity}'"),
+                    });
+                }
+                // A recovery wake defers takeover while its predecessor
+                // drains. The seat is dormant between attempts, but the
+                // old registration still owns the row's release.
+                #[cfg(feature = "runtime-adapter")]
+                if verdict == mob_dsl::MemberReleaseVerdict::NothingMaterialized
+                    && let Some(expected) = write.record.build_release_registration
+                    && let Some(adapter) = &self.runtime_adapter
+                    && adapter
+                        .current_session_registration_witness(&session)
+                        .await
+                        .is_some_and(|registration| registration.incarnation_id() == expected)
+                {
+                    return Err(MobError::LifecycleOperationPending {
+                        intent: format!(
+                            "the previous registration of '{identity}' is draining a build edit"
+                        ),
+                    });
+                }
+                if verdict == mob_dsl::MemberReleaseVerdict::Release {
                     #[cfg(feature = "runtime-adapter")]
                     if let Some(adapter) = &self.runtime_adapter
                         && let Some(registration) =

@@ -2616,7 +2616,31 @@ async fn build_release_recovery_preserves_the_active_turn_and_queued_input() {
         .await
         .unwrap();
     assert_eq!(adapter.current_run(&session).await, Some(run));
-    assert!(mob.row("desk").await.build_release_owed);
+    // While recovery defers a wake, the old registration can still
+    // own a running turn and queued input on a seat projected Dormant.
+    // A second edit cannot clear the first one's release obligation.
+    let prior = mob.row("desk").await;
+    assert!(prior.build_release_owed);
+    let edited = prior.spec.as_ref().unwrap();
+    let second = mob
+        .update(
+            "edit-while-recovering",
+            edited.clone().with_model_override("gpt-5.4"),
+            &spec_digest(edited),
+        )
+        .await;
+    assert!(
+        matches!(second, Err(MobError::LifecycleOperationPending { .. })),
+        "{second:?}"
+    );
+    assert_eq!(mob.row("desk").await, prior);
+    assert!(
+        mob.handle
+            .identity_operation("edit-while-recovering")
+            .await
+            .unwrap()
+            .is_none()
+    );
     work_ended(&mob, &session).await;
     tokio::time::timeout(STEP, queued.wait())
         .await
@@ -5080,6 +5104,77 @@ async fn working_desk(mob: &StoreOwnedMob) -> (CreatedIdentitySpec, SessionId) {
     .expect("the create commits");
     let session = kicked_off(mob, "desk", "Keep working.").await;
     (before, session)
+}
+
+/// A kickoff can publish its seat before the actor projects RuntimeBound.
+/// The edit must leave that registration open and uncommitted so the same
+/// request can run after the binding lands, without waiting for a new turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_build_edit_before_the_binding_lands_leaves_no_receipt_or_release() {
+    const NAME: &str = "busy-edit-binding-window";
+    let (mob, adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition(NAME),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    let binding = crate::runtime::composition::ready_signal_test_hold::hold(NAME);
+    let before = spec(NAME, "worker")
+        .with_initial_message(meerkat_core::types::ContentInput::from("Begin."));
+    committed(
+        mob.create(create_with_spec("create", before.clone()), ALLOW)
+            .await,
+    );
+    let session = kicked_off(&mob, NAME, "Begin.").await;
+    adapter.wait_current_run_settled(&session).await;
+    let registration = adapter
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let key = crate::machines::mob_machine::AgentIdentity::from_domain(&id(NAME));
+    let mut state = mob.handle.machine_state_watch_rx.clone();
+    assert!(!mob.handle.member_unmaterialized(&id(NAME)));
+    assert!(
+        !state
+            .borrow()
+            .member_materialization_epoch
+            .contains_key(&key)
+    );
+    let original = mob.row(NAME).await;
+    let edit = before.clone().with_model_override("gpt-5.4");
+    let expected = spec_digest(&before);
+    let answer = mob.update("edit", edit.clone(), &expected).await;
+    assert!(
+        matches!(&answer, Err(MobError::LifecycleOperationPending { intent })
+            if intent == &format!("runtime binding of member '{NAME}'")),
+        "{answer:?}"
+    );
+    assert_eq!(mob.row(NAME).await, original);
+    assert!(
+        mob.handle
+            .identity_operation("edit")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        adapter.current_session_registration_witness(&session).await,
+        Some(registration)
+    );
+    binding.send(true).unwrap();
+    tokio::time::timeout(
+        STEP,
+        state.wait_for(|snapshot| snapshot.member_materialization_epoch.contains_key(&key)),
+    )
+    .await
+    .expect("the held binding lands")
+    .expect("the actor still owns the seat");
+    mob.update("edit", edit.clone(), &expected).await.unwrap();
+    assert_eq!(mob.row(NAME).await.spec.as_ref(), Some(&edit));
+    assert!(mob.seated_dormant(NAME));
+    assert_eq!(mob.session(NAME).await, session);
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
 }
 
 /// The runtime owns the release after commit, even if the caller never

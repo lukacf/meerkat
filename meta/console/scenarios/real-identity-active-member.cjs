@@ -63,18 +63,7 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   });
   const send = (content, key) => read("meta/console/send", envelope(content, key));
   const waitForRelease = () => eventually(async () => (await get()).readiness === "dormant", "idle release of the edited member", 60_000);
-  const immediateSend = async () => {
-    const params = envelope(followUp, "continue-review");
-    const body = await call("meta/console/send", params);
-    if (!body.error) return body.result;
-    // Retry only a typed pre-admission refusal, with the very same key.
-    assert.equal(body.error.code, -32052, JSON.stringify(body.error));
-    assert.equal(body.error.data?.kind, "identity_wake_retryable", JSON.stringify(body.error));
-    assert.equal(body.error.data.retryable, true);
-    assert.equal(body.error.data.identity, name);
-    await waitForRelease();
-    return read("meta/console/send", params);
-  };
+  const immediateSend = () => send(followUp, "continue-review");
   const frames = async () => {
     const response = await fetch(`${fixture.baseUrl}/console/timeline?identity=${name}&mode=recent&limit=500`);
     assert.equal(response.status, 200);
@@ -242,6 +231,16 @@ async function activeMemberStory({ page, fixture, agent, openAgent, outcome, cal
   const next = await completed(timing === "immediate" ? immediate : await send(followUp, "continue-review"));
   assert.equal(next.session_id, start.session_id);
   assert(next.run_id && next.run_id !== start.run_id);
+  if (timing === "immediate") {
+    const replay = await send(followUp, "continue-review");
+    assert.equal(replay.input_frame_id, immediate.input_frame_id);
+    assert.equal(replay.interaction_id, immediate.interaction_id);
+    // A committed session_history row may coexist with its live send.
+    const matching = (await frames()).filter(frame => frame.interaction_id === immediate.interaction_id);
+    assert.equal(matching.filter(frame => frame.kind === "user_input" && frame.source.kind === "send").length, 1);
+    assert.equal(matching.filter(frame => frame.kind === "interaction_complete").length, 1);
+    assert.equal(matching.filter(frame => frame.kind === "interaction_failed").length, 0);
+  }
   const effective = await dispatched(followUp);
   assert.equal(effective.model, model);
   assert(hasDate(effective), "the model is actually offered datetime");

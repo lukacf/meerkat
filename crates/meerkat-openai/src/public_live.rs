@@ -3244,17 +3244,16 @@ struct FinishedUserTurn {
 /// user's request. Turn synthesis stays a display concern.
 #[derive(Default)]
 struct DelegationWindow {
-    user_chunks: Vec<String>,
+    // An assistant backchannel can split a word. Preserve the provider's
+    // user stream, including deltas consisting entirely of whitespace.
+    user_transcript: String,
     assistant_chunks: Vec<String>,
 }
 
 impl DelegationWindow {
     fn push(&mut self, role: GptLiveTurnRole, chunk: String) {
-        if chunk.trim().is_empty() {
-            return;
-        }
         match role {
-            GptLiveTurnRole::User => self.user_chunks.push(chunk),
+            GptLiveTurnRole::User => self.user_transcript.push_str(&chunk),
             GptLiveTurnRole::Assistant | GptLiveTurnRole::Unknown => {
                 self.assistant_chunks.push(chunk);
             }
@@ -5041,7 +5040,7 @@ impl SessionState {
             open.window_start = open.segments.len();
         }
         (
-            join_window_chunks(window.user_chunks.iter().map(String::as_str)),
+            window.user_transcript.trim().to_owned(),
             join_window_chunks(window.assistant_chunks.iter().map(String::as_str)),
         )
     }
@@ -7105,7 +7104,7 @@ mod tests {
         assert_eq!(transcript, "just tell me the word count once it 's saved");
         assert_eq!(
             request_transcript,
-            "just tell me the word count once it 's saved"
+            "just tell me the word count once it's saved"
         );
 
         // A second delegation with no new user speech re-presents the same
@@ -11832,6 +11831,59 @@ mod tests {
     }
 
     #[test]
+    fn backchannels_preserve_user_deltas_across_display_turns() {
+        // S103: the assistant can speak inside a word. A user delta can
+        // also carry the only whitespace between two words.
+        let mut state = SessionState::default();
+        for event in [
+            input_delta("the client is the Marig"),
+            output_delta(" Mm-h"),
+            input_delta("old"),
+            output_delta("mm."),
+            input_delta(" account"),
+            output_delta("okay"),
+            input_delta("  "),
+            output_delta("yes"),
+            input_delta("today"),
+        ] {
+            state.apply_frame(frame(event)).unwrap();
+        }
+        let before = drain(&mut state);
+        let last_user_turn = before
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                GptLiveBrokerObservation::TurnStarted {
+                    turn,
+                    role: GptLiveTurnRole::User,
+                } => Some(turn),
+                _ => None,
+            })
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_103", "client")))
+            .unwrap();
+        let joined = drain(&mut state);
+        let [
+            GptLiveBrokerObservation::ClientDelegationFinal {
+                turn,
+                transcript,
+                request_transcript,
+                ..
+            },
+        ] = joined.as_slice()
+        else {
+            panic!("one join: {joined:?}");
+        };
+        assert_eq!(turn, last_user_turn);
+        assert_eq!(transcript, "today");
+        assert_eq!(
+            request_transcript,
+            "the client is the Marigold account  today"
+        );
+    }
+
+    #[test]
     fn non_client_delegation_leaves_the_window_open() {
         // A delegation nobody acts on produces no executor input, so it must
         // not drain the user's words: the next client delegation still sees
@@ -11912,7 +11964,7 @@ mod tests {
             .apply_frame(frame(output_delta("it is Tuesday")))
             .unwrap();
         state
-            .apply_frame(frame(input_delta("also add a summary")))
+            .apply_frame(frame(input_delta(" also add a summary")))
             .unwrap();
         drain(&mut state);
         state
@@ -11930,7 +11982,7 @@ mod tests {
         else {
             panic!("one join: {joined:?}");
         };
-        assert_eq!(transcript, "also add a summary");
+        assert_eq!(transcript, " also add a summary");
         assert_eq!(request_transcript, "what day is it also add a summary");
         assert_eq!(
             assistant_context, "on it it is Tuesday",

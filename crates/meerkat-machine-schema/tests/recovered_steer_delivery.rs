@@ -38,10 +38,10 @@
 
 use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
     AdmissionContinuationKind, AdmissionInputKind, AdmissionTurnAppendShape, ContentShape,
-    InputLane, InputPhase, LiveBoundaryDelivery, LiveBoundaryJoinObservation,
-    MeerkatMachineAuthority, MeerkatMachineInput, MeerkatMachineMutator, MeerkatMachineSignal,
-    RecoveredInputKind, RecoveredRunApplyBoundary, RecoveredRuntimeExecutionKind, RunId,
-    RuntimeEpochId, SessionId, TurnPrimitiveKind,
+    InputAbandonReason, InputLane, InputPhase, InputTerminalKind, LiveBoundaryDelivery,
+    LiveBoundaryJoinObservation, MeerkatMachineAuthority, MeerkatMachineInput,
+    MeerkatMachineMutator, MeerkatMachineSignal, RecoveredInputKind, RecoveredRunApplyBoundary,
+    RecoveredRuntimeExecutionKind, RunId, RuntimeEpochId, SessionId, TurnPrimitiveKind,
 };
 
 const SESSION: &str = "session-1";
@@ -160,13 +160,14 @@ fn tracked_class(authority: &MeerkatMachineAuthority) -> Option<LiveBoundaryDeli
 // Rows written by hand, one per condition.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn a_recovered_staged_steer_requires_its_run_even_at_zero_attempts() {
-    let mut authority = registered();
-    recover_admission(&mut authority, InputLane::Steer);
-    let staged = |run_id| MeerkatMachineInput::RecoverInputLifecycle {
+fn recovered_run_input(
+    phase: InputPhase,
+    lane: InputLane,
+    run_id: Option<RunId>,
+) -> MeerkatMachineInput {
+    MeerkatMachineInput::RecoverInputLifecycle {
         input_id: STEER.to_string(),
-        phase: InputPhase::Staged,
+        phase,
         terminal_kind: None,
         superseded_by: None,
         aggregate_id: None,
@@ -177,14 +178,21 @@ fn a_recovered_staged_steer_requires_its_run_even_at_zero_attempts() {
         boundary_sequence: None,
         admission_sequence: Some(7),
         admission_sequence_recovery: None,
-        recovery_lane: Some(InputLane::Steer),
+        recovery_lane: Some(lane),
         lane: None,
         runtime_boundary: None,
         runtime_execution_kind: None,
         runtime_peer_response_terminal_apply_intent: None,
         is_prompt: false,
         live_boundary_delivery: None,
-    };
+    }
+}
+
+#[test]
+fn a_recovered_staged_steer_requires_its_run_even_at_zero_attempts() {
+    let mut authority = registered();
+    recover_admission(&mut authority, InputLane::Steer);
+    let staged = |run_id| recovered_run_input(InputPhase::Staged, InputLane::Steer, run_id);
     let before = authority.state().clone();
     assert!(MeerkatMachineMutator::apply(&mut authority, staged(None)).is_err());
     assert_eq!(authority.state(), &before);
@@ -192,6 +200,116 @@ fn a_recovered_staged_steer_requires_its_run_even_at_zero_attempts() {
     apply(&mut authority, staged(Some(run())));
     assert_eq!(authority.state().input_phases[STEER], InputPhase::Staged);
     assert_eq!(authority.state().input_run_associations[STEER], run());
+}
+
+fn rollback(lane: InputLane) -> MeerkatMachineInput {
+    MeerkatMachineInput::RollbackStaged {
+        input_id: STEER.to_string(),
+        lane,
+    }
+}
+
+fn assert_rollback_refused(authority: &mut MeerkatMachineAuthority, lane: InputLane) {
+    let before = authority.state().clone();
+    assert!(
+        MeerkatMachineMutator::apply(authority, rollback(lane)).is_err(),
+        "unexpected rollback of {:?} to {lane:?}",
+        before.input_phases[STEER]
+    );
+    assert_eq!(authority.state(), &before);
+}
+
+fn recovered_abandoned_input(run_id: Option<RunId>) -> MeerkatMachineAuthority {
+    let mut authority = registered();
+    apply(
+        &mut authority,
+        MeerkatMachineInput::RecoverInputLifecycle {
+            input_id: STEER.to_string(),
+            phase: InputPhase::Abandoned,
+            terminal_kind: Some(InputTerminalKind::Abandoned),
+            superseded_by: None,
+            aggregate_id: None,
+            abandon_reason: Some(InputAbandonReason::Retired),
+            abandon_attempt_count: 2,
+            attempt_count: 2,
+            run_id,
+            boundary_sequence: None,
+            admission_sequence: None,
+            admission_sequence_recovery: None,
+            recovery_lane: None,
+            lane: None,
+            runtime_boundary: None,
+            runtime_execution_kind: None,
+            runtime_peer_response_terminal_apply_intent: None,
+            is_prompt: false,
+            live_boundary_delivery: None,
+        },
+    );
+    authority
+}
+
+#[test]
+fn a_terminal_run_association_cannot_be_used_to_reapply_an_abandoned_input() {
+    // Recovery can retain the run for a terminal input. Marking it as
+    // applied would make it eligible for replay by that run.
+    for mark in [
+        MeerkatMachineInput::MarkApplied {
+            input_id: STEER.to_string(),
+        },
+        MeerkatMachineInput::MarkAppliedPendingConsumption {
+            input_id: STEER.to_string(),
+        },
+    ] {
+        let mut authority = recovered_abandoned_input(Some(run()));
+        let before = authority.state().clone();
+        assert!(MeerkatMachineMutator::apply(&mut authority, mark).is_err());
+        assert_eq!(authority.state(), &before);
+    }
+}
+
+#[test]
+fn rollback_staged_cannot_requeue_a_recovered_abandoned_input() {
+    let mut authority = recovered_abandoned_input(None);
+    for lane in [InputLane::Queue, InputLane::Steer] {
+        assert_rollback_refused(&mut authority, lane);
+    }
+}
+
+#[test]
+fn rollback_staged_cannot_replay_an_applied_contributor() {
+    for phase in [InputPhase::Applied, InputPhase::AppliedPendingConsumption] {
+        for lane in [InputLane::Queue, InputLane::Steer] {
+            let mut authority = registered();
+            recover_admission(&mut authority, lane);
+            apply(
+                &mut authority,
+                recovered_run_input(phase, lane, Some(run())),
+            );
+            assert_rollback_refused(&mut authority, lane);
+        }
+    }
+}
+
+#[test]
+fn rollback_staged_returns_to_the_recovery_lane_exactly_once() {
+    for (lane, other) in [
+        (InputLane::Queue, InputLane::Steer),
+        (InputLane::Steer, InputLane::Queue),
+    ] {
+        let mut authority = registered();
+        recover_admission(&mut authority, lane);
+        apply(
+            &mut authority,
+            recovered_run_input(InputPhase::Staged, lane, Some(run())),
+        );
+        assert_rollback_refused(&mut authority, other);
+        apply(&mut authority, rollback(lane));
+        let row = stored_row(&authority);
+        assert_eq!(row.lane, lane);
+        assert_eq!(row.run_id, None);
+        assert_eq!(row.admission_sequence, 7);
+        assert_rollback_refused(&mut authority, lane);
+    }
 }
 
 #[test]
@@ -372,9 +490,7 @@ fn steer_waiting_at_a_model_boundary() -> MeerkatMachineAuthority {
     authority
 }
 
-/// The steer joins the run at its boundary and the run's terminal resolves
-/// the join with `observation`.
-fn joined_and_resolved(observation: LiveBoundaryJoinObservation) -> MeerkatMachineAuthority {
+fn joined_at_boundary() -> MeerkatMachineAuthority {
     let mut authority = steer_waiting_at_a_model_boundary();
     apply(
         &mut authority,
@@ -387,6 +503,19 @@ fn joined_and_resolved(observation: LiveBoundaryJoinObservation) -> MeerkatMachi
         authority.state().input_phases.get(STEER).copied(),
         Some(InputPhase::Staged)
     );
+    authority
+}
+
+#[test]
+fn rollback_staged_cannot_break_a_live_join() {
+    let mut authority = joined_at_boundary();
+    assert_rollback_refused(&mut authority, InputLane::Steer);
+}
+
+/// The steer joins the run at its boundary and the run's terminal resolves
+/// the join with `observation`.
+fn joined_and_resolved(observation: LiveBoundaryJoinObservation) -> MeerkatMachineAuthority {
+    let mut authority = joined_at_boundary();
     apply(
         &mut authority,
         MeerkatMachineInput::ResolveLiveBoundaryDurableAppendJoin {

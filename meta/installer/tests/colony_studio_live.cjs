@@ -191,6 +191,8 @@ async function guide(page) {
     'lantern puzzle games in a harbor. Call the project Lantern Cove, slug lantern-cove. ' +
     'Require a deterministic first round with large text buttons, no timers or random choices and an obvious ending. ' +
     'Give each button its own unique plain text label. Put feedback in its own visible element. ' +
+    'Keep the full text of each answer button within 24 ASCII characters and the entire feedback for ' +
+    'each outcome within 48 ASCII characters including spaces. Longer story text belongs elsewhere. ' +
     'Require a fixed literal result for each answer, native buttons with no CSS text transformation and no ' +
     'emoji or decorative characters in controls. Make the first round identical after replay. The tester ' +
     'should independently trace both outcomes and replay in the source and specify one touch test for ' +
@@ -334,6 +336,9 @@ function stepsFor(run, results, base) {
     const category = /^REJECT (source|safety|interaction|playtest|provenance)\b/.exec(lines[0])?.[1];
     step(category ? 'Independent reviewer rejected the build for ' + category :
       'Independent reviewer did not issue a valid approval');
+    if (category === 'playtest' && /\b(?:characters?|length|limit|100)\b/i.test(review.text)) {
+      step('Playtest rejection mentions a text constraint');
+    }
     check(category === 'interaction' || category === 'playtest');
     return { refused: category, pin: digest(html), run: run.run_id };
   }
@@ -592,7 +597,8 @@ async function exercise(browser, binary, root) {
     const prototype = await exerciseSchedule(page, 'prototype',
       'Make one tiny original harbor lantern game. Use large visible text buttons and deterministic feedback. ' +
       'Design one round that fits without scrolling, with a visible clue and two genuinely different choices. ' +
-      'Use one tap to answer. Use short, unique, literal button text. Avoid icons or nested spans. ' +
+      'Use one tap to answer. Limit each unique plain ASCII button label to 24 characters. ' +
+      'Limit each complete feedback string to 48 ASCII characters including spaces. Avoid nested spans. ' +
       'Show persistent feedback in one separate line using a fixed string for each answer. ' +
       'Show both answers initially. After either answer, hide both and show the result and replay button. ' +
       'Replay restores the original choices. ' +

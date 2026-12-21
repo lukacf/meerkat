@@ -112,6 +112,9 @@ def test_studio_export_matches_the_host_and_runner():
         assert build["role"] == "producer" and review["role"] == "tester"
         assert review["depends_on"] == ["build"] and "{{ steps.build }}" in review["message"]
         assert "APPROVE\nPlaytest " in review["message"]
+        assert "100 printable characters per string" in review["message"]
+        assert "24 printable characters per button" in build["message"]
+        assert "48 per complete feedback message" in build["message"]
         assert "Please review build.publish on studio-daily for game-release (producer:main)." in build["message"]
         assert "<title>" in build["message"] and "16 KiB" in build["message"]
         assert "private_revision.source_html" in build["message"]

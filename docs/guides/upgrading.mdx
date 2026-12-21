@@ -55,6 +55,251 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.30
+
+### Check paid pursuit before starting a host
+
+WorkGraph can now record `item_ready` on the event that closed the last
+blocker of a dependent. The dependent keeps its revision. Event consumers
+should track the event sequence and affected item ID. A readiness fact
+alone grants no permission and starts no turn.
+
+**If your host already enables the attention ledger, this upgrade can
+start additional paid model turns.** Review active `pursue` bindings,
+provider budgets and tool grants before upgrading. Pause pursuits that
+should wait. Stop writers and save a consistent pre-upgrade copy of the
+state directory. Keep the continuity witness outside that backup.
+
+Leave `workgraph_attention_ledger_enabled` off (the default) on a new
+installation unless you want automatic attention turns. To opt in on a
+stock Core host with a SQLite WorkGraph store, create a separate, absolute
+witness directory and set both keys before starting the host.
+
+```toml
+[tools]
+workgraph_attention_ledger_enabled = true
+workgraph_attention_continuity_witness_dir = "/var/lib/meerkat-witness"
+```
+
+One process holds the realm's witness. The first opt-in leaves earlier
+goals unresolved until an operator reconciles them. A stock Core host
+starts attention turns for members of the mobs it runs. Standalone
+sessions, a memory-only launch and `rkat mob deploy` do not run them.
+
+For example, if a reviewer closes the last blocker of a tester's goal,
+the tester can resume once the host verifies readiness, the claim and
+the ledger. This requires an identifiable different member or an
+authenticated operator. The tester's own close, a writer of unknown
+identity or ambiguous session ownership cannot trigger this path.
+A paused binding or a new blocker defers the start. The host checks
+pending work at startup and after commit. Repeated notifications for one
+close cannot start extra turns. Several newer closes during a turn prompt
+one recheck when it ends. The existing four-link limit applies to chains
+of pursuers answering one another's writes. Independent work can still
+incur charges beyond that limit.
+
+### Roll back a Core realm or Meta gateway with a ledger
+
+0.9.30 reads older ledger rows. Once a qualifying close records
+`dependency` on a binding, 0.9.29 rejects that row even after a completed
+turn. Disabling automatic starts cannot convert those records.
+
+1. Stop the host and all writers. Preserve the newer state for review.
+   Restore the matching pre-upgrade state with the older binaries. Keep
+   the current witness in place. Never edit out `dependency` or restore
+   an old copy of the witness.
+2. Compare work since the backup with provider receipts and external
+   effects. Resolve uncertain attempts before allowing more paid work.
+   A restored snapshot cannot recover those later events.
+3. For a restored Core ledger, preview `rkat workgraph attention-declare-restore`
+   with the affected `--realm` and `--witness-dir`, then apply the reviewed
+   declaration with `--apply`. Preview `rkat workgraph attention-reconcile`
+   for each affected `--binding` and mob. Supply the observed start count,
+   binding and item revisions, principal and reason when applying.
+   Reconciliation sets a baseline at the restored revision. Review missing
+   work separately before restarting. See the
+   [ledger recovery procedure](/reference/workgraph-reference#attention-ledger-opt-in)
+   for the commands.
+4. For a Meta gateway state directory, use `meta_gateway storage-declare-restore`
+   and `meta_gateway storage-reconcile-attention` instead. Keep the gateway
+   stopped through reconciliation. This includes gateways that opted
+   in through the runtime builder.
+
+### Trace decisions in the Core SDKs
+
+Existing unfiltered reads still work. On 0.9.30, give
+`workgraph_register_read` either `work_id` or `responsibility_id`.
+Add `ruling_id` for an exact decision, or `topic` for all operative
+rulings on that work and topic. Older hosts reject the new filters.
+
+With an existing register snapshot, use
+`snapshot.decision_trace_by_id(&ruling_id)` in Rust,
+`meerkat.decision_trace_by_id(snapshot, ruling_id)` in Python or
+`decisionTraceById(snapshot, rulingId)` in TypeScript. A missing or
+ambiguous ID yields no trace. An inherited decision or an inconsistent
+proposal link can yield a decision without a proposal. The trace keeps
+the participant's interpretation separate from the decider's ruling.
+It stops at the requested ID. Recheck current rulings, inherited
+rejections and exceptions before acting. An empty list grants nothing.
+
+For a short Rust reference, use `snapshot.decision_digest_for_action(&work, &topic)?`.
+Check the audience before sharing this metadata. Review the full
+record when the digest reports omitted decisions.
+
+A Rust host with an authorized instruction reader can call
+`cite_current_operator_instruction_for_action_with_origin` with session,
+slot, work and topic. It requires one applicable local approval without
+exceptions. Only the verified original identifies the speaker. A proposal
+made without an original returns `None` for the origin. If the committed
+source is missing or access has ended, the read fails. After a restore,
+check current host authority and source records independently. Keep
+original messages with authorized operators. Use
+`current_operator_instruction_context_for_action` for the model.
+
+### Read workflow steps in a local session
+
+If your host or test double reads the latest user message to find a
+workflow step, look for a `Message::SystemNotice` containing a
+`SystemNoticeBlock::RuntimeNotice` with category `flow_step`. Read
+`detail` for text and `content` for blocks, including images. A block
+notice can have no `detail`. Directed deliveries keep their previous
+text projection so existing run records can replay.
+
+### Retire a live MCP connection
+
+In a persistent Rust host, reserve the reviewed name in
+`tools.grant_gated.mcp_servers`. For a live-only add, use `persist: None`
+and retain the original session ID and `receipt.attempt` in memory.
+`staged` confirms staging. Wait for `Usable` for the required operation.
+On `Pending`, check the same attempt again. Readiness doesn't grant access.
+
+In a governed Meta host, use the same operation through
+`ControllerPinSource::try_retire_live_mcp_server`.
+
+Between turns, have the authorized owner revoke matching grants or wait
+for them to expire. Check both member and session grants, including
+server subsets, run-scoped grants and tool or family grants covering
+exposed names and aliases. Call
+`owner.try_retire_live_mcp_server(&session, receipt.attempt.clone()).await?`.
+
+- `Busy` queues nothing. Retry at a later turn boundary.
+- `Refused(Denied)` means a grant still applies. On `Refused(NotCurrent)`,
+  resolve the current connection afresh. Never redirect a stale attempt.
+- The in-memory and SQLite grant stores can exclude writers during
+  retirement. SQLite needs an existing grant store. SPI stores cannot
+  provide that guarantee. An unsupported owner or unavailable grant state
+  can return `Unsupported` or `Refused(Unavailable)`.
+
+Success means removal was accepted. Calls can still drain and the server
+process can still be running. Saved configuration and grants remain in
+place. Review grants again before adding a replacement that reuses a tool
+name. See [native authorization](/rust/native-authorization#retire-a-reviewed-mcp-connection-on-a-live-member).
+
+### Rust machine consumers
+
+Pin the Meerkat crate family together at `=0.9.30`. If you match the
+generated work attention lifecycle directly, handle
+`ObserveDependencyReady`, `RestoreUnadmittedDependency` and the five new
+transitions listed in the changelog. Regenerate any numeric dispatch tables
+and migrate persisted indices using their original schema.
+
+### Meta Console
+
+Open **Work orders → Diagnostics** after upgrading the gateway. Choose
+**Check handoffs** for current dependencies if you have WorkGraph access.
+A member can be active on other work. Check the order’s own acceptance
+and execution evidence before reporting that it has started.
+
+In a conversation, **Copy ruling reference** gives you the IDs for a
+fresh `workgraph_register_read` in the same team. Check any replacement
+and exceptions before acting. The recorded decider can differ from the
+person who issued the grant. Console cannot verify the original speaker
+from this result.
+
+If another operator changed an agent while you were editing, copy any
+draft text you want to keep before choosing **Read it again**. That
+action replaces the draft. After changing a profile, choose the agent’s
+model again if the gateway offers a choice. The profile change clears
+the previous override. **Recorded only** describes an earlier tool list.
+Check current access before relying on a tool.
+
+**Back up agent state before upgrading.** A model edit on the same
+profile leaves a `model_updated` marker, including after a reset to the
+profile default. A pending switch can also record `build_release_owed`
+and `build_release_registration`. A 0.9.29 host refuses the affected
+identity while these fields are present. For rollback, stop writers,
+restore a consistent pre-upgrade backup and review later work and
+external effects. Keep sealed records intact.
+
+For an existing agent, use the choices from `meta/identity/get`. A person
+or host can request `set.model` or `set.clear_model: true` under the
+`capability` policy. Keep the same provider, server and authentication
+settings. Save any profile change separately.
+
+A model or tool change can require a durable local session that the
+runtime can release safely. Check for live MCP attachments, pinned or
+placed members and dependent work. A saved edit leaves existing work
+and grants in place. A receipt can show `build_release` as `deferred` or
+`blocked`. Check the agent again after the next delivery. Compare the
+effective model and each tool’s live availability with the saved settings.
+
+### Local colonies and portable teams
+
+When using the Connect and Forge source workflow, check the controls
+offered for the **running deployment**. Restarting an older deployment
+keeps its original options. If the host asks for a stop, review the
+new setup and any schedules tied to the previous revision before
+resuming. Once a newer setup is saved, Forge cannot restart the older revision.
+
+- Where supported, live additions survive restart and preserve existing
+  schedules. Each member has 16 additions in total, including retired
+  ones. Verify the member, operation, resource and inputs. Sign in for
+  account reads, then grant the member access separately. Check whether
+  an idle member needs a rebuild. Confirm the next read succeeds.
+- To retire a public or package read added while running, first end all
+  grants covering it. Live retirement leaves installed software and past
+  results in place. It excludes account reads and sources configured at
+  startup. Revoking access and signing out remain separate steps.
+- A portable team export carries a design with fixed workflow handoffs.
+  Configure model access and review sources and grants at the destination.
+  Use the destination's review and restart flow when required.
+- For Slack history, allow up to 100 requests, 1,000 messages and
+  512 KiB per review. Deleted or inaccessible messages may be absent.
+  Check **Original messages** before downloading the workbook.
+- For npm setup on a running colony, use a public Node.js package with
+  one JavaScript entry point and no credentials or extra arguments.
+  Downloading contacts the npm registry for dependencies. Verify the
+  publisher and code independently before approving the archive and
+  launching it. Initial setup and restart review still use MCPB.
+  Use a trusted Node.js 22.2 or later compatible with the
+  package. Packages requiring install scripts or native builds are
+  unsupported. **Launch once to list tools** runs software with your
+  file and network access. Add the installed read within five minutes
+  of installation. Cancelling the read leaves the software on disk.
+- If the plan lists **Service write requests**, inspect and save the
+  destination first. Saving sends no write. Under **Manage colony** →
+  **Service writes**, review the originating run, account, endpoint and
+  recipients before approving a single call. Cancelling keeps it pending.
+  Keep the deployment’s private state directory across restarts. Its
+  write ledger prevents a second dispatch for the same workflow step.
+  Verify an **Acknowledged** change at the service. For **Uncertain**,
+  check the destination before proposing anything else. A fresh run can
+  duplicate a change that already succeeded.
+- Start the private player with **This computer only**. Private network
+  access uses unencrypted HTTP. Review studio access and approve each
+  daily schedule separately. Studio approval can also cover future
+  eligible schedules. Stopping the studio leaves the schedules active.
+  Remove them separately to prevent future model charges.
+  Anyone who can reach the link can play and affect the counts. The
+  host can promote a revision automatically after both samples fill
+  and the two-minute replay windows close, if the gain meets your
+  threshold. Each launch counts separately, even for a repeat visitor.
+  Renew studio approval after a stop, restart or expiry.
+
+Check [Releases](https://github.com/lukacf/meerkat/releases) separately
+for a compatible Connect and Forge companion or standalone Forge installer.
+Upgrading the Meta gateway does not update those downloads.
+
 ## Upgrading to 0.9.29
 
 ### Core SDKs and Live calls

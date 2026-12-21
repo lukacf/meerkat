@@ -13966,6 +13966,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -13975,6 +13977,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -13984,6 +13988,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -13993,6 +13999,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -14002,6 +14010,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 
@@ -14395,6 +14405,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14405,6 +14416,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14415,6 +14427,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14425,6 +14438,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14435,6 +14449,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14445,6 +14460,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14455,6 +14471,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14465,6 +14482,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14475,6 +14493,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14485,6 +14504,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`

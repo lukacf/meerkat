@@ -30420,16 +30420,21 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Idle
         }
 
-        // RollbackStaged: return a staged input to queued. The caller
-        // supplies the target lane (the shell's `HandlingMode` at rollback
-        // time) so the DSL can re-admit the input to its work lane without
-        // external post-hoc writes.
+        // Releasing a resumable run returns each staged input to its
+        // recorded lane. Applied contributors have a separate replay action.
         transition RollbackStaged {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input RollbackStaged { input_id, lane }
             guard "input_tracked" { self.input_phases.contains_key(input_id) }
             guard "input_not_live_boundary_joined" {
                 !self.input_live_boundary_join_run.contains_key(input_id)
+            }
+            guard "input_staged" {
+                self.input_phases.get(input_id).get("value") == InputPhase::Staged
+            }
+            guard "recovery_lane_matches" {
+                self.input_recovery_lanes.contains_key(input_id)
+                && self.input_recovery_lanes.get(input_id).get("value") == lane
             }
             update {
                 self.input_phases.insert(input_id, InputPhase::Queued);
@@ -30725,11 +30730,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit RecordTerminalOutcome
         }
 
-        // MarkApplied: mark an input as applied
+        // A terminal input can retain its run association. Neither apply
+        // transition may reopen it for replay by that run.
         transition MarkApplied {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input MarkApplied { input_id }
             guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "input_not_terminal" {
+                !self.input_terminal_kind.contains_key(input_id)
+            }
             // A Published join is resolved only by
             // `ResolveLiveBoundaryDurableAppendJoin`; only a Retained join may
             // be applied with its run.
@@ -30759,6 +30768,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input MarkAppliedPendingConsumption { input_id }
             guard "input_tracked" { self.input_phases.contains_key(input_id) }
+            guard "input_not_terminal" {
+                !self.input_terminal_kind.contains_key(input_id)
+            }
             // A Published join is resolved only by
             // `ResolveLiveBoundaryDurableAppendJoin`; only a Retained join may
             // be applied with its run.

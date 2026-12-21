@@ -8111,30 +8111,40 @@ GuardEnabled_IncrementAttemptCountStopped(input_id) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
 
-GuardEnabled_RollbackStagedIdle(input_id) ==
+GuardEnabled_RollbackStagedIdle(input_id, lane) ==
     /\ phase = "Idle"
     /\ (input_id \in DOMAIN input_phases)
     /\ ~((input_id \in DOMAIN input_live_boundary_join_run))
+    /\ ((input_id \in DOMAIN input_phases) /\ ((input_phases)[input_id] = "Staged"))
+    /\ ((IF ~((input_id \in DOMAIN input_recovery_lanes)) THEN TRUE ELSE (input_id \in DOMAIN input_recovery_lanes)) /\ ((input_id \in DOMAIN input_recovery_lanes) /\ ((input_recovery_lanes)[input_id] = lane)))
 
-GuardEnabled_RollbackStagedAttached(input_id) ==
+GuardEnabled_RollbackStagedAttached(input_id, lane) ==
     /\ phase = "Attached"
     /\ (input_id \in DOMAIN input_phases)
     /\ ~((input_id \in DOMAIN input_live_boundary_join_run))
+    /\ ((input_id \in DOMAIN input_phases) /\ ((input_phases)[input_id] = "Staged"))
+    /\ ((IF ~((input_id \in DOMAIN input_recovery_lanes)) THEN TRUE ELSE (input_id \in DOMAIN input_recovery_lanes)) /\ ((input_id \in DOMAIN input_recovery_lanes) /\ ((input_recovery_lanes)[input_id] = lane)))
 
-GuardEnabled_RollbackStagedRunning(input_id) ==
+GuardEnabled_RollbackStagedRunning(input_id, lane) ==
     /\ phase = "Running"
     /\ (input_id \in DOMAIN input_phases)
     /\ ~((input_id \in DOMAIN input_live_boundary_join_run))
+    /\ ((input_id \in DOMAIN input_phases) /\ ((input_phases)[input_id] = "Staged"))
+    /\ ((IF ~((input_id \in DOMAIN input_recovery_lanes)) THEN TRUE ELSE (input_id \in DOMAIN input_recovery_lanes)) /\ ((input_id \in DOMAIN input_recovery_lanes) /\ ((input_recovery_lanes)[input_id] = lane)))
 
-GuardEnabled_RollbackStagedRetired(input_id) ==
+GuardEnabled_RollbackStagedRetired(input_id, lane) ==
     /\ phase = "Retired"
     /\ (input_id \in DOMAIN input_phases)
     /\ ~((input_id \in DOMAIN input_live_boundary_join_run))
+    /\ ((input_id \in DOMAIN input_phases) /\ ((input_phases)[input_id] = "Staged"))
+    /\ ((IF ~((input_id \in DOMAIN input_recovery_lanes)) THEN TRUE ELSE (input_id \in DOMAIN input_recovery_lanes)) /\ ((input_id \in DOMAIN input_recovery_lanes) /\ ((input_recovery_lanes)[input_id] = lane)))
 
-GuardEnabled_RollbackStagedStopped(input_id) ==
+GuardEnabled_RollbackStagedStopped(input_id, lane) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
     /\ ~((input_id \in DOMAIN input_live_boundary_join_run))
+    /\ ((input_id \in DOMAIN input_phases) /\ ((input_phases)[input_id] = "Staged"))
+    /\ ((IF ~((input_id \in DOMAIN input_recovery_lanes)) THEN TRUE ELSE (input_id \in DOMAIN input_recovery_lanes)) /\ ((input_id \in DOMAIN input_recovery_lanes) /\ ((input_recovery_lanes)[input_id] = lane)))
 
 GuardEnabled_ReplayAppliedRunContributorIdle(input_id, run_id) ==
     /\ phase = "Idle"
@@ -8404,60 +8414,70 @@ GuardEnabled_ResolveUnstageableQueuedInputMaxAttemptsExhaustedStopped(input_id, 
 GuardEnabled_MarkAppliedIdle(input_id) ==
     /\ phase = "Idle"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedAttached(input_id) ==
     /\ phase = "Attached"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedRunning(input_id) ==
     /\ phase = "Running"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedRetired(input_id) ==
     /\ phase = "Retired"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedStopped(input_id) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedPendingConsumptionIdle(input_id) ==
     /\ phase = "Idle"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedPendingConsumptionAttached(input_id) ==
     /\ phase = "Attached"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedPendingConsumptionRunning(input_id) ==
     /\ phase = "Running"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedPendingConsumptionRetired(input_id) ==
     /\ phase = "Retired"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 
 GuardEnabled_MarkAppliedPendingConsumptionStopped(input_id) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
+    /\ ~((input_id \in DOMAIN input_terminal_kind))
     /\ ((IF (input_id \in DOMAIN input_live_boundary_join_phase) THEN Some((IF input_id \in DOMAIN input_live_boundary_join_phase THEN input_live_boundary_join_phase[input_id] ELSE "None")) ELSE None) # Some("Published"))
     /\ ~((input_id \in input_controller_holds))
 

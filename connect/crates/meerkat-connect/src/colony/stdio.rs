@@ -415,6 +415,7 @@ pub(super) async fn serve(
             accounts,
             scheduler.as_ref(),
             &context,
+            generation,
         ))
         .await;
         if let Some(owner) = scheduler {

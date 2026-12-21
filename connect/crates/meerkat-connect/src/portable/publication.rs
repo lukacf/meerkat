@@ -4,6 +4,16 @@ use super::{PortableTeam, PortableTeamError};
 use crate::embedded::{Id, ReadPlan, WriteRequest};
 use serde::Serialize;
 
+/// A workflow member may propose this logical write. Only a destination can
+/// bind the service, choose the account and authorize an individual call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceWriteRequest {
+    pub member: Id,
+    pub operation: Id,
+    pub resource: Id,
+    pub purpose: Id,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PublicationRequest {
     pub member: Id,
@@ -44,40 +54,55 @@ impl PortableTeam {
     pub fn publication_requests(&self) -> &[PublicationRequest] {
         &self.publications
     }
+
+    pub fn write_requests(&self) -> &[ServiceWriteRequest] {
+        &self.writes
+    }
 }
 
 pub(super) fn partition(
     version: u32,
     plan: ReadPlan,
-) -> Result<(ReadPlan, Vec<PublicationRequest>), PortableTeamError> {
+) -> Result<(ReadPlan, Vec<PublicationRequest>, Vec<ServiceWriteRequest>), PortableTeamError> {
     if version == 1 {
         plan.validate_reads()?;
-        return Ok((plan, vec![]));
+        return Ok((plan, vec![], vec![]));
     }
     let (plan, writes) = plan.into_reads_and_write_requests()?;
-    if writes.is_empty() {
+    let mut publications = Vec::new();
+    let mut services = Vec::new();
+    for WriteRequest {
+        member,
+        access,
+        purpose,
+    } in writes
+    {
+        if access.operation.as_str() == "build.publish" {
+            publications.push(PublicationRequest {
+                member,
+                resource: access.resource,
+                purpose,
+            });
+        } else {
+            services.push(ServiceWriteRequest {
+                member,
+                operation: access.operation,
+                resource: access.resource,
+                purpose,
+            });
+        }
+    }
+    // Existing v2 approvals always mean local publication only.
+    if version == 2 && (publications.is_empty() || !services.is_empty())
+        || version == 3
+            && (services.is_empty()
+                || plan
+                    .requirements()?
+                    .any(|row| row.access.operation.as_str() == "build.publish"))
+    {
         return Err(PortableTeamError::Document);
     }
-    let requests = writes
-        .into_iter()
-        .map(
-            |WriteRequest {
-                 member,
-                 access,
-                 purpose,
-             }| {
-                if access.operation.as_str() != "build.publish" {
-                    return Err(PortableTeamError::Document);
-                }
-                Ok(PublicationRequest {
-                    member,
-                    resource: access.resource,
-                    purpose,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((plan, requests))
+    Ok((plan, publications, services))
 }
 
 #[cfg(test)]
@@ -115,6 +140,55 @@ mod tests {
         ] {
             assert!(request.proposed_html("producer:main", &bad).is_none());
         }
+    }
+
+    #[test]
+    fn service_writes_need_v3_and_a_workflow_member_and_never_enter_the_read_plan() {
+        let mut data: Value = serde_json::from_slice(TEAM).unwrap();
+        data["schema_version"] = json!(3);
+        assert!(parse(&data).is_err());
+        let mut write = data["requirements"]["may_request"][0].clone();
+        write["operation"] = json!("issues.create");
+        data["requirements"]["may_request"]
+            .as_array_mut()
+            .unwrap()
+            .push(write);
+        let team = parse(&data).unwrap();
+        assert_eq!(team.publication_requests().len(), 1);
+        let [scope] = team.write_requests() else {
+            panic!("missing write declaration")
+        };
+        assert_eq!(scope.member.as_str(), "producer:main");
+        assert_eq!(scope.operation.as_str(), "issues.create");
+        assert_eq!(team.plan.requirements().unwrap().count(), 1);
+        assert!(
+            team.definition
+                .profiles
+                .values()
+                .all(|p| p.as_inline().unwrap().tools.read_only)
+        );
+        data["requirements"]["may_request"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert!(parse(&data).unwrap().publication_requests().is_empty());
+        let mut invalid = data.clone();
+        invalid["requirements"]["needs"][0]["operation"] = json!("build.publish");
+        assert!(parse(&invalid).is_err());
+        for version in [1, 2] {
+            data["schema_version"] = json!(version);
+            assert!(parse(&data).is_err());
+        }
+        data["schema_version"] = json!(3);
+        data["definition_toml"] = json!(
+            data["definition_toml"]
+                .as_str()
+                .unwrap()
+                .split("[flows.")
+                .next()
+                .unwrap()
+        );
+        assert!(parse(&data).is_err());
     }
 
     #[test]

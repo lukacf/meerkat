@@ -19,20 +19,20 @@ export function saveToolPlan(requirements) {
   saveJson(JSON.stringify(requirements, null, 2) + "\n", `${requirements.project}.requirements.json`);
 }
 
-function isPublication(row) {
-  return row?.role === "service_connector" && row.operation === "build.publish" &&
+function isWriteRequest(row) {
+  return row?.role === "service_connector" && typeof row.operation === "string" && operationName.test(row.operation) &&
     row.effect === "write" && row.review === "operator";
 }
 
 // This only exposes the review action. The compiler checks eligibility and
-// emits read-only runtime profiles even for members proposing a publication.
+// emits read-only runtime profiles even for members proposing a write.
 export function canReviewPortableTeam(plan) {
   if (!plan?.agent_classes?.length) return false;
-  const publishers = plan.agent_classes.filter(agent => agent.tools?.read_only !== true);
-  if (!publishers.length) return true;
-  return publishers.every(agent => agent.instances > 0) &&
-    identities({ agent_classes: publishers }).every(({ id }) =>
-      plan.requirements?.[id]?.may_request?.some(isPublication));
+  const writers = plan.agent_classes.filter(agent => agent.tools?.read_only !== true);
+  if (!writers.length) return true;
+  return writers.every(agent => agent.instances > 0) &&
+    identities({ agent_classes: writers }).every(({ id }) =>
+      plan.requirements?.[id]?.may_request?.some(isWriteRequest));
 }
 
 // The compiler flattens member declarations and sorts them independently of
@@ -75,8 +75,14 @@ function matchesPortableRequirements(plan, team) {
   if (needs.some(row => row.effect !== "read")) return false;
   const requests = may_request.filter(row => row.effect !== "read");
   if (team.schema_version === 1) return !requests.length;
-  return team.schema_version === 2 && requests.length > 0 && requests.every(isPublication) &&
-    ![...needs, ...may_request].some(row => row.operation === "build.publish" && row.effect === "read");
+  if (!requests.length || !requests.every(isWriteRequest) ||
+      [...needs, ...may_request].some(row => row.operation === "build.publish" && row.effect === "read")) return false;
+  const writes = requests.filter(row => row.operation !== "build.publish");
+  if (!writes.length) return team.schema_version === 2;
+  const writers = new Set(identities({ agent_classes: plan.agent_classes.filter(agent => agent.tools?.read_only !== true) })
+    .map(({ id }) => id));
+  return team.schema_version === 3 && writes.every(({ member }) => writers.has(member) &&
+    plan.flows?.some(flow => flow.steps?.some(step => step.agent === member)));
 }
 
 // A reviewed portable file is the compiler's exact UTF-8, including its

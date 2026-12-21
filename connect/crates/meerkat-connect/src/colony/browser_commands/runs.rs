@@ -236,6 +236,7 @@ fn outputs(
     // Reuse the private build verifier's exact system ledger and single
     // recipient checks. An observation never creates a publication decision.
     let mut outputs = Vec::new();
+    let proposals = super::write_proposals::extract(review, id, record);
     let mut remaining = 512 * 1024_usize;
     for step in flow.steps() {
         match statuses.get(&StepId::from(step.step.as_str())) {
@@ -248,6 +249,9 @@ fn outputs(
             .checked_sub(text.len())
             .ok_or("These results are too large to display in Forge.")?;
         let mut output = json!({"step":step.step,"member":step.member,"text":text});
+        if let Some(proposal) = proposals.iter().find(|p| p.step == step.step) {
+            output["write_proposal"] = json!(proposal);
+        }
         if let Some(request) = read_request(text) {
             if let Some(hint) = operator::find_hint(&review.missing, &step.member, &request) {
                 let mut scope = missing_read_view(&review.missing[hint.index]);

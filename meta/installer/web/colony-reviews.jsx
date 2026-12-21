@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { SlackHistoryWorkbook, WorkbookExport } from "./colony-workbook.jsx";
+import { ServiceWrites, WriteDecision, WriteResult } from "./colony-writes.jsx";
+import { checkedWriteReview, recordedWrite, writeActions, writeReceipt } from "./colony-writes.mjs";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
@@ -1120,6 +1122,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     setResults(null);
   }
   const [pending, setPending] = useState(null);
+  const [lastWrite, setLastWrite] = useState(null);
   const [replacement, setReplacement] = useState(null);
   const [found, setFound] = useState(null);
   const [results, setResults] = useState(null);
@@ -1152,6 +1155,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
   async function perform(command, selection) {
     const { action } = command;
     const decision = action === "confirm" || action === "cancel";
+    const writing = writeActions.includes(action);
+    const writeDecision = decision && writeActions.includes(pending?.operation);
+    const dispatch = action === "confirm" && pending?.operation === "review_write";
     let receivedDecision = false;
     const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
@@ -1198,7 +1204,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     const checkingInstallation = action === "check_installation";
     const previewing = action === "discover" || action === "inspect";
     if (action === "controls" || action === "retire_live_read") setInventoryId(null);
-    if (["controls", "begin_live_package", "review", "add_public_read", "add_account_read", "retire_live_read", "run_once", "daily", "unschedule",
+    if (writing || ["controls", "begin_live_package", "review", "add_public_read", "add_account_read", "retire_live_read", "run_once", "daily", "unschedule",
       "publish", "revise_build", "confirm", "cancel"].includes(action)) setPackageSelection(null);
     // Leave the live editor mounted until a matching host offer arrives.
     // A rejected argument can be corrected against the same inspection.
@@ -1335,7 +1341,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         // discard feedback if the source changes or disappears.
         if (action === "confirm" && pending.operation === "revise_build") pending.discardRevision();
         else if (action === "confirm" && pending.operation !== "publish") setControls(null);
-        if (action === "confirm" && slackSecretReview(pending) && pending.details.read.slack_prompt)
+        if (dispatch) setProgress("Awaiting the host’s decision and service response. Do not repeat the write.");
+        else if (action === "confirm" && slackSecretReview(pending) && pending.details.read.slack_prompt)
           setProgress("Complete Slack secret entry in the host’s separate browser window. Waiting for the host…");
         else if (action === "confirm" && pending.operation === "login")
           setProgress("Complete sign-in in your browser. Waiting for the host…");
@@ -1355,6 +1362,11 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         if (typeof result?.message !== "string" || !result.message.trim()) {
           throw new Error("The host did not return a receipt.");
         }
+        if (dispatch || (action === "confirm" && pending.operation === "reject_write")) {
+          const receipt = writeReceipt(result, pending.details);
+          if (!receipt) throw new Error();
+          setLastWrite(receipt);
+        }
         // Controls stay unmounted until a matching calendar returns. A
         // failed refresh after a confirmed removal can be retried safely.
         if (draft) {
@@ -1363,7 +1375,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         }
         if (action === "confirm" && pending.operation === "daily") setReplacement(null);
         receivedDecision = true;
-        setMessage(result.message);
+        if (!writeDecision) setMessage(result.message);
+        else if (action === "cancel") setMessage("Review canceled.");
+        else if (pending.operation === "add_write_route") setMessage("Write destination saved. No write was sent.");
       } else if (action !== "controls") {
         setProgress("Preparing the host review…");
         const offer = await request(command);
@@ -1371,7 +1385,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           setReplacement(null);
           throw new Error("The deployment changed. Refresh before reviewing this schedule again.");
         }
-        const review = action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
+        const review = writing ? checkedWriteReview(offer, command, controls)
+          : action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
           : action === "revise_build" ? await checkedRevisionReview(offer, command, controls)
           : checkedReview(offer, command, controls, addingInstalled ? { selected: packageSelection, installed: selection } : undefined);
         if (addingRead) {
@@ -1409,8 +1424,20 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         setKept(current => new Map([...current].filter(([, { item }]) => !item.endpoint || !slackAddress(item.endpoint))));
       }
       setRegistryVersion(version => version + 1);
+      setLastWrite(last => recordedWrite(next, last));
       setControls(next);
     } catch (failure) {
+      if (writing || writeDecision) {
+        setControls(null);
+        if (dispatch && !receivedDecision) {
+          setLastWrite({ request_id: pending.details.request_id, digest: pending.details.proposal_id, status: "unverified" });
+        }
+        setError(receivedDecision ? "Decision received. Refresh to check the current list of writes."
+          : dispatch ? "No verified receipt. Refresh to check this request before taking any further action."
+          : writeDecision ? "The host did not confirm this decision. Refresh to check the current status."
+          : "Could not verify the write review. Check the service, sign-in and proposal, then refresh. Nothing was approved.");
+        return;
+      }
       if (finding) {
         if (findingPackage) {
           setError(asking
@@ -1536,8 +1563,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     {message && <p ref={error ? null : feedback} tabIndex={-1} role="status">{message}</p>}
     {error && <p ref={feedback} tabIndex={-1} role="alert">{error}</p>}
     {slackHistory && <SlackHistoryWorkbook history={slackHistory} disabled={disabled} onClose={() => perform({ action: "controls" })} />}
-    {pending && <Decision pending={pending} disabled={disabled} replacement={replacement}
-      decide={(action, prepareReplacement) => perform({ action, review_id: pending.review_id }, { prepareReplacement })} />}
+    {lastWrite && !pending && <WriteResult receipt={lastWrite} />}
+    {pending && (writeActions.includes(pending.operation)
+      ? <WriteDecision details={pending.details} disabled={disabled} last={lastWrite}
+        decide={action => perform({ action, review_id: pending.review_id })} />
+      : <Decision pending={pending} disabled={disabled} replacement={replacement}
+      decide={(action, prepareReplacement) => perform({ action, review_id: pending.review_id }, { prepareReplacement })} />)}
     {controls && <div hidden={Boolean(pending)}>
       {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
         <h3>Run a workflow once</h3>
@@ -1567,6 +1598,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
             entry.focus();
           }
         }} />
+      <ServiceWrites controls={controls} disabled={editingDisabled} perform={perform} last={lastWrite} />
       <section className="portable-workflows" aria-label="Service access">
         <h3>Service access</h3>
         {controls.reads === null ? <p>Choose Refresh to reload service access.</p> : controls.reads.length ? <>

@@ -184,6 +184,19 @@ failed and which members were skipped. For a completed run, **View results**
 shows the members’ responses as plain text. Review any code before using it.
 This action does not approve a file or run the code.
 
+### Review a proposed change to a service
+
+When your plan lists **Service write requests**, open **Service writes**
+after deployment. [Set up the write destination](../../connect/crates/meerkat-connect/README.md#review-one-service-write-in-a-running-colony)
+and check the service account and operation. A completed workflow can
+propose a change. Review the exact arguments and recipient before choosing
+**Approve one write**. To decline it, choose **Review rejection** and then
+**Reject proposal**. Cancelling the review leaves the request pending.
+
+If the outcome is uncertain, check the destination for the expected change
+before considering a new proposal. A lost reply can follow a successful
+change.
+
 ### Use a fixed excerpt
 
 For a one-time report from copied messages or spreadsheet rows, choose

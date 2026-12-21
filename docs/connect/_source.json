@@ -5,7 +5,7 @@
   "destination_docs_path": "docs/connect",
   "source_repository": "lukacf/meerkat",
   "source_docs_path": "connect/docs/site",
-  "source_docs_tree": "2cc293672016bb4de0da7ace47c16cfa66761198",
+  "source_docs_tree": "80e52209094583029f077e62ce649604068dd620",
   "connect_source_state": "monorepo_sync",
   "connect_source_version": "0.9.17",
   "existing_products_unchanged": true,
@@ -14,7 +14,7 @@
     "The source pages already use neutral names (the connect/ sync); rendering adds the /connect prefix to root-relative links outside fenced code blocks."
   ],
   "pages": 52,
-  "fenced_blocks_preserved": 72,
+  "fenced_blocks_preserved": 73,
   "namespaced_links": 205,
   "files": [
     {
@@ -34,8 +34,8 @@
     },
     {
       "path": "availability.mdx",
-      "source_sha256": "66030a3a805c10b099f04015be866348b8a4e8695c6230c1abb0e48a599bd049",
-      "rendered_sha256": "1eea18d59ab74c1ab6aa0ebb02ccc4223dda1c389029a493718a76f91bbda0fd"
+      "source_sha256": "1ad2f842a7abb271824d29ed6ce51aa20f1a9685f09dd7978bed572ad78117dc",
+      "rendered_sha256": "c80540c200bb6590b01114da5471c77d4f7345f6be069d4a3d59612875d237ff"
     },
     {
       "path": "concepts/acquisition.mdx",
@@ -184,8 +184,8 @@
     },
     {
       "path": "quickstart.mdx",
-      "source_sha256": "5585a8e576059c6fa652e1c323d82c7d2a1df6efdfd52d815ec34648929d79e0",
-      "rendered_sha256": "8a0cec5817cdb935aed0573d8c0b3d77031fecb34c0600e4c828ab7dfab504d9"
+      "source_sha256": "e196404956be6b7637df1ade21be8b6b5252f77c660a413b82ef04ab8975d1d3",
+      "rendered_sha256": "2875163432e55943932f9cf0ed9e4e4b7bfa2704a90e1599c474abc9377202d9"
     },
     {
       "path": "reference/access-control.mdx",

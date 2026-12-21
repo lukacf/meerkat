@@ -4,11 +4,16 @@ description: "Choose the CLI, application components or SDK for your environment
 icon: "circle-info"
 ---
 
-For **one running agent**, use [the companion quickstart](/quickstart#give-one-agent-a-tool).
-For **a local team**, use [Forge in the browser](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#create-and-deploy-a-colony)
-with the 0.9.29 workflow. Check [Releases](https://github.com/lukacf/meerkat/releases) for a matching
-`colony-v` download for your platform. The companion includes the Connect
-CLI and the colony host. Forge also needs CPython 3.12.
+For **one running agent**, [build Connect and try the Excel writer](/quickstart#give-one-agent-a-tool).
+For **a local team**, [start Forge from source](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md#start-a-colony-with-forge).
+Both paths use the Meerkat `v0.9.29` Git checkout on Linux or macOS. Building
+Forge also requires Python 3.11 or later with `venv` and `pip`, Node.js 20
+or later and npm. The Excel writer needs Node.js 22.2 or later.
+
+**Prebuilt Connect and Forge** is a separate download. Use it only when
+[Releases](https://github.com/lukacf/meerkat/releases) lists a matching
+`colony-v` archive for your platform. Running Forge from that archive needs
+CPython 3.12 of the same architecture. The native tools can run independently.
 
 ## Standalone Connect releases
 

@@ -2,6 +2,7 @@
 //! cannot supply routes, account names, server parameters or login callbacks.
 #[cfg(test)]
 mod live_tests;
+pub(super) mod login;
 #[cfg(unix)]
 mod lookup;
 mod prompt;
@@ -572,9 +573,7 @@ impl<'a> Accounts<'a> {
             return Err("Could not confirm browser launch. Check account status before retrying.");
         }
         match pending.complete(Duration::from_secs(180)).await {
-            Err(McpOAuthError::Verification(ConnectorOAuthRefusal::AccountMismatch)) => {
-                Err(ACCOUNT_MISMATCH)
-            }
+            Err(error) => Err(login::completion_error(&error)),
             Ok(_)
                 if self
                     .status(server)
@@ -583,7 +582,7 @@ impl<'a> Accounts<'a> {
             {
                 Ok(signed_in)
             }
-            _ => Err("Sign-in unconfirmed. Check account status before retrying."),
+            Ok(_) => Err(login::UNCONFIRMED),
         }
     }
 }
@@ -973,6 +972,39 @@ mod tests {
         assert_eq!(refusal, super::ACCOUNT_MISMATCH);
         assert!(!refusal.contains(SUBJECT));
         assert!(!refusal.contains("another-approved-subject"));
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            "Account sign-in required."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_callback_with_failed_exchange_reports_the_stage_and_stays_signed_out() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        peer.fail_token_exchange(true);
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        let row = &mut doc["http_reads"][0];
+        row["url"] = json!(peer.mcp_url());
+        row["account"] = json!(SUBJECT);
+        row["raw_operation"] = json!("echo");
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let (_, owner) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+        let accounts = owner.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let refusal = accounts
+            .account(&server, AccountAction::Login, move |url| {
+                handle.block_on(follow_authorize_url(&url))
+            })
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("exchange the authorization code"));
+        assert!(super::login::confirmed_refusal(refusal));
+        assert!(!refusal.contains(SUBJECT));
+        for secret in ISSUED_SECRET_CANARIES {
+            assert!(!refusal.contains(secret));
+        }
         assert_eq!(
             accounts.command(&server, AccountAction::Status).await,
             "Account sign-in required."

@@ -17,6 +17,18 @@ fn read(member: &str) -> Read {
 fn login_receipt_distinguishes_a_refused_account_from_an_uncertain_result() {
     let mismatch = crate::http::ACCOUNT_MISMATCH;
     assert_eq!(login_receipt(Err(mismatch)), Ok(mismatch));
+    let exchange =
+        crate::http::login::completion_error(&meerkat::McpOAuthError::TokenExchangeFailed {
+            server_name: "private-server".into(),
+            reason: "private-detail".into(),
+        });
+    assert_eq!(login_receipt(Err(exchange)), Ok(exchange));
+    assert!(!exchange.contains("private"));
+    let unsettled =
+        crate::http::login::completion_error(&meerkat::McpOAuthError::CommitUnsettled {
+            server_name: "private-server".into(),
+        });
+    assert_eq!(login_receipt(Err(unsettled)), Err(unsettled));
     assert_eq!(login_receipt(Err(UNCONFIRMED)), Err(UNCONFIRMED));
     assert_eq!(
         login_receipt(Ok("signed in")),

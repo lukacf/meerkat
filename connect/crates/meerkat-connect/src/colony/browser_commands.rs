@@ -1273,7 +1273,7 @@ impl<'a> Host<'a> {
 fn login_receipt(outcome: Result<&'static str>) -> Result<&'static str> {
     match outcome {
         Ok(_) => Ok("Account authorized. Check member grants separately."),
-        Err(super::http::ACCOUNT_MISMATCH) => Ok(super::http::ACCOUNT_MISMATCH),
+        Err(message) if super::http::login::confirmed_refusal(message) => Ok(message),
         Err(error) => Err(error),
     }
 }

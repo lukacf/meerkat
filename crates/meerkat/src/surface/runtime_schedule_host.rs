@@ -3532,15 +3532,19 @@ mod tests {
                 "attempt {attempt}: {refused:?}"
             );
         }
-        if let Err(error) = member_host
+        let missing = member_host
             .recover_live_session_for_realtime_open(&session_id)
             .await
-        {
-            assert!(
-                !error.is_mob_member_session_addressed_by_id(),
-                "the member live host is never refused as a session-scoped surface: {error:?}"
-            );
-        }
+            .expect_err("a cold member needs its mob to restore its actor and ingress");
+        assert!(
+            matches!(missing, meerkat_core::service::SessionError::NotFound { id } if id == session_id)
+        );
+        assert!(
+            !service
+                .live_session_present_for_realtime_open(&session_id)
+                .await
+                .expect("check actor after refused recovery")
+        );
 
         let _ = service.discard_live_session(&session_id).await;
         runtime_adapter

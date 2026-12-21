@@ -2254,6 +2254,15 @@ mod orchestrator {
                 return Ok(());
             }
 
+            // Member actors and their ingress are materialized together by
+            // MobMachine. If release raced the wake, local recovery would
+            // create an actor without the mob's ingress or runtime bindings.
+            if self.session_addressing == LiveSessionAddressing::MobMember {
+                return Err(SessionError::NotFound {
+                    id: session_id.clone(),
+                });
+            }
+
             if self.staged_sessions.contains(session_id).await {
                 Box::pin(self.materialize_staged_session_for_realtime_open(session_id)).await?;
                 return Ok(());

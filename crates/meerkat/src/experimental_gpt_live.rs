@@ -364,6 +364,17 @@ pub trait ExperimentalLiveSessionBindingAuthority: Send + Sync {
         Err(ExperimentalLiveOpenAuthorityError::DurableTargetUnavailable)
     }
 
+    /// Restore a dormant target through its owner after admission and
+    /// before projecting the transcript. Readiness never calls this.
+    /// Hosts with already-materialized targets need no action. A member
+    /// projection refuses a missing actor rather than restoring it locally.
+    async fn materialize_authorized_target(
+        &self,
+        _canonical_session_id: &meerkat_core::SessionId,
+    ) -> Result<(), ExperimentalLiveOpenAuthorityError> {
+        Ok(())
+    }
+
     /// Readiness-only observation of the same durable source, for
     /// [`ExperimentalLiveOpenAuthorityProvider::probe_execution_readiness`].
     ///
@@ -1846,6 +1857,9 @@ impl ExperimentalLiveOpenAuthorityProvider for ExperimentalGptLiveOpenAuthority 
                 .and_then(|pending| pending.with_provisional_caption_sink(caption_sink.clone()))
                 .map_err(|_| ExperimentalLiveOpenAuthorityError::AdmissionFailed)?,
         };
+        self.binding_authority
+            .materialize_authorized_target(canonical_session_id)
+            .await?;
         Ok(Box::new(
             ExperimentalGptLivePreparedOpen::new(pending, Arc::clone(&self.transport))
                 .with_member_turn_reasoning(self.member_turn_reasoning),

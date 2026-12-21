@@ -142,6 +142,10 @@ them.
 
 ### Fixed
 
+- Live opens now leave restoration of a dormant team member to the
+  team that owns its session. If that session disappears during the
+  open, the host refuses the request instead of creating a second
+  actor without the team's peer connections.
 - Closing a final WorkGraph blocker now records `item_ready` for each
   qualifying direct dependent in the close event. The dependent keeps its
   revision. On an opted-in host, an eligible external close can resume an

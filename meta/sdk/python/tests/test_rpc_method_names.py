@@ -2734,6 +2734,18 @@ async def test_live_method_names_and_identity_param():
 
 
 @pytest.mark.asyncio
+async def test_ordinary_typed_live_open_leaves_transport_to_gateway():
+    from pathlib import Path
+
+    fixture = Path(__file__).parents[3] / "crates/meerkat-meta/tests/fixtures/live_contracts_v1.json"
+    channel = json.loads(fixture.read_text(encoding="utf-8"))["channel_handle"]
+    handle, calls = make_mock_mob_handle({"meta/live/open": channel})
+    opened = await handle.live_open_typed("identity:example")
+    assert opened.transport.transport == "websocket"
+    assert calls == [("meta/live/open", {"identity": "identity:example"})]
+
+
+@pytest.mark.asyncio
 async def test_live_open_typed_serializes_v1_and_returns_handle():
     from meerkat_meta.live import LiveExecutionIdentityV1
 
@@ -2783,12 +2795,28 @@ async def test_live_open_typed_serializes_v1_and_returns_handle():
         "meta/live/open",
         {
             "identity": "identity:robot",
+            "transport": "webrtc",
             "execution_identity": {
                 "version": "v1",
                 "profile_id": "example.device.open-room.v1",
             },
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["websocket", "", None, False])
+async def test_strict_live_open_refuses_invalid_transport_before_rpc(transport):
+    from meerkat_meta.live import LiveExecutionIdentityV1
+
+    handle, calls = make_mock_mob_handle()
+    with pytest.raises(ValueError, match="transport"):
+        await handle.live_open_typed(
+            "identity:robot",
+            LiveExecutionIdentityV1(profile_id="example.device.open-room.v1"),
+            transport=transport,
+        )
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -2893,8 +2921,19 @@ async def test_live_webrtc_answer_uses_bootstrap_method_shape():
 
 
 @pytest.mark.asyncio
+async def test_live_connect_without_profile_cannot_fall_back_to_ordinary_live():
+    handle, calls = make_mock_mob_handle()
+    with pytest.raises(ValueError, match="execution_identity"):
+        await handle.live_connect("identity:robot", None, AsyncMock())
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_live_connect_orders_owner_readiness_answer_and_activation():
-    from meerkat_meta.live import LiveExecutionIdentityV1
+    from meerkat_meta.live import (
+        LiveExecutionIdentityV1,
+        OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
+    )
 
     events: list[str] = []
 
@@ -2919,13 +2958,13 @@ async def test_live_connect_orders_owner_readiness_answer_and_activation():
             "loaded_modules": [],
             "feature_capabilities": [
                 "live.execution_identity.v1",
-                "live.execution.function_bridge.v1",
+                "live.execution.client_context.v1",
             ],
         },
         "meta/live/open": {
             "channel_id": "chan-1",
             "target_identity": "identity:robot",
-            "execution_mode": "function_bridge",
+            "execution_mode": "client_context",
             "pending_receipt": "pending-receipt",
             "transport": {
                 "transport": "webrtc",
@@ -2955,7 +2994,7 @@ async def test_live_connect_orders_owner_readiness_answer_and_activation():
             "handle": {
                 "channel_id": "chan-1",
                 "target_identity": "identity:robot",
-                "execution_mode": "function_bridge",
+                "execution_mode": "client_context",
                 "activation_receipt": "active-receipt",
             },
         },
@@ -2965,7 +3004,7 @@ async def test_live_connect_orders_owner_readiness_answer_and_activation():
     active = await handle.live_connect(
         "identity:robot",
         LiveExecutionIdentityV1(
-            profile_id="example.device.open-room.v1",
+            profile_id=OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
         ),
         Owner(),
         activation_poll_interval=0,
@@ -2985,6 +3024,14 @@ async def test_live_connect_orders_owner_readiness_answer_and_activation():
         "live/webrtc/answer",
         "meta/live/status",
     ]
+    assert calls[1][1] == {
+        "identity": "identity:robot",
+        "transport": "webrtc",
+        "execution_identity": {
+            "version": "v1",
+            "profile_id": OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
+        },
+    }
     assert calls[2][1] == {
         "identity": "identity:robot",
         "channel_id": "chan-1",
@@ -3080,9 +3127,11 @@ async def test_live_connect_aborts_and_closes_pending_channel_when_owner_is_revo
                 profile_id="example.device.open-room.v1",
             ),
             Owner(),
+            transport="webrtc",
             activation_poll_interval=0,
         )
 
+    assert calls[1][1]["transport"] == "webrtc"
     assert events == ["prepare", "answer", "abort"]
     assert [method for method, _ in calls] == [
         "meta/capabilities",

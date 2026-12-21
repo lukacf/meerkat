@@ -4,7 +4,7 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,7 @@ import {
   ToolCaller,
   CapabilityUnavailableError,
   NotConnectedError,
+  OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
   RpcError,
   TransportError,
   ContractMismatchError,
@@ -4603,6 +4604,16 @@ describe("MobHandle live methods", () => {
     });
   });
 
+  it("leaves the ordinary typed open transport to the gateway", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const fixture = new URL("../../../crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", import.meta.url);
+    const channel = JSON.parse(readFileSync(fixture, "utf8")).channel_handle;
+    setResponse(() => channel);
+    const opened = await handle.liveOpenTyped("identity:example");
+    assert.equal(opened.transport.transport, "websocket");
+    assert.deepEqual(calls, [{ method: "meta/live/open", params: { identity: "identity:example" } }]);
+  });
+
   it("serializes v1 execution identity and returns a typed handle", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse((method) => method === "meta/capabilities" ? {
@@ -4642,11 +4653,42 @@ describe("MobHandle live methods", () => {
     assert.equal(calls[0].method, "meta/capabilities");
     assert.deepEqual(calls[1].params, {
       identity: "identity:robot",
+      transport: "webrtc",
       execution_identity: {
         version: "v1",
         profile_id: "example.device.open-room.v1",
       },
     });
+  });
+
+  it("refuses to redirect a strict open through options before any RPC", async () => {
+    const { handle, calls } = createMockRuntime();
+    for (const identity of ["identity:other", "", null, undefined]) {
+      await assert.rejects(
+        handle.liveOpenTyped(
+          "identity:robot",
+          { profileId: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID },
+          { identity },
+        ),
+        /target identity/,
+      );
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  it("rejects invalid strict transports before any RPC", async () => {
+    const { handle, calls } = createMockRuntime();
+    for (const transport of ["websocket", "", null, false, undefined]) {
+      await assert.rejects(
+        handle.liveOpenTyped(
+          "identity:robot",
+          { profileId: "example.device.open-room.v1" },
+          { transport },
+        ),
+        /transport/,
+      );
+    }
+    assert.deepEqual(calls, []);
   });
 
   it("refuses execution identity before opening against an old gateway", async () => {
@@ -4745,6 +4787,21 @@ describe("MobHandle live methods", () => {
     });
   });
 
+  it("never falls back to an ordinary open when liveConnect lacks a profile", async () => {
+    const { handle, calls } = createMockRuntime();
+    await assert.rejects(
+      // @ts-expect-error JavaScript callers may omit the required profile.
+      handle.liveConnect("identity:robot", undefined, {
+        async prepare() { return "offer"; },
+        async acceptAnswer() {},
+        async activate() {},
+        async abort() {},
+      }),
+      /executionIdentity/,
+    );
+    assert.deepEqual(calls, []);
+  });
+
   it("connects only after owner readiness, answer, and active authority", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     const events: string[] = [];
@@ -4755,13 +4812,13 @@ describe("MobHandle live methods", () => {
         loaded_modules: [],
         feature_capabilities: [
           "live.execution_identity.v1",
-          "live.execution.function_bridge.v1",
+          "live.execution.client_context.v1",
         ],
       };
       if (method === "meta/live/open") return {
         channel_id: "chan-1",
         target_identity: "identity:robot",
-        execution_mode: "function_bridge",
+        execution_mode: "client_context",
         pending_receipt: "pending-receipt",
         transport: {
           transport: "webrtc",
@@ -4791,7 +4848,7 @@ describe("MobHandle live methods", () => {
         handle: {
           channel_id: "chan-1",
           target_identity: "identity:robot",
-          execution_mode: "function_bridge",
+          execution_mode: "client_context",
           activation_receipt: "active-receipt",
         },
       };
@@ -4804,7 +4861,7 @@ describe("MobHandle live methods", () => {
     const active = await handle.liveConnect(
       "identity:robot",
       {
-        profileId: "example.device.open-room.v1",
+        profileId: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
       },
       {
         async prepare(pending) {
@@ -4839,6 +4896,14 @@ describe("MobHandle live methods", () => {
       "live/webrtc/answer",
       "meta/live/status",
     ]);
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:robot",
+      transport: "webrtc",
+      execution_identity: {
+        version: "v1",
+        profile_id: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
+      },
+    });
     assert.deepEqual(calls[2].params, {
       identity: "identity:robot",
       channel_id: "chan-1",
@@ -4867,6 +4932,7 @@ describe("MobHandle live methods", () => {
   it("aborts and closes the pending channel when owner authority is revoked", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     const events: string[] = [];
+    const options = { activationPollIntervalMs: 0, transport: "webrtc", identity: "identity:robot" };
     setResponse((method) => {
       if (method === "meta/capabilities") return {
         contract_version: "0.6.0",
@@ -4931,11 +4997,13 @@ describe("MobHandle live methods", () => {
             events.push("abort");
           },
         },
-        { activationPollIntervalMs: 0 },
+        options,
       ),
       /revoked before activation/,
     );
 
+    assert.equal(calls[1].params?.identity, "identity:robot");
+    assert.equal(calls[1].params?.transport, "webrtc");
     assert.deepEqual(events, ["prepare", "answer", "abort"]);
     assert.deepEqual(calls.map((call) => call.method), [
       "meta/capabilities",

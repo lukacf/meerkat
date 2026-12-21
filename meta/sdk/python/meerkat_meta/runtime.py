@@ -7826,13 +7826,17 @@ class MobHandle:
         """Open a live channel and return the strict typed channel handle.
 
         ``execution_identity`` is serialized through the versioned v1
-        envelope. Legacy gateways remain readable for ordinary live opens by
+        envelope. This route requires WebRTC and sets ``transport="webrtc"``
+        when omitted. Ordinary opens keep the gateway transport default.
+        Legacy gateways remain readable for ordinary live opens by
         projecting the already-authorized caller target into an absent
         ``target_identity`` response field.
         """
         params: dict[str, Any] = {"identity": identity, **kwargs}
         advertised_feature_capabilities: list[str] | None = None
         if execution_identity is not None:
+            if params.setdefault("transport", "webrtc") != "webrtc":
+                raise ValueError("experimental live/open requires transport='webrtc'")
             forbidden = {
                 "mode",
                 "execution_mode",
@@ -7985,22 +7989,27 @@ class MobHandle:
         execution_identity: LiveExecutionIdentityV1,
         playback_owner: LivePlaybackOwner,
         *,
+        transport: str = "webrtc",
         activation_poll_interval: float = 0.05,
         activation_attempts: int = 200,
         **kwargs: Any,
     ) -> ActiveLiveChannelConnection:
-        """Open and activate one experimental channel in custody order.
+        """Open and activate one experimental WebRTC channel in custody order.
 
         The method returns only after generated active authority exists and the
         local playback owner has been told it may release gated media.
         """
+        if execution_identity is None:
+            raise ValueError("live_connect requires an execution_identity")
         if activation_poll_interval < 0:
             raise ValueError("activation_poll_interval must be non-negative")
         if activation_attempts <= 0:
             raise ValueError("activation_attempts must be positive")
         pending: PendingLiveChannelHandle | None = None
         try:
-            opened = await self.live_open_typed(identity, execution_identity, **kwargs)
+            opened = await self.live_open_typed(
+                identity, execution_identity, transport=transport, **kwargs
+            )
             if not isinstance(opened, PendingLiveChannelHandle):
                 raise ValueError("experimental live/open did not return a pending handle")
             pending = opened

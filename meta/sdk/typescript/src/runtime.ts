@@ -7784,14 +7784,28 @@ export class MobHandle {
     return asWireRecord(raw);
   }
 
-  /** Open a live channel and parse the strict typed channel handle. */
+  /**
+   * Execution identity opens require WebRTC and select it when omitted.
+   * Ordinary opens keep the gateway transport default.
+   */
   async liveOpenTyped(
     identity: string,
     executionIdentity?: LiveExecutionIdentityV1,
     options?: Record<string, unknown>,
   ): Promise<LiveChannelHandle | PendingLiveChannelHandle> {
     let advertisedFeatureCapabilities: readonly string[] = [];
+    const params: Record<string, unknown> = {
+      identity,
+      ...(options ?? {}),
+    };
     if (executionIdentity !== undefined) {
+      if (params.identity !== identity) {
+        throw new TypeError("experimental live/open cannot override the target identity");
+      }
+      if ("transport" in params && params.transport !== "webrtc") {
+        throw new TypeError("experimental live/open requires transport='webrtc'");
+      }
+      params.transport = "webrtc";
       const forbidden = [
         "mode",
         "execution_mode",
@@ -7816,21 +7830,18 @@ export class MobHandle {
         "instructions",
         "member_id",
         "session_id",
-      ].find((field) => Object.prototype.hasOwnProperty.call(options ?? {}, field));
+      ].find((field) => Object.prototype.hasOwnProperty.call(params, field));
       if (forbidden !== undefined) {
         throw new TypeError(`experimental live/open does not accept ${forbidden}`);
       }
-    }
-    if (
-      executionIdentity !== undefined &&
-      (Object.prototype.hasOwnProperty.call(options ?? {}, "model") ||
-        Object.prototype.hasOwnProperty.call(options ?? {}, "provider"))
-    ) {
-      throw new TypeError(
-        "executionIdentity conflicts with legacy top-level model/provider",
-      );
-    }
-    if (executionIdentity !== undefined) {
+      if (
+        Object.prototype.hasOwnProperty.call(params, "model") ||
+        Object.prototype.hasOwnProperty.call(params, "provider")
+      ) {
+        throw new TypeError(
+          "executionIdentity conflicts with legacy top-level model/provider",
+        );
+      }
       const capabilities = await this.capabilities();
       advertisedFeatureCapabilities = capabilities.featureCapabilities;
       if (!supportsLiveExecutionIdentityV1(capabilities)) {
@@ -7841,12 +7852,6 @@ export class MobHandle {
           { capability: LIVE_EXECUTION_IDENTITY_V1 },
         );
       }
-    }
-    const params: Record<string, unknown> = {
-      identity,
-      ...(options ?? {}),
-    };
-    if (executionIdentity !== undefined) {
       Object.assign(
         params,
         liveOpenExecutionIdentityParams(executionIdentity),
@@ -7957,6 +7962,7 @@ export class MobHandle {
     return status;
   }
 
+  /** Connect over WebRTC. An explicit transport must be "webrtc". */
   async liveConnect(
     identity: string,
     executionIdentity: LiveExecutionIdentityV1,
@@ -7966,6 +7972,9 @@ export class MobHandle {
       readonly activationAttempts?: number;
     },
   ): Promise<ActiveLiveChannelConnection> {
+    if (executionIdentity === undefined || executionIdentity === null) {
+      throw new TypeError("liveConnect requires an executionIdentity");
+    }
     const activationPollIntervalMs = options?.activationPollIntervalMs ?? 50;
     const activationAttempts = options?.activationAttempts ?? 200;
     if (!Number.isFinite(activationPollIntervalMs) || activationPollIntervalMs < 0) {

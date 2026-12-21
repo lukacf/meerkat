@@ -1,10 +1,9 @@
 //! Thinking-block binding (Anthropic "preserved thinking"), driven against a
 //! mock Messages endpoint that enforces the documented rules for an account
-//! created on or after 2026-08-31, which Claude Fable 5.2, Mythos 5.2 and
-//! Mythos 5.1 apply to every account, whatever its age.
+//! created on or after 2026-08-31. Opus and Sonnet 5.6 check the prefix
+//! by default, including on accounts where the 5.5 models did not.
 //!
-//! Claude Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5
-//! and Haiku 5.5 accept a replayed thinking block only while the top-level
+//! The mock accepts a replayed thinking block only while the top-level
 //! `system`, the `tools` and every earlier message are unchanged; on such an
 //! account a changed prefix is a 400 unless the request sets
 //! `thinking.block_binding.prefix_mismatch_behavior: "drop_block"`. That field
@@ -48,6 +47,8 @@ const PREFIX_CHECKED: &[&str] = &[
     "claude-mythos-5-2",
     "claude-fable-5-1",
     "claude-mythos-5-1",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -57,6 +58,8 @@ const PREFIX_CHECKED: &[&str] = &[
 const CATALOGUED_PREFIX_CHECKED: &[&str] = &[
     "claude-fable-5-2",
     "claude-fable-5-1",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",

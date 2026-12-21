@@ -218,7 +218,7 @@ function observeTool(call: Call, tool: ToolObservation, at: number): void {
   }
 }
 
-// Standard reference prices checked 15 Dec 2026.
+// OpenAI Standard reference prices checked 15 Dec 2026.
 // https://developers.openai.com/api/docs/pricing
 // https://developers.openai.com/api/docs/guides/prompt-caching
 // Integer nanodollars per token. Match exact IDs so a newer model cannot
@@ -230,11 +230,14 @@ const OPENAI_STANDARD = new Map([
   ["gpt-6-luna", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 250 }],
 ]);
 
+// Claude Standard reference prices checked 21 Dec 2026.
 // https://platform.claude.com/docs/en/about-claude/pricing
 // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 const CLAUDE_STANDARD = new Map([
   ["claude-fable-5-2", { input: 8000, cached: 200, output: 40000, shortWrite: 10000, longWrite: 16000 }],
+  ["claude-opus-5-6", { input: 4000, cached: 200, output: 20000, shortWrite: 5000, longWrite: 8000 }],
   ["claude-opus-5-5", { input: 4000, cached: 200, output: 20000, shortWrite: 5000, longWrite: 8000 }],
+  ["claude-sonnet-5-6", { input: 2000, cached: 100, output: 10000, shortWrite: 2500, longWrite: 4000 }],
   ["claude-sonnet-5-5", { input: 2000, cached: 100, output: 10000, shortWrite: 2500, longWrite: 4000 }],
   ["claude-haiku-5-5", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 200 }],
   ["claude-opus-4-8", { input: 5000, cached: 500, output: 25000, shortWrite: 6250, longWrite: 10000 }],

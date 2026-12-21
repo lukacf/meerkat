@@ -12,7 +12,9 @@ mod anthropic;
 mod gemini;
 mod openai;
 
-pub use anthropic::ANTHROPIC_THINKING_BINDING_CONTROLS_BETA;
+pub use anthropic::{
+    ANTHROPIC_THINKING_BINDING_CONTROLS_BETA, anthropic_requires_final_text_block,
+};
 
 use meerkat_core::Provider;
 use meerkat_core::model_profile::capabilities::ModelCapabilities;

@@ -1,9 +1,7 @@
 //! Typed tool choice lowered to Anthropic's `tool_choice`. `Auto` keeps
 //! today's bytes. A forced choice is refused locally under explicit thinking
-//! and on models proven to reject it (Claude Opus 5.5: live 400 "not
-//! supported for this model"; Claude Sonnet 5.5, Claude Fable 5.1 and Claude
-//! Fable 5.2: documented 400); elsewhere it is sent, and the provider's own
-//! rejection maps to the same typed error.
+//! and on models proven to reject it. Elsewhere it is sent, and the
+//! provider's own rejection maps to the same typed error.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -84,6 +82,8 @@ fn every_choice_lowers_to_its_native_value_on_a_forceable_model() {
 #[test]
 fn forced_choice_is_refused_only_on_models_proven_to_reject_it() {
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-1",
@@ -119,6 +119,9 @@ fn catalog_facts_match_the_live_probes() {
         meerkat_models::capabilities_for(Provider::Anthropic, model)
             .map(|caps| caps.supports_forced_tool_choice)
     };
+    // Both 5.6 models returned 400 for `any` and named tools on 2026-12-21.
+    assert_eq!(forced("claude-opus-5-6"), Some(false));
+    assert_eq!(forced("claude-sonnet-5-6"), Some(false));
     assert_eq!(forced("claude-opus-5-5"), Some(false));
     // Documented: forced tool use is not supported on Sonnet 5.5.
     assert_eq!(forced("claude-sonnet-5-5"), Some(false));
@@ -297,6 +300,8 @@ fn forced_choice_with_disabled_thinking_on_a_model_that_refuses_it_is_the_thinki
     // The model refuses `disabled`, so the request fails on that, typed and
     // before any body exists: the forced choice is never judged or sent.
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-1",

@@ -126,7 +126,8 @@ JSON-RPC `turn/start` (SDK `Session.turn`) accepts:
   that turn boundary (since 0.8.11). It does not replace earlier System
   messages. From the second turn on it sits mid-conversation, which only
   models with `supports_mid_conversation_system_messages` accept:
-  claude-fable-5-2, claude-fable-5-1, claude-fable-5, claude-opus-5-5,
+  claude-opus-5-6, claude-sonnet-5-6, claude-fable-5-2, claude-fable-5-1,
+  claude-fable-5, claude-opus-5-5,
   claude-opus-5, claude-opus-4-8, claude-sonnet-5-5, claude-haiku-5-5
   (0.9.1), and OpenAI
   API models except

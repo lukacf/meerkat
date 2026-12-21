@@ -116,6 +116,11 @@ them.
 
 ### Added
 
+- Select Claude Opus 5.6 (`claude-opus-5-6`) or Sonnet 5.6
+  (`claude-sonnet-5-6`) on the Claude API. Both use adaptive thinking.
+  Choose an effort from `low` to `max`. The Anthropic default stays on
+  Opus 5.5. Meerkat discards failed schema attempts and reads structured
+  output from the final text block.
 - Inspect a WorkGraph decision by ID or check which rulings apply today.
   Pass `ruling_id` or `topic` to `workgraph_register_read`. Rust, Python
   and TypeScript can trace a ruling back to its linked proposal and

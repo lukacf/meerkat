@@ -472,6 +472,85 @@ fn claude_opus_5_remains_cataloged_without_owning_the_anthropic_default() {
 }
 
 #[test]
+fn anthropic_final_block_handling_requires_a_known_later_model() {
+    use meerkat_models::capabilities::anthropic_requires_final_text_block;
+    for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        assert!(anthropic_requires_final_text_block(id), "{id}");
+    }
+    for id in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-opus-5-6-proxy",
+        "claude-sonnet-5-7",
+    ] {
+        assert!(!anthropic_requires_final_text_block(id), "{id}");
+    }
+}
+
+#[test]
+fn claude_opus_and_sonnet_5_6_are_selectable_without_changing_defaults() {
+    for (id, name, family, timeout) in [
+        ("claude-opus-5-6", "Claude Opus 5.6", "claude-opus-5", 300),
+        (
+            "claude-sonnet-5-6",
+            "Claude Sonnet 5.6",
+            "claude-sonnet-5",
+            120,
+        ),
+    ] {
+        let entry = entry_for(Provider::Anthropic, id).unwrap_or_else(|| panic!("{id} entry"));
+        assert_eq!(entry.display_name, name);
+        assert_eq!(entry.tier, ModelTier::Recommended, "{id}");
+        assert_eq!(
+            entry.release_stage,
+            meerkat_core::ModelReleaseStage::Stable,
+            "{id}"
+        );
+        assert_eq!(entry.context_window, Some(1_000_000), "{id}");
+        assert_eq!(entry.max_output_tokens, Some(128_000), "{id}");
+        assert!(
+            allowed_models(Provider::Anthropic).any(|model| model == id),
+            "{id}"
+        );
+        assert_eq!(infer_provider(id), Some(Provider::Anthropic), "{id}");
+
+        let caps = capabilities_for(Provider::Anthropic, id).unwrap_or_else(|| panic!("{id} row"));
+        assert_eq!(caps.model_family, family);
+        assert_eq!(caps.call_timeout_secs, Some(timeout), "{id}");
+        assert!(caps.context_window_beta.is_none(), "{id}");
+        assert!(
+            caps.max_output_tokens_beta.is_none(),
+            "{id} has no 300k batch output"
+        );
+        assert!(caps.vision && caps.image_tool_results, "{id}");
+        assert!(
+            !caps.inline_video && !caps.realtime && !caps.image_generation,
+            "{id}"
+        );
+        assert!(caps.supports_web_search, "{id}");
+        assert!(caps.supports_mid_conversation_system_messages, "{id}");
+        assert!(caps.supports_inference_geo, "{id}");
+        assert!(
+            caps.supports_compaction && caps.supports_structured_output,
+            "{id}"
+        );
+        assert!(
+            !caps.supports_temperature && !caps.supports_top_p && !caps.supports_top_k,
+            "{id}"
+        );
+        assert!(!caps.supports_thinking_budget_legacy, "{id}");
+        assert_eq!(
+            caps.thinking,
+            ThinkingSupport::AnthropicAdaptiveOnly,
+            "{id}"
+        );
+    }
+    assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
+}
+
+#[test]
 fn claude_opus_5_5_is_cataloged_and_owns_the_anthropic_default() {
     let entry = entry_for(Provider::Anthropic, "claude-opus-5-5")
         .expect("claude-opus-5-5 must be in catalog");
@@ -694,10 +773,12 @@ fn anthropic_disabled_thinking_rows_follow_the_per_model_thinking_table() {
         ("claude-fable-5-2", Refused),
         ("claude-fable-5-1", Refused),
         ("claude-fable-5", Refused),
+        ("claude-opus-5-6", Refused),
         ("claude-opus-5-5", Refused),
         ("claude-opus-5", AtOrBelowHighEffort),
         ("claude-opus-4-8", AnyEffort),
         ("claude-opus-4-7", AnyEffort),
+        ("claude-sonnet-5-6", Refused),
         ("claude-sonnet-5-5", Refused),
         ("claude-sonnet-5", AnyEffort),
         ("claude-sonnet-4-6", AnyEffort),
@@ -740,10 +821,9 @@ enum OmittedThinking {
 
 /// The thinking-binding beta (`thinking.block_binding`) sits on exactly the
 /// catalogued models that check replayed thinking blocks against their
-/// request prefix (the preserved-thinking page's supported models: Claude
-/// Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5 and
-/// Haiku 5.5; Fable 5.2, Mythos 5.2 and Mythos 5.1 check on every account,
-/// and the two Mythos models are not catalog rows;
+/// request prefix (including Opus 5.6 and Sonnet 5.6, which check by default,
+/// and excluding the two Mythos models, which have no catalog rows,
+/// per the preserved-thinking guide at
 /// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 /// The client names adaptive beside the control when `thinking` is omitted,
 /// so every such row must be documented thinking-on by default ("Omit the
@@ -759,7 +839,9 @@ fn thinking_binding_rows_are_the_prefix_checked_models_that_think_by_default() {
         "claude-mythos-5-2",
         "claude-fable-5-1",
         "claude-mythos-5-1",
+        "claude-opus-5-6",
         "claude-opus-5-5",
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
     ];
@@ -767,10 +849,12 @@ fn thinking_binding_rows_are_the_prefix_checked_models_that_think_by_default() {
         ("claude-fable-5-2", AlwaysOn),
         ("claude-fable-5-1", AlwaysOn),
         ("claude-fable-5", AlwaysOn),
+        ("claude-opus-5-6", AlwaysOn),
         ("claude-opus-5-5", AlwaysOn),
         ("claude-opus-5", On),
         ("claude-opus-4-8", Off),
         ("claude-opus-4-7", Off),
+        ("claude-sonnet-5-6", AlwaysOn),
         ("claude-sonnet-5-5", On),
         ("claude-sonnet-5", On),
         ("claude-sonnet-4-6", Off),
@@ -840,8 +924,8 @@ fn thinking_binding_rows_are_the_prefix_checked_models_that_think_by_default() {
 }
 
 /// Forced tool choice (`tool_choice` `any` or a named tool) per Anthropic
-/// row. Anthropic answers 400 to it on Claude Opus 5.5, Sonnet 5.5, Fable 5.2,
-/// Mythos 5.2, Fable 5.1 and Mythos 5.1: "Forced tool use not supported"
+/// row. Live checks on 2026-12-21 confirmed 400 responses for both settings
+/// on Opus 5.6 and Sonnet 5.6. Earlier models follow "Forced tool use not supported"
 /// (https://platform.claude.com/docs/en/api/errors), the "Forcing tool
 /// use" table (https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)
 /// and, for Fable 5.2 and Mythos 5.2, "Forced tool use isn't supported"
@@ -853,7 +937,9 @@ fn thinking_binding_rows_are_the_prefix_checked_models_that_think_by_default() {
 fn forced_tool_choice_refusals_are_the_documented_models() {
     use std::collections::BTreeSet;
     const DOCUMENTED_REFUSALS: &[&str] = &[
+        "claude-opus-5-6",
         "claude-opus-5-5",
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "claude-fable-5-2",
         "claude-mythos-5-2",
@@ -3093,35 +3179,34 @@ mod schema {
         assert_eq!(thinking_type, &serde_json::json!(["adaptive"]));
     }
 
-    /// The params schema of Claude Fable 5.2 admits only adaptive thinking
-    /// and the five effort levels, with no legacy budget and no `top_k`.
     #[test]
-    fn fable_5_2_schema_is_adaptive_only_with_the_full_effort_ladder() {
-        let caps =
-            capabilities_for(Provider::Anthropic, "claude-fable-5-2").expect("fable 5.2 row");
-        let schema = build_params_schema(caps);
-        let keys = property_keys(&schema);
-        for absent in ["thinking_budget", "top_k"] {
-            assert!(
-                !keys.contains(absent),
-                "fable 5.2 must not advertise {absent}"
+    fn fable_5_2_opus_5_6_and_sonnet_5_6_schemas_allow_only_adaptive_with_all_efforts() {
+        for id in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"] {
+            let caps =
+                capabilities_for(Provider::Anthropic, id).unwrap_or_else(|| panic!("{id} row"));
+            let schema = build_params_schema(caps);
+            let keys = property_keys(&schema);
+            for absent in ["thinking_budget", "top_k"] {
+                assert!(!keys.contains(absent), "{id} must not advertise {absent}");
+            }
+            for present in ["thinking", "effort", "inference_geo", "compaction"] {
+                assert!(keys.contains(present), "{id} must advertise {present}");
+            }
+            let efforts = enum_values_for(&schema, "effort").expect("effort enum");
+            assert_eq!(
+                efforts,
+                ["low", "medium", "high", "xhigh", "max"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<std::collections::BTreeSet<String>>(),
+                "{id}"
+            );
+            assert_eq!(
+                schema["properties"]["thinking"]["properties"]["type"]["enum"],
+                serde_json::json!(["adaptive"]),
+                "{id}"
             );
         }
-        for present in ["thinking", "effort", "inference_geo", "compaction"] {
-            assert!(keys.contains(present), "fable 5.2 must advertise {present}");
-        }
-        let efforts = enum_values_for(&schema, "effort").expect("effort enum");
-        assert_eq!(
-            efforts,
-            ["low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<std::collections::BTreeSet<String>>()
-        );
-        assert_eq!(
-            schema["properties"]["thinking"]["properties"]["type"]["enum"],
-            serde_json::json!(["adaptive"])
-        );
     }
 
     #[test]

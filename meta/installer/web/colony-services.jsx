@@ -3,7 +3,7 @@ import {
   approvalCommand, approvalText, checkPreview, currentInstallation, endpointHost, hostedSource, matchesOptionalReads,
   matchesInputs, packageAllowed, prepareReads, publicResultLimit, registryKeyword, requiredArgumentRows, validRegistryLead,
   validRegistryPackage, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
-  hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
+  studioUsage, hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
 import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
 import { PackageRead, RegistryPackage } from "./colony-package.jsx";
@@ -526,6 +526,7 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
     </div>}
     <Field label="Source" value={draft.source} onChange={choose}>
       <option value="">{optional && !live && !services.addition?.extension ? "Leave unconfigured" : "Choose a source…"}</option>
+      {!optional && !live && studioUsage(services, scope) && <option value="studio">Game studio usage</option>}
       {services.hosted?.map(({ hosted: { identity, strategy } }, i) =>
         <option key={i} value={`hosted:${i}`}>{identity.publisher}/{identity.name} {identity.version} · {strategy}</option>)}
       <option value="oauth">MCP service with sign-in</option>
@@ -549,6 +550,12 @@ function Source({ scope, services, draft, replace, optional, selected, registryL
           value={draft.text ?? ""} onChange={event => change({ text: event.target.value })} />
       </label>
     </>}
+    {!optional && !live && kind && kind !== "studio" && studioUsage(services, scope) &&
+      <p role="alert">Choose Game studio usage to enable automatic publishing after deployment.
+        Approving a different source here can require a new project to change it.</p>}
+    {kind === "studio" && <p>The producer and its model can read the host’s aggregate game visits,
+      replays, experiment results and the selected game’s source from a report up to seven days old. You approve publishing
+      and the player link separately after deployment.</p>}
     {kind === "report" && <>
       <p>Every fresh version is readable. Choose a trusted private JSON file up to 64 KiB with permissions
         0600 in your own private directory with permissions 0700.</p>
@@ -695,6 +702,9 @@ function ReviewedSources({ rows, services }) {
     <strong>{row.member} · {row.resource}</strong>
     <p>{row.operation} · {row.purpose} · Tool <code>{row.tool}</code></p>
     {row.data && <><p>Fixed excerpt</p><pre>{row.data.text}</pre></>}
+    {studioUsage(services, row) && row.path === services.studio_report_path &&
+      <p>Game studio usage · The producer and its model can read aggregate play counts and the selected game’s source.
+        This approval covers the read only.</p>}
     {row.path && <p>Live report · <code>{row.path}</code> · Maximum age {row.max_age_seconds} seconds</p>}
     {row.receipt_sha256 && <>
       <p>Installed Node MCPB package · <code>{row.raw_operation}</code></p>
@@ -881,6 +891,7 @@ export function ColonyServices(props) {
   const { epoch, extension, retry_sha256 } = props.services.addition ?? {};
   // A catalog change retires any draft or review referencing its old pins and addresses.
   const key = JSON.stringify([epoch, extension && scopeKey(extension), extension?.server, retry_sha256,
+    props.services.allow_studio, props.services.studio_report_path,
     props.services.hosted, props.services.allow_packages, props.services.allow_package_listing === true]);
   // An explicit choice can carry a search suggestion across the host's
   // transition into source setup. Drafts and approvals never cross it.

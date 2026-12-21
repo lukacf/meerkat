@@ -69,7 +69,10 @@ fn summary(review: &Review, id: &RunId, run: &MobRun) -> Option<Value> {
     // Never put workflow inputs, outputs, or raw failure details in controls.
     let mut row = json!({"run_id":run.run_id, "flow":run.flow_id, "status":status,
         "created_at":run.created_at, "completed_at":run.completed_at, "steps":steps});
-    if crate::operator::Workflows::reserved_inputs(&run.activation_params) {
+    if crate::operator::Workflows::reserved_inputs(
+        &run.activation_params,
+        review.studio_flow(run.flow_id.as_str()),
+    ) {
         row["copy_inputs"] = json!(false);
     }
     Some(row)
@@ -162,7 +165,7 @@ impl InputSelection {
         // params here. Bindings and any schedule key are separate. Recheck
         // that this exact object can enter a fresh review without changes.
         let params_json = run.activation_params.to_string();
-        let request = review.flows.activation(&self.flow, &params_json)?;
+        let request = review.activation(&self.flow, &params_json)?;
         if request["params"] != run.activation_params {
             return None;
         }

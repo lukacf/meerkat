@@ -98,3 +98,14 @@
   border: 1px solid var(--ep-line, var(--line)); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .workbook-preview [data-numeric="true"] { text-align: end; font-variant-numeric: tabular-nums; }
+
+.colony-setup .studio-heading { scroll-margin-block-start: 7rem; }
+.colony-setup .studio-controls .field > span { color: var(--setup-ink); }
+.colony-setup .studio-controls legend { padding: 0; margin-top: 8px; font-weight: 600; }
+.colony-setup .studio-player {
+  color: var(--setup-accent-dark);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-weight: 600;
+  padding-block: 8px;
+}

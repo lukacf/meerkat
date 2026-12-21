@@ -1024,6 +1024,12 @@ class ArchitectService:
                     "a focused topic alone does not satisfy this first read.")}
 
     async def read_design_reference(self, args):
+        if args.get("topic") == "game_studio":
+            if not self.guide_context or not self.guide_context.get("local_colony_browser"):
+                raise ValueError("Game studio automation needs the local browser colony host.")
+            from .game_studio import studio_blueprint
+            return {"example_blueprint": studio_blueprint().model_dump(mode="json", exclude_defaults=True),
+                    "scope": "Adapt to the current brief. This reference grants no access or deployment approval."}
         result = design_reference(args.get("topic", "all"))
         if "comms" in result["sections"]:
             result["sections"]["comms"] = CURRENT_COMMS_PROTOCOL
@@ -1468,7 +1474,7 @@ class ArchitectService:
                             service.startup_callback_progress["build_profiles"]["visualizer"] = "returned"
                             return
                         draft.register_tool("inspect_blueprint", service.inspect, description="Read the complete current blueprint, brief and guided context without schemas or the model catalogue by default. Set include_schema:true for exact authoring contracts or include_model_choices:true for the full current native model catalogue. Model choices also remain in read_design_reference topic:all or capabilities.", input_schema=_schema({"include_schema": {"type": "boolean"}, "include_model_choices": {"type": "boolean"}}))
-                        draft.register_tool("read_design_reference", service.read_design_reference, description="Read source-grounded MobKit design principles, home-automation host and console application patterns, comms protocol, exact compiler limits, and current pinned native model choices with separately labelled compiler supplements. Read all before designing; unknown catalog availability does not prove provider access.", input_schema=_schema({"topic": {"type": "string", "enum": ["all", "foundations", "patterns", "capabilities", "comms"]}}))
+                        draft.register_tool("read_design_reference", service.read_design_reference, description="Read source-grounded MobKit design principles, home-automation host and console application patterns, comms protocol, exact compiler limits, and current pinned native model choices with separately labelled compiler supplements. Read all before designing. The game_studio topic supplies a local browser example. Unknown catalog availability does not prove provider access.", input_schema=_schema({"topic": {"type": "string", "enum": ["all", "foundations", "patterns", "capabilities", "comms", "game_studio"]}}))
                         draft.register_tool("search_mcp_registry", service.search_registry, description="Search the official online MCP Registry and retrieve actual connection configurations and provenance.", input_schema=_schema({"query": {"type": "string", "minLength": 1, "maxLength": 200}}, ["query"]))
                         draft.register_tool("inspect_mcp_capabilities", service.inspect_capabilities, description="Read exact tool names and descriptions from a retrieved connection's publisher documentation. No credentials, package installation or server execution. Returns capability evidence and the updated connection. Use path/ref to select another documented source file.", input_schema=_schema({"connection_id": {"type": "string"}, "path": {"type": "string"}, "ref": {"type": "string"}}, ["connection_id"]))
                         if service.toolkit_setup.status()['available']:

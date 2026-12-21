@@ -623,8 +623,8 @@ test("an explicit confirmation consumes the host review once and refreshes grant
 
 const dailyForm = '[aria-label="Daily schedules"]';
 const dailyFormat = dailyForm + " label:nth-child(2) select";
-function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = params_json, deployment = "digest") {
-  const workflow = controls.workflows[flow];
+function dailyOffer({ flow, time, timezone, params_json = "{}" }, effective = params_json, deployment = "digest", snapshot = controls) {
+  const workflow = snapshot.workflows[flow];
   const [hour, minute] = time.split(":").map(Number);
   const any = { kind: "any" };
   const trigger = { type: "calendar", timezone, hour: { kind: "values", values: [hour] },
@@ -5236,4 +5236,188 @@ test("write review and receipts must match the host-held proposal, destination, 
   const stale = receiptFor("acknowledged");
   stale.write_receipt.digest = "f".repeat(64);
   assert.equal(writeReceipt(stale, writeOffer.details), null);
+});
+
+const studioId = "2cae529a-580d-45b8-bc76-c167beec50ea";
+const studioBinding = "b".repeat(64);
+const studioPlan = { ...controls, studio: { active: false }, workflows: {
+  prototype: controls.workflows.briefing, improve: controls.workflows.briefing },
+  publications: [{ member: "producer:main", resource: "studio-daily", purpose: "game-release" }],
+  builds: [], builds_complete: true };
+const studioActive = { active: true, id: studioId };
+const studioLimits = { listen: "127.0.0.1:0", max_releases: 8, sample_per_arm: 20, min_lift_bps: 1000 };
+const studioPolicy = { ...studioLimits, binding: studioBinding, expires_unix: 1900000000 };
+const studioOffer = details => ({ review_id: "studio-review", summary: "Check studio settings",
+  details: { deployment: studioBinding, ...details } });
+const startReview = { operation: "studio_start", policy: studioPolicy, days: 1, preview: { games: [], experiments: [] },
+  workflows: studioPlan.workflows, schedules: [], publications: studioPlan.publications };
+const arm = { content_sha256: "d".repeat(64), visits: 12, replays: 3 };
+const trial = { control: arm, candidate: { content_sha256: "e".repeat(64), visits: 10, replays: 5 } };
+const game = { ...arm, game: "game-0123456789abcdef", title: "Pebbles", rollback_sha256: "c".repeat(64), trial };
+const player = { ...studioActive, policy: studioPolicy, url: "http://127.0.0.1:5100/#b7a9e976-68c7-419a-822a-e53923e3b450",
+  games: [game], releases: 2, deliveries: [], experiments: [{ game: game.game, ...trial, outcome: "retained" }] };
+
+test("studio review binds the limits, catalog, approved publications and current schedules", () => {
+  const command = { action: "studio_start", days: 1, ...studioLimits };
+  const schedule = { id: "job", flow: "prototype", revision: 1, phase: "active", current: true, time: "09:00", timezone: "UTC" };
+  const snapshot = { ...studioPlan, schedules: [{ ...schedule, next_due_at_utc: null },
+    { ...schedule, id: "old", current: false }, { ...schedule, id: "other", flow: "briefing" }] };
+  const verify = patch => checkedReview(studioOffer({ ...startReview, schedules: [schedule], ...patch }), command, snapshot);
+  assert.ok(verify({}));
+  for (const change of [{ operation: "studio_stop" }, { deployment: teamSha256 }, { days: 2 }, { publications: [] },
+    { workflows: {} }, { preview: {} }, { schedules: [] }, { schedules: [{ ...schedule, time: "01:00" }] },
+    { preview: { games: [game], experiments: [] } }, { confirm: true }]) assert.throws(() => verify(change));
+  for (const change of [{ listen: "10.0.0.1:5000" }, { max_releases: 64 }, { sample_per_arm: 5 }, { min_lift_bps: 1 },
+    { binding: teamSha256 }, { expires_unix: "never" }]) assert.throws(() => verify({ policy: { ...studioPolicy, ...change } }));
+});
+
+test("studio authorization is explicit, private by default, and separate from daily work", async t => {
+  let snapshot = studioPlan;
+  let offer = startReview;
+  const { calls, click, button, document, edit, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "studio_start") return studioOffer(offer);
+    if (command.action === "confirm") snapshot = { ...snapshot, studio: studioActive };
+    return { message: "Decision received." };
+  });
+  assert.deepEqual(calls, [{ action: "controls" }]);
+  await click("Review studio access");
+  assert.deepEqual(calls.at(-1), { action: "studio_start", days: 1, ...studioLimits });
+  assert.match(text(), /8 releases.*10 percentage points.*20 visits.*producer:main.*studio-daily/s);
+  await click("Cancel");
+  const section = '[aria-label="Game studio"] ';
+  await edit(section + "select", "lan");
+  const address = section + 'input[placeholder="192.168.1.20"]';
+  for (const ip of ["8.8.8.8", "192.168.1.300", "127.0.0.1", "0.0.0.0"]) {
+    await edit(address, ip);
+    assert.ok(button("Review studio access").disabled);
+  }
+  await edit(address, "10.1.2.3");
+  await edit(section + 'input[step="0.01"]', "2.25");
+  const policy = { ...studioPolicy, listen: "10.1.2.3:0", min_lift_bps: 225 };
+  offer = { ...offer, policy, preview: { games: [{ ...game, trial: { ...trial, sample_per_arm: 8, min_lift_bps: 25 } }],
+    experiments: [] } };
+  await click("Review studio access");
+  assert.match(text(), /unfinished trial.*8 visits.*0.25 percentage points/s);
+  assert.ok(!button("Approve and start studio"));
+  await click("Cancel");
+  offer = { ...startReview, policy };
+  await click("Review studio access");
+  assert.deepEqual(calls.at(-1), { action: "studio_start", days: 1, ...studioLimits, listen: policy.listen, min_lift_bps: 225 });
+  assert.match(document.querySelector('[aria-label="Host review"]').textContent, /unencrypted.*2.25 percentage points/s);
+  await click("Approve and start studio");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "studio-review" }, { action: "controls" }]);
+  assert.ok(!calls.some(command => ["studio_status", "daily", "run_once"].includes(command.action)));
+  assert.ok(button("Show player link and metrics") && button("Review studio stop"));
+  await click("Set up daily improve");
+  assert.equal(document.querySelector(dailyForm + " select").value, "improve");
+  assert.equal(document.querySelector(dailyForm + " input[type=time]").value, "17:00");
+  assert.equal(calls.at(-1).action, "controls");
+});
+
+test("studio status keeps the private player link out of automatic controls and every decision", async t => {
+  let status = player;
+  const { calls, click, button, document, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...studioPlan, studio: studioActive };
+    if (command.action === "studio_status") return status;
+    if (command.action === "studio_stop") return studioOffer({ operation: command.action, id: studioId });
+    if (command.action === "studio_rollback") return studioOffer({ operation: command.action, id: studioId, game: game.game,
+      current: command.current, restore: status.games[0].trial ? game.content_sha256 : game.rollback_sha256 });
+    return { message: "Recorded." };
+  });
+  const show = "Show player link and metrics";
+  const link = () => document.querySelector('[aria-label="Game studio"] a');
+  assert.ok(!link());
+  await click(show);
+  assert.deepEqual(calls.at(-1), { action: "studio_status" });
+  assert.equal(link().href, player.url);
+  assert.equal(link().rel, "noopener noreferrer");
+  assert.ok(!button("Review game retirement"));
+  assert.match(text(), /Pebbles.*12 visits · 3 replays · 25.0%.*10 visits · 5 replays · 50.0%.*Control retained/s);
+  await click("Review ending trial");
+  assert.ok(!link() && !text().includes(player.url));
+  assert.deepEqual(calls.at(-1), { action: "studio_rollback", game: game.game, current: trial.candidate.content_sha256 });
+  assert.match(text(), /Remove.*eeee.*Restore.*dddd/s);
+  assert.match(text(), /Runs already in progress cannot publish games/);
+  await click("Roll back game");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "studio-review" }, { action: "controls" }]);
+  status = { ...player, games: [{ ...game, trial: null }] };
+  await click(show);
+  await click("Review rollback");
+  assert.deepEqual(calls.at(-1), { action: "studio_rollback", game: game.game, current: game.content_sha256 });
+  await click("Cancel");
+  await click("Review studio stop");
+  assert.ok(!link() && button("Stop studio"));
+  assert.deepEqual(calls.at(-1), { action: "studio_stop" });
+  await click("Stop studio");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "studio-review" }, { action: "controls" }]);
+});
+
+test("unverified player replies cannot become links, rollbacks or raw error messages", async t => {
+  let reply;
+  const { click, button, document, text } = await mount(t, command => command.action === "controls"
+    ? { ...studioPlan, studio: studioActive } : reply);
+  const token = player.url.split("#")[1];
+  for (const change of [{ id: token }, { games: [game, game] }, { games: [{ ...game, replays: 500 }] },
+    { url: "http://10.0.0.1:5100/#" + token }, { url: "javascript:alert(1)" },
+    { url: player.url + "?x" }, { policy: { ...studioPolicy, listen: "127.0.0.1:8080" } }]) {
+    reply = { ...player, ...change };
+    await click("Show player link and metrics");
+    assert.ok(!document.querySelector('[aria-label="Game studio"] a') && !button("Review ending trial"));
+    assert.ok(!text().includes(token) && button("Review studio stop"));
+  }
+  reply = studioOffer({ operation: "studio_stop", id: token });
+  await click("Review studio stop");
+  assert.ok(!button("Stop studio") && !text().includes(token));
+});
+
+
+test("studio retirement frees one slot only after verifying the exact live game and decision", async t => {
+  const delivery = { run_id: "12345678-90ab-71c2-abcd-000000000001", flow: "prototype", game: game.game,
+    content_sha256: game.content_sha256, outcome: "delivered" };
+  const skipped = { run_id: "12345678-90ab-71c2-abcd-000000000002", flow: "improve", game: null,
+    content_sha256: null, outcome: "skipped" };
+  const failed = { ...skipped, run_id: "12345678-90ab-71c2-abcd-000000000003", outcome: "failed" };
+  let deliveries = [failed, skipped, delivery];
+  let current = game.rollback_sha256;
+  const { calls, click, button, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...studioPlan, studio: studioActive };
+    if (command.action === "studio_status") return { ...player, games: [{ ...game, trial: null }], deliveries };
+    if (command.action === "studio_retire") return studioOffer({ operation: command.action, id: studioId, game: game.game, current });
+    return { message: "Recorded." };
+  });
+  await click("Show player link and metrics");
+  assert.match(text(), /Latest improve · Failed.*Check the run.*No game qualified.*Game published/s);
+  assert.ok(text().includes(delivery.run_id) && text().includes(delivery.content_sha256));
+  await click("Review game retirement");
+  assert.deepEqual(calls.at(-1), { action: "studio_retire", game: game.game, current: game.content_sha256 });
+  assert.ok(!button("Retire game") && !text().includes(delivery.run_id));
+  current = game.content_sha256;
+  deliveries = [{ ...delivery, outcome: "arbitrary untrusted message" }];
+  await click("Show player link and metrics");
+  assert.match(text(), /Delivery history unavailable/);
+  assert.ok(!text().includes("arbitrary untrusted message"));
+  await click("Review game retirement");
+  assert.match(text(), /free one game slot.*release budget/s);
+  assert.match(text(), /Runs already in progress cannot publish games/);
+  await click("Retire game");
+  assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: "studio-review" }, { action: "controls" }]);
+});
+
+test("a studio schedule requires the publishing notice from the host even while stopped", async t => {
+  const { calls, click, text, button } = await mount(t, command => {
+    if (command.action === "controls") return studioPlan;
+    const offer = dailyOffer(command, "{}", studioBinding, studioPlan);
+    if (command.flow === "improve") offer.details.studio = true;
+    return offer;
+  });
+  await click("Set up daily prototype");
+  await click("Review daily schedule");
+  assert.ok(!button("Schedule daily run"));
+  assert.match(text(), /Nothing was confirmed/);
+  await click("Set up daily improve");
+  await click("Review daily schedule");
+  assert.match(text(), /publish games or start comparisons automatically/);
+  assert.ok(button("Schedule daily run"));
+  assert.deepEqual(calls.map(call => call.action), ["controls", "daily", "daily"]);
 });

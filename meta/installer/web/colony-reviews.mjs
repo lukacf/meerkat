@@ -1,3 +1,4 @@
+import { matchesStudioReview, studioControls } from "./colony-studio.mjs";
 import { canonicalJson } from "./state.mjs";
 import { validInstallation } from "./colony-package.mjs";
 import { tokens } from "./colony-workbook.mjs";
@@ -759,6 +760,7 @@ function matchesRetirement(details, command, controls) {
 
 // Never label a host offer with a different operation or selection.
 function matchesSelection(details, command, controls, selection) {
+  if (command.action?.startsWith("studio_")) return matchesStudioReview(details, command, controls, selection);
   if (command.action === "retire_live_read") return matchesRetirement(details, command, controls);
   if (command.action === "add_account_read") return matchesAccountAddition(details, command, controls);
   if (command.action === "add_installed_read") return matchesInstalledAddition(details, command, controls, selection);
@@ -773,6 +775,8 @@ function matchesSelection(details, command, controls, selection) {
   if (Object.hasOwn(command, "grant_window") || Object.hasOwn(details, "grant_window")) return false;
   if (command.action === "run_once" || command.action === "daily") {
     if (command.action === "daily" && !matchesSchedule(details, command)) return false;
+    const studio = command.action === "daily" && studioControls(controls?.studio) && ["prototype", "improve"].includes(command.flow);
+    if (studio ? details.studio !== true : Object.hasOwn(details, "studio")) return false;
     const selected = controls?.workflows[command.flow];
     return details.operation === command.action && details.flow === command.flow &&
       details.params_json === (command.params_json ?? "{}") && text(details.effective_params_json) &&

@@ -1595,3 +1595,60 @@ async def test_setup_account_lookup_never_binds_or_persists_the_reply(api):
     saved = (await api.get()).text
     assert "verified-operator" not in saved and "map_region" not in saved
     assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_studio_controls_relay_only_owner_inputs_to_running_host(api):
+    host = await _deploy(api)
+    instance = host["instance"]
+    start = {"action": "studio_start", "listen": "127.0.0.1:0", "days": 1, "max_releases": 8,
+             "sample_per_arm": 20, "min_lift_bps": 1000}
+    rollback = {"action": "studio_rollback", "game": "game-" + "a" * 16, "current": "b" * 64}
+    retire = {**rollback, "action": "studio_retire"}
+    stop = {"action": "studio_stop"}
+    status = {"action": "studio_status"}
+    api.client.control.reset_mock()
+
+    async def control(command):
+        return await api.post("control", instance=instance, command=command)
+
+    for command in (start, rollback, retire, stop, status):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+        for field in command:
+            assert (await control({k: v for k, v in command.items() if k != field})).status_code == 422
+        for field in ("binding", "expires_unix", "review_id", "confirm", "url", "restore"):
+            assert (await control({**command, field: "extra"})).status_code == 422
+    for field, minimum, maximum in (("days", 1, 31), ("max_releases", 1, 64), ("sample_per_arm", 5, 10_000),
+                                    ("min_lift_bps", 1, 10_000)):
+        for bad in (minimum - 1, maximum + 1, True, 5.5, "6", None):
+            assert (await control({**start, field: bad})).status_code == 422
+    for bad in ("0.0.0.0:0", "8.8.8.8:4000", "localhost:0", "127.0.0.1:80", "127.0.0.1:65536",
+                "100.64.0.1:0", "192.168.1.256:4000", "172.32.0.1:2000", "10.0.0.1:0\n", None):
+        assert (await control({**start, "listen": bad})).status_code == 422
+    for bad in ({"game": "../game"}, {"current": "f" * 63}, {"current": "A" * 64}):
+        for command in (rollback, retire):
+            assert (await control({**command, **bad})).status_code == 422
+    api.client.control.assert_not_called()
+    api.client.control.return_value = host
+    assert (await api.post("control", instance=str(uuid4()), command=start)).status_code == 409
+    api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+
+    for command in (start, {**start, "listen": "192.168.1.2:1024", "days": 31, "max_releases": 64,
+                            "sample_per_arm": 10_000, "min_lift_bps": 10_000}, rollback, retire, stop, status):
+        reply = {"active": False} if command == status else {"review_id": str(uuid4())}
+        api.client.control.side_effect = [host, reply]
+        assert (await control(command)).json() == reply
+        api.client.control.assert_awaited_with(api.selection["sha256"], command, instance)
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_studio_usage_read_only_selects_the_host_report(api):
+    review = (await api.post("plan")).json()
+    command = {"action": "prepare", "bindings": [{"kind": "studio"}]}
+    for field in ("path", "member", "max_age_seconds", "grant"):
+        bad = {**command, "bindings": [{"kind": "studio", field: "override"}]}
+        assert (await api.post("setup", review_id=review["review_id"], command=bad)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"result": {}}
+    assert (await api.post("setup", review_id=review["review_id"], command=command)).status_code == 200
+    api.plan.setup.assert_awaited_once_with(command)
+    api.plan.deploy.assert_not_called()

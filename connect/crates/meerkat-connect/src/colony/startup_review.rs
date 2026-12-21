@@ -4,6 +4,7 @@ mod additions;
 pub(crate) mod finder;
 pub(crate) mod package;
 mod sources;
+pub(crate) mod studio;
 use additions::Addition;
 
 use super::{
@@ -144,6 +145,7 @@ pub(super) enum Command {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Binding {
     Skip {},
+    Studio {},
     Installed {
         receipt_sha256: ContentDigest,
         raw_operation: Id,
@@ -335,6 +337,7 @@ enum State {
 }
 
 pub(super) struct Review {
+    studio_report: Option<Value>,
     team_digest: ContentDigest,
     state: State,
     saved_sources: Vec<sources::SavedSource>,
@@ -538,6 +541,7 @@ impl Review {
             _ => return Err("Missing reviewed startup reads for this deployment.".into()),
         };
         let mut review = Self {
+            studio_report: studio::report(team, config, root)?,
             team_digest,
             state,
             saved_sources: Vec::new(),
@@ -732,6 +736,10 @@ impl Review {
             "accounts":accounts, "account_targets":account_targets, "allow_public":public, "allow_report":cfg!(unix),
             "hosted":http::candidates()?, "profiles":profiles,
         });
+        if let Some(report) = &self.studio_report {
+            view["allow_studio"] = json!(true);
+            view["studio_report_path"] = report["path"].clone();
+        }
         if let Some(update) = &self.addition {
             if !update.retrying() || update.extension.is_some() {
                 // The no-slot projection has no addition object. Carry the
@@ -1192,6 +1200,20 @@ impl Review {
         for ((scope, tool, server), binding) in requirements.into_iter().zip(bindings) {
             let mut route = row(scope, &tool, &server);
             let (operation, public_arguments, confirm) = match binding {
+                Binding::Studio {} => {
+                    let report = self
+                        .studio_report
+                        .as_ref()
+                        .filter(|row| {
+                            self.addition.is_none()
+                                && allow_public(config)
+                                && studio::scope(scope)
+                                && row["tool"] == tool
+                        })
+                        .ok_or("The studio report is unavailable for this read.")?;
+                    reports.push(report.clone());
+                    continue;
+                }
                 Binding::Skip {} if scope.operator_reviewed => continue,
                 Binding::Skip {} => return Err("A required read cannot be skipped.".into()),
                 Binding::Installed {

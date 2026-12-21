@@ -64,13 +64,13 @@ const starter = { schema_version: 2, project: { name: 'Internal scaffold', slug:
   topology: { mode: 'manual', entrypoint: 'lead:main', edges: [] }, connections: [], flows: [],
   knowledge: { mode: 'none' }, advanced: { port: 4110 } };
 
-async function mounted(scenario, verify, timers = {}, { narrow = false, available = false, allowSend = false, startingInput = null, organization = null } = {}) {
+async function mounted(scenario, verify, timers = {}, { narrow = false, available = false, allowSend = false, startingInput = null, organization = null, browserColony = false, fresh = false } = {}) {
   const a = guide('resume-opening-a'), b = { ...guide('resume-existing-b'),
     messages: [{ role: 'user', text: 'Keep the real saved observing setup.' }] };
   a.capabilities.available = available;
   if (organization) a.organization = structuredClone(organization);
   const list = deferred(), selection = deferred(), calls = [];
-  const values = new Map([[GUIDE_KEY, a.id]]);
+  const values = new Map(fresh ? [] : [[GUIDE_KEY, a.id]]);
   if (startingInput) values.set(inputKey(a), JSON.stringify({ ...startingInput, key: inputKey(a) }));
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
@@ -91,11 +91,17 @@ async function mounted(scenario, verify, timers = {}, { narrow = false, availabl
       calls.push({ url: String(url), method, body });
       if (method === 'POST') {
         assert.equal(allowSend, true, 'Resume navigation never creates/sends/starts work.');
+        if (fresh && url === '/api/guide/start') return response(structuredClone(a));
         assert.equal(url, `/api/guide/${a.id}/respond`, 'Only the exact existing guide receives the explicit send.');
+        if (body.action === 'game_studio') {
+          return response({ ...structuredClone(a), version: a.version + 1, stage: 'review', status: 'review',
+            source: 'game_studio', proposal: starter, question: null, messages: [{ role: 'user', text: 'Review game studio plan' }] });
+        }
         return response({ ...structuredClone(a), version: a.version + 1,
           messages: [{ role: 'user', text: body.text }], operation: undefined });
       }
       assert.equal(method, 'GET', 'Resume navigation never creates/sends/starts work.');
+      if (fresh && url === '/api/guide/new') return response({ ...structuredClone(a), id: null, version: 0 });
       if (url === `/api/guide/${a.id}`) return response(structuredClone(a));
       if (url === `/api/guide/${b.id}`) return await selection.promise;
       if (url === '/api/guide/list') {
@@ -123,7 +129,7 @@ async function mounted(scenario, verify, timers = {}, { narrow = false, availabl
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, {
       active: true, bp: starter, Icon: () => null, onBlueprint: () => {}, onAdvanced: () => {},
-      config: { architect: { available } } })); await settle(); });
+      config: { architect: { available }, local_team_browser: browserColony } })); await settle(); });
     await act(async () => settle());
     const finish = async (wait, value) => {
       await act(async () => { wait.resolve(value); await settle(); }); await act(async () => settle());
@@ -399,4 +405,31 @@ test('organization opening drops saved stock context while preserving and sendin
   }, {}, { available: true, allowSend: true, organization: workplace,
     startingInput: { draft, mode: 'answer', selected: [],
       starting_help: { version: 2, audience_id: 'team', kind_id: 'repetitive' } } });
+});
+
+test('game studio selection opens an editable proposal without sending an answer or accepting the plan', async () => {
+  await mounted('empty', async ({ document, a, calls, list, finish }) => {
+    await finish(list, response({ setups: [] }));
+    await click(button(document, 'Review game studio plan'));
+    const [create, ...actions] = calls.filter(call => call.method === 'POST');
+    assert.equal(create.url, '/api/guide/start');
+    assert.match(create.body.start_request_id, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(actions, [{
+      url: `/api/guide/${a.id}/respond`, method: 'POST',
+      body: { version: 1, action: 'game_studio', selected: [], text: '' },
+    }]);
+    assert.ok(button(document, 'Use this plan'));
+    assert.ok(document.querySelector('#setup-message'));
+    assert.ok(!calls.some(call => call.url === '/api/provider-settings'));
+  }, {}, { browserColony: true, allowSend: true, fresh: true });
+});
+
+test('the studio action stays out of ordinary setups and existing idea drafts', async () => {
+  for (const browserColony of [false, true]) {
+    const startingInput = browserColony ? { draft: 'Keep this idea', selected: [], mode: 'answer' } : null;
+    await mounted('empty', async ({ document, list, finish }) => {
+      await finish(list, response({ setups: [] }));
+      assert.ok(!button(document, 'Review game studio plan'));
+    }, {}, { browserColony, startingInput });
+  }
 });

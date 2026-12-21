@@ -31,6 +31,8 @@ mod service;
 mod startup_review;
 mod stdio;
 #[cfg(unix)]
+mod studio;
+#[cfg(unix)]
 #[path = "../unique_json.rs"]
 mod unique_json;
 
@@ -693,6 +695,8 @@ async fn serve(
             })
             .collect();
         Some(Arc::new(operator::Review {
+            #[cfg(unix)]
+            studio: startup_review::studio::host(inputs, &team, &flows)?,
             live_reads,
             #[cfg(unix)]
             live_rows: Default::default(),

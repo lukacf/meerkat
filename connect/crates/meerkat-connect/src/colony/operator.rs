@@ -54,6 +54,23 @@ fn show(row: &Read, number: usize) {
 }
 
 impl Review {
+    pub(super) fn studio_flow(&self, name: &str) -> bool {
+        #[cfg(unix)]
+        {
+            self.studio.is_some() && matches!(name, "prototype" | "improve")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn activation(&self, name: &str, input: &str) -> Option<Value> {
+        self.flows.activation(name, input, self.studio_flow(name))
+    }
+
     fn show_read(&self, row: &Read, number: usize) {
         show(row, number);
         if let Some(installed) = self.installed_reads.get(row.name.as_str()) {
@@ -208,10 +225,11 @@ impl Workflows {
 
     pub(super) fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
         let (name, input) = args.split_once(char::is_whitespace).unwrap_or((args, "{}"));
-        Some((name, self.activation(name, input)?))
+        // The terminal host has no automatic studio publisher.
+        Some((name, self.activation(name, input, false)?))
     }
 
-    pub(super) fn activation(&self, name: &str, input: &str) -> Option<Value> {
+    fn activation(&self, name: &str, input: &str, studio_flow: bool) -> Option<Value> {
         let flow = self.reviewed.get(name)?;
         if input.len() > 16 * 1024 {
             return None;
@@ -219,11 +237,11 @@ impl Workflows {
         let request = flow.request_from_json(input).ok()?;
         // Only a host-verified private build may supply a revision. This
         // also covers copied run inputs and schedule replacement drafts.
-        (!Self::reserved_inputs(&request["params"])).then_some(request)
+        (!Self::reserved_inputs(&request["params"], studio_flow)).then_some(request)
     }
 
-    pub(super) fn reserved_inputs(params: &Value) -> bool {
-        params.get("private_revision").is_some()
+    pub(super) fn reserved_inputs(params: &Value, studio_flow: bool) -> bool {
+        params.get("private_revision").is_some() || (studio_flow && params.get("studio").is_some())
     }
 
     fn admitted(&self, name: &str, reply: &Value) -> Option<RunId> {
@@ -615,6 +633,8 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 
 #[derive(Clone, Default)]
 pub(super) struct Review {
+    #[cfg(unix)]
+    pub studio: Option<crate::studio::Studio>,
     pub live_reads: Option<meerkat_connect::portable::live::LiveReads>,
     // Only the serialized browser loop projects live bindings onto the
     // original read inventory. Never infer provenance from a tool prefix.

@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { SlackHistoryWorkbook, WorkbookExport } from "./colony-workbook.jsx";
 import { ServiceWrites, WriteDecision, WriteResult } from "./colony-writes.jsx";
 import { checkedWriteReview, recordedWrite, writeActions, writeReceipt } from "./colony-writes.mjs";
+import { Studio, StudioReview } from "./colony-studio.jsx";
+import { checkedStudioStatus, conflictingTrial, studioControls } from "./colony-studio.mjs";
 import { endpointHost, fixedArguments, matchesInputs, publicResultLimit, publicSearchError, requiredArgumentRows, slackAddress,
   validRegistryLead, validRegistryPackage } from "./colony-services.mjs";
 import { LaunchWarning, PackageRead, RegistryPackage, Software } from "./colony-package.jsx";
@@ -20,6 +22,8 @@ const actions = {
   set_slack: "Review Slack secret setup", reload_slack: "Review Slack secret reload",
 };
 const decisions = {
+  studio_start: "Approve and start studio", studio_stop: "Stop studio", studio_rollback: "Roll back game",
+  studio_retire: "Retire game",
   add_account_read: "Add account read", add_public_read: "Add public read", add_installed_read: "Add installed read",
   retire_live_read: "Retire read",
   grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
@@ -475,7 +479,7 @@ function WorkflowAccessNotice({ steps, reads, daily }) {
   </>;
 }
 
-function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, replacement, setReplacement, copied, setCopied }) {
+function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false, studio, replacement, setReplacement, copied, setCopied }) {
   const [zones] = useState(() => daily ? [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     "UTC", ...(replacement ? [replacement.timezone] : []), ...(Intl.supportedValuesOf?.("timeZone") ?? [])])] : []);
   const [manual, setManual] = useState({ flow: flows[0], format: "text", drafts: {}, timezone: zones[0], time: "" });
@@ -502,6 +506,18 @@ function WorkflowForm({ workflows, flows, reads, disabled, review, daily = false
       <button type="button" className="setup-action" disabled={disabled} onClick={() => setReplacement(null)}>
         Discard replacement
       </button>
+    </>}
+    {studio && !replacement && <>
+      <p>Schedule prototype to create a new game. Schedule improve later to test a revision of the most visited game.
+        The host needs a single leader with a visit in the past day and no active comparison.
+        Leave the message blank to use the team’s instructions.</p>
+      <div className="portable-export-actions">
+        {["prototype", "improve"].filter(name => flows.includes(name)).map(name =>
+          <Action key={name} disabled={disabled || Object.values(drafts).some(Boolean)}
+            onClick={() => update({ flow: name, time: time || (name === "prototype" ? "09:00" : "17:00") })}>
+            Set up daily {name}
+          </Action>)}
+      </div>
     </>}
     <div className="portable-daily-fields">
       <label>{daily ? "Workflow" : "Workflow to run"}<select disabled={disabled || !!replacement || !!copied} value={flow}
@@ -863,7 +879,9 @@ function PrivateBuilds({ controls, disabled, perform }) {
   return <section className="portable-workflows" aria-label="Private builds">
     <h3>Private builds</h3>
     <p>Review the original HTML and another member’s feedback from a completed workflow.
-      Saving creates a private local file. Each build needs your approval.</p>
+      Saving creates a private local file. Each private save needs your approval.</p>
+    {studioControls(controls.studio) && <p>Studio publishing has its own approval. Scheduled games can be live
+      even if you never save a private copy.</p>}
     {!controls.builds_complete && <p role="alert">Some builds could not be listed.
       {choices.length > 0 && " You can look up a specific run below."}</p>}
     {controls.builds.length ? <ul>{controls.builds.map(row => <li key={JSON.stringify([
@@ -993,7 +1011,11 @@ function AdditionDetails({ details }) {
 
 function Decision({ pending, disabled, decide, replacement }) {
   const heading = useRef(null);
-  useEffect(() => { heading.current.focus(); }, []);
+  const studio = pending.operation.startsWith("studio_");
+  useEffect(() => {
+    heading.current.focus();
+    if (studio) heading.current.scrollIntoView?.({ block: "start" });
+  }, [studio]);
   const revision = pending.operation === "revise_build";
   const workflow = revision || pending.operation === "run_once" || pending.operation === "daily";
   const slackPage = workflow && pending.details.slack_page;
@@ -1006,7 +1028,12 @@ function Decision({ pending, disabled, decide, replacement }) {
   const duration = hours && `${hours} ${hours === 1 ? "hour" : "hours"}`;
   const confirmLabel = duration ? `Grant access for ${duration}` : signInAgain ? "Sign in again" : decisions[pending.operation];
   return <section className="portable-workflows" aria-label="Host review">
-    <h4 ref={heading} tabIndex={-1}>{redundant ?? pending.summary}</h4>
+    <h4 ref={heading} tabIndex={-1} className={studio ? "studio-heading" : undefined}>
+      {studio ? decisions[pending.operation] : redundant ?? pending.summary}
+    </h4>
+    {studio && <><p>{pending.summary}</p><StudioReview details={pending.details} /></>}
+    {pending.operation === "daily" && pending.details.studio && <p>While studio approval is active, this schedule can
+      publish games or start comparisons automatically. Stopping the studio leaves this schedule in place.</p>}
     {["add_public_read", "add_installed_read", "add_account_read", "retire_live_read"].includes(pending.operation) &&
       <LiveReadReview details={pending.details} />}
     {redundant ? <p>Member grants stay unchanged.</p>
@@ -1066,7 +1093,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       : pending.operation === "add_installed_read" ? <p>Confirm within five minutes of installation.
         Preparing this review does not extend the host’s deadline.</p>
       : !redundant && <p>This review expires after five minutes.</p>}
-    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : !revision && <details open={!workflow}>
+    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : !revision && <details open={!workflow && !studio}>
       <summary>{pending.operation === "daily" ? "Full schedule from the host" : "Full host review"}</summary>
       <pre tabIndex={0}>{pending.operation === "daily" ? pending.details.spec_json : JSON.stringify(pending.details, null, 2)}</pre>
     </details>}
@@ -1074,7 +1101,7 @@ function Decision({ pending, disabled, decide, replacement }) {
       <button type="button" className="setup-action" disabled={disabled} onClick={() => decide("cancel")}>
         {redundant ? "Back to controls" : pending.operation === "publish" ? "Reject build" : "Cancel"}
       </button>
-      {!redundant && <button type="button" className="setup-action primary" disabled={disabled}
+      {!redundant && !conflictingTrial(pending.details) && <button type="button" className="setup-action primary" disabled={disabled}
         aria-label={pending.operation === "revoke" ? `Revoke access for grant ${pending.details.grant_id}` : undefined}
         onClick={() => decide("confirm")}>{confirmLabel}</button>}
       {pending.draft && !replacement && <button type="button" className="setup-action" disabled={disabled}
@@ -1101,6 +1128,7 @@ const packageSteps = {
 function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackground, previous, clearReturnRun }) {
   const [copied, setCopied] = useState(null);
   const [controls, setControls] = useState(null);
+  const [studioStatus, setStudioStatus] = useState(null);
   // Refresh closes the results. Keep only chosen listings in this deployment,
   // keyed to the same validated read and (for suggestions) run and step.
   const [kept, setKept] = useState(() => new Map());
@@ -1161,6 +1189,8 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     let receivedDecision = false;
     const draft = action === "confirm" && selection?.prepareReplacement ? pending?.draft : null;
     if (busy || locked.current || (pending && !decision)) return;
+    const studio = action.startsWith("studio_");
+    if (studio && !studioControls(controls?.studio)) return;
     const finding = action.startsWith("finder_");
     const asking = action === "finder_query";
     const findingPackage = action === "finder_packages" || (asking && finderReview?.mode === "packages");
@@ -1195,6 +1225,9 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     if ((addingInstalled || action === "inspect_package" || action === "preview_package_listing") &&
         (!packageSelection || command.selection_id !== packageSelection.selection_id)) return;
     locked.current = true;
+    // Only an explicit request can expose the private player link. Drop it
+    // before any subsequent command, including a failed refresh or rollback.
+    setStudioStatus(null);
     // The editor also retains this exact object. A new host command, even
     // a failed query, must not leave a previous Send button available.
     setFinderReview(null);
@@ -1204,7 +1237,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     const checkingInstallation = action === "check_installation";
     const previewing = action === "discover" || action === "inspect";
     if (action === "controls" || action === "retire_live_read") setInventoryId(null);
-    if (writing || ["controls", "begin_live_package", "review", "add_public_read", "add_account_read", "retire_live_read", "run_once", "daily", "unschedule",
+    if (writing || studio || ["controls", "begin_live_package", "review", "add_public_read", "add_account_read", "retire_live_read", "run_once", "daily", "unschedule",
       "publish", "revise_build", "confirm", "cancel"].includes(action)) setPackageSelection(null);
     // Leave the live editor mounted until a matching host offer arrives.
     // A rejected argument can be corrected against the same inspection.
@@ -1221,6 +1254,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     setError("");
     setMessage("");
     try {
+      if (action === "studio_status") {
+        setProgress("Checking the player and game metrics…");
+        const reply = await request(command);
+        if (panel.current) setStudioStatus(checkedStudioStatus(reply, controls.studio));
+        return;
+      }
       if (finding) {
         setProgress(asking ? "Asking the selected model…" : "Checking the public Finder request…");
         const reply = await request(command);
@@ -1388,7 +1427,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
         const review = writing ? checkedWriteReview(offer, command, controls)
           : action === "publish" ? await checkedBuildReview(offer, selection, controls, teamSha256)
           : action === "revise_build" ? await checkedRevisionReview(offer, command, controls)
-          : checkedReview(offer, command, controls, addingInstalled ? { selected: packageSelection, installed: selection } : undefined);
+          : checkedReview(offer, command, controls, studio ? selection : addingInstalled ? { selected: packageSelection, installed: selection } : undefined);
         if (addingRead) {
           setPackageSelection(null);
           setInventoryId(null);
@@ -1436,6 +1475,12 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           : dispatch ? "No verified receipt. Refresh to check this request before taking any further action."
           : writeDecision ? "The host did not confirm this decision. Refresh to check the current status."
           : "Could not verify the write review. Check the service, sign-in and proposal, then refresh. Nothing was approved.");
+        return;
+      }
+      if (studio) {
+        setError(action === "studio_status"
+          ? "Could not verify the player link and metrics. Refresh colony controls to check whether the studio is active."
+          : "Could not verify this studio review. Refresh colony controls and check the current settings. Nothing was confirmed.");
         return;
       }
       if (finding) {
@@ -1543,7 +1588,10 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
 
   useEffect(() => {
     if (busy) {
-      if (!locked.current) setFinderReview(null);
+      if (!locked.current) {
+        setFinderReview(null);
+        setStudioStatus(null);
+      }
       setObservation(null);
       setInstallation(null);
     }
@@ -1552,7 +1600,22 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
     perform({ action: "controls" });
   }, [busy]);
 
+  const hasStudio = studioControls(controls?.studio);
   const heading = workflows.length ? "Workflows, schedules and access" : "Schedules and access";
+  const dailySchedules = controls && (
+      <section className="portable-workflows" aria-label="Daily schedules">
+        <h3>Daily schedules</h3>
+        <ScheduleList schedules={controls.schedules} reads={controls.reads} workflows={controls.workflows}
+          disabled={editingDisabled} review={perform} />
+        {flows.length
+          ? <WorkflowForm daily studio={hasStudio} key={replacement?.id ?? workflowKey(flows)} replacement={replacement}
+            setReplacement={setReplacement}
+            workflows={controls.workflows} reads={controls.reads} flows={flows} disabled={editingDisabled} review={perform} />
+          : <p>{workflows.length
+            ? "Remove an existing schedule before changing its time."
+            : "This colony has no workflows to schedule."}</p>}
+      </section>
+  );
   const reviews = <section ref={panel} className="portable-team-review" aria-label={heading}>
     <div className="requirement-heading">
       <h3>{heading}</h3>
@@ -1570,9 +1633,15 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
       : <Decision pending={pending} disabled={disabled} replacement={replacement}
       decide={(action, prepareReplacement) => perform({ action, review_id: pending.review_id }, { prepareReplacement })} />)}
     {controls && <div hidden={Boolean(pending)}>
+      {hasStudio && <>
+        <Studio key={controls.studio.id ?? "stopped"} studio={controls.studio} status={studioStatus}
+          disabled={editingDisabled} perform={perform} hide={() => setStudioStatus(null)} />
+        {dailySchedules}
+      </>}
       {workflows.length > 0 && <section className="portable-workflows" aria-label="Run a workflow once">
         <h3>Run a workflow once</h3>
         <p>Start one run now. Existing schedules stay unchanged. Model calls can incur charges.</p>
+        {hasStudio && <p>One-time runs are for review. Only daily schedules can publish to the player and choose a game to improve.</p>}
         {original && !copied && !results && <div>
           <h4>{accessRun ? "After service access" : "After service setup"} · {original.flow}</h4>
           <p>The original run <code>{original.run_id}</code> has ended. Check the member’s access before starting a new run.</p>
@@ -1627,18 +1696,7 @@ function RunningControls({ teamSha256, request, busy, onPrepareRead, renderBackg
           <ReadSetup scope={scope} disabled={editingDisabled} onPrepareRead={onPrepareRead} />
         </li>)}</ul>
       </section>}
-      <section className="portable-workflows" aria-label="Daily schedules">
-        <h3>Daily schedules</h3>
-        <ScheduleList schedules={controls.schedules} reads={controls.reads} workflows={controls.workflows}
-          disabled={editingDisabled} review={perform} />
-        {flows.length
-          ? <WorkflowForm daily key={replacement?.id ?? workflowKey(flows)} replacement={replacement}
-            setReplacement={setReplacement}
-            workflows={controls.workflows} reads={controls.reads} flows={flows} disabled={editingDisabled} review={perform} />
-          : <p>{workflows.length
-            ? "Remove an existing schedule before changing its time."
-            : "This colony has no workflows to schedule."}</p>}
-      </section>
+      {!hasStudio && dailySchedules}
       <PrivateBuilds controls={controls} disabled={editingDisabled} perform={perform} />
     </div>}
   </section>;

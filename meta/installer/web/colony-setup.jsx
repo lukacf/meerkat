@@ -95,7 +95,8 @@ function DeployReview({ plan, file, status, setup, busy, onDeploy, requestedRead
   const ready = status.services.ready === true && (!hasServices || authorized);
   return <>
     <ForgeWelcomeOrientation colony phase={ready ? "deploy" : "services"} />
-    <PortableTeamReview plan={plan} validation={file} localSetup browser />
+    <PortableTeamReview plan={plan} validation={file} localSetup browser
+      studioAvailable={status.services.allow_studio === true} />
     {hasServices
       ? <ColonyServices requestedRead={requestedRead} services={status.services} project={plan.project.slug}
           request={setup} busy={busy} onReady={setAuthorized} />
@@ -195,6 +196,8 @@ function Background({ controls, stop, setStop, question, busy, onStop, revisionW
         <div ref={question} tabIndex={-1} role="group" aria-label="Review colony stop">
           <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
           <StopRevision stop={stop} warning={revisionWarning} />
+          {controls?.studio?.active === true && <p role="alert">Stopping the colony ends studio approval and closes the player.
+            After restarting, review studio access again before publishing.</p>}
           <StopActivity controls={controls} />
           {stop.read && <>
             <p>{stop.read.manual ? "Your new optional read"

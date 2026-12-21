@@ -315,3 +315,19 @@ test("version 3 binds reviewed service writes to workflow members and keeps priv
   bp.agent_classes[1].tools.read_only = true;
   assert.equal(await verifiedPortableTeam(bp, preview(team)), null);
 });
+
+test("a host offering the local game studio separates startup from automatic releases", () => {
+  const bp = plan();
+  const member = "producer:main";
+  const portable_team = JSON.stringify({ schema_version: 2, entrypoint: member, roster: [{ identity: member }],
+    requirements: { project: bp.project.slug, may_request: [{ member, operation: "build.publish", effect: "write",
+      review: "operator", resource: "studio-daily", purpose: "game-release" }] } });
+  const render = (browser, studioAvailable) => renderToStaticMarkup(React.createElement(PortableTeamReview, {
+    plan: bp, validation: { portable_team }, localSetup: true, browser, studioAvailable,
+  }));
+  const html = render(true, true);
+  assert.match(html, /Game studio usage.*play counts.*review studio access and daily schedules separately/);
+  assert.match(html, /independent source review without another prompt/);
+  assert.doesNotMatch(render(true, false), /Game studio usage/);
+  assert.doesNotMatch(render(false, true), /Game studio usage/);
+});

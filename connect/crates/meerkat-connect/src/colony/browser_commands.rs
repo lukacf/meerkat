@@ -12,6 +12,7 @@ mod publication;
 mod receipts;
 mod runs;
 mod slack_history;
+mod studio;
 mod write_proposals;
 mod writes;
 
@@ -47,6 +48,17 @@ const UNCONFIRMED: &str =
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Controls {},
+    StudioStatus {},
+    StudioStart(studio::Start),
+    StudioStop {},
+    StudioRetire {
+        game: String,
+        current: super::ContentDigest,
+    },
+    StudioRollback {
+        game: String,
+        current: super::ContentDigest,
+    },
     Registry(Search),
     FinderPreview {
         model: String,
@@ -266,6 +278,7 @@ struct Plan<'a> {
 
 enum Effect<'a> {
     Write(Box<writes::Decision>),
+    Studio(studio::Decision),
     AddAccountRead(Value),
     AddPublicRead(Value),
     AddInstalledRead(Value),
@@ -371,6 +384,7 @@ impl Commands {
         if !matches!(
             request,
             Request::Controls {}
+                | Request::StudioStatus {}
                 | Request::CheckInstallation { .. }
                 | Request::RecentPublicReads { .. }
                 | Request::PublicReadFingerprints { .. }
@@ -383,6 +397,10 @@ impl Commands {
             self.question = None;
         }
         match request {
+            Request::StudioStatus {} => {
+                host.check()?;
+                studio::status(host.review)
+            }
             Request::CheckInstallation { identity, tool } => {
                 host.check()?;
                 let options = host.inputs.options;
@@ -442,6 +460,7 @@ impl Commands {
             Request::Controls {} => {
                 host.check()?;
                 let mut controls = host.controls().await?;
+                studio::controls(host.review, &mut controls);
                 self.registry_controls(host.review, &mut controls);
                 self.finder_controls(host.review, host.inputs.config, &mut controls);
                 if self.review_available() {
@@ -905,6 +924,12 @@ impl<'a> Host<'a> {
                 ))
                 .await?
             }
+            Request::StudioStart(start) => Box::pin(start.plan(self)).await?,
+            Request::StudioStop {} => studio::stop(self.review)?,
+            Request::StudioRetire { game, current } => studio::retire(self.review, game, current)?,
+            Request::StudioRollback { game, current } => {
+                studio::rollback(self.review, game, current)?
+            }
             Request::AddAccountRead(add) => Box::pin(add.review(self)).await?,
             Request::AddInstalledRead(add) => Box::pin(add.review(self, packages)).await?,
             Request::AddPublicRead(add) => Box::pin(add.review(self, registry)).await?,
@@ -926,7 +951,7 @@ impl<'a> Host<'a> {
                 params_json,
             } => {
                 let owner = self.calendar()?;
-                let (spec, details) =
+                let (spec, mut details) =
                     daily_request(self.review, time, timezone, flow, params_json)?;
                 if owner
                     .list()
@@ -939,8 +964,14 @@ impl<'a> Host<'a> {
                         "Remove the existing schedule for this workflow before creating another.",
                     );
                 }
+                let summary = if self.review.studio_flow(flow) {
+                    details["studio"] = json!(true);
+                    "Run this workflow every day. Each step receives all inputs and dependency outputs. Late runs can be skipped and runs can overlap. While studio approval is active, eligible builds may be published automatically."
+                } else {
+                    "Run this workflow every day. Each step gets all inputs and the full output of its dependencies. Late runs can be skipped and runs can overlap."
+                };
                 Plan {
-                    summary: "Run this workflow every day. Each step gets all inputs and the full output of its dependencies. Late runs can be skipped and runs can overlap.",
+                    summary,
                     details,
                     account: None,
                     effect: Effect::Create(Box::new(spec)),
@@ -1110,6 +1141,10 @@ impl<'a> Host<'a> {
         let message = match effect {
             Effect::SlackHistory(_) => return Err(STALE),
             Effect::Write(decision) => return Box::pin(decision.apply(self)).await,
+            Effect::Studio(decision) => {
+                let message = Box::pin(decision.apply(self.review)).await?;
+                return Ok(json!({"message":message}));
+            }
             Effect::AddAccountRead(row) => {
                 let slack = row["source"].get("slack").is_some();
                 let live = self.review.live_reads.as_ref().ok_or(STALE)?;
@@ -1334,7 +1369,7 @@ fn activation<'a>(
     params_json: &str,
     operation: &'static str,
 ) -> Result<Activation<'a>> {
-    let request = review.flows.activation(flow, params_json).ok_or(
+    let request = review.activation(flow, params_json).ok_or(
         "Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.",
     )?;
     let workflow = review.flows.reviewed.get(flow).ok_or(STALE)?;

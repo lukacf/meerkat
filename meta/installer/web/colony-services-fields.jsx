@@ -13,6 +13,13 @@ export function Action({ primary, ...props }) {
   return <button type="button" className={primary ? "setup-action primary" : "setup-action"} {...props} />;
 }
 
+export function RegistryNpm({ item }) {
+  return <>
+    <p>MCP Registry · <bdi>{item.name}</bdi> · <bdi>{item.version}</bdi></p>
+    <p>npm release · <code>{item.package}@{item.package_version}</code></p>
+  </>;
+}
+
 export function CopyableText({ text, label }) {
   const [notice, setNotice] = useState("");
   async function copy() {

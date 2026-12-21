@@ -18,6 +18,8 @@ pub mod lead;
 pub mod live;
 #[cfg(all(feature = "local-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod mcpb;
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+pub mod npm;
 #[cfg(feature = "connector-research")]
 pub mod proposal;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
@@ -76,10 +78,14 @@ const REQUEST: &str = "request_connector";
 const SUGGEST_PUBLIC_SERVER: &str = "suggest_public_server";
 pub const RECOMMEND_REGISTRY_SERVER: &str = "recommend_registry_server";
 pub const RECOMMEND_REGISTRY_PACKAGE: &str = "recommend_registry_package";
+pub const RECOMMEND_REGISTRY_NPM: &str = "recommend_registry_npm";
 
 /// Reserved even before a host enables recommendations on the session.
 pub fn is_registry_recommendation_tool(name: &str) -> bool {
-    matches!(name, RECOMMEND_REGISTRY_SERVER | RECOMMEND_REGISTRY_PACKAGE)
+    matches!(
+        name,
+        RECOMMEND_REGISTRY_SERVER | RECOMMEND_REGISTRY_PACKAGE | RECOMMEND_REGISTRY_NPM
+    )
 }
 
 fn argument_limit(name: &str) -> usize {
@@ -311,7 +317,7 @@ fn find_definition(public_search: bool, registry_search: bool) -> Arc<ToolDef> {
         schema["properties"]["registry_search"] = json!({"type":"boolean"});
         schema["properties"]["registry_after"] =
             json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
-        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads and unverified MCPB packages. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). For more directory results pass registry.next_after as registry_after with registry_search=true and the same need. Never send private details. Listing a server grants no access.");
+        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads and unverified MCPB and npm packages. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). For more directory results pass registry.next_after as registry_after with registry_search=true and the same need. Never send private details. Listing a server grants no access.");
     }
     Arc::new(ToolDef::new(FIND, description, schema))
 }
@@ -375,7 +381,7 @@ impl ConnectorTools {
     }
 
     /// Let the agent recommend observed servers and packages for inspection.
-    /// Both tools stay disabled until [Self::with_registry_search] supplies
+    /// The tools stay disabled until [Self::with_registry_search] supplies
     /// this session's registry. Neither a recommendation nor the registry
     /// evidence authorizes contact, installation, launch or access.
     #[cfg(feature = "remote-mcpb")]
@@ -937,6 +943,7 @@ mod tests {
             "suggest_public_server",
             RECOMMEND_REGISTRY_SERVER,
             RECOMMEND_REGISTRY_PACKAGE,
+            RECOMMEND_REGISTRY_NPM,
             REQUEST_TOOL_GRANT_TOOL,
             "",
         ] {

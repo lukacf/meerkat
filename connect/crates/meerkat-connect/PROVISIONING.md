@@ -236,6 +236,64 @@ A later search can reveal conflicting checksums for the same URL.
 Treat the listing and recommendation as unverified. Keep publisher checks,
 software approval, launch and access decisions separate.
 
+### Import an npm stdio server
+
+On Linux and macOS, `remote-mcpb` also enables
+[`provisioning::npm`](src/provisioning/npm.rs). Use `Registry::lookup_with_npm`
+for package leads. Check `NpmListing::conflicts_with` against the complete
+session’s `npm_packages()`. Treat both the registry record and the agent’s
+recommendation as unverified.
+
+1. After the operator approves contacting `registry.npmjs.org`, call
+   `npm::fetch::acquire(&listing.package, &listing.package_version)`. The
+   registry sees the package and dependency requests. Connect resolves
+   supported ranges, checks SHA-512 integrity and builds a local MCPB with
+   the exact lock and files. It runs neither npm nor package scripts.
+   For offline inspection, pass a v3 package lock and each unique tarball
+   to `npm::inspect` on a blocking worker.
+2. Present `bundle.review()`, `bundle.files()` and `bundle.minimum_node()`.
+   Verify the publisher and all code independently. The registry’s hashes
+   identify bytes. The label `local-npm-import` identifies the importer.
+   Keep the review and the operator’s approved archive SHA-256 separately.
+3. Pass that pin to `bundle.approve`. Only after independent launch approval,
+   prepare the returned archive in a disposable private directory and call
+   `list_once` with a trusted Node runtime. **This runs unsandboxed code**
+   with the host user’s file and network access. Keep the returned file and
+   operation schemas. Dispose of the listing tree.
+4. Use `NpmReview::recipe` with the selected operation, observed schema and
+   host settings. Preserve a citation-only proposal with the same source
+   and operation. Review the selection, then use the retained file with
+   `ReviewedBundle::stage`. Continue through the normal launch and Core
+   access checks above. A later fetch can resolve a different dependency
+   tree and requires a new review.
+
+Choose a public package with one JavaScript bin, no arguments, settings
+or credentials, and a Node version compatible with 22 or later. This
+importer accepts at most 254 package placements and 128 MiB of tarballs
+before and after decompression, subject to the MCPB file and path limits.
+It omits optional-only dependencies during resolution. Unsupported ranges,
+install scripts, native builds, links, bundled modules, shrinkwrap files and
+platform-specific requirements can prevent import. A successful import
+does not establish MCP compatibility or prove a read is safe.
+
+#### Check a real registry selection without launching it
+
+Choose a search term you can disclose to the public MCP Registry and an
+exact npm package and version you approve downloading with its dependencies.
+Set `CONNECT_TEST_MCP_KEYWORD`, `CONNECT_TEST_NPM_PACKAGE` and
+`CONNECT_TEST_NPM_VERSION` in the test environment. From the repository root,
+run the following opt-in check.
+
+```sh
+./scripts/repo-cargo test -p meerkat-connect --locked --no-default-features \
+  --features remote-mcpb --lib live_npm_registry_selection -- --ignored --nocapture
+```
+
+The test checks for a matching current listing and inspects the locked
+archive in a temporary file. It prints counts and digests for comparison.
+It stops before approval, tool listing or installation. Review the code
+and publisher separately before allowing any launch.
+
 ### Make host setup options discoverable
 
 With `connector-research`, register a proposal sink using `with_proposals`.

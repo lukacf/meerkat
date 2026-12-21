@@ -110,10 +110,17 @@ impl Software {
     }
 
     pub(super) fn validate_source(&self, mirror: Option<&Path>) -> super::Result<()> {
-        if self.bundle.recipe().requires_mirror() && mirror.is_none() {
+        if self.bundle.recipe().requires_mirror()
+            && mirror.is_none()
+            && !self.has_inspected_archive()
+        {
             return Err("Use --mirror DIR to supply the reviewed local archive".into());
         }
         Ok(())
+    }
+
+    pub(super) fn has_inspected_archive(&self) -> bool {
+        self.inspected.is_some()
     }
 
     pub(super) fn reviewed_bundle(&self) -> ReviewedBundle {

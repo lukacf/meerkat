@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+pub mod npm;
 mod zip32;
 
 /// Pack a single-file Node MCPB with fixed entry names and timestamps.

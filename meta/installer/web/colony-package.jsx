@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Action, Field } from "./colony-services-fields.jsx";
+import { Action, Field, RegistryNpm } from "./colony-services-fields.jsx";
 import { ColonyFinder, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
 import {
-  archiveHost, checkInstallation, checkPackageReview, checkPackageTools, checkSelectedPackage, packageError, validInstallation,
+  archiveHost, checkInstallation, checkNpmReview, checkPackageReview, checkPackageTools, checkSelectedPackage, packageError, validInstallation,
 } from "./colony-package.mjs";
 
 export function RegistryPackage({ item }) {
@@ -16,8 +16,9 @@ export function Software({ software }) {
   return <>
     <p><strong><bdi>{software.publisher}/{visibleJson(software.name)}</bdi> · <bdi>{visibleJson(software.version)}</bdi></strong>
       {software.raw_operation && <> · Operation <code>{software.raw_operation}</code></>}</p>
-    <p>Publisher citation · <code>{software.source}</code></p>
-    <p>Release URL · <code>{software.archive_url}</code><br />Archive SHA-256 <code>{software.archive_sha256}</code></p>
+    <p>{software.archive_url === null ? "npm release" : "Publisher citation"} · <code>{software.source}</code></p>
+    <p>{software.archive_url === null ? "MCPB archive built by this host" : <>Release URL · <code>{software.archive_url}</code></>}
+      <br />Archive SHA-256 <code>{software.archive_sha256}</code></p>
     <p>Node {software.node_version} · <code>{visibleJson(software.entrypoint)}</code><br />Node SHA-256 <code>{software.node_sha256}</code></p>
     {software.schema_sha256 && <p>Input schema SHA-256 <code>{software.schema_sha256}</code></p>}
   </>;
@@ -31,20 +32,61 @@ export function LaunchWarning() {
 const launchPhrase = "launch once to list tools";
 const installPhrase = "install and allow launch";
 
+function NpmInspection({ lead, selectionId, tool, run, setReview }) {
+  const [confirm, setConfirm] = useState("");
+  const host = "registry.npmjs.org";
+  return <>
+    <h4>Review npm download</h4>
+    <RegistryNpm item={lead.npm} />
+    <p>Verify this untrusted release independently. The destination host will send package names and versions
+      to <code>{host}</code> to resolve and download the release and its dependencies.
+      This may take up to two minutes and include up to 254 packages and 128 MiB of compressed data.</p>
+    <p>The host checks for Node 22 or newer and builds an MCPB archive for review without running package code or install scripts.
+      Launch, installation and member access each require separate approval.</p>
+    <Field label={`Type ${host} to approve the npm download`} value={confirm} onChange={setConfirm}
+      autoCapitalize="none" autoCorrect="off" />
+    <Action disabled={confirm !== host} onClick={() => {
+      setConfirm("");
+      const command = { action: "preview_npm_listing", selection_id: selectionId, tool,
+        npm_package_id: lead.npm_package_id, confirm };
+      run(command, result => setReview({ preview: checkNpmReview(result, command, lead.npm) }));
+    }}>Download and inspect npm package</Action>
+  </>;
+}
+
+function NpmDetails({ npm }) {
+  return <>
+    <p>npm release · <code>{npm.package}@{npm.version}</code></p>
+    <p>Dependency lock SHA-256 <code>{npm.lock_sha256}</code></p>
+    <p>Check the package and all dependencies independently. The local importer name does not identify the npm publisher.</p>
+    <details>
+      <summary>Review npm packages and integrity values ({npm.packages.length})</summary>
+      <pre>{visibleJson(JSON.stringify(npm.packages, null, 2))}</pre>
+    </details>
+  </>;
+}
+
 function PackageApproval({ review, run, edit, choose, list, live }) {
   const phrase = list ? launchPhrase : installPhrase;
   const [confirm, setConfirm] = useState("");
+  const [pin, setPin] = useState("");
   const heading = useRef(null);
   useEffect(() => { heading.current.focus(); }, []);
   const { review_id, review_sha256 } = review;
   return <>
     <h4 tabIndex={-1} ref={heading}>{list ? "Review one launch" : "Review software"} for <code>{review.tool}</code></h4>
-    <p>{review.local_mirror ? "Local archive copy" : "Downloaded archive"} · License <bdi>{visibleJson(review.license)}</bdi></p>
+    <p>{review.npm ? "Host-built npm archive" : review.local_mirror ? "Local archive copy" : "Downloaded archive"} · License <bdi>{visibleJson(review.license)}</bdi></p>
     <Software software={review.software} />
+    {review.npm && <NpmDetails npm={review.npm} />}
     <p>Untrusted package description</p>
     <pre>{visibleJson(JSON.stringify(review.description))}</pre>
-    <p>Files in this archive ({review.files.length})</p>
-    <pre>{visibleJson(JSON.stringify(review.files, null, 2))}</pre>
+    {review.npm ? <details>
+      <summary>Files in this archive ({review.files.length})</summary>
+      <pre>{visibleJson(JSON.stringify(review.files, null, 2))}</pre>
+    </details> : <>
+      <p>Files in this archive ({review.files.length})</p>
+      <pre>{visibleJson(JSON.stringify(review.files, null, 2))}</pre>
+    </>}
     {!list && <>
       <p>Public input schema</p>
       <pre>{visibleJson(review.input_schema_json)}</pre>
@@ -56,12 +98,24 @@ function PackageApproval({ review, run, edit, choose, list, live }) {
       This approval does not install the package, allow future launches or grant member access.</p>
       : <p>Only approve software you trust. Installation allows future launches on this host. It does not launch
         the package now or grant member access. Discarding a service update leaves the installation in place.</p>}
-    {!live && <p>Approve within five minutes. Another setup request ends this review.</p>}
+    {list && review.npm
+      ? <p>Approve within five minutes and before the colony’s shared 15-minute registry window resets.
+          The host checks the entry again before launch. If it expires, close package setup, remove the package
+          and repeat the search.</p>
+      : (!live || review.npm) && <p>Approve within five minutes. Another setup request ends this review.</p>}
+    {list && review.npm && <>
+      <p>After checking the software, enter the archive SHA-256 above to pin this exact bundle.
+        This digest identifies what the host built. It does not verify the publisher.</p>
+      <Field label="Confirm host-built archive SHA-256" value={pin} onChange={setPin} maxLength={64}
+        autoCapitalize="none" autoCorrect="off" />
+      {pin && pin !== review.npm.archive_sha256 && <p role="alert">The pin must match the reviewed archive.</p>}
+    </>}
     <Field label={`Type ${phrase} to approve this ${list ? "launch" : "installation"}`} value={confirm} onChange={setConfirm}
       autoCapitalize="none" autoCorrect="off" />
-    <Action onClick={edit}>Edit package details</Action>
-    {list ? <Action primary disabled={confirm !== phrase} onClick={() => run({
-      action: "list_package_tools", review_id, review_sha256, confirm,
+    <Action onClick={edit}>{review.npm ? "Back to npm download" : "Edit package details"}</Action>
+    {list ? <Action primary disabled={confirm !== phrase || (!!review.npm && pin !== review.npm.archive_sha256)} onClick={() => run({
+      action: review.npm ? "list_npm_package_tools" : "list_package_tools", review_id, review_sha256, confirm,
+      ...(review.npm && { pin }),
     }, result => list(checkPackageTools(result, review)))}>Launch once to list tools</Action>
       : <Action primary disabled={confirm !== phrase} onClick={() => run({
         action: "install_package", review_id, review_sha256, confirm,
@@ -81,6 +135,8 @@ function PackageOperations({ preview, tools, run, setReview, live }) {
     <LaunchWarning />
     <p>Verify independently that the operation is read-only. Tool names, schemas and annotations are untrusted.
       Selecting an operation opens a separate installation review. It won’t run the tool or grant access.</p>
+    {preview.npm && <p>Choose a read with up to 16 fixed public inputs. Each value must be an identifier, a boolean
+      or a nonnegative safe integer. The host cannot bind reads requiring lists, nested objects or free text.</p>}
     <Field label="Operation reported by the package" value={operation} onChange={setOperation}>
       <option value="">Choose an operation…</option>
       {operations.map(row => <option key={row.operation} value={row.operation}>{row.operation}</option>)}
@@ -90,11 +146,11 @@ function PackageOperations({ preview, tools, run, setReview, live }) {
       <pre>{visibleJson(selected.input_schema_json)}</pre>
     </>}
     <p>Tool list SHA-256 <code>{review_sha256}</code></p>
-    {!live && <p>Choose within five minutes. Another setup request ends this review.</p>}
+    {(!live || preview.npm) && <p>Choose within five minutes. Another setup request ends this review.</p>}
     <Action primary disabled={!selected} onClick={() => run({
       action: "select_package_tool", review_id, review_sha256, operation,
     }, result => setReview(checkSelectedPackage(result, preview, tools, operation)))}>Review installation</Action>
-    <Action onClick={() => setReview(null)}>Edit package details</Action>
+    <Action onClick={() => setReview(null)}>{preview.npm ? "Back to npm download" : "Edit package details"}</Action>
   </>;
 }
 
@@ -186,6 +242,8 @@ export function PackageRead({ draft, change, stale, services, scope, run, review
     edit={() => setReview(null)} list={tools => setReview({ preview: review.preview, tools })} />;
   if (review) return <PackageApproval key={review.review_id} review={review} run={run} live={!!selectionId}
     edit={() => setReview(null)} choose={choose} />;
+  if (selectionId && keptPackage?.npm) return <NpmInspection lead={keptPackage} selectionId={selectionId}
+    tool={tool} run={run} setReview={setReview} />;
   const choices = Array.isArray(services.installed) ? services.installed.filter(item => validInstallation(item, tool)) : [];
   const field = (key, label, maxLength) => <Field label={label} maxLength={maxLength} value={details[key]}
     onChange={value => {

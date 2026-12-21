@@ -669,6 +669,29 @@ If the listing expires, list the tools again.
    digest, fixed arguments and result limit. Verify the search parameter
    and every phrase if you added them. Choose **Add public read**.
 
+**npm package for a running colony**
+
+On hosts offering npm setup, search the MCP Registry beside a missing
+read. Choose **Keep npm package for setup** or keep a Finder suggestion.
+Check the publisher and exact npm version independently. This route
+requires an [eligible Node package](../../connect/crates/meerkat-connect/PROVISIONING.md#import-an-npm-stdio-server)
+without an account or extra arguments. It is available while the colony
+runs. Initial deployment and restart review use the MCPB flow below.
+
+1. Choose **Set up a package without stopping**. Type `registry.npmjs.org`
+   and choose **Download and inspect npm package**. The registry receives
+   requests for the package and its dependencies. No package code runs yet.
+2. Review the dependency list, integrity values, files, entry point and
+   Node runtime. Verify all code independently. If you trust it, enter the
+   approved archive SHA-256 and confirm **Launch once to list tools**.
+   The registry entry must still be current. The shared 15-minute search
+   window can reset before the five-minute review ends. If it expires,
+   choose **Close package setup**, then **Remove package** and search again.
+   **This runs unsandboxed software with your file and network access.**
+3. Choose one read and **Review installation**. Check the actual input
+   schema and package details before **Install and allow launch**.
+   Continue at step 3 below to add the read and grant access separately.
+
 **Node MCPB package**
 
 1. Choose **Set up a package without stopping**. You can use a kept

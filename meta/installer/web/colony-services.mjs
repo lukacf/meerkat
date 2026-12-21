@@ -63,6 +63,27 @@ export function validRegistryPackage(item) {
     !!url && directoryHost(url.hostname) && /\/[^/]+\.mcpb$/.test(url.pathname);
 }
 
+// The host accepts an exact registry version. No npm tags, ranges, paths or
+// command lines can become package selections.
+export function validNpmSelection(name, version) {
+  if (typeof name !== "string" || name.length > 214 || typeof version !== "string" || version.length > 128) return false;
+  const parts = name.startsWith("@") ? name.slice(1).split("/") : [name];
+  if (parts.length !== (name.startsWith("@") ? 2 : 1) || !parts.every(part =>
+    /^[a-z0-9][a-z0-9_.-]*$/.test(part) && !part.endsWith(".") && !["node_modules", "favicon.ico"].includes(part))) return false;
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+([\w.-]+))?$/.exec(version);
+  const identifiers = part => part.split(".").every(id => /^[a-zA-Z0-9-]+$/.test(id));
+  return !!match && match.slice(1, 4).every(n => BigInt(n) <= 18446744073709551615n) &&
+    (!match[4] || (identifiers(match[4]) && !match[4].split(".").some(id => /^0\d+$/.test(id)))) &&
+    (!match[5] || identifiers(match[5]));
+}
+
+export function validRegistryNpm(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 4 ||
+      typeof item.name !== "string" || !registryTerm(item.version) || !validNpmSelection(item.package, item.package_version)) return false;
+  const [namespace, slug, extra] = item.name.split("/");
+  return extra === undefined && registryTerm(slug) && directoryHost(namespace.split(".").reverse().join("."));
+}
+
 // Preserve the entire suggested object and its types or offer manual entry.
 // Never coerce a list, a null or a numeric identifier into a different value.
 export function suggestedRows(values) {

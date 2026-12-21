@@ -1,8 +1,8 @@
 //! Recommendations annotate directory evidence. They cannot create candidates.
-use super::{Listing, PackageListing, Registry};
+use super::{Listing, NpmListing, PackageListing, Registry};
 use crate::provisioning::{
-    RECOMMEND_REGISTRY_PACKAGE as PACKAGE, RECOMMEND_REGISTRY_SERVER as NAME,
-    proposal::ProposalError, slack_endpoint,
+    RECOMMEND_REGISTRY_NPM as NPM, RECOMMEND_REGISTRY_PACKAGE as PACKAGE,
+    RECOMMEND_REGISTRY_SERVER as NAME, proposal::ProposalError, slack_endpoint,
 };
 use async_trait::async_trait;
 use meerkat_core::{RunId, SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError};
@@ -25,12 +25,18 @@ pub enum RegistryRecommendation {
         need: String,
         rationale: String,
     },
+    Npm {
+        listing: NpmListing,
+        need: String,
+        rationale: String,
+    },
 }
 
 /// Record advice for operator inspection only. Deduplicate by session, run
 /// and call ID across suggestion kinds. Do not contact a server, download
 /// software or grant access on receipt. Before displaying package advice,
-/// recheck [PackageListing::conflicts_with] against [Registry::packages].
+/// recheck [PackageListing::conflicts_with] against [Registry::packages]
+/// and [NpmListing::conflicts_with] against [Registry::npm_packages].
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait RegistryRecommendationSink: Send + Sync {
@@ -97,14 +103,17 @@ struct PackageSelection {
     rationale: String,
 }
 
+fn valid_package_text(need: &str, rationale: &str) -> bool {
+    valid_text(need, rationale)
+        && ![need, rationale].iter().any(|text| {
+            text.split(|c: char| !c.is_ascii_hexdigit())
+                .any(|part| part.len() >= 64)
+        })
+}
+
 impl PackageSelection {
     fn resolve(self, packages: &[PackageListing]) -> Option<RegistryRecommendation> {
-        if !valid_text(&self.need, &self.rationale)
-            || [&self.need, &self.rationale].iter().any(|text| {
-                text.split(|c: char| !c.is_ascii_hexdigit())
-                    .any(|part| part.len() >= 64)
-            })
-        {
+        if !valid_package_text(&self.need, &self.rationale) {
             return None;
         }
         let item = packages.iter().find(|item| {
@@ -123,36 +132,76 @@ impl PackageSelection {
     }
 }
 
-pub(in crate::provisioning) fn definitions() -> [Arc<ToolDef>; 2] {
-    let definition = |name, description, address: &str| {
-        ToolDef::new(
-            name,
-            description,
-            json!({
-                "type":"object",
-                "properties":{
-                    "name":{"type":"string","minLength":1,"maxLength":334},
-                    "version":{"type":"string","minLength":1,"maxLength":80},
-                    (address):{"type":"string","minLength":1,"maxLength":512},
-                    "need":{"type":"string","minLength":1,"maxLength":256},
-                    "rationale":{"type":"string","minLength":1,"maxLength":1024}
-                },
-                "required":["name","version",address,"need","rationale"],
-                "additionalProperties":false
-            }),
-        )
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NpmSelection {
+    name: String,
+    version: String,
+    package: String,
+    package_version: String,
+    need: String,
+    rationale: String,
+}
+
+impl NpmSelection {
+    fn resolve(self, packages: &[NpmListing]) -> Option<RegistryRecommendation> {
+        if !valid_package_text(&self.need, &self.rationale) {
+            return None;
+        }
+        let item = packages.iter().find(|item| {
+            item.name == self.name
+                && item.version == self.version
+                && item.package == self.package
+                && item.package_version == self.package_version
+        })?;
+        if item.conflicts_with(packages) {
+            return None;
+        }
+        Some(RegistryRecommendation::Npm {
+            listing: item.clone(),
+            need: self.need,
+            rationale: self.rationale,
+        })
+    }
+}
+
+pub(in crate::provisioning) fn definitions() -> [Arc<ToolDef>; 3] {
+    let definition = |name, description, fields: &[&str]| {
+        let mut required = vec!["name", "version"];
+        required.extend_from_slice(fields);
+        required.extend(["need", "rationale"]);
+        let mut schema = json!({
+            "type":"object",
+            "properties":{
+                "name":{"type":"string","minLength":1,"maxLength":334},
+                "version":{"type":"string","minLength":1,"maxLength":80},
+                "need":{"type":"string","minLength":1,"maxLength":256},
+                "rationale":{"type":"string","minLength":1,"maxLength":1024}
+            },
+            "required":required,
+            "additionalProperties":false
+        });
+        for &field in fields {
+            schema["properties"][field] = json!({"type":"string","minLength":1,"maxLength":512});
+        }
+        ToolDef::new(name, description, schema)
     };
     let hosted = definition(
         NAME,
         "Recommend the best matching public MCP Registry listing for operator inspection. Copy name, version and endpoint exactly from one registry result. Explain the fit, alternatives and uncertainty. Use only public details. No inspection or access.",
-        "endpoint",
+        &["endpoint"],
     );
     let package = definition(
         PACKAGE,
         "Recommend a local MCPB for operator review before listing operations. Copy name, version and archive_url exactly from one registry.packages result. Explain the fit, alternatives and uncertainty using public details. Omit checksums. No download, launch or access.",
-        "archive_url",
+        &["archive_url"],
     );
-    [Arc::new(hosted), Arc::new(package)]
+    let npm = definition(
+        NPM,
+        "Recommend an npm stdio release for operator inspection. Copy name, version, package and package_version exactly from one registry.npm_packages result. Explain the fit, alternatives and uncertainty using public details. Omit commands and checksums. No download, launch or access.",
+        &["package", "package_version"],
+    );
+    [Arc::new(hosted), Arc::new(package), Arc::new(npm)]
 }
 
 pub(in crate::provisioning) async fn dispatch(
@@ -167,7 +216,9 @@ pub(in crate::provisioning) async fn dispatch(
     let invalid = || {
         ToolError::invalid_arguments(
             call.name,
-            if call.name == PACKAGE {
+            if call.name == NPM {
+                "Copy name, version, package and package_version from one observed npm listing without conflicting releases. Include a short public need and rationale."
+            } else if call.name == PACKAGE {
                 "Copy name, version and archive_url from one observed registry package without conflicting digests. Include a short public need and rationale. Omit checksums."
             } else {
                 "Copy name, version and endpoint from one eligible public registry listing in this session. Include a short public need and rationale."
@@ -178,7 +229,10 @@ pub(in crate::provisioning) async fn dispatch(
         return Err(invalid());
     }
     let unavailable = |_| ToolError::execution_failed("Registry evidence unavailable");
-    let suggestion = if call.name == PACKAGE {
+    let suggestion = if call.name == NPM {
+        let selection: NpmSelection = call.parse_args().map_err(|_| invalid())?;
+        selection.resolve(&registry.npm_packages().map_err(unavailable)?)
+    } else if call.name == PACKAGE {
         let selection: PackageSelection = call.parse_args().map_err(|_| invalid())?;
         selection.resolve(&registry.packages().map_err(unavailable)?)
     } else {
@@ -197,7 +251,7 @@ pub(in crate::provisioning) async fn dispatch(
         })?;
     let receipt = json!({
         "status":"recommended_for_inspection",
-        "next": if call.name == PACKAGE {
+        "next": if matches!(call.name, PACKAGE | NPM) {
             "Recorded for operator review only. No download, launch or access was approved. Wait for the operator to choose a package and independently verify the release. Never supply a digest."
         } else {
             "Recorded for operator review. This did not contact or approve the server. Wait for the host to share live operation names for this service."
@@ -301,6 +355,88 @@ mod tests {
                     }
                 )
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn npm_advice_requires_one_current_observed_release_and_never_accepts_launch_data() {
+        let session = SessionId::new();
+        let run = RunId::new();
+        let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+        let registry = Registry::with_receipt(|| panic!("unexpected public lookup"));
+        let sink = Sink::default();
+        let item = NpmListing {
+            name: "org.example/rail".into(),
+            version: "1".into(),
+            package: "@example/rail".into(),
+            package_version: "2.1.3".into(),
+        };
+        let mut input = json!(item);
+        input["need"] = json!("Times");
+        input["rationale"] = json!("Check coverage");
+        let args = serde_json::value::to_raw_value(&input).unwrap();
+        let call = ToolCallView {
+            id: "pick",
+            name: NPM,
+            args: &args,
+        };
+        assert!(
+            dispatch(&registry, &sink, &session, &run, call, &context)
+                .await
+                .is_err()
+        );
+        Registry::remember(&registry.npm_packages, [item.clone()]).unwrap();
+        for (field, value) in [
+            ("package", json!("rail")),
+            ("version", json!("2.1.3")),
+            ("package_version", json!("1")),
+            ("name", json!("org.example/flights")),
+            ("rationale", json!("a".repeat(64))),
+            ("need", json!("time\nzone")),
+            ("archive_url", json!("https://example.org/rail.tgz")),
+            ("command", json!("npx")),
+            ("approve", json!(true)),
+        ] {
+            let mut forged = input.clone();
+            forged[field] = value;
+            let invalid = serde_json::value::to_raw_value(&forged).unwrap();
+            let forged = ToolCallView {
+                args: &invalid,
+                ..call
+            };
+            assert!(
+                dispatch(&registry, &sink, &session, &run, forged, &context)
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let reply = dispatch(&registry, &sink, &session, &run, call, &context)
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "recommended_for_inspection");
+        let changed = NpmListing {
+            package_version: "3.0.0".into(),
+            ..item.clone()
+        };
+        Registry::remember(&registry.npm_packages, [changed]).unwrap();
+        assert!(
+            dispatch(&registry, &sink, &session, &run, call, &context)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sink.received.into_inner().unwrap(),
+            vec![(
+                session,
+                run,
+                "pick".into(),
+                RegistryRecommendation::Npm {
+                    listing: item,
+                    need: "Times".into(),
+                    rationale: "Check coverage".into()
+                }
+            )]
         );
     }
 

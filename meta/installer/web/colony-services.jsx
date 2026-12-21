@@ -5,7 +5,7 @@ import {
   validRegistryPackage, reviewGroups, savedSourceSummary, scopeKey, suggestedRows,
   hasSavedSlack, slackAddress, slackCallback, slackChannelIds, slackEndpoint, slackOperation,
 } from "./colony-services.mjs";
-import { Action, CopyableText, Field, PublicSearchDetails } from "./colony-services-fields.jsx";
+import { Action, CopyableText, Field, PublicSearchDetails, RegistryNpm } from "./colony-services-fields.jsx";
 import { PackageRead, RegistryPackage } from "./colony-package.jsx";
 import { AccountLookup } from "./colony-account-lookup.jsx";
 import { ColonyFinder, emptyPublicEndpoint, finderAvailable, LiveFinder, packageFinderAvailable, visibleJson } from "./colony-finder.jsx";
@@ -107,6 +107,7 @@ function packageKey({ name, version, archive_url, archive_sha256 }) {
 }
 
 function registryKey(item) {
+  if (item.package) return JSON.stringify([item.name, item.version, item.package, item.package_version]);
   return item.archive_url ? packageKey(item) : listingKey(item);
 }
 
@@ -135,7 +136,7 @@ function RegistryListing({ item }) {
   </>;
 }
 
-export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, livePackageFinder, publicSearch,
+export function Registry({ run, select, registry = {}, update, url, remaining, signIn = false, canFind = false, livePackageFinder, publicSearch, liveNpm = false,
   running = false, live = false, livePackages = false, liveSlack = false, canStop = false, packageSearch = false }) {
   const publicOnly = running && !canStop && !livePackages;
   const packagesOnly = running && !canStop && !live && !signIn;
@@ -148,9 +149,17 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   const listings = running ? registry.listings?.filter(eligible) : registry.listings;
   const [searchNumber, setSearchNumber] = useState(0);
   const finder = running ? livePackageFinder : packageSearch && packageFinderAvailable(packageSearch.services);
+  // The host refuses a registry revision that names different npm releases
+  // across pages. Neither Finder nor manual setup can resolve this conflict.
+  const npmListings = liveNpm ? listings?.filter(item => item.package) : [];
+  const ambiguous = item => item.package && npmListings.some(other =>
+    other !== item && other.name === item.name && other.version === item.version);
   // Running pages mix endpoints and packages. IDs index only the packages,
   // in the same order across pages and in the model disclosure.
-  const packages = running ? listings?.filter(item => item.archive_url) : listings;
+  const archives = running ? listings?.filter(item => item.archive_url) : listings;
+  const packages = running && finder && listings?.filter(item => !item.endpoint && !ambiguous(item));
+  const ids = packages && new Map(archives.map((item, index) => [packageKey(item), registry.packageIds?.[index]]));
+  const finderIds = packages && packages.map(item => (item.package ? registry.npmIds : ids)?.get(registryKey(item)));
   const exhausted = remaining === 0;
   const details = useRef(null);
   useEffect(() => {
@@ -161,7 +170,11 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
   }, [fromFinder, keyword]);
 
   function choose(value, finderRequest) {
-    select(value, finderRequest);
+    if (value.package) {
+      const npm_package_id = registry.npmIds?.get(registryKey(value));
+      if (!liveNpm || !npm_package_id || ambiguous(value)) return;
+      select({ npm: value, npm_package_id });
+    } else select(value, finderRequest);
     details.current.open = false;
     details.current.querySelector("summary").focus();
   }
@@ -171,25 +184,29 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
     if (finder) setSearchNumber(value => value + 1);
     run({ action: "registry", keyword, confirm: "search", ...(after && { after }) }, result => {
       if (result.registry_failed) throw new Error("The last public registry search failed.");
-      // Both kinds share one running request and its continuation. Stopped
+      // All kinds share one running request and its continuation. Stopped
       // setup searches within the source type the operator already chose.
       const results = running ? [
         ...(packagesOnly ? [] : result.listings.filter(eligible)),
         ...(publicOnly ? [] : result.packages ?? []),
+        ...(liveNpm ? result.npm_packages ?? [] : []),
       ]
         : packageSearch ? (result.packages ?? []).filter(validRegistryPackage) : result.listings;
       const unique = new Map([...previous, ...results].map(item => [registryKey(item), item]));
       const token = result.next_after;
       const next = typeof token === "string" && /^[a-f0-9]{64}$/.test(token) && token !== after
         ? token : undefined;
+      const npmIds = new Map(after ? registry.npmIds : []);
+      if (liveNpm) result.npm_packages?.forEach((item, i) => npmIds.set(registryKey(item), result.npm_package_ids[i]));
       update({ keyword, finderRequest: registry.finderRequest, listings: [...unique.values()], next,
-        ...(finder && { packageIds: packageIds(after ? packages : [], after ? registry.packageIds : [], result) }),
+        ...(finder && { packageIds: packageIds(after ? archives : [], after ? registry.packageIds : [], result) }),
+        ...(liveNpm && { npmIds }),
         emptyPage: unique.size === previous.length });
     });
   }
 
   return <details ref={details}>
-    <summary>{packageSearch || packagesOnly ? "Find an MCPB package"
+    <summary>{packagesOnly && liveNpm ? "Find an MCPB or npm package" : packageSearch || packagesOnly ? "Find an MCPB package"
       : running && !publicOnly ? "Find a public server or package" + (live || livePackages || signIn ? "" : " before stopping")
       : signIn && !live ? "Find a service with sign-in" : "Find a public server"}</summary>
     {publicOnly ? !signIn && <p>Keeping a result does not contact the server. Only public reads without an account are available here.</p>
@@ -217,12 +234,17 @@ export function Registry({ run, select, registry = {}, update, url, remaining, s
           packageSearch={{ tool: packageSearch.tool, listings, ids: registry.packageIds, finderRequest: registry.finderRequest }}
           change={choose} />}
     </>}
-    {running && finder && packages?.length > 0 && registry.packageIds?.length === packages.length &&
-      <LiveFinder key={searchNumber} finder={finder} packageSearch={{ listings: packages, ids: registry.packageIds }}
+    {finderIds?.length > 0 && finderIds.every(Boolean) && new Set(finderIds).size === finderIds.length &&
+      <LiveFinder key={searchNumber} finder={finder} packageSearch={{ listings: packages, ids: finderIds }}
         publicSearch={publicSearch} previousRequest={registry.finderRequest} change={item => choose(item)} />}
     {!packageSearch && !!listings?.length && <p>Unverified results. Check the publisher and {running && !publicOnly ? "each address or release" : "endpoint"} independently before connecting.</p>}
     {!running && !!listings?.length && url && <p>Clear the endpoint below before choosing a different address.</p>}
-    {listings?.map(item => packageSearch || (running && item.archive_url) ? <div key={packageKey(item)}>
+    {listings?.map(item => liveNpm && item.package ? <div key={registryKey(item)}>
+      <strong>npm package</strong>
+      <RegistryNpm item={item} />
+      {ambiguous(item) ? <p role="alert">The registry lists conflicting npm releases for this revision. Choose another source.</p>
+        : <Action onClick={() => choose(item)}>Keep npm package for setup</Action>}
+    </div> : packageSearch || (running && item.archive_url) ? <div key={packageKey(item)}>
       {running && <strong>MCPB package</strong>}
       <RegistryPackage item={item} />
       {running ? <Action onClick={() => choose(item)}>Keep package for setup</Action>

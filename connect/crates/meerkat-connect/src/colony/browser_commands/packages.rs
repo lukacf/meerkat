@@ -1,7 +1,7 @@
 //! The running host selects a reserved slot before inspecting the release.
 //! The receipt binds the tool, but only this selection binds the operator's
 //! choice of member and read. A receipt alone cannot authorize a binding.
-use super::{Effect, Host, Plan, REVIEW_TTL, Result, Review, STALE, live};
+use super::{Effect, Host, Plan, REVIEW_TTL, Result, Review, STALE, Window, live};
 use crate::{
     ContentDigest, Id,
     installed::Store,
@@ -58,6 +58,18 @@ impl Scope {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     BeginLivePackage(Scope),
+    PreviewNpmListing {
+        selection_id: Uuid,
+        tool: String,
+        npm_package_id: ContentDigest,
+        confirm: String,
+    },
+    ListNpmPackageTools {
+        review_id: Uuid,
+        review_sha256: ContentDigest,
+        pin: ContentDigest,
+        confirm: String,
+    },
     PreviewPackageListing {
         selection_id: Uuid,
         #[serde(flatten)]
@@ -158,7 +170,12 @@ impl Packages {
         self.selection = None;
     }
 
-    pub(super) async fn execute(&mut self, action: Action, host: &Host<'_>) -> Result<Value> {
+    pub(super) async fn execute(
+        &mut self,
+        action: Action,
+        host: &Host<'_>,
+        registry: &mut Window,
+    ) -> Result<Value> {
         host.check()?;
         let root = host.inputs.options.state_dir.as_deref().ok_or(STALE)?;
         if let Action::BeginLivePackage(scope) = action {
@@ -184,6 +201,43 @@ impl Packages {
         selected.check(host)?;
         let (step, view) = match action {
             Action::BeginLivePackage(_) => unreachable!(),
+            Action::PreviewNpmListing {
+                selection_id,
+                tool,
+                npm_package_id,
+                confirm,
+            } => {
+                selected.inspect(selection_id, &tool)?;
+                if confirm != "registry.npmjs.org" {
+                    return Err("Confirm registry.npmjs.org before fetching npm packages.");
+                }
+                let listing = registry.npm_listing(&npm_package_id)?;
+                // The browser cannot choose registry URLs, versions, dependency
+                // sources, launch arguments or a local mirror path.
+                let result = Box::pin(package::listing::npm::preview(
+                    &listing,
+                    &npm_package_id,
+                    &selected.node,
+                    tool,
+                ))
+                .await?;
+                selected.check(host)?;
+                registry.npm_listing(&npm_package_id)?;
+                result
+            }
+            Action::ListNpmPackageTools {
+                review_id,
+                review_sha256,
+                pin,
+                confirm,
+            } => {
+                let Step::Npm(launch) = selected.take(review_id)? else {
+                    return Err(EXPIRED);
+                };
+                registry.npm_listing(launch.listing_id())?;
+                Box::pin(launch.list(root, review_id, review_sha256, pin, &confirm)).await
+                    .map_err(|_| "The host could not confirm the npm archive or list its tools. Inspect the package again.")?
+            }
             Action::PreviewPackageListing {
                 selection_id,
                 request,
@@ -345,6 +399,59 @@ impl Addition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_host_supplies_npm_metadata_and_the_operator_must_pin_the_archive() {
+        let pin = ContentDigest::of_bytes(b"generated archive");
+        let preview = json!({
+            "action":"preview_npm_listing", "selection_id":Uuid::new_v4(),
+            "tool":"connect_live_test_01", "npm_package_id":ContentDigest::of_bytes(b"record"),
+            "confirm":"registry.npmjs.org"
+        });
+        let list = json!({
+            "action":"list_npm_package_tools", "review_id":Uuid::new_v4(),
+            "review_sha256":ContentDigest::of_bytes(b"review"), "pin":pin,
+            "confirm":"launch once to list tools"
+        });
+        for request in [preview, list] {
+            assert!(serde_json::from_value::<Action>(request.clone()).is_ok());
+            for key in request.as_object().unwrap().keys() {
+                let mut missing = request.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_value::<Action>(missing).is_err(), "{key}");
+            }
+            for key in [
+                "package",
+                "package_version",
+                "archive_url",
+                "archive_sha256",
+                "dependencies",
+                "mirror_base64",
+                "source",
+                "node",
+                "arguments",
+                "operation",
+                "tool",
+                "selection_id",
+                "npm_package_id",
+                "review_id",
+                "pin",
+            ] {
+                if request.get(key).is_none() {
+                    let mut extra = request.clone();
+                    extra[key] = json!(pin);
+                    assert!(serde_json::from_value::<Action>(extra).is_err(), "{key}");
+                }
+            }
+            for key in ["npm_package_id", "pin", "review_sha256"] {
+                if request.get(key).is_some() {
+                    let mut invalid = request.clone();
+                    invalid[key] = json!("A".repeat(64));
+                    assert!(serde_json::from_value::<Action>(invalid).is_err(), "{key}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn previews_require_the_live_selection_and_only_the_approved_release_fields() {

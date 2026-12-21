@@ -44,7 +44,7 @@ agent-cli = [
     "dep:nix", "meerkat-runtime/sqlite-store",
 ]
 public-mcp = ["mcp-host", "dep:jsonschema", "dep:tokio", "dep:thiserror", "dep:url"]
-remote-mcpb = ["public-mcp", "local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
+remote-mcpb = ["public-mcp", "local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2", "dep:semver", "dep:futures-util", "dep:base64"]
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:tokio", "dep:thiserror", "dep:meerkat-llm-core", "dep:url"]
 local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
@@ -93,6 +93,7 @@ setup = [
 ]
 
 [dependencies]
+semver = { version = "1.0", optional = true }
 base64 = { version = "0.22", optional = true }
 jsonschema = { workspace = true, optional = true }
 cap-std = { version = "4.0.3", optional = true }
@@ -142,6 +143,9 @@ dbus-secret-service = { version = "=4.1.0", default-features = false, features =
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
+# Offline npm tarball fixtures for the library and destination host tests.
+tar = { version = "=0.4.46", default-features = false }
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 # Exercise the MCP adapter and restart fixtures with setup disabled.

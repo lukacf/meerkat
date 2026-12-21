@@ -199,6 +199,8 @@ impl Local {
             self.software.archive_digest,
             if self.private_mirror.is_some() {
                 "built-in package"
+            } else if self.software.has_inspected_archive() {
+                "inspected archive"
             } else if mirror.is_some() {
                 "local mirror"
             } else {

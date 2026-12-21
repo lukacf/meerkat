@@ -1,4 +1,4 @@
-import { endpointHost, installedCall } from "./colony-services.mjs";
+import { endpointHost, installedCall, validNpmSelection, validRegistryNpm } from "./colony-services.mjs";
 import { canonicalJson } from "./state.mjs";
 
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -46,22 +46,65 @@ const softwareKeys = ["publisher", "name", "version", "source", "archive_url", "
   "entrypoint", "node_sha256", "node_version"];
 const reviewKeys = ["review_id", "review_sha256", "software", "tool", "license", "description", "files", "local_mirror"];
 
-function validSoftware(value, listing = false) {
+function validSoftware(value, listing = false, npm = false) {
   return exact(value, listing ? softwareKeys : [...softwareKeys, "raw_operation", "schema_sha256"]) &&
     publisherId(value.publisher) && text(value.name) && text(value.version) && !!endpointHost(value.source) &&
-    !!archiveHost(value.archive_url) && digest(value.archive_sha256) && relativeFile(value.entrypoint) &&
+    (npm ? value.archive_url === null : !!archiveHost(value.archive_url)) && digest(value.archive_sha256) && relativeFile(value.entrypoint) &&
     digest(value.node_sha256) && text(value.node_version) && /^v\d+\.\d+\.\d+$/.test(value.node_version) &&
     (listing || (operationId(value.raw_operation) && digest(value.schema_sha256)));
 }
 
-function validReview(result, listing) {
-  const keys = listing ? reviewKeys : [...reviewKeys, "input_schema_json"];
+function validReview(result, listing, npm = false) {
+  const keys = listing ? [...reviewKeys] : [...reviewKeys, "input_schema_json"];
+  if (npm) keys.push("npm");
   if (!listing && result && Object.hasOwn(result, "fields")) keys.push("fields");
   return exact(result, keys) &&
-    reviewId(result.review_id) && digest(result.review_sha256) && validSoftware(result.software, listing) &&
+    reviewId(result.review_id) && digest(result.review_sha256) && validSoftware(result.software, listing, npm) &&
     text(result.description) && Array.isArray(result.files) && result.files.every(relativeFile) &&
     result.files.includes(result.software.entrypoint) && new Set(result.files).size === result.files.length &&
-    bytes(JSON.stringify(result)) <= 256 * 1024;
+    bytes(JSON.stringify(result)) <= (npm ? 3 * 1024 * 1024 : 256 * 1024);
+}
+
+function validNpmPackages(npm, files) {
+  if (!Array.isArray(npm.packages) || !npm.packages.length || npm.packages.length > 254) return false;
+  const paths = new Map();
+  for (const row of npm.packages) {
+    if (!exact(row, ["path", "package", "version", "sha256", "integrity"]) ||
+        !validNpmSelection(row.package, row.version) || !digest(row.sha256) ||
+        typeof row.integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(row.integrity) ||
+        !relativeFile(row.path) || row.path.length > 240 || paths.has(row.path) ||
+        !files.has(row.path + "/package.json")) return false;
+    const parent = row.path.lastIndexOf("/node_modules/");
+    if ((parent < 0 ? row.path : row.path.slice(parent + 1)) !== "node_modules/" + row.package) return false;
+    paths.set(row.path, row.version);
+  }
+  for (const path of paths.keys()) {
+    const parent = path.lastIndexOf("/node_modules/");
+    if (parent >= 0 && !paths.has(path.slice(0, parent))) return false;
+  }
+  return paths.get("node_modules/" + npm.package) === npm.version;
+}
+
+// This archive is created on the destination. Bind its review to both the
+// selected public release and the exact dependency tree shown before launch.
+export function checkNpmReview(result, command, lead) {
+  const npm = result?.npm, software = result?.software;
+  if (!validRegistryNpm(lead) || !validReview(result, true, true) || result.local_mirror !== true ||
+      result.tool !== command.tool || !exact(npm, ["package", "version", "server", "description", "license",
+        "source", "entrypoint", "archive_sha256", "lock_sha256", "packages"]) ||
+      npm.package !== lead.package || npm.version !== lead.package_version ||
+      npm.archive_sha256 !== software.archive_sha256 || npm.version !== software.version ||
+      !digest(npm.lock_sha256) || npm.server !== "npm-" + npm.lock_sha256.slice(0, 24) ||
+      software.name !== npm.server || software.publisher !== "local-npm-import" ||
+      npm.entrypoint !== software.entrypoint || !npm.entrypoint.startsWith("node_modules/" + npm.package + "/") ||
+      !/\.(js|cjs|mjs)$/.test(npm.entrypoint) || npm.license !== result.license ||
+      typeof npm.license !== "string" || !/^[ -~]{1,256}$/.test(npm.license) ||
+      npm.description !== result.description || npm.description !== "npm package " + npm.package + "@" + npm.version ||
+      npm.source !== software.source || npm.source !== "https://www.npmjs.com/package/" + npm.package + "/v/" + npm.version ||
+      !result.files.includes("manifest.json") || !result.files.includes("package-lock.json") ||
+      !validNpmPackages(npm, new Set(result.files)))
+    throw new Error("The npm review does not match the selected release. Inspect it again.");
+  return result;
 }
 
 export function checkPackageReview(result, request) {
@@ -108,7 +151,8 @@ export function checkPackageTools(result, preview) {
 // Bind it to the original preview without retaining the uploaded archive.
 export function checkSelectedPackage(result, preview, tools, operation) {
   const selected = tools.operations.find(row => row.operation === operation);
-  if (!selected || !validReview(result, false) || !freshReview(result, preview) || !freshReview(result, tools) ||
+  if (!selected || !validReview(result, false, !!preview.npm) || !freshReview(result, preview) || !freshReview(result, tools) ||
+      (preview.npm && canonicalJson(result.npm) !== canonicalJson(preview.npm)) ||
       result.tool !== preview.tool || result.software.raw_operation !== operation ||
       result.input_schema_json !== selected.input_schema_json ||
       !softwareKeys.every(key => result.software[key] === preview.software[key]) ||
@@ -118,13 +162,14 @@ export function checkSelectedPackage(result, preview, tools, operation) {
   return result;
 }
 
-export function validInstallation(item, tool) {
-  return exact(item, ["tool", "receipt_sha256", "software"]) && item.tool === tool && validSoftware(item.software) &&
+export function validInstallation(item, tool, allowNpm = false) {
+  return exact(item, ["tool", "receipt_sha256", "software"]) && item.tool === tool &&
+    validSoftware(item.software, false, allowNpm && item.software?.archive_url === null) &&
     installedCall({ receipt_sha256: item.receipt_sha256, raw_operation: item.software.raw_operation });
 }
 
 export function checkInstallation(item, review) {
-  if (!validInstallation(item, review.tool) || canonicalJson(item.software) !== canonicalJson(review.software))
+  if (!validInstallation(item, review.tool, !!review.npm) || canonicalJson(item.software) !== canonicalJson(review.software))
     throw new Error("The host did not confirm the reviewed installation. Check the package again before selecting a source.");
   return item;
 }

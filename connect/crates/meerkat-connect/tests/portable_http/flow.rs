@@ -1,6 +1,7 @@
 //! One native flow activation drives both members. Only the model is scripted.
 
 use super::*;
+use meerkat_core::types::SystemNoticeBlock;
 use meerkat_mob::{MobRunStatus, StepRunStatus, mob_machine_run_status_is_terminal};
 use meerkat_mobkit::member_comms_id::roster_member_id_for_identity;
 
@@ -22,11 +23,20 @@ impl LlmClient for BriefingModel {
             .messages
             .iter()
             .rev()
-            .find_map(|message| match message {
-                Message::User(user) => Some(user.text_content()),
-                _ => None,
+            .find_map(|message| {
+                let Message::SystemNotice(notice) = message else {
+                    return None;
+                };
+                match notice.blocks.as_slice() {
+                    [
+                        SystemNoticeBlock::RuntimeNotice {
+                            category, detail, ..
+                        },
+                    ] if category == "flow_step" => detail.as_deref(),
+                    _ => None,
+                }
             })
-            .unwrap();
+            .expect("a native workflow step reaches the member as a typed notice");
         let (own, other, reply) = if prompt.contains("Read the latest launch-channel updates") {
             (HISTORY, CALENDAR, HANDOFF)
         } else {

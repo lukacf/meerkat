@@ -39,8 +39,13 @@ from meerkat_meta import (
 profile = LiveExecutionIdentityV1(
     profile_id=OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID
 )
-connection = await handle.live_connect(identity, profile, playback_owner)
+connection = await handle.live_connect(
+    identity, profile, playback_owner, transport="webrtc"
+)
 ```
+
+The SDK selects WebRTC automatically for this profile. The example spells it
+out so older SDKs also send the required transport field.
 
 1. In `prepare(pending)`, after installing gated audio and the event channel,
    run `camera = CameraTrack(peer, pending.channel_id, current_lease)` before

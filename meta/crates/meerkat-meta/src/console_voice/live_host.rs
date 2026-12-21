@@ -1759,6 +1759,280 @@ pub(crate) mod tests {
         );
     }
 
+    /// The SDK host registers a strict WebRTC peer alongside Console. Go
+    /// through the stdio resolver and its delivery acknowledgements so the
+    /// registered member, binding and machine all have to agree.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn hosted_client_context_shares_a_mob_owned_session_with_console() {
+        let _guard = SHARED_HOST_TEST_LOCK.lock().await;
+        let RealRuntime {
+            _directory,
+            provider,
+            runtime,
+            service,
+            machine,
+            factory,
+            config,
+            ..
+        } = RealRuntime::start("hosted-peer").await;
+        // Exercise the first open after the idle member's session actor was
+        // released. Reading its durable session must leave it dormant.
+        let handle = runtime.mob_handle();
+        let member = meerkat_mob::AgentIdentity::from("agent-a");
+        let session = handle
+            .resolve_bridge_session_id(&member)
+            .await
+            .expect("durable member");
+        assert!(machine.peer_ingress_owner(&session).await.is_mob_owned());
+        let identity = crate::rpc::identity_first_context_holding_for_test(
+            &runtime,
+            "hosted-peer",
+            "agent-a",
+            "agent",
+            session.clone(),
+        )
+        .await
+        .expect("registered identity");
+        let release = async || {
+            crate::test_wait::poll_until(
+                "idle member released",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || match handle.release_member(&member).await {
+                    Ok(()) => true,
+                    Err(meerkat_mob::MobError::LifecycleOperationPending { .. }) => false,
+                    Err(error) => panic!("member release failed: {error}"),
+                },
+            )
+            .await;
+            crate::test_wait::poll_until(
+                "dormant member",
+                crate::test_wait::STRUCTURAL_BACKSTOP,
+                async || handle.member_unmaterialized(&member),
+            )
+            .await;
+            assert_eq!(
+                machine.peer_ingress_owner(&session).await,
+                meerkat_runtime::PeerIngressOwner::Unattached,
+            );
+        };
+        release().await;
+        // A stale session must be refused without waking even the right member.
+        assert!(matches!(
+            crate::live_wiring::materialize_live_member(
+                &handle,
+                &member,
+                &meerkat_core::SessionId::new(),
+                &machine,
+            )
+            .await,
+            Err(meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError::DurableTargetUnavailable)
+        ));
+        assert!(handle.member_unmaterialized(&member));
+        let ctx = Arc::new(crate::live_wiring::attach_live(
+            Arc::clone(&service),
+            Arc::clone(&machine),
+            &factory,
+            config,
+            String::new(),
+            None,
+        ));
+        let (registration, peer) = crate::rpc_gateway::paired_live_fixture::registration(
+            &runtime,
+            Arc::clone(&machine),
+            &factory,
+            &ctx,
+            &provider.url,
+            Arc::new(ConsoleLivePublisher {
+                captions: Arc::default(),
+            }),
+        );
+        let policy = LiveContextSummaryPolicy::new(
+            Arc::new(Summary {
+                calls: Arc::default(),
+                release: Arc::default(),
+                cancelled: Arc::default(),
+                scenario: SummaryScenario::Success,
+            }),
+            4 * 1024 * 1024,
+            4096,
+            Duration::from_secs(30),
+        )
+        .expect("summary");
+        let (controller, external) = ConsoleVoiceController::compose_live_host_with_peer(
+            &runtime,
+            Arc::clone(&ctx),
+            service,
+            Arc::clone(&machine),
+            factory,
+            registration,
+            Some((policy, provider.url.clone())),
+            Some(peer),
+        )
+        .expect("paired host");
+        let handler = external.expect("external handler");
+        let dispatch = async |method: &str, params: Value| {
+            let request =
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+            let mut delivery = crate::rpc::handle_unified_rpc_json_with_live_arc_delivery(
+                &runtime,
+                &request,
+                Duration::from_secs(30),
+                None,
+                Some(&identity),
+                Some(&handler),
+            )
+            .await;
+            let reply: Value = serde_json::from_str(&delivery.response).expect("stdio JSON");
+            delivery.settle_delivery(true).await.expect("stdio write");
+            reply
+        };
+        let stdio = async |method: &str, params: Value| {
+            let reply = dispatch(method, params).await;
+            assert!(
+                reply["error"].is_null(),
+                "{method} failed: {}",
+                reply["error"]
+            );
+            reply["result"].clone()
+        };
+        let (app, token) = console_app(&runtime, &controller);
+        let before = rpc(
+            &app,
+            &token,
+            "meta/console/voice/readiness",
+            json!({"identity":"agent-a"}),
+        )
+        .await;
+        assert!(before["error"].is_null(), "{before}");
+        assert!(
+            handle.member_unmaterialized(&member),
+            "readiness must not wake the member"
+        );
+        let denied = dispatch(
+            "meta/live/open",
+            json!({
+                "identity":"agent-a","transport":"webrtc",
+                "execution_identity":{"version":"v1","profile_id":"not-registered"},
+            }),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(handle.member_unmaterialized(&member));
+        assert!(ctx.arbiter.holder().await.is_none());
+        let open = json!({
+            "identity":"agent-a","transport":"webrtc",
+            "execution_identity":{"version":"v1","profile_id":PROFILE},
+        });
+        let pending = stdio("meta/live/open", open.clone()).await;
+        assert_eq!(pending["target_identity"], "agent-a");
+        assert_eq!(pending["execution_mode"], "client_context");
+        let ingress = machine.peer_ingress_owner(&session).await;
+        assert!(ingress.is_mob_owned(), "{ingress:?}");
+        assert!(!handle.member_unmaterialized(&member));
+        let channel =
+            meerkat_core::LiveChannelId::new(pending["channel_id"].as_str().expect("channel"));
+        assert_eq!(
+            machine
+                .live_session_for_active_channel(&channel)
+                .await
+                .as_ref(),
+            Some(&session)
+        );
+        let receipt = json!({
+            "identity":"agent-a","channel_id":pending["channel_id"],"pending_receipt":pending["pending_receipt"],
+        });
+        let playback = stdio("meta/live/playback_owner/register", receipt.clone()).await;
+        let offer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n";
+        let answer = stdio("live/webrtc/answer", json!({
+            "identity":"agent-a","channel_id":pending["channel_id"],"pending_receipt":pending["pending_receipt"],
+            "readiness_receipt":playback["readiness_receipt"],"token":pending["transport"]["token"],"offer_sdp":offer,
+        })).await;
+        assert_eq!(answer["answer_sdp"], "v=0\r\nCONSOLE_FIXTURE_ANSWER");
+        let body = provider
+            .capture
+            .body
+            .lock()
+            .expect("capture")
+            .clone()
+            .expect("provider request");
+        assert_eq!(body["session"]["model"], "gpt-live-1.2");
+        assert_eq!(body["transport"]["sdp"], offer);
+        let instructions = body["session"]["instructions"].as_str().expect("guidance");
+        assert!(instructions.contains("Shared room."));
+        assert!(!instructions.contains("Console only."));
+        let status = stdio("meta/live/status", receipt).await;
+        assert_eq!(status["phase"], "active");
+        let readiness = rpc(
+            &app,
+            &token,
+            "meta/console/voice/readiness",
+            json!({"identity":"agent-a"}),
+        )
+        .await;
+        assert_eq!(
+            readiness["result"]["holder"]["channel_id"],
+            pending["channel_id"]
+        );
+        let console = open_pending_voice(&app, &token, "console-after-peer").await;
+        assert_ne!(console["channel_id"], pending["channel_id"]);
+        assert!(
+            machine
+                .live_session_for_active_channel(&channel)
+                .await
+                .is_none()
+        );
+        let stale = dispatch(
+            "meta/live/interrupt",
+            json!({
+                "identity":"agent-a","channel_id":pending["channel_id"],
+                "activation_receipt":status["handle"]["activation_receipt"],
+            }),
+        )
+        .await;
+        assert!(
+            stale["error"].is_object(),
+            "preempted peer cannot interrupt Console"
+        );
+        assert!(machine.session_live_channel_active(&session).await);
+        assert_eq!(machine.peer_ingress_owner(&session).await, ingress);
+
+        // A malformed peer open must leave the existing Console call alone.
+        let mut absent = open.clone();
+        absent
+            .as_object_mut()
+            .expect("open parameters")
+            .remove("transport");
+        let mut websocket = open;
+        websocket["transport"] = json!("websocket");
+        let holder = ctx.arbiter.holder().await.expect("Console holder");
+        for params in [absent, websocket] {
+            let denied = dispatch("meta/live/open", params).await;
+            assert_eq!(denied["error"]["code"], -32602);
+            assert_eq!(ctx.arbiter.holder().await.as_ref(), Some(&holder));
+        }
+        let closed = rpc(
+            &app,
+            &token,
+            "meta/console/voice/close",
+            json!({
+                "identity":"agent-a","request_id":"console-after-peer",
+            }),
+        )
+        .await;
+        assert_eq!(closed["result"]["phase"], "closed");
+
+        // A subsequent cold open through Console must use the same wake path.
+        release().await;
+        let fresh = open_pending_voice(&app, &token, "console-cold").await;
+        assert_ne!(fresh["channel_id"], console["channel_id"]);
+        assert!(machine.peer_ingress_owner(&session).await.is_mob_owned());
+        assert!(!handle.member_unmaterialized(&member));
+        controller.shutdown().await.expect("voice shutdown");
+        assert!(!machine.session_live_channel_active(&session).await);
+        runtime.shutdown().await;
+    }
+
     /// Console voice and the external `meta/live/*` door share one live
     /// context and take turns on its voice-path arbiter, newest engagement
     /// first, each loser closed through its own sequence with a typed reason.

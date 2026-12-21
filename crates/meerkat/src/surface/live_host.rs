@@ -927,10 +927,8 @@ static MOB_OWNED_ONLY_INGRESS: MobOwnedOnlyIngress = MobOwnedOnlyIngress;
 /// Honest-by-construction field choices for the host role: the staged
 /// registry and capacity ledger start EMPTY (the host never defers session
 /// creation — members materialize through `MaterializeMember`, so the
-/// pipeline's staged branches structurally never fire); recovery uses
-/// `LocalResources` with no default client/decorator/external tools
-/// (members carry their own identities); realm facts are the daemon's own
-/// (recovery correctness).
+/// pipeline's staged branches structurally never fire). Only the mob can
+/// restore a cold member and its ingress. Realm facts are the daemon's own.
 pub struct ServiceMemberLiveHostConfig<B: SessionAgentBuilder + 'static = FactoryAgentBuilder> {
     /// The daemon's runtime-backed session service.
     pub service: Arc<PersistentSessionService<B>>,

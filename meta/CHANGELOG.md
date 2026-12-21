@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Console and hosted GPT Live can wake a dormant member on its original
+  session. Checking readiness leaves the member asleep. Python and
+  TypeScript now select WebRTC for typed profile opens when the caller
+  omits the transport. An invalid profile transport can no longer
+  displace an existing Console call on a shared gateway.
 - Closing the last blocker can make a dependent ready without changing
   its revision. With the WorkGraph attention ledger enabled, a close by
   another identified member or an authenticated operator can prompt a

@@ -150,6 +150,15 @@ impl ConsoleLiveBindingAuthority {
 
 #[async_trait]
 impl ExperimentalLiveSessionBindingAuthority for ConsoleLiveBindingAuthority {
+    async fn materialize_authorized_target(
+        &self,
+        session: &SessionId,
+    ) -> Result<(), ExperimentalLiveOpenAuthorityError> {
+        self.for_session(session)?
+            .materialize_authorized_target(session)
+            .await
+    }
+
     async fn validate_live_durable_source_availability(
         &self,
         session: &SessionId,

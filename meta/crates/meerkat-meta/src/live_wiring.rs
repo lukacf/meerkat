@@ -244,6 +244,14 @@ impl LiveSurfaceAuthority {
 trait ExactLiveSessionOwner: Send + Sync {
     async fn owns_session(&self, canonical_session_id: &SessionId) -> bool;
 
+    async fn materialize_member(
+        &self,
+        _session: &SessionId,
+        _machine: &MeerkatMachine,
+    ) -> Result<(), meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError> {
+        Err(meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError::DurableTargetUnavailable)
+    }
+
     async fn validate_live_durable_source_availability(
         &self,
         canonical_session_id: &SessionId,
@@ -272,6 +280,14 @@ impl ExactLiveSessionOwner for MobHandleLiveSessionOwner {
             .await
             .as_ref()
             == Some(canonical_session_id)
+    }
+
+    async fn materialize_member(
+        &self,
+        session: &SessionId,
+        machine: &MeerkatMachine,
+    ) -> Result<(), meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError> {
+        materialize_live_member(&self.handle, &self.member_identity, session, machine).await
     }
 
     async fn validate_live_durable_source_availability(
@@ -326,6 +342,46 @@ impl ExactLiveSessionOwner for MobHandleLiveSessionOwner {
                 }
             })
     }
+}
+
+/// Waking a dormant member can join an in-flight restore. Check the
+/// MobMachine binding on both sides so a changed seat cannot redirect an
+/// already-authorized open. WakeMember runs no turn.
+#[cfg(feature = "openai-live")]
+pub(crate) async fn materialize_live_member(
+    handle: &meerkat_mob::MobHandle,
+    member: &meerkat_mob::AgentIdentity,
+    session: &SessionId,
+    machine: &MeerkatMachine,
+) -> Result<(), meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError> {
+    use meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError::{
+        AccessDenied, DurableTargetUnavailable,
+    };
+
+    let admit = async || {
+        handle
+            .admit_member_host_door(meerkat_mob::ControlScope::Live, member)
+            .await
+            .map_err(|_| AccessDenied)?;
+        if handle.resolve_bridge_session_id(member).await.as_ref() != Some(session) {
+            return Err(DurableTargetUnavailable);
+        }
+        Ok(())
+    };
+    admit().await?;
+    handle
+        .ensure_member_live(member)
+        .await
+        .map_err(|_| DurableTargetUnavailable)?;
+    admit().await?;
+    if !matches!(
+        machine.peer_ingress_owner(session).await,
+        meerkat_runtime::PeerIngressOwner::MobOwned { mob_id, .. }
+            if mob_id == meerkat_runtime::meerkat_machine::dsl::MobId::from(handle.mob_id().as_ref())
+    ) {
+        return Err(DurableTargetUnavailable);
+    }
+    Ok(())
 }
 
 /// Authenticated Meta guard for one exact experimental live target.
@@ -394,6 +450,13 @@ impl MetaExperimentalLiveSessionBindingAuthority {
 impl meerkat::experimental_gpt_live::ExperimentalLiveSessionBindingAuthority
     for MetaExperimentalLiveSessionBindingAuthority
 {
+    async fn materialize_authorized_target(
+        &self,
+        session: &SessionId,
+    ) -> Result<(), meerkat::experimental_gpt_live::ExperimentalLiveOpenAuthorityError> {
+        self.owner.materialize_member(session, &self.machine).await
+    }
+
     async fn validate_live_durable_source_availability(
         &self,
         canonical_session_id: &SessionId,
@@ -4025,7 +4088,8 @@ fn peer_accepts_open(params: &Value, ordinary_live: bool) -> bool {
                 )
             })
         })
-        && serde_json::from_value::<GatewayLiveOpenParams>(params.clone()).is_ok()
+        && serde_json::from_value::<GatewayLiveOpenParams>(params.clone())
+            .is_ok_and(|open| open.transport == Some(LiveOpenTransport::Webrtc))
 }
 
 /// Take the gateway's single live voice path for this member before opening,
@@ -5914,6 +5978,10 @@ mod tests {
             "version": "v1",
             "profile_id": meerkat::experimental_gpt_live::GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
         });
+        assert!(!peer_accepts_open(&params, false));
+        params["transport"] = serde_json::json!("websocket");
+        assert!(!peer_accepts_open(&params, true));
+        params["transport"] = serde_json::json!("webrtc");
         assert!(peer_accepts_open(&params, false));
         for field in [
             "session_instructions",

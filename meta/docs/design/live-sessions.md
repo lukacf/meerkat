@@ -585,8 +585,12 @@ receipt invention nor repeatedly calling the old active-only SDK API is valid.
 An application with its own WebRTC peer can select the public Live route
 with `Meta.builder().openai_live(config, webrtc_camera=True)` in Python or
 `builder.openaiLive({ ...config, webrtcCamera: true })` in TypeScript.
-Use the existing playback owner and `live_connect` handshake. Reserve a
-send-only H.264 transceiver alongside audio during offer preparation.
+Use the existing playback owner and `live_connect` or `liveConnect` handshake.
+The SDKs send `transport: "webrtc"` for typed opens with an execution
+identity, including when the caller omits the option. Other explicit values
+are rejected. Raw `meta/live/open` callers using an execution identity must
+include the WebRTC transport. Ordinary opens retain the gateway default.
+Reserve a send-only H.264 transceiver alongside audio during offer preparation.
 Keep it idle until activation and explicit authorization for this call.
 The ordinary WebSocket channel does not accept a WebRTC track. Changing
 an existing voice session to this transport requires opening a new call.

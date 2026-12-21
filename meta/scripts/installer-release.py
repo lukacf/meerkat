@@ -150,11 +150,14 @@ EVIDENCE_TREES = tuple(META_DIR + path for path in (
 # The Meta SDK the installer workflow tests: a release commit's must be the
 # tree of the Guide's Meta release commit, whose published wheel a package carries.
 GUIDE_SDK_TREE = META_DIR + "sdk/python"
-# installer/tests/test_gateway_shutdown_horizon.py reads the shutdown horizon
-# the gateway source advertises, so the bound run must have tested it too.
 WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
 EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *(META_DIR + path for path in (
-    "console/package-lock.json", "installer/web/package-lock.json", "crates/meerkat-meta/src/rpc_gateway.rs")))
+    "console/package-lock.json", "installer/web/package-lock.json",
+    # test_gateway_shutdown_horizon.py checks the gateway's advertised horizon.
+    "crates/meerkat-meta/src/rpc_gateway.rs",
+    # The macOS and Slack installer harnesses share this launcher.
+    "scripts/colony-macos-live.py",
+)))
 EVIDENCE_JOBS = ("backend", "frontend")
 TOOLCHAIN_FILE = "installer-toolchain.json"
 MAX_EVIDENCE_RUNS = 30

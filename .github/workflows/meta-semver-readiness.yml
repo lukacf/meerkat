@@ -49,13 +49,11 @@ jobs:
   semver:
     name: Measure and attest Meta release semver
     runs-on: ubuntu-24.04
-    # Only crates that differ from the published baseline are rebuilt and the
-    # baseline is one checkout of its tag, so a release measurement is a
-    # minutes-scale job. Anything longer is a regression, not a slow day.
-    # The limit is sized for the other path: when the newest release carries
-    # no baseline rustdoc asset, the gate measures against the published
-    # crates, and the tool then builds both sides itself with no compile cache.
-    timeout-minutes: 75
+    # Without a compatible rustdoc archive (including meta-v0.9.29), a
+    # clean runner builds the candidate docs and measures against crates.io.
+    # Run 50745679852 spent 26 minutes on the first build and was still
+    # compiling the published baseline at 75 minutes. Allow 30 more minutes.
+    timeout-minutes: 105
     steps:
       - name: Checkout candidate
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

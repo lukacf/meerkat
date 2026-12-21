@@ -583,6 +583,69 @@ The [local host](examples/portable_team/README.md#review-a-game-build-locally)
 stores the decision before writing one private HTML file. A raw JSON-RPC
 session does not implement this delivery step.
 
+#### Review one service write in a running colony
+
+A portable version 3 team can declare a service write under `may_request`
+with `effect: write` and `review: operator`. Check the member, operation,
+resource and purpose in `team.write_requests()`. The member keeps its
+read-only profile. A completed workflow step can propose a call. Only the
+destination host can run it, and each call needs a separate decision.
+
+1. Open **Service writes** in the running colony's browser controls.
+   Choose the service for a declared write. Use an approved public service,
+   a new public HTTPS MCP endpoint, or the member's own configured optional
+   account service. For an account service, first confirm sign-in under
+   **Service access**.
+2. Check the publisher, address and raw MCP operation independently.
+   Type `inspect` followed by a space and the domain. Choose **Inspect write
+   destination** to contact the service and list its tools. Check the
+   account, operation and input schema before **Save write destination**.
+   Saving pins that definition for this scope. It sends no write.
+3. Run the workflow and refresh the controls. The host checks the final
+   line of a completed, attributed step against the member's declaration.
+   The list shows up to 32 matching proposals. The oldest pending requests
+   come first. Any remaining slots show recent decisions. Refresh after
+   each decision to see more. An incomplete list can also mean the host
+   could not verify a run.
+
+   For example, a workflow step might finish with this line.
+
+   ```text
+   Propose write {"operation":"issues.create","resource":"tracker","purpose":"record-bug","arguments":{"title":"Fix duplicate receipt"}}
+   ```
+
+4. Choose **Review proposed write**. Verify the run, step, member, account,
+   exact endpoint, raw operation and **every argument**, including recipients
+   and any embedded data. Service descriptions and member output are untrusted.
+   Confirm the checkbox and choose **Approve one write** only if the full
+   request is intended. **Cancel** leaves the proposal pending. To decline
+   permanently, choose **Review rejection** and **Reject proposal**.
+
+| Receipt | What to do |
+| --- | --- |
+| Acknowledged | The service returned a non-error MCP response. Verify the actual change at the service. |
+| Uncertain | The call may have reached the service. Check there using the recorded request and workflow details before considering a new proposal. |
+| Refused | The host or Core stopped the write before dispatch. Review the current deployment and access. |
+| Rejected | The operator declined this proposal. No write was sent. |
+
+Keep the deployment's private state directory across restarts. The
+[write ledger](src/provisioning/write/ledger.rs) records one durable claim
+per originating workflow step. A second approval, a changed proposal or a
+restart cannot dispatch that step again. A fresh workflow run has a new
+request ID and can produce a second real effect. Never rerun a workflow to
+resolve an uncertain write.
+
+For a local protocol check, run the following from the repository root.
+The [tests](src/provisioning/write/tests.rs) use a loopback HTTP server
+and Core's MCP client. They cover changed definitions, concurrent approval,
+grant refusal, a non-error response, an MCP error, a redirect and cancellation after
+the service receives the request. No external service or account is needed.
+
+```sh
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features agent-cli,colony-host --lib provisioning::write
+```
+
 #### Let a team request a reviewed HTTP read
 
 A Rust host can bind a `may_request` row to a dedicated HTTP MCP server

@@ -107,6 +107,7 @@ enum Route {
 
 struct Registry {
     project: Id,
+    write_operations: BTreeSet<Id>,
     permits: ReadPermits,
     installed_source: Option<Arc<dyn InstalledReadSource>>,
     members: BTreeMap<String, Member>,
@@ -191,8 +192,18 @@ impl Registry {
                 "purpose":row.purpose, "role":"service_connector", "effect":"write", "review":"operator"
             }));
         }
+        let mut write_operations = BTreeSet::new();
+        for row in team.write_requests() {
+            write_operations.insert(row.operation.clone());
+            let member = members.get_mut(row.member.as_str()).ok_or(INVALID)?;
+            member.optional.push(json!({
+                "member":row.member, "operation":row.operation, "resource":row.resource,
+                "purpose":row.purpose, "role":"service_connector", "effect":"write", "review":"operator"
+            }));
+        }
         Ok(Self {
             project,
+            write_operations,
             permits: existing.permits.clone(),
             installed_source: existing.installed_source.clone(),
             members,
@@ -227,6 +238,7 @@ impl Registry {
         let tool = target.next(member.as_str())?;
         if target.bound.contains(&access)
             || access.operation.as_str() == "build.publish"
+            || self.write_operations.contains(&access.operation)
             || target
                 .retired
                 .get(&access)
@@ -313,6 +325,7 @@ impl Registry {
         let purpose = Id::new(field("purpose")?)?;
         if member.next(name)? != tool
             || access.operation.as_str() == "build.publish"
+            || self.write_operations.contains(&access.operation)
             || member
                 .retired
                 .get(&access)
@@ -705,6 +718,35 @@ mod tests {
             "public_arguments":{"query":"Meerkat"}, "public_definition_sha256":"a".repeat(64),
             "public_result_kib":16
         })
+    }
+
+    #[test]
+    fn a_declared_write_cannot_be_added_as_a_read_for_any_member() -> Result<()> {
+        let mut data: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/portable/briefing.json"
+        ))?;
+        data["schema_version"] = json!(3);
+        data["requirements"]["needs"] = json!([]);
+        data["requirements"]["may_request"] = json!([{
+            "member":"editor:main", "operation":"issues.create", "resource":"tracker",
+            "purpose":"record-bug", "role":"service_connector", "effect":"write", "review":"operator"
+        }]);
+        let team = PortableTeam::parse("launch-desk", &serde_json::to_vec(&data)?)?;
+        let existing = DestinationReads::parse(&team, None, [], |_, _| true)?;
+        let registry = Registry::new(&team, &existing, false)?;
+        for member in ["editor:main", "research:main"] {
+            assert!(
+                registry
+                    .check_scope(member, "issues.create", "other", "other")
+                    .is_err()
+            );
+            assert!(
+                registry
+                    .check_scope(member, "issues.read", "tracker", "research")
+                    .is_ok()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

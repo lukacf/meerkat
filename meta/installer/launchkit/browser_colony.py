@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
+from pydantic import HttpUrl
 
 from .blueprint import ID, parse_blueprint_json
 from .colony_client import ColonyClient, ColonyError, ColonyPlan, LaunchExit
@@ -22,7 +23,7 @@ from .projects import DraftConflict
 
 
 # Forge admits only these browser actions. The native operators validate the
-# values, resolve the selected reads and make all authorization decisions.
+# values, resolve the selected operations and make all authorization decisions.
 _INACTIVE = ("idle", "failed", "stopped", "unconfirmed")
 _ACTIONS = {
     "plan": set(),
@@ -91,6 +92,11 @@ _COMMANDS = {
         "add_installed_read": _LIVE_READ_SCOPE | {"selection_id", "receipt_sha256", "raw_operation",
                                                   "arguments_json"},
         "retire_live_read": {"identity", "tool"},
+        # Routing is separate from reviewing a host-held proposal. A write
+        # review cannot replace the destination or supply arguments.
+        "add_write_route": {"member", "operation", "resource", "purpose", "raw_operation", "confirm"},
+        "review_write": {"proposal_id"},
+        "reject_write": {"proposal_id"},
         "check_installation": {"identity", "tool"},
         "recent_public_reads": {"identity"},
         "public_read_fingerprints": {"identity"},
@@ -174,6 +180,31 @@ def _account_binding(binding):
         raise ValueError
 
 
+def _validate_write_route(command):
+    for key in command.keys() - {"action", "url", "raw_operation", "confirm"}:
+        value = command[key]
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,191}", value)
+                or any(part in ("", ".", "..") for part in value.split("/"))):
+            raise ValueError
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", command["raw_operation"]):
+        raise ValueError
+    match = re.fullmatch(r"inspect ([a-z0-9][a-z0-9.-]*)", command["confirm"])
+    if not match or re.fullmatch("[0-9.]+", match[1]):
+        raise ValueError
+    # A saved service is resolved by the host. A new public URL must match
+    # the typed domain and survive canonicalization, as in Connect discovery.
+    if "url" in command:
+        if match[1].rstrip(".") == "mcp.slack.com":
+            raise ValueError
+        url = command["url"]
+        parsed = HttpUrl(url)
+        if (len(url.encode()) > 2048 or parsed.scheme != "https" or parsed.host != match[1]
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query is not None or parsed.fragment is not None
+                or not (str(parsed) == url or (parsed.path == "/" and str(parsed) == url + "/"))):
+            raise ValueError
+
+
 def _command(action, command, origin):
     if not isinstance(command, dict):
         raise ValueError
@@ -181,6 +212,8 @@ def _command(action, command, origin):
     fields = _COMMANDS[action].get(name)
     if fields is None:
         raise ValueError
+    if name == "add_write_route":
+        fields = fields | ({"url"} if "url" in command else {"identity", "tool"})
     if name in _PACKAGE_PREVIEWS and "mirror_base64" in command:
         mirror = command["mirror_base64"]
         if not isinstance(mirror, str) or not 0 < len(mirror) <= 699_052:
@@ -212,6 +245,12 @@ def _command(action, command, origin):
             raise ValueError
         if key in ("inventory_id", "selection_id") and not _uuid(command[key], version=4):
             raise ValueError
+    if name == "add_write_route":
+        _validate_write_route(command)
+    if "proposal_id" in fields and not re.fullmatch("[0-9a-f]{64}", command["proposal_id"]):
+        raise ValueError
+    if name in ("confirm", "cancel") and not _uuid(command["review_id"], version=4):
+        raise ValueError
     if action == "control" and name in _LIVE_FINDER_PREVIEWS:
         if name == "finder_preview" and command["mode"] != "keywords":
             raise ValueError

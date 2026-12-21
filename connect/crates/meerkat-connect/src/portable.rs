@@ -17,6 +17,8 @@ pub mod local;
 pub mod publication;
 pub mod selection;
 pub mod workflow;
+#[cfg(feature = "colony-host")]
+pub mod write_grant;
 
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};
 use meerkat_mob::{
@@ -45,11 +47,12 @@ pub struct PortableTeam {
     pub entrypoint: AgentIdentity,
     pub plan: ReadPlan,
     publications: Vec<publication::PublicationRequest>,
+    writes: Vec<publication::ServiceWriteRequest>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortableTeamError {
-    #[error("expected a version 1 or 2 portable team document")]
+    #[error("expected a version 1, 2 or 3 portable team document")]
     Document,
     #[error("team definition does not match the host project")]
     Project,
@@ -139,7 +142,7 @@ impl PortableTeam {
     pub fn parse(project: &str, bytes: &[u8]) -> Result<Self, PortableTeamError> {
         let Object(team): Object<Team<'_>> =
             serde_json::from_slice(bytes).map_err(|_| PortableTeamError::Document)?;
-        if !matches!(team.schema_version, 1 | 2) {
+        if !matches!(team.schema_version, 1..=3) {
             return Err(PortableTeamError::Document);
         }
         let definition = parse_definition(project, &team.definition_toml)?;
@@ -199,7 +202,23 @@ impl PortableTeam {
             return Err(PortableTeamError::UnknownMember);
         }
 
-        let (plan, publications) = publication::partition(team.schema_version, plan)?;
+        let (plan, publications, writes) = publication::partition(team.schema_version, plan)?;
+        let workflow_roles: BTreeSet<_> = definition
+            .flows
+            .values()
+            .flat_map(|flow| flow.steps.values().map(|step| &step.role))
+            .collect();
+        let writers: BTreeSet<_> = roster
+            .iter()
+            .filter(|member| workflow_roles.contains(&member.profile))
+            .map(|member| member.identity.as_str())
+            .collect();
+        if writes
+            .iter()
+            .any(|request| !writers.contains(request.member.as_str()))
+        {
+            return Err(PortableTeamError::Definition);
+        }
         if !identities.contains(team.entrypoint.as_str()) || team.edges.len() > 131_072 {
             return Err(PortableTeamError::Topology);
         }
@@ -226,6 +245,7 @@ impl PortableTeam {
             entrypoint: team.entrypoint,
             plan,
             publications,
+            writes,
         })
     }
 }

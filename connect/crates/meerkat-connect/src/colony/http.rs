@@ -198,7 +198,17 @@ impl<'a> Accounts<'a> {
             .or_else(|| self.live.as_ref()?.http_read(server).as_deref().cloned())
     }
 
-    fn target(&self, server: &Id) -> std::result::Result<McpServerIdentity, &'static str> {
+    // The operator may explicitly select an optional account for a new
+    // reviewed write. Never use the resolver for an account-free endpoint.
+    #[cfg(unix)]
+    pub(super) fn write_resolver(&self) -> Option<Arc<dyn meerkat_mcp::McpAuthResolver>> {
+        Some(Arc::new(self.auth.mcp_oauth_authority().ok()?))
+    }
+
+    pub(super) fn target(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<McpServerIdentity, &'static str> {
         self.binding(server)
             .map(|binding| binding.read.identity().clone())
             .ok_or("Unknown HTTP route.")

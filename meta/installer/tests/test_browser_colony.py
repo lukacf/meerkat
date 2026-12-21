@@ -911,6 +911,109 @@ async def test_revise_build_relays_only_a_selection_and_feedback_for_separate_ho
     assert api.store.get(api.state["id"]) == api.state
 
 
+WRITE_ROUTE = {"action": "add_write_route", "member": "writer:main", "operation": "ticket.create",
+               "resource": "team/board", "purpose": "report-bugs", "identity": "reader:main",
+               "tool": "issues", "raw_operation": "create_issue", "confirm": "inspect issues.example"}
+PUBLIC_WRITE_ROUTE = {**{key: value for key, value in WRITE_ROUTE.items() if key not in ("identity", "tool")},
+                      "url": "https://issues.example:8443/mcp"}
+WRITE_REVIEW = {"action": "review_write", "proposal_id": "abcd" * 16}
+WRITE_REJECT = {**WRITE_REVIEW, "action": "reject_write"}
+
+
+async def test_write_commands_reject_browser_arguments_destinations_and_approval_overrides(api):
+    instance = str(uuid4())
+
+    async def reject(command):
+        response = await api.post("control", instance=instance, command=command)
+        assert response.status_code == 422 and "private" not in response.text
+
+    for command in (WRITE_ROUTE, PUBLIC_WRITE_ROUTE, WRITE_REVIEW, WRITE_REJECT,
+                    {"action": "confirm", "review_id": str(uuid4())},
+                    {"action": "cancel", "review_id": str(uuid4())}):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+        for field in command:
+            await reject({key: value for key, value in command.items() if key != field})
+            await reject({**command, field: True})
+        for extra in ({"url": "https://other.example/"}, {"server": "other"}, {"account": "private"},
+                      {"arguments_json": "{}"}, {"arguments": {"text": "private"}}, {"request_id": str(uuid4())},
+                      {"input_schema": {}}, {"definition_sha256": "a" * 64}, {"access_token": "private"},
+                      {"grant": True}, {"approved": True}, {"execute": True}):
+            await reject({**command, **extra})
+    for key in WRITE_ROUTE.keys() - {"action", "confirm"}:
+        for value in ("", " ", "a/b/", "a//b", "a/../b", "a/./b", "_id", "id\n", "x" * 193):
+            await reject({**WRITE_ROUTE, key: value})
+    for operation in ("create/issue", "create@issue", "x" * 129):
+        await reject({**WRITE_ROUTE, "raw_operation": operation})
+    for url in ("", "not a URL", "https://other.example/", "http://issues.example/", "https://issues.example:443/",
+                "https://ISSUES.example/", "https://issues.example/../mcp", "https://user:private@issues.example/",
+                "https://issues.example/?token=private", "https://issues.example/#private",
+                "https://issues.example/" + "a" * 2048):
+        await reject({**PUBLIC_WRITE_ROUTE, "url": url})
+    for domain in ("127.0.0.1", "[::1]", "mcp.slack.com", "mcp.slack.com."):
+        await reject({**PUBLIC_WRITE_ROUTE, "url": "https://" + domain + "/mcp", "confirm": "inspect " + domain})
+    for extra in ({"identity": "other"}, {"tool": "other"}, {"identity": "reader:main", "tool": "issues"}):
+        await reject({**PUBLIC_WRITE_ROUTE, **extra})
+    for phrase in ("", "approve", "inspect https://issues.example", "inspect issues.example:443", "inspect x\n"):
+        await reject({**WRITE_ROUTE, "confirm": phrase})
+    for command in (WRITE_REVIEW, WRITE_REJECT):
+        for invalid in ("a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 64 + "\n", "sha256:" + "a" * 64):
+            await reject({**command, "proposal_id": invalid})
+        for extra in ({"review_id": str(uuid4())}, {"confirm": "write"}, {"member": "other"}, {"tool": "other"}):
+            await reject({**command, **extra})
+    for action in ("confirm", "cancel"):
+        for invalid in (WRITE_REVIEW["proposal_id"], str(uuid4()).replace("-", ""), "00000000-0000-0000-0000-000000000000"):
+            await reject({"action": action, "review_id": invalid})
+        await reject({"action": action, "review_id": str(uuid4()), "proposal_id": WRITE_REVIEW["proposal_id"]})
+    api.client.control.assert_not_called()
+    api.plan.setup.assert_not_called()
+
+
+@pytest.mark.parametrize("command", [
+    WRITE_ROUTE, PUBLIC_WRITE_ROUTE, WRITE_REVIEW, WRITE_REJECT,
+    {**WRITE_ROUTE, "identity": "writer:main", "tool": "slack", "confirm": "inspect mcp.slack.com"},
+])
+async def test_write_review_and_decision_are_separate_and_bound_to_the_live_host(api, command):
+    host = await _deploy(api)
+    instance = host["instance"]
+    details = {"operation": command["action"]}
+    receipt = {"message": "Host decision"}
+    if "proposal_id" in command:
+        details.update(proposal_id=command["proposal_id"], request_id="issue-7", arguments_json='{"body":"private"}')
+        receipt["write_receipt"] = {"request_id": details["request_id"], "digest": command["proposal_id"],
+                                    "status": "rejected" if command == WRITE_REJECT else "acknowledged"}
+    offer = {"review_id": str(uuid4()), "details": details}
+    cancel = {"action": "cancel", "review_id": offer["review_id"]}
+    expired = {"action": "confirm", "review_id": offer["review_id"]}
+    fresh = {**offer, "review_id": str(uuid4())}
+    confirm = {"action": "confirm", "review_id": fresh["review_id"]}
+
+    async def control(request):
+        return await api.post("control", instance=instance, command=request)
+
+    for request in (command, confirm, cancel):
+        for status in ({**host, "instance": str(uuid4())}, {**host, "status": "stopping"}):
+            api.client.control.reset_mock()
+            api.client.control.side_effect = [status]
+            assert (await control(request)).status_code == 409
+            api.client.control.assert_awaited_once_with(api.selection["sha256"], {"action": "status"})
+
+    for request, result in ((command, offer), (cancel, {"message": "Review cancelled."}),
+                            (expired, {"error": "Expired."}), (command, fresh), (confirm, receipt)):
+        api.client.control.reset_mock()
+        api.client.control.side_effect = [host, result]
+        assert (await control(request)).json() == result
+        assert api.client.control.await_count == 2
+        api.client.control.assert_awaited_with(api.selection["sha256"], request, instance)
+    # A transport failure leaves the decision with the host. Never retry it.
+    api.client.control.reset_mock()
+    api.client.control.side_effect = [host, ColonyError("Outcome unconfirmed.")]
+    assert (await control(confirm)).status_code == 409
+    assert api.client.control.await_count == 2
+    api.client.control.assert_awaited_with(api.selection["sha256"], confirm, instance)
+    api.plan.setup.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
 @pytest.mark.parametrize("operation", ["verify_inputs", "slack_history"])
 async def test_account_review_relays_only_the_reviewed_selection(api, operation):
     host = await _deploy(api)

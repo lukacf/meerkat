@@ -48,7 +48,7 @@ export function CapabilityRequirements({ plan, packageReason, editor }) {
       })}
       {editor && members.length > 0 && (
         <div className="requirement-heading requirement-review">
-          <p>Review the team to save eligible read-only plans as JSON. Deployment ZIPs cannot resolve these requirements.
+          <p>Review the team to save eligible plans as JSON. Deployment ZIPs cannot resolve these requirements.
             {plan.flows?.length > 0 && " Use plain workflow prompts without double braces. Forge adds the inputs and prior outputs."}</p>
           <button className="button primary" disabled={editor.validating} onClick={editor.review}>Review team</button>
         </div>
@@ -170,8 +170,9 @@ function LocalReadSetup({ needs, optional, finder }) {
 export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, browser = false, children }) {
   const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
   const { project } = team.requirements;
-  const publications = team.schema_version === 2
-    ? team.requirements.may_request.filter(row => row.effect === "write") : [];
+  const requests = (team.requirements.may_request ?? []).filter(row => row.effect === "write");
+  const publications = requests.filter(row => row.operation === "build.publish");
+  const writes = requests.filter(row => row.operation !== "build.publish");
   const requirements = Object.values(plan.requirements || {});
   const needs = requirements.some(entry => entry.needs?.some(row => row.effect === "read"));
   const optional = requirements.some(entry => entry.may_request?.some(row => row.effect === "read"));
@@ -202,11 +203,21 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
         {!browser && (needs || optional) && <LocalReadSetup needs={needs} optional={optional} finder={localFinder} />}
       </> : <>
         <div className="subheading">
-          <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
+          <h2>{writes.length ? "Team with reviewed service writes" : publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
         </div>
         <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
       </>}
       {(needs || optional) && <MemberReads plan={plan} />}
+      {writes.length > 0 && <section className="portable-workflows" aria-label="Service write requests">
+        <h3>Service write requests</h3>
+        <ul>{writes.map(row => <li key={JSON.stringify([row.member, row.operation, row.resource])}>
+          <strong>{row.member}</strong> may propose <code>{row.operation}</code> on <strong>{row.resource}</strong>
+          {" for "}{row.purpose}.
+        </li>)}</ul>
+        <p>Members can propose changes in workflow results. They receive no write tool. After deployment,
+          set up the service in Forge and review the destination and exact arguments for each change.
+          Each approval permits one call. Schedules cannot approve calls.</p>
+      </section>}
       {publications.length > 0 && <BuildPublications requests={publications} flows={browser ? null : plan.flows} />}
       <WorkflowSharing plan={plan} localSetup={localSetup} browser={browser} />
       {!localSetup && requirements.length > 0 && (

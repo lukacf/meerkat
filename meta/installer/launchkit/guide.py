@@ -1008,7 +1008,7 @@ exact MCP names, fixed arguments, endpoint and access review at the
 destination. Avoid duplicating that discovery in the design conversation.
 A fixed read can use a public HTTPS service without an account, a signed-in
 service, a private report or a saved excerpt. Explain limits if the user
-needs arbitrary queries or writes. Preserve those requirements and ask
+needs arbitrary queries. Preserve those requirements and ask
 before changing scope. Keep the brief's full service inventory.
 The timing of access is part of the person's decision. A read described as
 optional, on request or subject to a later grant belongs ONLY in may_request
@@ -1048,10 +1048,11 @@ context. Local members cannot search memory, save handovers, send peer
 messages or open a question or alert. Have them put questions for the
 operator in their replies. If the user needs independent recall across
 runs, explain the limitation before accepting the plan.
-Give profiles tools {"read_only":true} except for
-a producer requesting reviewed build.publish, which needs {"read_only":false}
-in the Blueprint. Only the operator can save the proposed build.
-Declare logical service reads in requirements. Keep MCP grants, connections,
+Give profiles tools {"read_only":true} except for a member proposing an
+operator-reviewed write, including build.publish. Such a member needs
+{"read_only":false} in the Blueprint. Export keeps runtime profiles read-only.
+Only the operator can save the proposed build.
+Declare logical service reads and write requests in requirements. Keep MCP grants, connections,
 knowledge, setup helpers and extra tool categories out of this handoff.
 Use plain step prompts without double-brace templates. The operator can
 schedule a workflow after review. If the user's requirements need more,
@@ -1100,6 +1101,22 @@ infer retention or a causal win from visits.
 
 BROWSER_GUIDANCE = """
 This person is using Forge in a browser. Keep setup in this window.
+When the person requests an MCP write, confirm the proposing member, action,
+resource, purpose and which inputs are safe to share. Put the exact logical
+write under that member's may_request with role "service_connector", effect
+"write" and review "operator". For example, use documents.update on weekly-report
+for publish-summary. Keep build.publish reserved for local HTML review.
+Assign the member a workflow step to propose the action with its exact inputs.
+Use the verified service schema to specify argument names, types and where
+the member should get each value. If the schema is unavailable, explain
+what the operator still needs to verify before relying on the workflow.
+Have the step follow the host's Propose write format on one final line.
+Use one proposal per step. If an input is missing, ask for it instead.
+Explain that dependent steps see the entire output, including arguments.
+Keep credentials out of proposals. The destination must separately configure
+the service and approve the exact call. A completed workflow or a schedule
+never approves a write. Never promise automatic execution or claim success
+from a proposal. Destructive actions and device control are unsupported.
 For an eligible plan, explain Use this plan, then Connect services or manage colony.
 For a new team, first check "Model access on this computer". The host may
 already supply model access. Guide settings are separate. Do not assume a

@@ -3156,7 +3156,7 @@ function Deployment({
         eyebrow="YOUR SYSTEM, ON YOUR TERMS"
         title={declared ? "Review your team and its requirements." : "From blueprint to running team."}
         description={declared
-          ? "Check which services the team needs at startup and which it can request later. You can save eligible read-only teams as JSON."
+          ? "Check which services the team needs at startup and which it can request later. You can save eligible teams as JSON."
           : "Choose where your system lives. Inspect the exact package, then run the installer on your machine."}
       />
       <div className="deployment-targets">
@@ -3392,7 +3392,7 @@ function Deployment({
           {declared && !validation.portable_team && validation.valid === true && (
             <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
               Enable Native read-only policy in each class’s Tools tab unless every member of that class
-              may request operator review of build.publish. The exported profiles stay read-only.
+              may request operator review of a write. For service writes, include the member in a workflow. The exported profiles stay read-only.
               Keep only native memory, service reads and those requests, without a setup helper,
               knowledge service or MCP connections. Workflows can use plain prompts.
               Remove custom templates with double braces.</p>

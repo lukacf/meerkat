@@ -4114,3 +4114,29 @@ test("new live account, public and package reads survive restart without consumi
   assert.doesNotMatch(document.body.textContent, /events_2/);
   assert.deepEqual(calls, []);
 });
+
+test("studio usage is a required native read with an exact host path and separate approval", async t => {
+  const producer = { member: "producer:main", resource: "arcade-usage", purpose: "game-improvement",
+    operation: "analytics.read", tool: "usage" };
+  const report = { ...producer, path: "/private/.studio/usage.json", max_age_seconds: 604800 };
+  const view = { ...services, required: [producer], allow_studio: true, studio_report_path: report.path };
+  const offer = row => ({ ...preview, review: { project: "trails", startup_reports: [row] } });
+  const bindings = [{ kind: "studio" }];
+  for (const change of [{ allow_studio: false }, { required: [scope] }, { studio_report_path: "../.studio/usage.json" },
+    { required: [], optional: [producer] }]) {
+    assert.throws(() => prepareReads({ ...view, ...change }, bindings));
+  }
+  for (const change of [{ path: "/other/.studio/usage.json" }, { member: "other:main" },
+    { max_age_seconds: 60 }, { data: {} }]) {
+    assert.throws(() => checkPreview(offer({ ...report, ...change }), view, bindings));
+  }
+  const { edit, click, document, button, calls, render } = await mount(t, view);
+  await edit("Source", "studio");
+  assert.match(document.body.textContent, /aggregate game visits/);
+  await click("Review service access", offer(report));
+  assert.deepEqual(calls, [{ action: "prepare", bindings }]);
+  assert.ok(button("Approve service setup").disabled);
+  assert.ok(document.body.textContent.includes(report.path));
+  await render({ ...view, studio_report_path: "/other/.studio/usage.json" });
+  assert.ok(!button("Approve service setup") && !document.body.textContent.includes(report.path));
+});

@@ -57,6 +57,15 @@ pub(crate) async fn run_browser(
             {
                 return Err("The colony lost its Meta owner or Core scheduler.".into());
             }
+            if let Some(studio) = &baseline.studio
+                && studio.approval(&baseline.flows.binding).is_some()
+                && (!inputs.files_unchanged()
+                    || !baseline
+                        .flows
+                        .matches_definition(runtime.mob_handle().definition()))
+            {
+                studio.stop();
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     };
@@ -80,6 +89,9 @@ pub(crate) async fn run_browser(
     };
     // Revoke existing browser sessions before the caller drains Core and
     // shuts down Meta. Only the caller may confirm a successful stop.
+    if let Some(studio) = &baseline.studio {
+        studio.stop();
+    }
     control.browser_shutdown.notify_one();
     console.shutdown().await;
     commands.withdraw(runtime).await?;

@@ -270,7 +270,16 @@ export function installedCall({ raw_operation, receipt_sha256 }) {
     !raw_operation.split("/").some(part => ["", ".", ".."].includes(part));
 }
 
-function binding(draft, services, optional, tool) {
+export function studioUsage(services, scope) {
+  const path = services.studio_report_path;
+  return services.allow_studio === true && typeof path === "string" && path.startsWith("/") &&
+    path.endsWith("/.studio/usage.json") && !path.split("/").includes("..") &&
+    scope.member === "producer:main" && scope.operation === "analytics.read" &&
+    scope.resource === "arcade-usage" && scope.purpose === "game-improvement";
+}
+
+function binding(draft, services, optional, scope) {
+  const { tool } = scope;
   const { kind, text, path, age, url, operation, inspection, account, args, confirmed } = draft;
   if (draft.publicSearch !== undefined && kind !== "public")
     throw new Error("Search phrases require a public service without sign-in.");
@@ -282,6 +291,7 @@ function binding(draft, services, optional, tool) {
       throw new Error("Remove control characters other than line feeds and tabs.");
     return { kind, text };
   }
+  if (kind === "studio" && !optional && studioUsage(services, scope)) return { kind };
   if (kind === "report" && !optional && services.allow_report) {
     if (!path?.startsWith("/") || !/^[1-9]\d*$/.test(age) || Number(age) > 604800)
       throw new Error("Enter an absolute report path and an age between 1 and 604800 seconds.");
@@ -327,8 +337,9 @@ function binding(draft, services, optional, tool) {
 
 export function prepareReads(services, drafts) {
   const scopes = [...services.required, ...(services.optional ?? [])];
-  const bindings = scopes.map(({ member, resource, tool }, index) => {
-    try { return binding(drafts[index], services, index >= services.required.length, tool); }
+  const bindings = scopes.map((scope, index) => {
+    const { member, resource } = scope;
+    try { return binding(drafts[index], services, index >= services.required.length, scope); }
     catch (error) { throw new Error(`${member} · ${resource} — ${error.message}`); }
   });
   const slackReads = bindings.filter(row => row.kind === "slack").length;
@@ -481,6 +492,9 @@ function matchesSource(section, row, scope, selected, optional, services) {
         (row.description !== undefined && typeof row.description !== "string")) return false;
     expected = { ...local, operator_reviewed: optional, data: { text: selected.text },
       ...(row.description !== undefined && { description: row.description }) };
+  } else if (selected.kind === "studio") {
+    if (optional || section !== "startup_reports" || !studioUsage(services, scope)) return false;
+    expected = { ...local, path: services.studio_report_path, max_age_seconds: 604800 };
   } else if (selected.kind === "report") {
     if (optional || section !== "startup_reports") return false;
     expected = { ...local, path: selected.path, max_age_seconds: selected.max_age_seconds };

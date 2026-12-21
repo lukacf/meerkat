@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network
 import json
 import re
 import sqlite3
@@ -56,6 +57,9 @@ _LIVE_FINDER_PREVIEWS = {
 }
 _LIVE_READ_SCOPE = {"member", "read_operation", "resource", "purpose"}
 _BUILD_SELECTION = {"run_id", "step", "resource", "member", "purpose"}
+_STUDIO_LIMITS = {"days": (1, 31), "max_releases": (1, 64), "sample_per_arm": (5, 10_000),
+                  "min_lift_bps": (1, 10_000)}
+_STUDIO_NETWORKS = tuple(map(IPv4Network, ("127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 _COMMANDS = {
     "setup": {
         **_PACKAGE_PREVIEWS,
@@ -78,6 +82,11 @@ _COMMANDS = {
     },
     "control": {
         "controls": set(),
+        "studio_status": set(),
+        "studio_start": {"listen", *_STUDIO_LIMITS},
+        "studio_rollback": {"game", "current"},
+        "studio_retire": {"game", "current"},
+        "studio_stop": set(),
         **_PUBLIC_DISCOVERY,
         "inspect": {"url", "operation", "inventory_id"},
         **_LIVE_FINDER_PREVIEWS,
@@ -240,6 +249,20 @@ def _command(action, command, origin):
         expected.add("public_search")
     if set(command) != expected:
         raise ValueError
+    if name == "studio_start":
+        # Neither the deployment binding nor an absolute expiry is a browser
+        # input. The native owner computes both when it prepares the review.
+        for key, (minimum, maximum) in _STUDIO_LIMITS.items():
+            if type(command[key]) is not int or not minimum <= command[key] <= maximum:
+                raise ValueError
+        listen = command["listen"]
+        if not isinstance(listen, str) or not re.fullmatch(r"[0-9.]{7,15}:(0|[1-9][0-9]{3,4})", listen):
+            raise ValueError
+        host, port = listen.split(":")
+        address = IPv4Address(host)
+        if not any(address in network for network in _STUDIO_NETWORKS) or (port != "0" and not 1024 <= int(port) <= 65535):
+            raise ValueError
+        return
     for key in fields:
         if not isinstance(command[key], list if key in ("bindings", "package_ids") else str):
             raise ValueError
@@ -252,6 +275,11 @@ def _command(action, command, origin):
     if "proposal_id" in fields and not re.fullmatch("[0-9a-f]{64}", command["proposal_id"]):
         raise ValueError
     if name in ("confirm", "cancel") and not _uuid(command["review_id"], version=4):
+        raise ValueError
+    if name == "prepare" and any(
+        isinstance(row, dict) and row.get("kind") == "studio" and set(row) != {"kind"}
+        for row in command["bindings"]
+    ):
         raise ValueError
     if action == "control" and name in _LIVE_FINDER_PREVIEWS:
         if name == "finder_preview" and command["mode"] != "keywords":
@@ -310,6 +338,11 @@ def _command(action, command, origin):
     ):
         raise ValueError
     if name == "run_inputs" and not re.fullmatch("sha256:[0-9a-f]{64}", command["definition_digest"]):
+        raise ValueError
+    if name in ("studio_rollback", "studio_retire") and (
+        not re.fullmatch("game-[0-9a-f]{16}", command["game"])
+        or not re.fullmatch("[0-9a-f]{64}", command["current"])
+    ):
         raise ValueError
     if name == "revise_build" and (
         not re.fullmatch(ID, command["step"])

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Live Arcade</title>
+<style>
+  :root {
+    --ink: #201d3a;
+    --paper: #fffbef;
+    --lime: #d9fc79;
+    background: var(--paper);
+    color: var(--ink);
+    font: 100%/1.5 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: 0 }
+  #lobby { width: min(100% - 40px, 800px); margin: auto; padding: max(20px, env(safe-area-inset-top)) 0 48px }
+  header, .brand, button, .caption, .controls { display: flex; align-items: center; gap: 10px }
+  header { justify-content: space-between; padding-bottom: 16px; border-bottom: 2px solid }
+  .brand { font-weight: 900; font-size: 1.25rem; letter-spacing: -.05em }
+  .private { font: 700 .8rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase }
+  h1 { margin: clamp(26px, 7vh, 68px) 0 12px; font: 900 clamp(2.45rem, 8vw, 4.6rem)/1.05 system-ui, sans-serif; letter-spacing: -.065em }
+  p { color: #544f68; margin: 0 0 26px; max-width: 56ch; text-wrap: pretty }
+  #games { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 22px }
+  button {
+    cursor: pointer; touch-action: manipulation; min-height: 48px;
+    padding: 10px 16px; background: var(--paper); color: var(--ink);
+    border: 0; border-radius: 12px; justify-content: center; font: 750 1rem/1.25 system-ui, sans-serif;
+  }
+  button:focus-visible { outline: 4px solid #7351ff; outline-offset: 5px }
+  button:disabled { cursor: wait; opacity: .65 }
+  .tile {
+    --sky: #b5acff;
+    display: grid; grid-template: auto 1fr / minmax(0, 1fr); text-align: left;
+    background: white; border-radius: 20px; border: 3px solid; box-shadow: 0 5px var(--ink);
+    overflow: hidden; padding: 0; gap: 0;
+  }
+  .tile:nth-child(4n+2) { --sky: #7ce4c2 }
+  .tile:nth-child(4n+3) { --sky: #ffc778 }
+  .tile:nth-child(4n+4) { --sky: #ffaabb }
+  .art {
+    background: radial-gradient(#201d3a24 1px, transparent 1px) center / 12px 12px, var(--sky);
+    width: 100%; height: clamp(112px, 20vw, 178px); border-bottom: 3px solid;
+  }
+  .tile:nth-child(even) .art { transform: scaleX(-1) }
+  .tile:nth-child(odd) .ears, .tile:nth-child(even) .antenna { display: none }
+  .caption {
+    justify-content: space-between; padding: 16px 20px; overflow-wrap: anywhere;
+    font-size: 1.32rem; letter-spacing: -.04em;
+  }
+  .caption svg { flex: none }
+  .tile:hover .caption, #replay, #reload { background: var(--lime) }
+  .tile:active { transform: translateY(4px); box-shadow: 0 1px var(--ink) }
+  #player {
+    background: var(--ink); height: 100vh; height: 100dvh; display: grid;
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); justify-items: center; padding-top: env(safe-area-inset-top);
+  }
+  #stage, .controls { width: min(100%, 480px) }
+  #stage { display: grid; grid-template: 100% / 100%; place-items: center; color: white }
+  #game { width: 100%; height: 100%; border: 0; background: white }
+  .controls { padding: 10px 12px max(10px, env(safe-area-inset-bottom)) }
+  .controls button { flex: 1; padding-inline: 6px }
+  .controls button:focus-visible { outline-color: white; outline-offset: 2px }
+  @media (max-width: 620px) {
+    .caption { padding: 10px 14px; font-size: 1.16rem }
+    #games { gap: 16px }
+    p { font-size: .94rem; margin-bottom: 18px }
+  }
+</style>
+</head>
+<body>
+<main id="lobby">
+  <header>
+    <span class="brand">
+      <svg width="38" height="40" viewBox="0 0 38 40" aria-hidden="true" stroke="currentColor" stroke-width="3">
+        <path d="M17 28 12 9"/>
+        <circle cx="12" cy="10" r="8" fill="#ff926b"/>
+        <rect x="2" y="25" width="34" height="12" rx="4" fill="#b5acff"/>
+        <path d="M24 21h7"/>
+      </svg>
+      Live Arcade
+    </span>
+    <span class="private">Private</span>
+  </header>
+  <section id="menu">
+    <h1>Pick a game</h1>
+    <p>To help the studio improve its games, the arcade counts launches and the first Replay within two minutes. You may get one of two versions. Only totals are saved.</p>
+    <noscript>Turn on JavaScript to play.</noscript>
+    <div id="games"></div>
+  </section>
+  <section id="error" hidden>
+    <h1 tabindex="-1">Play stopped</h1>
+    <p>The studio may be offline or this link may have expired. Try again or request a new link.</p>
+    <button id="reload">Try again</button>
+  </section>
+</main>
+<section id="player" aria-label="Arcade player" hidden>
+  <div id="stage"></div>
+  <div class="controls" role="group" aria-label="Arcade controls">
+    <button id="back">← All games</button>
+    <button id="replay">Replay</button>
+  </div>
+</section>
+<template id="tile">
+  <button class="tile">
+    <svg class="art" viewBox="0 0 300 150" fill="currentColor" aria-hidden="true">
+      <path fill="#fffbef" d="M55 34q2 14 14 16-12 2-14 16-2-14-14-16 12-2 14-16M232 73q3 18 19 21-16 3-19 21-3-18-19-21 16-3 19-21"/>
+      <path d="M213 29v12m-6-6h12M79 94v16m-8-8h16" stroke="currentColor" stroke-width="4"/>
+      <g transform="translate(94 19) scale(7)">
+        <path class="ears" d="M2 6V1h2v1h2v2h4V2h2V1h2v5z"/>
+        <path class="antenna" d="M7 5V2H6V0h4v2H9v3z"/>
+        <path d="M3 4h10v1h1v2h2v4h-2v2h-2v2H9v-2H7v2H4v-2H2v-2H0V7h2V5h1z"/>
+        <rect x="3" y="6" width="10" height="5" fill="#fffbef"/>
+        <path d="M6 7h1v2H6zm4 0h1v2h-1z"/>
+        <path fill="#ff8555" d="M4 9h1v1H4zm7 0h1v1h-1z"/>
+      </g>
+    </svg>
+    <span class="caption">
+      <span></span>
+      <svg width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
+        <circle cx="19" cy="19" r="19" fill="currentColor"/>
+        <path d="M15 11v16l13-8z" fill="white"/>
+      </svg>
+    </span>
+  </button>
+</template>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const key = location.hash.slice(1);
+history.replaceState(null, '', '/');
+let visit;
+
+async function request(body) {
+  const response = await fetch('/play', {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-Arcade-Key': key },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error();
+  return response.json();
+}
+
+function stopped() {
+  visit = null;
+  el('stage').replaceChildren();
+  el('player').hidden = el('menu').hidden = true;
+  el('lobby').hidden = el('error').hidden = false;
+  el('error').querySelector('h1').focus();
+}
+
+async function menu() {
+  visit = null;
+  el('stage').replaceChildren();
+  el('player').hidden = el('error').hidden = true;
+  el('lobby').hidden = el('menu').hidden = false;
+  el('games').textContent = 'Loading games…';
+  try {
+    const { games } = await request({ action: 'games' });
+    el('games').textContent = games.length ? '' : 'No games yet. Check again after the next release.';
+    for (const {game, title} of games) {
+      const tile = el('tile').content.firstElementChild.cloneNode(true);
+      tile.querySelector('.caption span').textContent = title;
+      tile.addEventListener('click', async () => {
+        if (visit) return;
+        visit = { title };
+        el('lobby').hidden = true;
+        el('player').hidden = false;
+        el('back').disabled = el('replay').disabled = true;
+        el('stage').textContent = 'Loading…';
+        try {
+          Object.assign(visit, await request({ action: 'launch', game }));
+          play();
+        } catch { stopped(); }
+      });
+      el('games').append(tile);
+    }
+    if (!games.length) {
+      const refresh = document.createElement('button');
+      refresh.textContent = 'Check again';
+      refresh.onclick = menu;
+      el('games').append(refresh);
+    }
+  } catch { stopped(); }
+}
+
+function play() {
+  const frame = document.createElement('iframe');
+  frame.id = 'game';
+  frame.title = visit.title;
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.referrerPolicy = 'no-referrer';
+  frame.allow = "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'";
+  frame.addEventListener('load', () => {
+    if (frame !== el('game')) return;
+    el('replay').disabled = false;
+    frame.focus();
+  }, { once: true });
+  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none';
+    script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:;
+    frame-src 'none'; connect-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">`;
+  frame.srcdoc = '<!doctype html>' + policy + visit.html.slice('<!doctype html>'.length);
+  el('stage').replaceChildren(frame);
+  el('back').disabled = false;
+}
+
+el('replay').onclick = event => {
+  if (!visit || el('replay').disabled || !event.isTrusted || event.detail > 1) return;
+  el('replay').disabled = true;
+  const {ticket} = visit;
+  visit.ticket = null;
+  // An expired or unconfirmed replay never retries or changes the game.
+  if (ticket) request({ action:'replay', ticket }).catch(() => {});
+  play();
+};
+el('back').onclick = el('reload').onclick = menu;
+menu();
+</script>
+</body>
+</html>

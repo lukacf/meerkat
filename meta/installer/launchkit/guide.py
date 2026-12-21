@@ -1340,10 +1340,30 @@ needs its own fresh data. Do not promise it can revise an arbitrary build.
 For supported workflows, choose Revise build beside a privately saved build,
 enter feedback and choose Review revision. Run revision once shares the
 complete private HTML and feedback with every step and can incur costs.
-The browser cannot approve chat-only builds, run an automated
-playtest or set up a hosted arcade. Explain these limits before acceptance.
-Never send the person to a
-shell or ask them to enter credentials in the conversation.
+For a live game studio, daily game prototypes, or game LiveOps, also read
+read_design_reference with topic game_studio after topic all. It supplies
+the local studio Blueprint. Adapt it to the person's brief, including
+their game constraints, quality criteria, models and taste. Keep the
+prototype and improve flow IDs, producer:main build, dependent tester:main
+review, exact approval and output formats, analytics.read startup scope
+and operator build.publish request when using the studio. Ask about
+startup access to local play counts and game source, success criteria
+and release scope. Explain changes that would remove local automation.
+The starter is a proposal only. For local improvements choose
+"Game studio usage" in service setup. The host supplies the report and
+selects the leading source. After Deploy, choose "Review studio access".
+Review player access, duration, release limit, visits per version and
+minimum replay rate gain before "Approve and start studio". Review the
+daily prototype and improve schedules separately. Only approved scheduled
+runs can publish automatically. Manual runs never do. Stopping the studio
+leaves schedules in place. Only explicit host approval can enable automatic
+local deployment of independently reviewed builds. Source review and a proposed
+touch test do not prove the game works or players prefer it. Distinguish
+raw visits and replays from an A/B comparison. Never claim statistical
+significance from these counts.
+The browser cannot approve chat-only builds or arrange public hosting. Keep external distribution, device
+testing and unsupported metrics open when required.
+Never send the person to a shell or ask them to enter credentials in the conversation.
 """
 
 
@@ -1609,6 +1629,16 @@ class GuideService:
             if retained is not None:
                 return await self._respond_prepared(retained["prepared"], value.version, command)
             action = value.action
+            if action == "game_studio":
+                from .game_studio import propose_studio
+                if self.local_colony_browser is None or not self.local_colony_browser():
+                    raise ValueError("The game studio starter needs a local browser colony host.")
+                if (state["version"] != 1 or state["source"] != "starter"
+                        or state.get("proposal") or state.get("blueprint") or state["answers"]
+                        or any(message["role"] == "user" for message in state["messages"])):
+                    raise DraftConflict("Open a new setup to review a game studio starter.")
+                propose_studio(state)
+                return await self._save(state, value.version)
             if action == "organization":
                 from .organization import organization_snapshot
                 selected = organization_snapshot(self.organization) if self.organization is not None else None

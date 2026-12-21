@@ -36,6 +36,65 @@ To test a handoff from Forge through execution, [start the team you
 reviewed](#start-a-reviewed-team) and inspect its results. Model calls
 can incur charges.
 
+## Operate a private game studio in Forge
+
+In the Guide, choose **Review game studio plan** and review the producer,
+tester, models and two workflows. Choose **Use this plan**. In service
+setup, select **Game studio usage** and review the producer's access to
+aggregate play counts and the selected game's source. Deploy the team.
+This destination needs an unconfined, standalone browser host.
+
+In **Game studio**, choose a listener. Use the default for this computer.
+To invite other devices on a trusted private network, choose this
+computer's private IPv4 address. Anyone who has the link and can reach
+the host can play and affect the counts. HTTP does not encrypt the link
+or the game. Keep the player off public networks.
+
+1. Choose a release budget and approval period. Set a sample size for
+   each version and the minimum improvement in percentage points.
+   **Review studio access** shows saved games, unfinished trials and
+   schedules. Confirm only if you want eligible scheduled releases
+   served automatically. A second member checks the source and proposes
+   a test. The host does not execute that test before publication.
+2. Schedule **prototype** before **improve**. Leave time for people to
+   play. Choose **Show player link and metrics** to try the player or
+   copy its private link. Game scripts run in a sandboxed browser frame.
+   Use a trusted network and avoid entering private information.
+3. Each launch counts once. The first **Replay** during the next two
+   minutes counts once. No player identity is stored. During an active
+   approval, improvement selects the unique leader by total launches
+   of its current version among games played in the last 24 hours
+   without an open trial. A tie or no eligible game skips this occurrence.
+4. The player randomly assigns launches to the original or revision
+   until both samples fill. After the last replay window closes, the host
+   promotes the revision if its replay rate gains at least the approved
+   number of percentage points. For example, an increase from 20% to 30%
+   gains 10 points. Counts reflect launches, including repeated visits by
+   one player. They cannot establish statistical significance or retention.
+5. Inspect **Recent deliveries** separately from workflow completion.
+   Withdraw a trial, roll back a promoted version or retire a game to
+   free one of 64 slots. Retirement keeps the final aggregate and receipt
+   on disk. Rolling back or retiring a game cancels its pending replays.
+   Other games keep their replay windows. Any run already using the old
+   studio approval loses permission to publish, even for a different game.
+   Later schedules continue under the updated approval.
+   A stop, restart or expiry ends player access and automatic
+   deliveries. Review again to resume. **Remove the schedules separately**
+   to prevent further scheduled model charges.
+
+To test the destination without running a model, use the browser
+prerequisites below and run this command from the workspace root.
+
+```sh
+./scripts/repo-cargo test -p meerkat-connect --locked --no-default-features \
+  --features agent-cli,colony-host --bin meerkat-colony \
+  studio::tests::chromium_plays_both_variants -- --ignored
+```
+
+The test binds a private loopback listener, plays two small fixture games
+in Chromium and advances the decision clock after both samples fill. It
+checks the promoted version in a fresh browser.
+
 ## Build the local host
 
 Build the optional [`meerkat-colony` binary](../../src/colony/main.rs) from

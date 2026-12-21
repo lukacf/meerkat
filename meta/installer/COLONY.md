@@ -71,6 +71,14 @@ Open **Meerkat Forge**. It opens a private browser tab. If you close the tab,
 open **Meerkat Forge** again to reconnect to the running instance for that
 home. A bookmark of the local address does not grant access to colony controls.
 
+To try a private game studio, choose **Review game studio plan** in the
+Guide. Check the producer, tester and models, then choose **Use this plan**.
+Select **Game studio usage** during service setup. After launch, follow the
+[studio operator guide](../../connect/crates/meerkat-connect/examples/portable_team/README.md#operate-a-private-game-studio-in-forge)
+to set the release budget, schedule production and improvement, compare
+versions and roll back a release. Stopping the player leaves the schedules
+running. Remove them separately to stop scheduled model calls.
+
 1. **Describe** the outcome you want. For example, “Each day, have a
    researcher draft a briefing from a project update and an editor check
    the facts.” If you see **Connect your guide**, select it. Choose a
@@ -1226,3 +1234,61 @@ credentials. Replace the model, provider and binding names as needed.
 node meta/installer/tests/colony_guide_live.cjs "$BUNDLE/meta-forge" \
   --guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide
 ```
+
+## Qualify a live game studio in a Linux download
+
+Run this opt-in check only on a disposable Linux test machine with a verified
+studio-capable companion. Use the matching checkout, Node.js 22+, CPython
+3.12, the Console’s installed Playwright and Chromium, and the private GIO
+setup described above. Use absolute paths. Leave browser debugging, tracing,
+screen capture and request logging off.
+
+**This makes paid model calls, deploys a local colony and executes generated
+HTML in a sandboxed game frame.** The check selects the studio starter and
+sends up to two refinement messages to the real Guide. It accepts only a
+two-member studio with the requested models, production and improvement
+workflows, local usage read and operator-reviewed publication request.
+It approves a loopback player for one day with a two-release limit. The
+prototype and improvement schedules run at successive near-future UTC
+times, each after a separate browser confirmation.
+
+To exercise recovery after a reviewer rejects an interaction or playtest,
+set `COLONY_STUDIO_REVISE_ONCE=1`. This permits one extra paid occurrence per
+workflow. The check verifies that the rejected build was withheld, removes
+its schedule, then reviews a new schedule for a different build. The same
+review, usage and two-release limits apply. A second rejection stops the
+trial. Safety, provenance and source rejections always stop it.
+
+With a private native configuration, the default model is Anthropic
+`claude-opus-5-5`. The Guide defaults to the same file as the team and the
+binding `global:live`. Both configurations must work in a fresh home without
+inherited credentials. Adjust the binding or set `COLONY_STUDIO_PROVIDER`
+and `COLONY_STUDIO_MODEL` together for another supported OpenAI or Anthropic
+route. Set `CHROME` to an absolute Chromium executable path if needed.
+
+```sh
+COLONY_LIVE_CONFIG="$MODEL_CONFIG" \
+COLONY_GUIDE_CONFIG="$GUIDE_CONFIG" \
+COLONY_GUIDE_BINDING=global:live \
+node meta/installer/tests/colony_studio_live.cjs --paid "$BUNDLE/meta-forge"
+```
+
+Alternatively, with the configuration variables unset and `OPENAI_API_KEY`
+already available in the environment, run the same Node command alone.
+The check selects `gpt-6.1-sol` by default and fills the two private key
+fields separately.
+
+The check matches each delivered game to the producer’s exact HTML and
+executes the reviewer’s touch plan at a phone viewport size. Two initial
+visits and one replay provide local evidence for improvement. The host
+must deliver the revision against that exact source before the check can
+start A/B play. It makes five visits per version, replaying only the
+candidate, then waits for the two-minute replay window to close. These are
+controlled test counts. They provide no evidence of real player preference.
+
+A pass requires automatic promotion, manual rollback to the previous game,
+studio stop, removal of both schedules, colony stop and Forge shutdown.
+Allow up to 35 minutes. Output contains stage names and failure locations
+only. On failure the check tries to close its own processes and remove
+its private home. If the machine or harness is killed, discard the test
+machine to stop any surviving scheduled work.

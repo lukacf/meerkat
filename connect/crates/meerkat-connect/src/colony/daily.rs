@@ -1,7 +1,13 @@
 //! One explicit daily trigger per reviewed workflow. Core keeps its schedule
-//! and occurrences. The scheduled effect is a keyed Meta run, never a write.
+//! and occurrences. A keyed Meta run can deliver to the local studio only
+//! under separate destination approval for that deployment.
 mod host;
 mod runner;
+#[cfg(unix)]
+mod studio;
+
+#[cfg(unix)]
+pub(super) use studio::studio_eligible;
 
 use super::{
     ContentDigest, Result,
@@ -114,7 +120,11 @@ fn payload(review: &Review, request: &Value) -> Option<Value> {
 fn request(review: &Review, params: &str) -> Option<Value> {
     let stored: Value = serde_json::from_str(params).ok()?;
     let req = &stored["request"];
-    let flow = review.flows.reviewed.get(req["flow_id"].as_str()?)?;
+    let name = req["flow_id"].as_str()?;
+    let flow = review.flows.reviewed.get(name)?;
+    if operator::Workflows::reserved_inputs(&req["params"], review.studio_flow(name)) {
+        return None;
+    }
     let args = req["params"].as_object()?;
     let exact = flow.request(args.clone());
     (payload(review, &exact)? == stored).then_some(exact)
@@ -429,6 +439,13 @@ impl Daily {
                     let Some(flow_id) = req["flow_id"].as_str() else {
                         continue;
                     };
+                    // Core records an intentional skip as a completed callback.
+                    // An improvement without a unique leader starts no Meta run.
+                    #[cfg(unix)]
+                    let may_skip = flow_id == "improve"
+                        && studio_eligible(&review.flows, &review.publications);
+                    #[cfg(not(unix))]
+                    let may_skip = false;
                     let rows = service.list_occurrences(&id).await?;
                     let run_id = |occurrence: &meerkat::Occurrence| {
                         let key = ScheduleDeliveryIdentity::for_occurrence(occurrence);
@@ -465,11 +482,19 @@ impl Daily {
                         .max_by_key(|o| o.due_at_utc)
                     {
                         let run = run_id(last);
-                        writeln!(
-                            report,
-                            "Run {run} completed for {}. Use /status {run}",
-                            last.due_at_utc
-                        )?;
+                        if may_skip {
+                            writeln!(
+                                report,
+                                "Occurrence completed for {}. If an improvement started, use /status {run}",
+                                last.due_at_utc
+                            )?;
+                        } else {
+                            writeln!(
+                                report,
+                                "Run {run} completed for {}. Use /status {run}",
+                                last.due_at_utc
+                            )?;
+                        }
                     }
                     if let Some(last) = rows
                         .iter()
@@ -497,6 +522,10 @@ impl Daily {
                                         writeln!(report, "{command}")?;
                                     }
                                 }
+                                _ if may_skip => writeln!(
+                                    report,
+                                    "No verified improvement. The studio skips builds without a fresh, unique leader."
+                                )?,
                                 _ => writeln!(
                                     report,
                                     "Could not verify this build. Check /status {run}"
@@ -678,6 +707,9 @@ mod tests {
             *changed.pointer_mut(path).unwrap() = json!("other");
             assert!(request(&review, &changed.to_string()).is_none(), "{path}");
         }
+        let mut changed: Value = serde_json::from_str(raw).unwrap();
+        changed["request"]["params"]["studio"] = json!("recording studio");
+        assert!(request(&review, &changed.to_string()).is_some());
         let mut changed: Value = serde_json::from_str(raw).unwrap();
         changed["request"]["idempotency_key"] = json!("forged");
         assert!(request(&review, &changed.to_string()).is_none());

@@ -241,6 +241,20 @@ fn suggestion(workflow: &Value) -> Option<Vec<Step>> {
     plan(raw)
 }
 
+/// The local studio requires an affirmative source review with a reproducible
+/// plan. The plan is evidence for the operator, never a browser execution.
+#[cfg(unix)]
+pub(super) fn approved_review(workflow: &Value) -> bool {
+    let Some(output) = workflow["responses"][0]["output"].as_str() else {
+        return false;
+    };
+    let mut lines = output.lines();
+    lines.next() == Some("APPROVE")
+        && lines.next().is_some()
+        && lines.next().is_none()
+        && suggestion(workflow).is_some()
+}
+
 fn choose(input: &mut impl BufRead, suggested: Option<Vec<Step>>) -> io::Result<Option<Vec<Step>>> {
     let invalid = || {
         io::Error::new(

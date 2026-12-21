@@ -317,3 +317,34 @@ test("restart checks new live reads against the roster and saved tool without ch
   for (const change of [{ member: "other:main" }, { resource: declared.resource }, { resource: pinned.resource }])
     assert.throws(() => check({ live_reads: [{ ...live, ...change }], saved_sources: [saved, { ...source, ...change }] }));
 });
+
+
+test("a running studio is scoped to the current instance and its link is cleared by colony stop review", async t => {
+  const selection = { version: 2, sha256: "f".repeat(64) };
+  const review = { title: "Arcade", file: { portable_team_sha256: selection.sha256 }, currentVersion: 2, ownsSelection: () => true };
+  const studio = { active: true, id: "70b8a1e5-ff74-43a7-b5a7-d04bcf88de65" };
+  const player = "http://127.0.0.1:4032/#370a9d5b-904c-44b0-ab66-e5b82150621f";
+  const calls = [];
+  await withSetup(t, { version: 2, review }, async (url, options) => {
+    if (url === "/api/guide/example") return Response.json({ id: "example", version: 2 });
+    if (!options.body) return Response.json({ ...selection, status: "running", instance: "host-2" });
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    if (body.command.action === "controls") return Response.json({ studio, reads: [], schedules: [], workflows: {} });
+    return Response.json({ ...studio, url: player, games: [], releases: 0, deliveries: [], experiments: [],
+      policy: { listen: "127.0.0.1:0", max_releases: 2, sample_per_arm: 40, min_lift_bps: 1000,
+        binding: "a".repeat(64), expires_unix: 1900000000 } });
+  }, async (button, click) => {
+    await click("Show player link and metrics");
+    const link = () => document.querySelector('[aria-label="Game studio"] a');
+    assert.equal(link().href, player);
+    assert.deepEqual(calls[1], { ...selection, action: "control", instance: "host-2", command: { action: "studio_status" } });
+    await click("Stop colony");
+    assert.ok(!link());
+    assert.match(document.querySelector('[aria-label="Review colony stop"]').textContent, /ends studio approval/);
+    await click("Keep running");
+    assert.equal(calls.length, 2);
+    assert.ok(button("Show player link and metrics") && !link());
+    assert.ok(!JSON.stringify(window.sessionStorage).includes(player));
+  });
+});

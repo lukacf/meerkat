@@ -842,7 +842,7 @@ class ManualIntent(BaseModel):
 class GuideResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(ge=1, strict=True)
-    action: str = Field(default="answer", pattern="^(answer|chat|back|manual|organization)$")
+    action: str = Field(default="answer", pattern="^(answer|chat|back|manual|organization|game_studio)$")
     organization_fingerprint: str | None = Field(default=None, strict=True, pattern=r"^[0-9a-f]{64}$")
     selected: list[str] = Field(default_factory=list, max_length=6)
     text: str = Field(default="", max_length=6000)
@@ -854,6 +854,9 @@ class GuideResponse(BaseModel):
 
     @model_validator(mode="after")
     def combined_answer(self):
+        if self.action == "game_studio" and (self.text or self.selected or self.blueprint is not None
+                                             or self.stage is not None):
+            raise ValueError("Select the game studio starter separately from a Guide answer.")
         if self.action == "organization":
             if (self.organization_fingerprint is None or self.selected or self.text or self.attachments
                     or self.stage is not None or self.blueprint is not None

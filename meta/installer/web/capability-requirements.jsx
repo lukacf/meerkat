@@ -86,7 +86,7 @@ export function MemberReads({ plan, proposal = false, onDefer, disabled }) {
   </section>;
 }
 
-function BuildPublications({ requests, flows }) {
+function BuildPublications({ requests, flows, studioAvailable }) {
   return <section className="portable-publications" aria-label="Build publication requests">
     <h3>Build publication requests</h3>
     <ul>
@@ -99,6 +99,10 @@ function BuildPublications({ requests, flows }) {
     </ul>
     <p>A person must review and approve each exact HTML build on the destination before it can go into the
       local release directory. Chat messages and file downloads cannot publish a build.</p>
+    {studioAvailable && <p>For automatic releases to the local game studio, select <strong>Game studio usage</strong>
+      {" "}as the producer’s startup read. Its model can see play counts and the selected game’s source.
+      After deployment, review studio access and daily schedules separately. During an approved period,
+      scheduled prototypes and revisions can go live for players after independent source review without another prompt.</p>}
     {flows?.length > 0 && <p>After a workflow finishes, use <code>/flows</code> to find the producer’s step.
       Check <code>/status RUN_ID STEP_ID</code> for a proposal that another member reviewed.
       Choose its number from <code>/releases</code>.
@@ -167,7 +171,7 @@ function LocalReadSetup({ needs, optional, finder }) {
   </>;
 }
 
-export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, browser = false, children }) {
+export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, browser = false, studioAvailable = false, children }) {
   const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
   const { project } = team.requirements;
   const requests = (team.requirements.may_request ?? []).filter(row => row.effect === "write");
@@ -218,7 +222,8 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
           set up the service in Forge and review the destination and exact arguments for each change.
           Each approval permits one call. Schedules cannot approve calls.</p>
       </section>}
-      {publications.length > 0 && <BuildPublications requests={publications} flows={browser ? null : plan.flows} />}
+      {publications.length > 0 && <BuildPublications requests={publications} flows={browser ? null : plan.flows}
+        studioAvailable={browser && studioAvailable} />}
       <WorkflowSharing plan={plan} localSetup={localSetup} browser={browser} />
       {!localSetup && requirements.length > 0 && (
         <details>

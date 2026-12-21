@@ -1269,7 +1269,8 @@ export function GuidedSetup({
     const available = runtime?.available ?? state?.capabilities?.available ?? config?.architect?.available;
     // Opening an accepted local team needs only the destination host.
     // The operator can still open settings or send an edit to reconnect the Guide.
-    if (browserColony && acceptedTeam && !manualNote) return;
+    if (browserColony && !manualNote && (acceptedTeam ||
+        state?.source === "game_studio" && setupProposalReviewable(state))) return;
     if (state && !loadingSetup && !isForgeOpening(state, proposalPlan(manualNote, state), { pending: !!manualNote }) &&
         !providerDismissed && available === false && !runtime?.available) setProviderOpen(true);
   }, [browserColony, acceptedTeam, providerDismissed, runtime?.available, state, manualNote, loadingSetup, config?.architect?.available]);
@@ -1566,7 +1567,7 @@ export function GuidedSetup({
             .map((o) => o.label)
         : [];
     setPendingMessage(
-      ["back", "organization"].includes(action)
+      ["back", "organization", "game_studio"].includes(action)
         ? null
         : { text: `${combined ? "More than one fits: " : ""}${[...labels, text].filter(Boolean).join("; ")}`, role: "user", created_at: new Date().toISOString(),
             ...(submittedAttachments.length ? { attachments: submittedAttachments } : {}) },
@@ -2926,6 +2927,14 @@ export function GuidedSetup({
                 <AgentMessage>
                   <div className="setup-bubble setup-question-bubble">
                     {welcome ? <ForgeWelcomeIntro colony={browserColony} /> : <SetupGuideQuestionHeading question={question} lifecycle={!!primaryProgress} waiting={busy} current={journeyChat} />}
+                    {welcome && browserColony && !providerOpen && !draft && !startingContext &&
+                      !attachments.refs.length && !attachments.pending.length && !state.organization &&
+                      <div className="forge-studio-starter">
+                        <button type="button" className="setup-action"
+                          disabled={blocked || timeline.authenticationRequired || attachmentPreparing || attachments.uploading}
+                          onClick={() => respond("game_studio")}>Review game studio plan</button>
+                        <small>Daily prototypes, independent review and local A/B tests. Edit before deployment.</small>
+                      </div>}
                     <div className="setup-interactive-answer">
                       {opening && !welcome && <SetupStartingPoints organization={state.organization} draft={draft} disabled={blocked}
                         onReturnToTyping={() => inputRef.current?.focus()} onChoose={(text) => {

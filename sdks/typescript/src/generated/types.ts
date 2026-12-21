@@ -1,9 +1,9 @@
 // Generated wire types for Meerkat SDK
-// Contract version: 0.9.29
+// Contract version: 0.9.30
 
 import { MeerkatError } from "./errors.js";
 
-export const CONTRACT_VERSION = "0.9.29";
+export const CONTRACT_VERSION = "0.9.30";
 
 export type Value = unknown;
 

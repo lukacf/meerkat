@@ -1462,6 +1462,40 @@ pub(crate) async fn handle_identity_launch_preview(
     answered(Some(Value::Object(result)), None)
 }
 
+/// Exercise the same positional input at the Console access check and
+/// the typed RPC parser. The latter test checks it against the named form.
+#[cfg(test)]
+pub(crate) fn positional_tool_override_holders(overrides: &Value) -> (Value, Value) {
+    // AgentSet requires a non-null model if supplied, followed by clear_model.
+    let set = json!([
+        null,
+        null,
+        null,
+        null,
+        [],
+        null,
+        "model-a",
+        false,
+        null,
+        null,
+        overrides
+    ]);
+    let agent = json!([
+        "pilot",
+        "worker",
+        null,
+        [],
+        null,
+        {},
+        null,
+        [],
+        null,
+        null,
+        overrides
+    ]);
+    (set, agent)
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -1539,20 +1573,7 @@ mod tests {
     #[test]
     fn however_a_request_spells_tool_overrides_the_params_say_no_less_than_the_typed_request() {
         let overrides = json!({ "families": { "shell": "enable" } });
-        let set_by_position = json!([null, null, null, null, [], null, null, null, overrides]);
-        let agent_by_position = json!([
-            "pilot",
-            "worker",
-            null,
-            [],
-            null,
-            {},
-            null,
-            [],
-            null,
-            null,
-            overrides
-        ]);
+        let (set_by_position, agent_by_position) = positional_tool_override_holders(&overrides);
         let update = |set: Value| {
             json!({
                 "name": "scout",
@@ -1565,6 +1586,11 @@ mod tests {
             params[PLAN_CHANGE_MEMBER] = json!(change);
             params
         };
+        let named = update(json!({ "model": "model-a", "tool_overrides": overrides }));
+        assert_eq!(
+            parse::<UpdateAgent>(&update(set_by_position.clone())).unwrap(),
+            parse::<UpdateAgent>(&named).unwrap()
+        );
         let scout = Some(CarriedToolOverrides::OfAgent("scout".to_owned()));
         let new_agent = Some(CarriedToolOverrides::OfNewAgent);
         // (method, params, what the typed request reads, where the family
@@ -1582,6 +1608,7 @@ mod tests {
                 scout.clone(),
                 None,
             ),
+            (IDENTITY_UPDATE, named, scout.clone(), None),
             (
                 IDENTITY_UPDATE,
                 update(set_by_position.clone()),

@@ -47636,22 +47636,8 @@ mod identity_family_console_access_tests {
         const EDITS: &str = "edits@example.test";
         const MANAGES: &str = "manages@example.test";
         let overrides = json!({ "families": { "shell": "enable" } });
-        // `AgentSet` by position: its ninth member is `tool_overrides`.
-        let set_by_position = json!([null, null, null, null, [], null, null, null, overrides]);
-        // `AgentSpec` by position: its eleventh member is `tool_overrides`.
-        let agent_by_position = json!([
-            "pilot",
-            "worker",
-            null,
-            [],
-            null,
-            {},
-            null,
-            [],
-            null,
-            null,
-            overrides
-        ]);
+        let (set_by_position, agent_by_position) =
+            crate::rpc::identity_methods::positional_tool_override_holders(&overrides);
         let update = |set: Value| {
             json!({
                 "request_id": "r-1",

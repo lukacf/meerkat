@@ -908,7 +908,7 @@ if [[ ! -x "${empty_resume_residency_audit}" ]]; then
   echo "error: empty-resume residency audit runner is missing from workspace runfiles: ${empty_resume_residency_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running bounded empty-resume residency TLC audit"
   TLC_WORKERS="${tlc_workers}" "${empty_resume_residency_audit}" "${EMPTY_RESUME_RESIDENCY_AUDIT_MAX_STEPS:-6}" --mutants
 fi
@@ -1985,7 +1985,7 @@ if [[ ! -x "${durable_tail_classification_audit}" ]]; then
   echo "error: durable-tail classification audit runner is missing from workspace runfiles: ${durable_tail_classification_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running bounded durable-tail classification TLC audit"
   TLC_WORKERS="${tlc_workers}" "${durable_tail_classification_audit}" --mutants
 fi
@@ -2014,7 +2014,7 @@ if [[ ! -x "${member_dispatch_admission_audit}" ]]; then
   echo "error: member dispatch admission audit runner is missing from workspace runfiles: ${member_dispatch_admission_audit}" >&2
   exit 1
 fi
-if run_part audits-e; then
+if run_part audits-as; then
   echo "running member dispatch admission TLC audit"
   TLC_WORKERS="${tlc_workers}" "${member_dispatch_admission_audit}" --mutants
 fi
@@ -2431,9 +2431,10 @@ run_machine_verify() {
 # 60 s locally with 4 TLC workers, not yet measured on a hosted runner,
 # about 70-230 s at the 1.2-3.8x below): about 455-785 s, whose upper end
 # is past the 720 s target below;
-# audits-e = member lifecycle with --mutants 441-522, empty-resume residency
-# with --mutants 52-64, durable-tail classification with --mutants 36-48, the
-# MobMachine arm coverage gate under 1: 558-646 s;
+# audits-e = member lifecycle with --mutants and the MobMachine arm coverage
+# gate. On run 50781230460, job 156708661629 spent 815 s on lifecycle and
+# under 1 s on arm coverage. The three audits moved to audits-as took
+# another 338 s, taking the old shard past the pull request budget.
 # audits-f = requeue-across-stop 222-303, live media health 125-176,
 # live-context causal-tail batch with --mutants 86-125: 618-742 s with the
 # generation high-water audit with --mutants (102-126), which moved to
@@ -2538,10 +2539,11 @@ run_machine_verify() {
 # The work order lifecycle audit's seeded defects (--mutants) are in no shard;
 # audits-aq = the session guidance audit: the whole space, the reachability
 # witnesses, and each seeded defect with its target invariant (--mutants).
-# audits-as = the completion carry audit with --mutants (seventeen runs
-# of the same model: its whole space, seven witnesses and nine seeded
-# defects), alone: 104-155 s locally with 16 TLC workers on a loaded
-# host, not yet measured on a hosted runner;
+# audits-as = empty-resume residency, completion carry, durable-tail
+# classification and member dispatch admission, all with --mutants.
+# On run 50781230460, job 156708662413 spent 145 s on completion carry.
+# The other three took 142, 47 and 148 s respectively in job 156708661629.
+# Together that projects to about 483 s of audits before runner setup.
 # audits-at = member residency's seeded defects (--mutants --part mutants),
 # alone: seventy-two TLC runs, 400 s locally with 4 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:

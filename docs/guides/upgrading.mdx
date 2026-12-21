@@ -2011,8 +2011,9 @@ default and the option set the response header only. A request without an
 check who calls it. See
 [the proxy example](/examples/wasm).
 
-Nothing changes for a page served from a loopback origin that calls a proxy
-on the same machine, or for a local tool that sends no `Origin` header.
+The default listener uses IPv4. If `localhost` resolves only to `::1`,
+use `127.0.0.1` in the proxy URL. Allowing a page from an IPv6 loopback
+origin does not make the proxy listen on IPv6.
 
 **Do**, where one of these applies:
 
@@ -2022,7 +2023,8 @@ on the same machine, or for a local tool that sends no `Origin` header.
   is forwarded with no check, so put the proxy behind your own
   authentication.
 - The page that calls the proxy is not on a loopback origin: pass
-  `--cors-origin https://app.example.com`. `--cors-origin '*'` allows every
+  `--cors-origin https://app.example.com`. This replaces the default loopback
+  origins rather than adding to them. `--cors-origin '*'` allows every
   origin and is the only setting that serves a page opened from a file or a
   sandboxed frame (`Origin: null`).
 - Your server embeds `createProxyHandler` without `allowOrigin`: the handler

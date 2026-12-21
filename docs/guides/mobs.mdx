@@ -52,6 +52,11 @@ use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/me
    before choosing **Open in Meta Console**. Closing the tab does not stop the
    team. Reopen the launcher and use **My deployments** to manage it.
 
+In **Manage colony**, check whether the running deployment lets you
+[add a read without stopping](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md#add-a-read-without-stopping).
+If the option is missing, review the stop and restart plan. Adding a source
+and granting a member access are separate decisions.
+
 ## Hand off a Forge team
 
 Use `meerkat-colony` to run a reviewed team JSON file on a private computer.
@@ -83,8 +88,8 @@ are a different distribution.
 3. **Review later requests separately.** A member asking for a missing read
    does not gain access. Inspect `/reads`, finish outstanding turns and
    [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.30/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
-   Applying it restarts the team. Check `/reads` again because row numbers can
-   change. Grant the member access separately before testing the read.
+   Applying this terminal update restarts the team. Check `/reads` again
+   because row numbers can change. Grant the member access separately before testing the read.
 
 ## Mental Model
 

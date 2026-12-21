@@ -695,7 +695,7 @@ do not tell a client beforehand.
 
 The member declaration methods (`mob/adopt_member_identity_declaration`,
 `mob/apply_member_tool_declaration` and `mob/member_tool_declaration`) do
-not need an identity runtime.
+not need an identity runtime. See [Read a member tool declaration](#read-a-member-tool-declaration).
 
 Where the launch composed an identity context and the mob a request names
 holds none, the refusal is the `-32602` with
@@ -1990,8 +1990,11 @@ The side chat:
   `meta/reset` refuse it, on the Console and on the stdio gateway, with
   `-32602`, `data.kind` `side_chat_restart_refused` (`operation`,
   `agent_identity`, `source_member_id`), since its successor would be no
-  fork of the agent. An agent's `mob_respawn` tool answers a policy denial
-  with that kind, and `meta/reset_all`, where a host declares a baseline
+  fork of the agent. The built-in agent tool list has no `mob_respawn`.
+  The Core MCP server’s `meerkat_mob_respawn` is a host operation, not a
+  tool automatically offered to members. A custom tool that calls the mob
+  handle directly must enforce its own policy. `meta/reset_all`, where a
+  host declares a baseline
   member under the side chat's name (without identity-first authority),
   lists it under `failed` with `kind` `side_chat_restart_refused` and leaves
   it as it is. Close it and fork the agent again;
@@ -2081,6 +2084,40 @@ Known limitations:
   launch (`member_auth_binding_uncarried`), as is every fork seated before
   the launch named the binding: the runtime rebuilds it from its own
   records, which carry no binding or another one. Close it and fork again.
+
+### Read a member tool declaration
+
+Use `mob/member_tool_declaration` to check the desired tool settings of
+an adopted member before changing them. The read is available over stdio
+and `POST /console/rpc`. Supply both `mob_id` and the member’s public
+`agent_identity`, even for the launch mob. For example, after adopting
+`scout` in `long-term-agents`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "mob/member_tool_declaration",
+  "params": {"mob_id": "long-term-agents", "agent_identity": "scout"}
+}
+```
+
+| Result field | What to check |
+| --- | --- |
+| `mob_id`, `agent_identity` | The team and member the gateway resolved. |
+| `desired_intent_revision` | Use this number as `expected_intent_revision` for `mob/apply_member_tool_declaration`. Read again after a conflict. |
+| `declaration` | The desired `category_overrides`, `callback_tools`, `execution` and `application_policy`. |
+| `convergence` | Compare `active_intent_revision` with the desired revision and check `condition`. Reconciliation can still be underway. |
+
+A declaration is not a list of usable tools. To inspect a session’s tools,
+use `meta/identity/resolved_tools` where available and check `tools_source`.
+A recorded build is not a live observation.
+
+A roster entry alone does not guarantee a declaration. If the member has
+no durable identity intent, the read returns `-32602`. A record created by
+`meta/identity/create` is not an adopted declaration: on a 0.9.29 SQLite
+gateway the read can return `-32603` with `unsupported identity row schema
+version 2`. Use `meta/identity/get` to inspect that agent’s saved settings.
 
 ### `meta/ensure_member`
 

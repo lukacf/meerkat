@@ -80107,7 +80107,9 @@ var OPENAI_STANDARD = /* @__PURE__ */ new Map([
 ]);
 var CLAUDE_STANDARD = /* @__PURE__ */ new Map([
   ["claude-fable-5-2", { input: 8e3, cached: 200, output: 4e4, shortWrite: 1e4, longWrite: 16e3 }],
+  ["claude-opus-5-6", { input: 4e3, cached: 200, output: 2e4, shortWrite: 5e3, longWrite: 8e3 }],
   ["claude-opus-5-5", { input: 4e3, cached: 200, output: 2e4, shortWrite: 5e3, longWrite: 8e3 }],
+  ["claude-sonnet-5-6", { input: 2e3, cached: 100, output: 1e4, shortWrite: 2500, longWrite: 4e3 }],
   ["claude-sonnet-5-5", { input: 2e3, cached: 100, output: 1e4, shortWrite: 2500, longWrite: 4e3 }],
   ["claude-haiku-5-5", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 200 }],
   ["claude-opus-4-8", { input: 5e3, cached: 500, output: 25e3, shortWrite: 6250, longWrite: 1e4 }],
@@ -125187,7 +125189,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "157b195513f6".trim() : "";
+  const named = true ? "9561577a98c9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

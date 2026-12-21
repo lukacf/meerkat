@@ -1016,7 +1016,8 @@ A missing price stays unavailable. A turn with zero reported usage and
 a matching rate contributes zero. The Console never assigns a percentage
 of the cost to coordination based on its share of calls.
 
-Both intervals use the same reference rates checked on 15 December 2026.
+Both intervals use the same reference rates. The OpenAI rates were checked
+on 15 December 2026 and the Anthropic rates on 21 December 2026.
 The estimate needs the exact provider, model, input convention and explicit
 cache read and write counts. Reasoning tokens already count toward output.
 A range shows the short and long write prices when the lifetime is unknown.
@@ -1027,7 +1028,8 @@ A range shows the short and long write prices when the lifetime is unknown.
   is subtracted from ordinary input before pricing. Writes range from 30
   minutes to 12 hours.
 - [Anthropic standard rates](https://platform.claude.com/docs/en/about-claude/pricing)
-  apply to `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`,
+  apply to `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`,
+  `claude-opus-5-5`, `claude-sonnet-5-5`,
   `claude-haiku-5-5`, `claude-opus-4-8` and `claude-sonnet-4-6`.
   [Cache reads and writes](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
   are separate from ordinary input. Writes range from five minutes to one

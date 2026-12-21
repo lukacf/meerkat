@@ -1,6 +1,6 @@
 //! Per-model capability rows for Anthropic models.
 //!
-//! All values are cited against authoritative Anthropic primary sources:
+//! Sources include the Anthropic Models and Messages APIs,
 //! `platform.claude.com/docs/en/about-claude/models/*` and the
 //! feature pages (`effort`, `extended-thinking`, `adaptive-thinking`,
 //! `context-windows`, `compaction`, `structured-outputs`).
@@ -11,6 +11,15 @@ use meerkat_core::model_profile::capabilities::{
     ThinkingSupport,
 };
 use meerkat_core::model_profile::catalog::{ModelReleaseStage, ModelTier};
+
+/// Whether native structured output must wait for the last text block and
+/// an explicit successful stop. Earlier blocks can contain abandoned JSON.
+/// Keep the earlier streaming contract for older models and proxy aliases.
+/// <https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models>
+pub fn anthropic_requires_final_text_block(model_id: &str) -> bool {
+    super::capabilities_for(Provider::Anthropic, model_id)
+        .is_some_and(|row| matches!(row.id, "claude-opus-5-6" | "claude-sonnet-5-6"))
+}
 
 // ── Beta headers ──────────────────────────────────────────────────────────
 
@@ -53,13 +62,10 @@ const ADAPTIVE_COMPACTION_BETAS: &[BetaHeader] = &[
 
 /// [`ADAPTIVE_COMPACTION_BETAS`] plus the thinking-binding controls, for the
 /// catalogued models that check replayed thinking blocks against their
-/// request prefix (Fable 5.2, Fable 5.1, Opus 5.5, Sonnet 5.5, Haiku 5.5;
-/// Mythos 5.2 and Mythos 5.1 are not catalog rows). Each of them thinks by
-/// default when `thinking` is omitted: Fable 5.2, Fable 5.1 and Opus 5.5
-/// "Always on", Sonnet 5.5 and Haiku 5.5 "On" in the per-model
-/// table, and "Omit the `thinking` parameter and the request runs with
-/// adaptive thinking"; the client names that default beside the control. A
-/// model whose default is no thinking never carries this set.
+/// request prefix. Each runs with adaptive thinking when `thinking` is
+/// omitted. The client names that default beside the control. Opus 5.6,
+/// Sonnet 5.6, Fable 5.2, Fable 5.1 and Opus 5.5 always think. Sonnet 5.5
+/// and Haiku 5.5 think by default.
 /// Sources:
 ///   https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 ///   (featureMetadata.supportedModels)
@@ -87,8 +93,7 @@ const BETA_OUTPUT_300K: BetaValue<u32> = BetaValue {
 
 // ── Effort tiers ──────────────────────────────────────────────────────────
 
-/// Effort tiers accepted by the Claude 5 family (Fable 5.2, Fable 5.1, Opus
-/// 5.5, Opus 5, Fable 5, Sonnet 5.5, Sonnet 5, Haiku 5.5) and Opus 4.8/4.7;
+/// Effort tiers accepted by the Claude 5 family and Opus 4.8/4.7.
 /// `xhigh` sits between `high` and `max`.
 const CLAUDE_5_OPUS_48_47_EFFORT: &[EffortLevel] = &[
     EffortLevel::Low,
@@ -118,13 +123,21 @@ const OPUS_45_EFFORT: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::Medium, 
 // per-model table "Thinking support, defaults, and rejected configurations by
 // model" (a thinking type a row does not list as rejected is accepted):
 // https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
-//   - Refused: Fable 5.2, Fable 5.1, Fable 5 and Opus 5.5 (thinking is
-//     always on), and Sonnet 5.5 (`between_tools` replaces `disabled`).
+//   - Refused: Fable 5.2, Fable 5.1, Fable 5, Opus 5.6, Opus 5.5 and
+//     Sonnet 5.6 (thinking is always on), and Sonnet 5.5 (`between_tools`
+//     replaces `disabled`).
 //   - AtOrBelowHighEffort: Opus 5 and Haiku 5.5 (`disabled` with effort
 //     `xhigh` or `max` returns 400; their default efforts, `high` and
 //     `medium`, are within that ceiling).
 //   - AnyEffort: Opus 4.8, Opus 4.7, Sonnet 5, Sonnet 4.6, Sonnet 4.5,
 //     Haiku 4.5 and Opus 4.5.
+
+// Live Messages API checks on 2026-12-21 for both Opus 5.6 and Sonnet 5.6
+// accepted thinking binding, image tool results, mid-conversation system
+// messages and inference_geo. Forced tool choice (any or named), temperature,
+// top_p, top_k and between_tools each returned 400.
+// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+// https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
 
 /// Capability rows for Anthropic catalog models.
 pub const CAPABILITIES: &[ModelCapabilities] = &[
@@ -387,6 +400,60 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         stream_inactivity_timeout_secs: None,
         supports_forced_tool_choice: true,
     },
+    // Claude Opus 5.6
+    //
+    // The model page and GET /v1/models (2026-12-21) give a 1M context,
+    // 128k output, image input, adaptive thinking only, all five effort
+    // levels, compaction, structured outputs and web search.
+    // https://platform.claude.com/docs/en/models/opus-5-6/overview
+    //
+    // Thinking and tool choice follow Opus 5.5. Replayed thinking blocks
+    // are checked against the request prefix by default. The 300k batch
+    // output beta has no effect. Meerkat keeps the Opus timeout of 300s.
+    // https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
+    ModelCapabilities {
+        id: "claude-opus-5-6",
+        provider: Provider::Anthropic,
+        display_name: "Claude Opus 5.6",
+        tier: ModelTier::Recommended,
+        release_stage: ModelReleaseStage::Stable,
+        model_family: "claude-opus-5",
+        google_backend_scope: None,
+        context_window: Some(1_000_000),
+        max_input_tokens: None,
+        max_output_tokens: Some(128_000),
+        context_window_beta: None,
+        max_output_tokens_beta: None,
+        vision: true,
+        image_tool_results: true,
+        inline_video: false,
+        realtime: false,
+        realtime_supports_provider_managed_turns: false,
+        realtime_supports_explicit_commit: false,
+        realtime_interrupt_supported: false,
+        realtime_transcript_supported: false,
+        transcription_companion_model: None,
+        image_generation: false,
+        supports_temperature: false,
+        supports_top_p: false,
+        supports_top_k: false,
+        thinking: ThinkingSupport::AnthropicAdaptiveOnly,
+        anthropic_disabled_thinking: AnthropicDisabledThinking::Refused,
+        supports_reasoning: false,
+        effort_levels: CLAUDE_5_OPUS_48_47_EFFORT,
+        openai_responses_params: None,
+        supports_web_search: true,
+        supports_mid_conversation_system_messages: true,
+        supports_inference_geo: true,
+        supports_compaction: true,
+        supports_structured_output: true,
+        supports_legacy_penalties: false,
+        supports_thinking_budget_legacy: false,
+        beta_headers: PRESERVED_THINKING_BETAS,
+        call_timeout_secs: Some(300),
+        stream_inactivity_timeout_secs: None,
+        supports_forced_tool_choice: false,
+    },
     // Claude Opus 5.5
     //
     // Sources:
@@ -633,6 +700,60 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         call_timeout_secs: Some(300),
         stream_inactivity_timeout_secs: None,
         supports_forced_tool_choice: true,
+    },
+    // Claude Sonnet 5.6
+    //
+    // The model page and GET /v1/models (2026-12-21) give a 1M context,
+    // 128k output, image input, adaptive thinking only, all five effort
+    // levels, compaction, structured outputs and web search.
+    // https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+    //
+    // Sonnet 5.6 rejects Sonnet 5.5's `between_tools`. Replayed thinking blocks
+    // are checked against the request prefix by default. The 300k batch
+    // output beta has no effect. Meerkat keeps the Sonnet timeout of 120s.
+    // https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6
+    ModelCapabilities {
+        id: "claude-sonnet-5-6",
+        provider: Provider::Anthropic,
+        display_name: "Claude Sonnet 5.6",
+        tier: ModelTier::Recommended,
+        release_stage: ModelReleaseStage::Stable,
+        model_family: "claude-sonnet-5",
+        google_backend_scope: None,
+        context_window: Some(1_000_000),
+        max_input_tokens: None,
+        max_output_tokens: Some(128_000),
+        context_window_beta: None,
+        max_output_tokens_beta: None,
+        vision: true,
+        image_tool_results: true,
+        inline_video: false,
+        realtime: false,
+        realtime_supports_provider_managed_turns: false,
+        realtime_supports_explicit_commit: false,
+        realtime_interrupt_supported: false,
+        realtime_transcript_supported: false,
+        transcription_companion_model: None,
+        image_generation: false,
+        supports_temperature: false,
+        supports_top_p: false,
+        supports_top_k: false,
+        thinking: ThinkingSupport::AnthropicAdaptiveOnly,
+        anthropic_disabled_thinking: AnthropicDisabledThinking::Refused,
+        supports_reasoning: false,
+        effort_levels: CLAUDE_5_OPUS_48_47_EFFORT,
+        openai_responses_params: None,
+        supports_web_search: true,
+        supports_mid_conversation_system_messages: true,
+        supports_inference_geo: true,
+        supports_compaction: true,
+        supports_structured_output: true,
+        supports_legacy_penalties: false,
+        supports_thinking_budget_legacy: false,
+        beta_headers: PRESERVED_THINKING_BETAS,
+        call_timeout_secs: Some(120),
+        stream_inactivity_timeout_secs: None,
+        supports_forced_tool_choice: false,
     },
     // Claude Sonnet 5.5
     //

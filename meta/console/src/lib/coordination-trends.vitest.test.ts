@@ -293,7 +293,9 @@ describe("standard token cost estimates", () => {
   it.each([
     // 1,000 ordinary inputs in addition to the 4,000 reads and 7,000 writes.
     ["claude-fable-5-2", 0.1188, 0.1608],
+    ["claude-opus-5-6", 0.0598, 0.0808],
     ["claude-opus-5-5", 0.0598, 0.0808],
+    ["claude-sonnet-5-6", 0.0299, 0.0404],
     ["claude-sonnet-5-5", 0.0299, 0.0404],
     ["claude-haiku-5-5", 0.001515, 0.00204],
     ["claude-opus-4-8", 0.07575, 0.102],

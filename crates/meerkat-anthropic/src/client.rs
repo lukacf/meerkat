@@ -441,12 +441,10 @@ fn thinking_block_binding(
 
 /// Which replayed thinking blocks a request sends.
 ///
-/// Claude Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5
-/// and Haiku 5.5 check every replayed thinking block against the system
-/// prompt, the tools and the earlier messages it was produced under, and
-/// refuse the request once any of them changed: Fable 5.2, Mythos 5.2 and
-/// Mythos 5.1 on every account, the others on an account created on or after
-/// 2026-08-31. A request that carries the binding control has the API drop
+/// Models with prefix checks compare every replayed thinking block against
+/// the system prompt, tools and earlier messages it was produced under.
+/// Opus and Sonnet 5.6 reject a changed prefix by default, even on accounts
+/// where the 5.5 models allowed it. The binding control asks the API to drop
 /// such blocks instead. A request that cannot carry it (the backend does not
 /// document it, as Amazon Bedrock and the Copilot route do not, or
 /// [`thinking_block_binding`] does not place it) replays the thinking of the
@@ -1774,10 +1772,8 @@ impl AnthropicClient {
 
     /// Ask Anthropic to drop, rather than refuse, a replayed thinking block
     /// whose bound prefix (the system prompt, the tools and the earlier
-    /// messages) changed: Meerkat changes the tools mid-session as MCP
-    /// servers connect, and accounts created on or after 2026-08-31 (every
-    /// account, on Claude Fable 5.2, Mythos 5.2 and Mythos 5.1) refuse such
-    /// a request with a 400 unless it sets the control.
+    /// messages) changed. An MCP server connecting mid-session changes
+    /// the tools and can trigger a 400 on a prefix-checked model.
     ///
     /// Only where it is valid: the backend documents the beta, the model's
     /// catalog row lists it (the prefix-checked models, each thinking by
@@ -2402,6 +2398,13 @@ impl AnthropicClient {
             "pause_turn" => Ok(StopReason::PauseTurn),
             "refusal" => Ok(StopReason::Refusal),
             "model_context_window_exceeded" => Ok(StopReason::ContextWindowExceeded),
+            // Opus and Sonnet 5.6 can return HTTP 200 with unfinished JSON
+            // or strict tool input. Discard the attempt and let the normal
+            // bounded retry policy decide whether to try again.
+            // https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks
+            "schema_enforcement_failed" => Err(LlmError::IncompleteResponse {
+                message: "Anthropic could not produce output matching the schema (schema_enforcement_failed)".into(),
+            }),
             // Not an Anthropic reason; kept for compatible proxies that send it.
             "content_filter" => Ok(StopReason::ContentFilter),
             other => Err(LlmError::IncompleteResponse {
@@ -2432,8 +2435,6 @@ impl AnthropicClient {
         }
     }
 
-    /// The terminal outcome of a stream that ended without any stop reason.
-    ///
     /// The terminal outcome of a refusal, with Anthropic's `stop_details`
     /// (policy category and explanation) as the stop's provider detail when
     /// the stream carried it.
@@ -2449,12 +2450,20 @@ impl AnthropicClient {
         }
     }
 
-    /// A missing reason is not an unknown one: a proxy may omit it, so the
-    /// turn ends as `end_turn` unless a tool call's input failed to parse.
+    /// A proxy may omit the stop reason. Never infer success for native
+    /// output that needs an explicit stop to identify the final JSON.
     fn missing_stop_outcome(
         last_stop_reason: Option<StopReason>,
         deferred_tool_args_error: Option<LlmError>,
+        requires_explicit_stop: bool,
     ) -> LlmDoneOutcome {
+        if requires_explicit_stop && last_stop_reason.is_none() {
+            return LlmDoneOutcome::Error {
+                error: LlmError::IncompleteResponse {
+                    message: "Anthropic structured output ended without a stop reason".into(),
+                },
+            };
+        }
         match deferred_tool_args_error {
             Some(error) => LlmDoneOutcome::Error { error },
             None => LlmDoneOutcome::success(last_stop_reason.unwrap_or(StopReason::EndTurn)),
@@ -2686,6 +2695,14 @@ impl AnthropicClient {
             let mut current_server_tool_id: Option<String> = None;
             let mut current_server_tool_name: Option<String> = None;
             let mut accumulated_server_tool_input = String::new();
+            // Native structured output can start with a discarded JSON
+            // attempt. Only the last text block at end_turn is the result.
+            // Buffered chunks still count as wire liveness below.
+            // https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide#schema-checks
+            let requires_final_text_block = anthropic_tag(request)
+                .is_some_and(|tag| tag.structured_output.is_some())
+                && meerkat_models::capabilities::anthropic_requires_final_text_block(&request.model);
+            let mut structured_text = requires_final_text_block.then(String::new);
             let mut current_block_type: Option<String> = None;
             let mut current_thinking_signature: Option<String> = None;
             let mut last_stop_reason: Option<StopReason> = None;
@@ -2709,6 +2726,20 @@ impl AnthropicClient {
             // on early-return paths.
             let chunk_yielded = std::cell::Cell::new(false);
 
+            macro_rules! finish_message {
+                ($outcome:expr) => {{
+                    let outcome = $outcome;
+                    chunk_yielded.set(true);
+                    if matches!(outcome, LlmDoneOutcome::Success { stop_reason: StopReason::EndTurn, .. })
+                        && let Some(delta) = structured_text.take().filter(|text| !text.is_empty())
+                    {
+                        yield LlmEvent::TextDelta { delta, meta: None };
+                    }
+                    yield LlmEvent::Done { outcome };
+                    saw_done = true;
+                }};
+            }
+
             macro_rules! handle_event {
                 ($event:expr) => {
                     match $event.event_type.as_str() {
@@ -2717,8 +2748,12 @@ impl AnthropicClient {
                                 match delta.delta_type.as_str() {
                                     "text_delta" => {
                                         if let Some(text) = delta.text {
-                                            chunk_yielded.set(true);
-                                            yield LlmEvent::TextDelta { delta: text, meta: None };
+                                            if let Some(output) = &mut structured_text {
+                                                output.push_str(&text);
+                                            } else {
+                                                chunk_yielded.set(true);
+                                                yield LlmEvent::TextDelta { delta: text, meta: None };
+                                            }
                                         }
                                     }
                                     "thinking_delta" => {
@@ -2768,6 +2803,12 @@ impl AnthropicClient {
                                 current_block_type = Some(content_block.block_type.clone());
                                 match content_block.block_type.as_str() {
                                     "text" => {
+                                        if let Some(output) = &mut structured_text {
+                                            output.clear();
+                                            if let Some(text) = content_block.extra.get("text").and_then(Value::as_str) {
+                                                output.push_str(text);
+                                            }
+                                        }
                                         if let Some(citations) = content_block.extra.get("citations") {
                                             chunk_yielded.set(true);
                                             yield LlmEvent::ServerToolContent {
@@ -2996,9 +3037,7 @@ impl AnthropicClient {
                                     ) {
                                         refusal_pending = true;
                                     } else {
-                                        chunk_yielded.set(true);
-                                        yield LlmEvent::Done { outcome };
-                                        saw_done = true;
+                                        finish_message!(outcome);
                                     }
                                 }
                             }
@@ -3047,14 +3086,13 @@ impl AnthropicClient {
                                     None => Self::missing_stop_outcome(
                                         last_stop_reason,
                                         deferred_tool_args_error.take(),
+                                        requires_final_text_block,
                                     ),
                                 };
                                 if let LlmDoneOutcome::Success { stop_reason, .. } = &outcome {
                                     last_stop_reason = Some(*stop_reason);
                                 }
-                                chunk_yielded.set(true);
-                                yield LlmEvent::Done { outcome };
-                                saw_done = true;
+                                finish_message!(outcome);
                             }
                         }
                         "error" => {
@@ -3146,11 +3184,10 @@ impl AnthropicClient {
                                         Self::missing_stop_outcome(
                                             last_stop_reason,
                                             deferred_tool_args_error.take(),
+                                            requires_final_text_block,
                                         )
                                     };
-                                    chunk_yielded.set(true);
-                                    yield LlmEvent::Done { outcome };
-                                    saw_done = true;
+                                    finish_message!(outcome);
                                 }
                             } else {
                                 match Self::parse_sse_line($line) {
@@ -8218,16 +8255,22 @@ mod tests {
     async fn stop_reason_fixture_events(lines: &[&str]) -> Vec<LlmEvent> {
         let mut payload = lines.join("\n");
         payload.push('\n');
-        let (base_url, server) = spawn_anthropic_stub_server(payload).await;
-        let client = AnthropicClient::builder("test-key".to_string())
-            .base_url(base_url)
-            .build()
-            .unwrap();
         let request = LlmRequest::new(
             "claude-sonnet-4-5",
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
-        let mut stream = client.stream(&request);
+        fixture_events(&request, spawn_anthropic_stub_server(payload).await).await
+    }
+
+    async fn fixture_events(
+        request: &LlmRequest,
+        (base_url, server): (String, tokio::task::JoinHandle<()>),
+    ) -> Vec<LlmEvent> {
+        let client = AnthropicClient::builder("test-key".to_string())
+            .base_url(base_url)
+            .build()
+            .unwrap();
+        let mut stream = client.stream(request);
         let mut events = Vec::new();
         while let Some(event) = stream.next().await {
             let event = event.expect("stream wrapper should convert errors to Done");
@@ -8248,8 +8291,250 @@ mod tests {
         }
     }
 
+    fn extraction_request(model: &str) -> LlmRequest {
+        LlmRequest::new(model, vec![Message::User(UserMessage::text("answer"))])
+            .with_anthropic_tag_merge(|tag| {
+                tag.structured_output = Some(
+                    OutputSchema::new(serde_json::json!({
+                        "type": "object",
+                        "properties": {"n": {"type": "integer"}},
+                        "required": ["n"]
+                    }))
+                    .unwrap(),
+                );
+            })
+    }
+
+    #[tokio::test]
+    async fn native_output_uses_only_the_last_text_block_and_keeps_the_stream_live() {
+        let chunks = vec![
+            [
+                r#"data: {"type":"content_block_start","content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"discarded\":"}}"#,
+                r#"data: {"type":"content_block_stop"}"#,
+                "",
+            ].join("\n"),
+            [
+                r#"data: {"type":"content_block_start","content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"n\":"}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"42}"}}"#,
+                r#"data: {"type":"content_block_stop"}"#,
+                "",
+            ].join("\n"),
+            [
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                r#"data: {"type":"message_stop"}"#,
+                "",
+            ].join("\n"),
+        ];
+        for model in ["claude-sonnet-5-6", "claude-opus-5-6"] {
+            let server = spawn_anthropic_paced_sse_server(chunks.clone()).await;
+            let events = fixture_events(&extraction_request(model), server).await;
+            let [
+                progress @ ..,
+                LlmEvent::TextDelta { delta, .. },
+                LlmEvent::Done {
+                    outcome:
+                        LlmDoneOutcome::Success {
+                            stop_reason: StopReason::EndTurn,
+                            ..
+                        },
+                },
+            ] = events.as_slice()
+            else {
+                panic!("{model}: {events:?}");
+            };
+            assert!(!progress.is_empty(), "no wire liveness for {model}");
+            assert!(
+                progress
+                    .iter()
+                    .all(|event| matches!(event, LlmEvent::WireLiveness))
+            );
+            assert_eq!(delta, r#"{"n":42}"#);
+        }
+
+        // Ordinary chat, older models and uncatalogued proxies retain
+        // incremental text and accept a bare terminal frame.
+        for request in [
+            LlmRequest::new(
+                "claude-sonnet-5-6",
+                vec![Message::User(UserMessage::text("answer"))],
+            ),
+            extraction_request("claude-sonnet-5-5"),
+            extraction_request("claude-opus-5-5"),
+            extraction_request("custom-claude-alias"),
+        ] {
+            let payload = chunks[..2].concat() + "data: {\"type\":\"message_stop\"}\n";
+            let events = fixture_events(&request, spawn_anthropic_stub_server(payload).await).await;
+            let deltas: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    LlmEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                deltas,
+                [r#"{"discarded":"#, r#"{"n":"#, "42}"],
+                "{}",
+                request.model
+            );
+            assert!(
+                matches!(
+                    fixture_done(&events),
+                    LlmDoneOutcome::Success {
+                        stop_reason: StopReason::EndTurn,
+                        ..
+                    }
+                ),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_5_6_output_requires_an_explicit_end_turn_even_for_valid_json() {
+        for (ending, expected) in [
+            (r#"data: {"type":"message_stop"}"#, None),
+            ("data: [DONE]", None),
+            ("", None),
+            (
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}"#,
+                None,
+            ),
+            (
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
+                Some(StopReason::Refusal),
+            ),
+            (
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+                Some(StopReason::MaxTokens),
+            ),
+        ] {
+            let payload = [
+                r#"data: {"type":"content_block_start","content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"n\":42}"}}"#,
+                r#"data: {"type":"content_block_stop"}"#,
+                ending,
+                "",
+            ].join("\n");
+            let request = extraction_request("claude-sonnet-5-6");
+            let events = fixture_events(&request, spawn_anthropic_stub_server(payload).await).await;
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LlmEvent::TextDelta { .. })),
+                "{ending}: {events:?}"
+            );
+            match (expected, fixture_done(&events)) {
+                (
+                    None,
+                    LlmDoneOutcome::Error {
+                        error: LlmError::IncompleteResponse { .. },
+                    },
+                ) => {}
+                (Some(reason), LlmDoneOutcome::Success { stop_reason, .. }) => {
+                    assert_eq!(reason, *stop_reason);
+                }
+                _ => panic!("{ending}: {events:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_failure_discards_a_complete_tool_call_before_dispatch() {
+        use meerkat_core::AgentLlmClient as _;
+        use meerkat_core::error::{AgentError, LlmFailureReason, LlmProviderErrorKind};
+
+        let payload = [
+            r#"data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"lookup"}}"#,
+            r#"data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"n\":42}"}}"#,
+            r#"data: {"type":"content_block_stop"}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}"#,
+            r#"data: {"type":"message_stop"}"#,
+            "",
+        ].join("\n");
+        let (base_url, server) = spawn_anthropic_stub_server(payload).await;
+        let client = AnthropicClient::builder("test-key".to_string())
+            .base_url(base_url)
+            .build()
+            .unwrap();
+        let adapter = meerkat_llm_core::LlmClientAdapter::new(
+            Arc::new(client),
+            "claude-opus-5-6".to_string(),
+        );
+        let result = adapter
+            .stream_response(
+                &[Message::User(UserMessage::text("lookup"))],
+                &[],
+                1024,
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(
+            matches!(
+                &result,
+                Err(AgentError::Llm { reason: LlmFailureReason::ProviderError(error), .. })
+                    if error.kind == LlmProviderErrorKind::IncompleteResponse && error.is_retryable()
+            ),
+            "no tool call should reach dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_enforcement_failure_discards_incomplete_json_and_tool_input() {
+        let failure =
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}"#;
+        for (request, start, delta) in [
+            (
+                extraction_request("claude-opus-5-6"),
+                r#"data: {"type":"content_block_start","content_block":{"type":"text","text":""}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"n\":"}}"#,
+            ),
+            (
+                LlmRequest::new(
+                    "claude-sonnet-5-6",
+                    vec![Message::User(UserMessage::text("lookup"))],
+                ),
+                r#"data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"lookup"}}"#,
+                r#"data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"n\":"}}"#,
+            ),
+        ] {
+            let payload = [
+                start,
+                delta,
+                r#"data: {"type":"content_block_stop"}"#,
+                failure,
+                "",
+            ]
+            .join("\n");
+            let events = fixture_events(&request, spawn_anthropic_stub_server(payload).await).await;
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    LlmEvent::TextDelta { .. } | LlmEvent::ToolCallComplete { .. }
+                )),
+                "{events:?}"
+            );
+            match fixture_done(&events) {
+                LlmDoneOutcome::Error {
+                    error: error @ LlmError::IncompleteResponse { message },
+                } => {
+                    assert!(error.is_retryable());
+                    assert!(
+                        message.contains("matching the schema (schema_enforcement_failed)"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected a retryable schema failure, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
-    fn every_documented_anthropic_stop_reason_maps_to_its_own_variant() {
+    fn every_successful_anthropic_stop_reason_maps_to_its_own_variant() {
         for (raw, expected) in [
             ("end_turn", StopReason::EndTurn),
             ("tool_use", StopReason::ToolUse),
@@ -9498,9 +9783,11 @@ mod thinking_binding_unit_tests {
     use super::*;
     use meerkat_core::UserMessage;
 
-    const BINDING_ROWS: [&str; 5] = [
+    const BINDING_ROWS: [&str; 7] = [
         "claude-fable-5-2",
         "claude-fable-5-1",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",

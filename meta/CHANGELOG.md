@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Agents can use `claude-opus-5-6` and `claude-sonnet-5-6` on the
+  Claude API where the host permits them. The Console includes both
+  models in token cost estimates. Existing agents keep their model.
 - Open **Work orders → Diagnostics** to compare open handoffs, waits
   and visible member activity. Choose **Check handoffs** for a fresh
   WorkGraph snapshot. Opening Diagnostics uses the data already loaded.

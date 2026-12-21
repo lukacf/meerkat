@@ -61330,6 +61330,73 @@ async fn test_flow_dispatch_autonomous_mode_uses_injector_and_avoids_non_host_st
 }
 
 #[tokio::test]
+async fn turn_driven_flow_dispatch_preserves_the_typed_step_notice() {
+    let _serial = lock_real_comms_tests();
+    let mut definition = sample_definition_with_single_step_flow(5_000, 8);
+    definition
+        .flows
+        .get_mut(&flow_id("demo"))
+        .unwrap()
+        .steps
+        .get_mut(&step_id("start"))
+        .unwrap()
+        .output_format = Some(StepOutputFormat::Text);
+    let (handle, service) = create_test_mob_with_runtime_backed_real_comms(definition).await;
+    service.set_return_exact_run_result(true);
+    service.set_emit_runtime_event_before_completion(true);
+    let sid = handle
+        .spawn_with_options(
+            ProfileName::from("worker"),
+            AgentIdentity::from("flow-worker"),
+            None,
+            Some(crate::MobRuntimeMode::TurnDriven),
+            None,
+        )
+        .await
+        .expect("spawn worker")
+        .bridge_session_id()
+        .expect("session-backed")
+        .clone();
+    let run = handle
+        .run_flow(flow_id("demo"), serde_json::json!({}))
+        .await
+        .expect("run flow");
+    let terminal = wait_for_run_terminal(&handle, &run, Duration::from_secs(5)).await;
+    assert_eq!(
+        terminal.status,
+        MobRunStatus::Completed,
+        "{:?}",
+        terminal.failure_ledger
+    );
+
+    let appends = service.applied_runtime_system_appends(&sid).await;
+    let notices: Vec<_> = appends
+        .iter()
+        .filter_map(|append| {
+            let meerkat_core::lifecycle::run_primitive::CoreRenderable::SystemNotice {
+                kind: SystemNoticeKind::Generic,
+                body: Some(body),
+                blocks,
+            } = &append.content
+            else {
+                return None;
+            };
+            let [
+                SystemNoticeBlock::RuntimeNotice {
+                    category, detail, ..
+                },
+            ] = blocks.as_slice()
+            else {
+                return None;
+            };
+            (category == "flow_step").then_some((body.as_str(), detail.as_deref()))
+        })
+        .collect();
+    assert_eq!(notices, [("Flow step start", Some("Execute step"))]);
+    handle.stop().await.expect("stop after flow");
+}
+
+#[tokio::test]
 async fn test_flow_dispatch_turn_driven_mode_uses_machine_bound_session() {
     let mut definition = sample_definition_with_dispatch_mode(DispatchMode::OneToOne);
     definition

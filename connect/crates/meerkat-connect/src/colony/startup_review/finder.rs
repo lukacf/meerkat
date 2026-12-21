@@ -189,18 +189,26 @@ pub(crate) enum ReviewedPackage {
 }
 
 fn retained_packages(registry: &Registry) -> Result<Vec<ReviewedPackage>> {
-    let npm = registry.npm_packages()?;
-    Ok(registry
-        .packages()?
-        .into_iter()
+    Ok(unambiguous_packages(
+        &registry.packages()?,
+        &registry.npm_packages()?,
+    ))
+}
+
+// Compare each listing with all retained pages, including those outside
+// the operator's selection. Confirmation repeats this same check.
+fn unambiguous_packages(mcpb: &[PackageListing], npm: &[NpmListing]) -> Vec<ReviewedPackage> {
+    mcpb.iter()
+        .filter(|row| !row.conflicts_with(mcpb))
+        .cloned()
         .map(ReviewedPackage::Mcpb)
         .chain(
             npm.iter()
-                .filter(|row| !row.conflicts_with(&npm))
+                .filter(|row| !row.conflicts_with(npm))
                 .cloned()
                 .map(ReviewedPackage::Npm),
         )
-        .collect())
+        .collect()
 }
 
 pub(crate) fn package_id(record: &Value) -> Result<ContentDigest> {
@@ -529,6 +537,47 @@ mod tests {
     const MODEL: &str = "gpt-6.1-sol";
 
     #[test]
+    fn later_conflicts_invalidate_earlier_selections_without_hiding_other_packages() -> Result<()> {
+        let first = PackageListing {
+            name: "org.example/weather".into(),
+            version: "1".into(),
+            archive_url: "https://example.org/weather.mcpb".into(),
+            archive_sha256: ContentDigest::of_bytes(b"first"),
+        };
+        let other = PackageListing {
+            archive_url: "https://example.org/other.mcpb".into(),
+            ..first.clone()
+        };
+        let npm = NpmListing {
+            name: "org.example/weather".into(),
+            version: "1".into(),
+            package: "@example/weather".into(),
+            package_version: "1.0.0".into(),
+        };
+        let mut archives = vec![first.clone(), other.clone()];
+        let mut packages = vec![npm.clone()];
+        let ids = [package_id(&json!(first))?, package_id(&json!(npm))?];
+        let selected = selected_packages(unambiguous_packages(&archives, &packages), &ids)?;
+        archives.push(PackageListing {
+            name: "org.example/changed".into(),
+            archive_sha256: ContentDigest::of_bytes(b"changed"),
+            ..first
+        });
+        let retained = unambiguous_packages(&archives, &packages);
+        assert!(!retained.contains(&selected[0]));
+        assert!(retained.contains(&selected[1]));
+        assert!(selected_packages(retained, &ids[..1]).is_err());
+        packages.push(NpmListing {
+            package_version: "2.0.0".into(),
+            ..npm
+        });
+        let retained = unambiguous_packages(&archives, &packages);
+        assert_eq!(retained, [ReviewedPackage::Mcpb(other)]);
+        assert!(selected_packages(retained, &ids[1..]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn package_only_page_ids_bind_exact_records_in_reviewed_order() -> Result<()> {
         let first = PackageListing {
             name: "org.example/weather".into(),
@@ -537,6 +586,7 @@ mod tests {
             archive_sha256: ContentDigest::of_bytes(b"first"),
         };
         let changed = PackageListing {
+            archive_url: "https://example.org/weather-next.mcpb".into(),
             archive_sha256: ContentDigest::of_bytes(b"changed"),
             ..first.clone()
         };

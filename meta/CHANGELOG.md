@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In the local Forge and Connect workflow built from this source,
+  a failed OAuth sign-in can now tell you which step failed after the
+  browser returned. For example, check the app registration if the host
+  could not exchange the code. If you see **Sign-in unconfirmed**, check
+  account status before retrying. The companion installer and standalone
+  Forge downloads are distributed separately.
+
+### Documentation and examples
+
+- The RPC guide shows how to read an adopted member’s saved tools with
+  `mob/member_tool_declaration` and compare them with a session’s tools.
+  The Console guide distinguishes the host’s respawn operation from the
+  tools a member can call.
+- The Forge guide covers local setup and adding reads to a running
+  colony. The upgrade guide explains when hosted GPT Live requires
+  WebRTC with an execution identity.
+- Both scripts in the WorkGraph example now use Claude Sonnet 5.6.
+  Run them with a matching gateway and Python SDK at 0.9.30 or later.
+
 ## [0.9.30] - 2026-12-21
 
 ### Added

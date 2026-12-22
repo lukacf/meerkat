@@ -4,6 +4,14 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.31 gateway. No SDK API changes
+  are required when moving from 0.9.30.
+- If upgrading from an earlier version, check hosted GPT Live calls.
+  With an execution identity, `live_open_typed` defaults to WebRTC
+  and rejects other transports. See the 0.9.30 upgrade guide.
+
 ## 0.9.30
 
 ### Upgrade

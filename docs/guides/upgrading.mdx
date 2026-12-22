@@ -55,6 +55,27 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.31
+
+From 0.9.30, follow the [usual steps](#steps) and upgrade the gateway
+and SDKs together. This patch adds no storage migration. If you are
+skipping 0.9.30, first review its [paid pursuit and rollback
+guidance](#upgrading-to-0930).
+
+### Rust hosts that replay supervisor recovery inputs directly
+
+Restore at most one current supervisor record per session. A pending
+revocation, a revoked receipt or a rotation already counts, even when
+the supervisor is unbound. You can restore independent rotation history
+before or after the current record.
+
+If the current rotation also appears in history, check the outcome,
+rejection reason and both supervisors’ names, peer IDs, addresses,
+public keys and epochs. A completed or rejected rotation must match
+its receipt exactly. On `MeerkatMachineTransitionError::GuardRejected`,
+check the source snapshot for conflicting records. The rejected input
+leaves the existing record and history intact.
+
 ## Upgrading to 0.9.30
 
 ### Check paid pursuit before starting a host

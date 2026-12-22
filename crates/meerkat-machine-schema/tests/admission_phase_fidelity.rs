@@ -314,3 +314,82 @@ fn archive_retains_the_running_obligation_and_all_five_nonrunning_exemptions() {
     }
     assert_eq!(count, 6);
 }
+
+#[test]
+fn a_retained_input_keeps_one_key_until_exact_archive() {
+    use MeerkatMachineInput as Input;
+
+    let mut native = MeerkatMachineAuthority::new();
+    native
+        .apply_signal(MeerkatMachineSignal::Initialize)
+        .expect("initialize");
+    let consumed = |id: &str| Input::RecoverInputLifecycle {
+        input_id: id.into(),
+        phase: InputPhase::Consumed,
+        terminal_kind: Some(InputTerminalKind::Consumed),
+        superseded_by: None,
+        aggregate_id: None,
+        abandon_reason: None,
+        abandon_attempt_count: 0,
+        attempt_count: 1,
+        run_id: None,
+        boundary_sequence: None,
+        admission_sequence: None,
+        admission_sequence_recovery: None,
+        recovery_lane: None,
+        lane: None,
+        runtime_boundary: None,
+        runtime_execution_kind: None,
+        runtime_peer_response_terminal_apply_intent: None,
+        is_prompt: false,
+        live_boundary_delivery: None,
+    };
+    let register = |id: &str, key: &str| Input::RegisterAcceptedIdempotency {
+        input_id: id.into(),
+        idempotency_key: key.into(),
+    };
+
+    native.apply(consumed("a")).expect("recover a");
+    native.apply(register("a", "first")).expect("claim");
+    native.apply(register("a", "first")).expect("replay");
+    // A second reverse entry would survive the single-key archive and
+    // resolve a later duplicate to an input that no longer exists.
+    let before = native.state().clone();
+    assert!(native.apply(register("a", "second")).is_err());
+    assert_eq!(native.state(), &before);
+
+    native.apply(consumed("b")).expect("recover b");
+    assert!(native.apply(register("b", "first")).is_err());
+    native
+        .apply(register("b", "second"))
+        .expect("independent key");
+    native
+        .apply(Input::ArchiveTerminalInput {
+            input_id: "a".into(),
+            phase: InputPhase::Consumed,
+            terminal_kind: InputTerminalKind::Consumed,
+            superseded_by: None,
+            aggregate_id: None,
+            abandon_reason: None,
+            abandon_attempt_count: None,
+            attempt_count: 1,
+            run_id: None,
+            boundary_sequence: None,
+            admission_sequence: None,
+            idempotency_key: Some("first".into()),
+        })
+        .expect("archive a");
+    assert!(!native.state().input_idempotency_keys.contains_key("a"));
+    assert!(
+        !native
+            .state()
+            .admission_idempotency_inputs
+            .contains_key("first")
+    );
+    native.apply(consumed("c")).expect("recover c");
+    native
+        .apply(register("c", "first"))
+        .expect("reuse archived live key");
+    assert_eq!(native.state().admission_idempotency_inputs["second"], "b");
+    assert_eq!(native.state().input_idempotency_keys["b"], "second");
+}

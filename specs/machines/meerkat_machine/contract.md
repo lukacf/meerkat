@@ -10666,6 +10666,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -10675,6 +10676,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -10684,6 +10686,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -10693,6 +10696,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -10702,6 +10706,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 

@@ -6086,26 +6086,31 @@ GuardEnabled_RegisterAcceptedIdempotencyIdle(input_id, idempotency_key) ==
     /\ phase = "Idle"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
 
 GuardEnabled_RegisterAcceptedIdempotencyAttached(input_id, idempotency_key) ==
     /\ phase = "Attached"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
 
 GuardEnabled_RegisterAcceptedIdempotencyRunning(input_id, idempotency_key) ==
     /\ phase = "Running"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
 
 GuardEnabled_RegisterAcceptedIdempotencyRetired(input_id, idempotency_key) ==
     /\ phase = "Retired"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
 
 GuardEnabled_RegisterAcceptedIdempotencyStopped(input_id, idempotency_key) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
 
 GuardEnabled_BindInputAuthorityIdle(input_id, authority_binding, authority_batch_key) ==
     /\ phase = "Idle"

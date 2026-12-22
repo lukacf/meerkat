@@ -35,12 +35,35 @@ them.
 
 ## [Unreleased]
 
+## [0.9.31] - 2026-12-22
+
+### Breaking
+
+- **Rust hosts replaying supervisor recovery inputs (behavior change).**
+  The machine now refuses a second current supervisor record, even while
+  a revocation or rotation leaves the session temporarily unbound.
+  If a completed or rejected rotation repeats a saved receipt for the
+  same operation, all fields must match. A conflict returns
+  `MeerkatMachineTransitionError::GuardRejected` and leaves the first
+  record and history intact. Restore at most one current record. Independent
+  history can come before or after it.
+
 ### Fixed
 
 - A Rust host can stop an executor while a retiring session finishes a
   run. The runtime now delivers the completion and preserves retirement.
   Previously, a stale stop flag could prevent the caller from receiving
   the result or trigger an assertion in debug builds.
+
+### Changed
+
+- The bounded TLA+ model now exercises fallback and model changes and
+  checks how a run starter settles using its current reservation serial.
+  These changes extend verification coverage only.
+- The Rust, Python, TypeScript and Web starter examples select Claude
+  Sonnet 5.6 explicitly. The Anthropic default remains Opus 5.5.
+  The Rust guide shows how to inspect `RequestReasoningEffortResolved`
+  for the effort used by an individual request.
 
 ## [0.9.30] - 2026-12-21
 
@@ -64486,7 +64509,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.30...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.31...HEAD
+[0.9.31]: https://github.com/lukacf/meerkat/compare/v0.9.30...v0.9.31
 [0.9.30]: https://github.com/lukacf/meerkat/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/lukacf/meerkat/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/lukacf/meerkat/compare/v0.9.27...v0.9.28

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.9.31
+
+### Upgrade
+
+- Pair `@rkat/meta-sdk` with the 0.9.31 gateway. No SDK API changes
+  are required when moving from 0.9.30.
+- If upgrading from an earlier version, check hosted GPT Live calls.
+  With an execution identity, `liveOpenTyped` defaults to WebRTC
+  and rejects other transports. See the 0.9.30 upgrade guide.
+
 ## 0.9.30
 
 ### Upgrade

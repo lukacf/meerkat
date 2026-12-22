@@ -1,6 +1,6 @@
 # Run Forge and Connect from source
 
-This guide targets 0.9.30. For 0.9.28, use the
+This guide targets 0.9.31. For 0.9.28, use the
 [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 Use [Forge](#start-a-colony-with-forge) to design and launch a team,

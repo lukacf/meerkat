@@ -357,12 +357,13 @@ the provider's own field; a level the model or route does not accept is
 refused before any provider request with
 [exit status 2](/cli/configuration#reasoning-effort-refusal). It composes with
 tools, `--schema` and `--stream`, and `--output json` reports what was sent in
-the result's `reasoning_effort` block:
+the result's `reasoning_effort` block. For the second command, save your
+JSON Schema as `plan.schema.json` in the current directory first:
 
 ```bash
-rkat run -m gpt-5.5 --reasoning-effort high "plan the migration"
-rkat run -m gpt-5.5 --reasoning-effort high -t workspace \
-  --schema ./plan.schema.json --stream --output json "plan the migration"
+rkat run -m gpt-6.3-astra --reasoning-effort high "plan the migration"
+rkat run -m gpt-6.3-astra --reasoning-effort high -t workspace \
+  --schema ./plan.schema.json --output json "plan the migration"
 ```
 
 On `--resume` the flag changes the session's level from that turn on,
@@ -502,7 +503,7 @@ When `--resume` is followed by the run's only positional argument, that
 argument is the prompt and the session is `last`. A lone argument that names a
 session (a UUID, `<realm>:<uuid>`, a hexadecimal handle of 8 to 36 characters,
 `last`, `~`, or `~N`) is read as the session instead, and the prompt is still
-required. Option values, such as `gpt-5.5` in `-m gpt-5.5`, are not
+required. Option values, such as `gpt-6.3-astra` in `-m gpt-6.3-astra`, are not
 positional arguments.
 
 The CLI displays short handles as the final eight UUID characters. Ambiguous
@@ -680,7 +681,7 @@ Examples:
 ```bash
 rkat config get --format toml
 rkat config set ./.rkat/config.toml
-rkat config patch --json '{"agent":{"model":"gpt-5.5"}}'
+rkat config patch --json '{"agent":{"model":"gpt-6.3-astra"}}'
 rkat config patch --json '{"self_hosted":{"servers":{"ollama":{"transport":"openai_compatible","base_url":"http://127.0.0.1:11434","api_style":"chat_completions"}}}}'
 ```
 

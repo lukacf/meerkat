@@ -581,12 +581,15 @@ other error:
 import { reasoningEffortRefusal } from "@rkat/sdk";
 
 try {
-  await client.createSession("Plan it", { model: "gpt-5.5", reasoningEffort: "max" });
+  // Astra refuses the level "none".
+  await client.createSession("Plan it", {
+    model: "gpt-6.3-astra", reasoningEffort: "none",
+  });
 } catch (error) {
   const refusal = reasoningEffortRefusal(error);
   if (!refusal) throw error;
   if (refusal.transient) {
-    // This instance permits a later attempt; recovery is not promised.
+    // A later attempt may succeed.
   } else {
     console.log(refusal.reason, refusal.supported);
   }

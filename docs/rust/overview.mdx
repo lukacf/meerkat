@@ -490,6 +490,13 @@ no `TextComplete` and no `TurnCompleted` follow them.
 
 ## Events
 
+In the match below, `event` is a `meerkat::AgentEvent`. Keep the wildcard
+arm: the enum is non-exhaustive. To see which reasoning effort a request
+used, inspect `RequestReasoningEffortResolved` after the request settles.
+`RunStarted` and `RunResumed` describe the initial route, which can change.
+A request refused before sending or made without a level produces no
+`RequestReasoningEffortResolved` event.
+
 <Accordion title="All event types">
 ```rust
 use meerkat::AgentEvent;

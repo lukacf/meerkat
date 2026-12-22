@@ -52,8 +52,8 @@ impl ToolCallError {
 
 const MODEL_DESCRIPTION: &str = "\
 Available models: \
-claude-opus-5-5 (Anthropic, advanced reasoning, built-in advanced-pack default), \
-claude-sonnet-5-5 (Anthropic, fast + capable), \
+claude-opus-5-6 (Anthropic, advanced reasoning, built-in advanced-pack default), \
+claude-sonnet-5-6 (Anthropic, fast + capable), \
 gpt-6.3-astra (OpenAI, reasoning model for complex coding, visual design and research; consult default in this example), \
 gpt-6.2-sol (OpenAI, everyday coding and agent workloads), \
 gpt-6.1-terra (OpenAI, balanced), \
@@ -62,8 +62,8 @@ gemini-4-carbon (Google, strong general), \
 gemini-4-hydrogen (Google, current fast model), \
 gemini-3.5-flash-lite (Google, fastest). \
 Standalone consult default: gpt-6.3-astra. \
-Guidance: use claude-opus-5-5 for complex reasoning (architecture, judging). \
-For everyday coding, choose claude-sonnet-5-5 or gpt-6.2-sol; choose gpt-6.3-astra for complex coding, visual design and research. \
+Guidance: use claude-opus-5-6 for complex reasoning (architecture, judging). \
+For everyday coding, choose claude-sonnet-5-6 or gpt-6.2-sol; choose gpt-6.3-astra for complex coding, visual design and research. \
 Use gemini-3.5-flash-lite for speed-sensitive roles. \
 Mix providers in multi-agent packs for perspective diversity";
 
@@ -155,7 +155,7 @@ pub fn tools_list() -> Vec<Value> {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
                         "description": format!(
-                            "Override models per role, e.g. {{\"critic\": \"claude-opus-5-5\", \"planner\": \"gpt-6.2-sol\"}}. \
+                            "Override models per role, e.g. {{\"critic\": \"claude-opus-5-6\", \"planner\": \"gpt-6.2-sol\"}}. \
                             Role names depend on the pack. {MODEL_DESCRIPTION}"
                         )
                     },
@@ -414,7 +414,7 @@ mod tests {
     fn advertised_model_defaults_are_current() {
         let schema = serde_json::to_string(&tools_list()).expect("tools schema serializes");
 
-        for current in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5-5", "gemini-4-carbon"] {
+        for current in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5-6", "gemini-4-carbon"] {
             assert!(schema.contains(current), "{current} is advertised");
         }
         for older in ["gpt-5.", "claude-opus-4", "claude-sonnet-4", "gemini-3.1"] {

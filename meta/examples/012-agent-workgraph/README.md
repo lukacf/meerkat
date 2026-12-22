@@ -4,12 +4,12 @@ The writer creates and claims an item, writes a handoff note, attaches a referen
 
 Use Python 3.10+ with the `meerkat-meta` package and `rpc_gateway` executable from the same release. Set `META_GATEWAY_BIN` to the absolute executable path and supply `ANTHROPIC_API_KEY` in the environment. Run `python main.py` as an unprivileged account in an isolated workspace: this member uses the shell tool. The gateway uses stdio. The script uses a fresh private directory, removes it on success, and reports its path on failure so you can inspect and then remove it. Do not publish raw runtime state.
 
-Tested with Meta 0.9.16 on Linux. The offline verifier test needs the Python SDK but no gateway or key: `python -m unittest -v test_example`. It uses synthetic history; it is not an end-to-end run. The live verifier proves the claim, evidence and close transitions, not each read-only tool call.
+The configurations in this directory select Claude Sonnet 5.6 and require Meta 0.9.30 or later. The earlier single-agent example was tested with Meta 0.9.16 on Linux. The offline verifier test needs the Python SDK but no gateway or key: `python -m unittest -v test_example`. It uses synthetic history; it is not an end-to-end run. The live verifier proves the claim, evidence and close transitions, not each read-only tool call.
 
 ## Transfer the same item to a second agent
 
 Run `python transfer.py` here with a matching `meerkat-meta` and
-`rpc_gateway` from Meta 0.9.26 or later (tested on 0.9.26, Linux x86-64).
+`rpc_gateway` from Meta 0.9.30 or later.
 Set `META_GATEWAY_BIN`
 to the absolute binary path and `ANTHROPIC_API_KEY` in your environment.
 This is a short **live** run with two model-backed members and disposable

@@ -49,7 +49,7 @@ it):
 
 ```bash
 curl -s -i -X POST http://localhost:8080/sessions -H 'content-type: application/json' \
-  -d '{"prompt": "Say hi in three words.", "model": "claude-sonnet-5-5"}'
+  -d '{"prompt": "Say hi in three words.", "model": "claude-sonnet-5-6"}'
 ```
 
 answers `HTTP/1.1 500 Internal Server Error` with the body

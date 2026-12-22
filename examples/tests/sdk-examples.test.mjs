@@ -133,7 +133,7 @@ describe("TypeScript SDK entrypoint lifecycle", { concurrency: 4 }, () => {
         ["initialize", "capabilities/get"]);
       const creates = result.requests.filter((r) => r.method === "session/create");
       assert.equal(creates.length, example.startsWith("008") ? 4 : 1);
-      assert.ok(creates.every((r) => r.params.model === "claude-sonnet-5-5"));
+      assert.ok(creates.every((r) => r.params.model === "claude-sonnet-5-6"));
       if (example.startsWith("008")) {
         assert.equal(result.stdout.match(/Confidence:  50%/g)?.length, 4);
         const ajv = new Ajv();
@@ -198,8 +198,8 @@ describe("Python SDK example controls", { concurrency: 4 }, () => {
       if (example.startsWith("021")) {
         const creates = result.requests.filter((r) => r.method === "session/create");
         assert.deepEqual(creates.map((r) => r.params.model),
-          ["claude-sonnet-5-5", "gpt-6.3-astra", "gemini-4-hydrogen",
-            "claude-sonnet-5-5", "gpt-6.3-astra", "gemini-4-hydrogen", "claude-sonnet-5-5"]);
+          ["claude-sonnet-5-6", "gpt-6.3-astra", "gemini-4-hydrogen",
+            "claude-sonnet-5-6", "gpt-6.3-astra", "gemini-4-hydrogen", "claude-sonnet-5-6"]);
         // One provider-neutral level for all three; no provider-specific effort.
         for (const create of creates.slice(3, 6)) {
           assert.equal(create.params.reasoning_effort, "high");
@@ -296,7 +296,7 @@ describe("Mob control examples", { concurrency: 2 }, () => {
       const { profiles } = requests[0].params.definition;
       assert.deepEqual(Object.keys(profiles), ["editor", "researcher"]);
       for (const profile of Object.values(profiles)) {
-        assert.equal(profile.model, "claude-sonnet-5-5");
+        assert.equal(profile.model, "claude-sonnet-5-6");
         assert.equal(profile.tools.comms, true);
       }
       // One entry point: only the editor takes work from outside the mob,

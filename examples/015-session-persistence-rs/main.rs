@@ -52,10 +52,10 @@ async fn async_main() -> Result<(), DemoError> {
 
     let factory = AgentFactory::new(store_dir.clone());
     let client = Arc::new(AnthropicClient::new(api_key.clone())?);
-    let llm = factory.build_llm_adapter(client, "claude-sonnet-5-5").await;
+    let llm = factory.build_llm_adapter(client, "claude-sonnet-5-6").await;
 
     let mut agent = AgentBuilder::new()
-        .model("claude-sonnet-5-5")
+        .model("claude-sonnet-5-6")
         .system_prompt("You are an assistant whose session is written to a store.")
         .max_tokens_per_turn(MAX_TOKENS_PER_TURN)
         .build(Arc::new(llm), Arc::new(EmptyToolDispatcher), adapted_store)

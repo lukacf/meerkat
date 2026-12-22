@@ -5,6 +5,11 @@ from "Hello World" to production-shaped multi-agent systems.
 
 ## Quick Start
 
+The Claude examples below select Sonnet 5.6 or Opus 5.6 explicitly. Use a
+runtime with the 0.9.30 catalog or later. The Anthropic provider default in
+0.9.30 is still Opus 5.5. Before using Opus 5.6, check the
+[Claude API retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention).
+
 The quickest first run needs no build: the released Python SDK downloads the
 `rkat-rpc` runtime of its own version on first use and checks it against a
 digest pinned in the package (unless `MEERKAT_BIN_PATH` is set or an
@@ -65,7 +70,7 @@ npm --prefix sdks/typescript run build
 ```
 
 Setting an API key does not select its provider. The CLI examples 004 and 010
-pass `--model claude-sonnet-5-5` on every command that starts a session, so
+pass `--model claude-sonnet-5-6` on every command that starts a session, so
 they need the Anthropic key. A `rkat run` without `--model` on a fresh
 configuration selects the [CLI default](004-cli-one-liners-sh/README.md) and needs an OpenAI key. Both scripts keep
 their state, context and user-config roots under their own `.work/`
@@ -373,7 +378,7 @@ The suffix indicates the primary language/surface:
 ## Model Names
 
 When choosing a model for an example, use the newest supported model in its
-line, such as `claude-sonnet-5-5`, `gpt-6.3-astra`, or `gemini-4-hydrogen`.
+line, such as `claude-sonnet-5-6`, `gpt-6.3-astra`, or `gemini-4-hydrogen`.
 
 A catalog entry does not guarantee access. For the Gemini API, use
 `gemini-4-carbon` instead of `gemini-4-argon` in older example configurations.

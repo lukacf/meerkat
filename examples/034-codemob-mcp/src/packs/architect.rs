@@ -36,7 +36,7 @@ impl Pack for ArchitectPack {
         profiles.insert(
             ProfileName::from("planner"),
             turn_driven_profile(
-                resolve_model(overrides, "planner", "claude-opus-5-5"),
+                resolve_model(overrides, "planner", "claude-opus-5-6"),
                 "planner-skill",
                 "Architecture planner",
                 pp,

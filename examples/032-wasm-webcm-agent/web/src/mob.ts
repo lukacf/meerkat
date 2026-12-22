@@ -54,7 +54,7 @@ export interface MobRuntime {
 
 /**
  * Resolve model assignments based on available API keys.
- * Preferred: main=claude-opus-5-5, planner=gpt-6.3-astra, coder=gpt-5.3-codex, reviewer=gemini-4-hydrogen.
+ * Preferred: main=claude-opus-5-6, planner=gpt-6.3-astra, coder=gpt-5.3-codex, reviewer=gemini-4-hydrogen.
  * Falls back to available providers when keys are missing.
  */
 // The one Gemini model used here. gemini-4-hydrogen answers on the free tier
@@ -70,23 +70,23 @@ export function resolveModels(keys: ApiKeys): ModelAssignments {
   // Main agent: prefer Anthropic Opus
   let main: string;
   let mainKey: string;
-  if (hasAnthropic) { main = "claude-opus-5-5"; mainKey = keys.anthropic!; }
+  if (hasAnthropic) { main = "claude-opus-5-6"; mainKey = keys.anthropic!; }
   else if (hasOpenAI) { main = "gpt-6.3-astra"; mainKey = keys.openai!; }
   else { main = GEMINI_FALLBACK; mainKey = keys.gemini!; }
 
   // Planner: prefer OpenAI gpt-6.3-astra
   const planner = hasOpenAI ? "gpt-6.3-astra"
-    : hasAnthropic ? "claude-sonnet-5-5"
+    : hasAnthropic ? "claude-sonnet-5-6"
     : GEMINI_FALLBACK;
 
   // Coder: prefer OpenAI gpt-5.3-codex
   const coder = hasOpenAI ? "gpt-5.3-codex"
-    : hasAnthropic ? "claude-sonnet-5-5"
+    : hasAnthropic ? "claude-sonnet-5-6"
     : GEMINI_FALLBACK;
 
   // Reviewer: prefer Gemini (schema issues fixed in PR #93)
   const reviewer = hasGemini ? GEMINI_FALLBACK
-    : hasAnthropic ? "claude-sonnet-5-5"
+    : hasAnthropic ? "claude-sonnet-5-6"
     : "gpt-6.3-astra";
 
   return { main, mainKey, planner, coder, reviewer };

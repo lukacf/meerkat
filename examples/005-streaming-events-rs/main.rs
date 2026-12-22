@@ -66,7 +66,7 @@ async fn process_events(
     Ok(())
 }
 
-const MODEL: &str = "claude-sonnet-5-5";
+const MODEL: &str = "claude-sonnet-5-6";
 
 /// Runs one prompt and sends every event of the run to `event_tx`.
 ///

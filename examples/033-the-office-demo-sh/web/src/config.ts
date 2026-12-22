@@ -5,8 +5,8 @@
 export type Provider = "anthropic" | "openai" | "gemini";
 
 export const MODEL_PROVIDER: Record<string, Provider> = {
-  "claude-sonnet-5-5": "anthropic",
-  "claude-opus-5-5": "anthropic",
+  "claude-sonnet-5-6": "anthropic",
+  "claude-opus-5-6": "anthropic",
   "gpt-6.3-astra": "openai",
   // The one Gemini model offered here. Ten agents start at once in this demo;
   // with gemini-4-argon not all of them answered within the start limit
@@ -61,7 +61,7 @@ export function getApiKeys(): Record<Provider, string> {
 
 export function getSelectedModel(): string {
   if (proxyConfig?.model) return proxyConfig.model;
-  return $<HTMLSelectElement>("modelSelect").value || "claude-sonnet-5-5";
+  return $<HTMLSelectElement>("modelSelect").value || "claude-sonnet-5-6";
 }
 
 export function availableModels(): string[] {

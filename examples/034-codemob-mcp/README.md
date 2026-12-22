@@ -60,7 +60,7 @@ roll back shell/file side effects that already occurred.
 
 ```
 consult(question: "Should I use a B-tree or hash map for this index?")
-consult(question: "Review this function", context: "<code>", model: "claude-opus-5-5")
+consult(question: "Review this function", context: "<code>", model: "claude-opus-5-6")
 
 # Custom persona
 consult(
@@ -145,8 +145,8 @@ different perspectives.
 
 | Model | Provider | Strengths | Used as default for |
 |-------|----------|-----------|-------------------|
-| `claude-opus-5-5` | Anthropic | Advanced reasoning | Judge, moderator, synthesizer, orchestrator |
-| `claude-sonnet-5-5` | Anthropic | Fast + capable | RCT aggregator, implementer |
+| `claude-opus-5-6` | Anthropic | Advanced reasoning | Judge, moderator, synthesizer, orchestrator |
+| `claude-sonnet-5-6` | Anthropic | Fast + capable | RCT aggregator, implementer |
 | `gpt-6.3-astra` | OpenAI | Reasoning model for complex coding, visual design and research | Standalone consult, implementer, critic, advisor, security reviewer |
 | `gpt-6.2-sol` | OpenAI | Everyday coding and agent workloads | RCT `integration_sheriff` |
 | `gpt-6.1-terra` | OpenAI | Balanced intelligence and cost | Available for override |
@@ -194,7 +194,7 @@ Override the default model for any role in a pack:
 deliberate(
   pack: "review",
   task: "...",
-  model_overrides: {"security": "claude-opus-5-5", "perf": "gpt-6.2-sol"}
+  model_overrides: {"security": "claude-opus-5-6", "perf": "gpt-6.2-sol"}
 )
 ```
 

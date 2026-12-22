@@ -27,7 +27,7 @@ from meerkat import (
     ToolCallRequested,
 )
 
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 MOB_ID = "newsdesk"
 EDITOR = "editor-1"
 RESEARCHER = "researcher-1"

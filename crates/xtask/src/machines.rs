@@ -1670,6 +1670,11 @@ fn ensure_meerkat_rotation_witness_coverage(
     Ok(())
 }
 
+// Hosted runs of the full rotation witness took up to 153s, and three
+// more hit 180s with the queue still draining (nightly 50953789003).
+// Give both positive checks the same headroom, subject to the caller's cap.
+const MEERKAT_ROTATION_WITNESS_CAP: Duration = Duration::from_mins(5);
+
 fn run_meerkat_rotation_witness(
     machine_dir: &Path,
     schema: &impl ExclusivityProjection,
@@ -1700,7 +1705,7 @@ fn run_meerkat_rotation_witness(
             "exclusivity-ci.cfg",
             VerifyProfile::Ci,
             TlcRunBudget {
-                cap: budget.cap.min(Duration::from_mins(3)),
+                cap: budget.cap.min(MEERKAT_ROTATION_WITNESS_CAP),
                 ..budget
             },
             true,

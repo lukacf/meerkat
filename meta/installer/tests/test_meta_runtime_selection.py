@@ -192,7 +192,14 @@ def test_connect_dependency_refused_before_ordinary_selection_or_install(meta_pr
     assert not list(site.iterdir())
 
 
-@pytest.mark.parametrize("version", ["0.9.27", "0.9.28", "0.9.29", "0.9.30"])
+def test_selected_guide_version_has_an_ordinary_wheel_reader():
+    version = guide_sdk.declared_core_version()
+    assert version in integrity.SUPPORTED_ORDINARY_META_VERSIONS, (
+        f"Review the Meta {version} wheel format before updating the Forge Guide"
+    )
+
+
+@pytest.mark.parametrize("version", ["0.9.27", "0.9.28", "0.9.29", "0.9.30", "0.9.31"])
 def test_standalone_release_wheels_keep_the_paired_reader_separate(version):
     content, expected = InertWheel("meerkat-meta", version=version).selected()
     assert integrity.check_meta_wheel(content, meta=expected).version == version

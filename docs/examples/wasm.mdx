@@ -60,16 +60,19 @@ generic `apiKey`/`baseUrl` compatibility fields are deleted, and
 import { MeerkatRuntime } from "@rkat/web";
 import * as wasm from "@rkat/web/wasm/meerkat_web_runtime.js";
 
-const runtime = await MeerkatRuntime.initFromMobpack(wasm, mobpackBytes, {
-  anthropicApiKey: "sk-ant-...",
-  model: "claude-sonnet-4-6",
-  mobpackTrust: {
-    policy: "strict",
-    trustedSigners: {
-      "release@example.com": releaseSignerPublicKeyHex,
+const runtime = await MeerkatRuntime.initFromMobpack(
+  wasm, mobpackBytes,
+  {
+    anthropicApiKey: "sk-ant-...",
+    model: "claude-sonnet-5-6",
+    mobpackTrust: {
+      policy: "strict",
+      trustedSigners: {
+        "release@example.com": releaseSignerPublicKeyHex,
+      },
     },
   },
-});
+);
 ```
 
 <Warning>
@@ -100,7 +103,7 @@ proxy injects the real server-side credential.
 const runtime = await MeerkatRuntime.init(wasm, {
   anthropicApiKey: "proxy",
   anthropicBaseUrl: "http://127.0.0.1:3100/anthropic",
-  model: "claude-sonnet-4-6",
+  model: "claude-sonnet-5-6",
 });
 ```
 
@@ -127,7 +130,7 @@ only `*` allows it.
 
 ```typescript
 const session = await runtime.createSession({
-  model: "claude-sonnet-4-6",
+  model: "claude-sonnet-5-6",
 });
 
 const result = await session.turn("Hello");
@@ -149,10 +152,10 @@ used by mobs. Each call installs trust in one direction:
 
 ```typescript
 const coordinator = await runtime.createSession({
-  model: "claude-sonnet-4-6", commsName: "coordinator", keepAlive: true,
+  model: "claude-sonnet-5-6", commsName: "coordinator", keepAlive: true,
 });
 const worker = await runtime.createSession({
-  model: "claude-sonnet-4-6", commsName: "worker", keepAlive: true,
+  model: "claude-sonnet-5-6", commsName: "worker", keepAlive: true,
 });
 await coordinator.wirePeer(worker);
 await worker.wirePeer(coordinator);
@@ -232,11 +235,11 @@ const mob = await runtime.createMob({
   orchestrator: { profile: "lead" },
   profiles: {
     lead: {
-      model: "claude-sonnet-4-6",
+      model: "claude-sonnet-5-6",
       tools: { builtins: true, comms: true },
     },
     worker: {
-      model: "claude-sonnet-4-6",
+      model: "claude-sonnet-5-6",
       tools: { builtins: true, comms: true },
     },
   },

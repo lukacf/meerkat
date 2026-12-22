@@ -672,13 +672,17 @@ A level the model or its route does not accept fails the call with a
 from meerkat import MeerkatError, reasoning_effort_refusal
 
 try:
-    session = await client.create_session("Plan it", model="gpt-5.5", reasoning_effort="max")
+    # Astra refuses the level "none".
+    session = await client.create_session(
+        "Plan it", model="gpt-6.3-astra",
+        reasoning_effort="none",
+    )
 except MeerkatError as error:
     refusal = reasoning_effort_refusal(error)
     if refusal is None:
         raise
     if refusal.transient:
-        ...  # this instance permits a later attempt; recovery is not promised
+        ...  # A later attempt may succeed.
     else:
         print(refusal.reason, refusal.supported)
 ```

@@ -100,20 +100,23 @@ Use `rkat models` for every supported ID and its current limits.
     export RKAT_ANTHROPIC_API_KEY="sk-ant-..."
     ```
 
-    | Selected model | Context | Max output | Positioning |
-    |----------------|---------|------------|-------------|
-    | `claude-opus-5-6` | 1M | 128K | Adaptive thinking always on, default effort `medium` |
-    | `claude-sonnet-5-6` | 1M | 128K | Adaptive thinking always on, default effort `medium` |
-    | `claude-opus-5-5` | 1M | 128K | Default Anthropic model; thinking always on, effort default `medium` |
-    | `claude-opus-5` | 1M | 128K | Previous Opus generation |
-    | `claude-fable-5-2` | 1M | 128K | Recommended Fable model; thinking always on, effort default `high`, no forced tool choice, no sampling parameters |
-    | `claude-fable-5-1` | 1M | 128K | Recommended previous Fable generation |
-    | `claude-fable-5` | 1M | 128K | Recommended earlier Fable generation |
-    | `claude-opus-4-8` | 1M | 128K | Recommended previous Opus generation |
-    | `claude-sonnet-5-5` | 1M | 128K | Recommended Sonnet model; adaptive thinking, effort default `high`, no sampling parameters |
-    | `claude-sonnet-5` | 1M | 128K | Legacy Sonnet generation (still available upstream; prefer `claude-sonnet-5-5`); accepts forced tool choice, no mid-conversation system messages |
-    | `claude-sonnet-4-6` | 1M | 64K | Previous Sonnet generation |
-    | `claude-haiku-5-5` | 1M | 128K | Recommended Haiku model; adaptive thinking, effort default `medium`, no sampling parameters |
+    These models have a 1M-token context window. Maximum output is 128K
+    tokens except on Sonnet 4.6, where it is 64K.
+
+    | Model | Notes |
+    |-------|-------|
+    | `claude-opus-5-6` | Adaptive thinking always on, default effort `medium` |
+    | `claude-sonnet-5-6` | Recommended Sonnet model; adaptive thinking always on, default effort `medium` |
+    | `claude-opus-5-5` | Default Anthropic model; thinking always on, effort default `medium` |
+    | `claude-opus-5` | Previous Opus generation |
+    | `claude-fable-5-2` | Recommended Fable model; thinking always on, effort default `high`, no forced tool choice, no sampling parameters |
+    | `claude-fable-5-1` | Recommended previous Fable generation |
+    | `claude-fable-5` | Recommended earlier Fable generation |
+    | `claude-opus-4-8` | Recommended previous Opus generation |
+    | `claude-sonnet-5-5` | Previous Sonnet generation; adaptive thinking, effort default `high`, no sampling parameters |
+    | `claude-sonnet-5` | Legacy Sonnet generation (still available upstream; prefer `claude-sonnet-5-6`); accepts forced tool choice, no mid-conversation system messages |
+    | `claude-sonnet-4-6` | Previous Sonnet generation |
+    | `claude-haiku-5-5` | Recommended Haiku model; adaptive thinking, effort default `medium`, no sampling parameters |
 
     To switch on the Claude API, set `agent.model` to `claude-opus-5-6`
     or `claude-sonnet-5-6`. Both models accept effort from `low` to `max`.
@@ -150,7 +153,7 @@ Use `rkat models` for every supported ID and its current limits.
 
     ```toml
     [agent]
-    model = "claude-opus-5-5"
+    model = "claude-opus-5-6"
     ```
   </Tab>
   <Tab title="OpenAI">
@@ -448,7 +451,7 @@ against the selected model on the route that serves the request, writes the
 provider's own field, and reports what it sent.
 
 ```bash
-rkat run --model gpt-5.5 --reasoning-effort high "Plan the migration"
+rkat run --model gpt-6.3-astra --reasoning-effort high "Plan the migration"
 ```
 
 | Surface | Where |
@@ -665,20 +668,27 @@ it report nothing new.
   a request count.
 
 ```json
-"reasoning_effort": {
-  "requested": "high",
-  "sent": [
-    {
-      "level": "high",
-      "provider": "openai",
-      "model": "gpt-5.5",
-      "route": { "backend": "openai_api", "api": "responses" },
-      "fields": ["reasoning.effort"],
-      "facts": "catalog",
-      "decided_by": "request",
-      "requests": 3
-    }
-  ]
+{
+  "reasoning_effort": {
+    "requested": "high",
+    "sent": [
+      {
+        "level": "high",
+        "provider": "openai",
+        "model": "gpt-6.3-astra",
+        "route": {
+          "backend": "openai_api",
+          "api": "responses"
+        },
+        "fields": [
+          "reasoning.effort"
+        ],
+        "facts": "catalog",
+        "decided_by": "request",
+        "requests": 1
+      }
+    ]
+  }
 }
 ```
 
@@ -699,8 +709,9 @@ params:
 
 ```toml
 [profiles.analyst]
-model = "claude-opus-4-8"
+model = "claude-opus-5-6"
 provider_params = { reasoning_effort = "high" }
+tools = { comms = true }
 ```
 
 A resumed member keeps the level its session recorded, unless

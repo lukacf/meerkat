@@ -1405,6 +1405,27 @@ messages = await gmail("gmail_search", query="is:unread")
 `ensure_member()` and `find_members()` both return typed `MemberSnapshot` objects
 (single and `list[MemberSnapshot]` respectively).
 
+### Attach a stored worker session
+
+Use `handle.attach_session(role, agent_identity, session_id)` when the
+worker is absent and you want its saved session. Unlike `ensure_member`,
+the **profile comes first**. For example, after restarting `rpc_gateway`
+with the same persistent state and mob definition:
+
+```python
+handle = rt.mob_handle()
+snapshot = await handle.attach_session(
+    "researcher", "scout", saved_session_id
+)
+print(snapshot.status, snapshot.current_session_id)
+```
+
+Use the `current_session_id` you saved from `await handle.member_status("scout")`
+before retiring the worker. The result is a `RichMemberSnapshot`. If the
+worker might already exist, check its status rather than attaching twice.
+See [Attach an existing session](/api/rpc#attach-an-existing-session) for
+requirements and errors.
+
 ### Roster — inspect and manage members
 
 ```python
@@ -2605,6 +2626,20 @@ constructor transport instead; Python refuses the pair. A transport given to
 `MetaRuntime(config, transport)` alone is used in place of a spawn whenever
 the configuration names a gateway, and an `AdoptedGatewayTransport` given
 there is used even when it does not.
+
+## Serving a Python ASGI app
+
+`rt.asgi()` returns an ASGI application. It does not start a listener.
+Use `rt.asgi(console=False)` to disable the Console and observation routes,
+not as a substitute for authentication. The Python app takes its own
+`auth` argument. Use JWT authentication there; Google OIDC verification
+requires the Rust gateway.
+
+`await rt.serve(host="127.0.0.1", port=8080)` runs the default app with
+Uvicorn and shuts down the runtime on exit. Install `uvicorn` first:
+without it, `serve` can wait for a stop signal without opening a listener.
+The default host is `0.0.0.0`, not loopback. Do not expose the default
+unauthenticated app to a network.
 
 ## Gateway logging (stderr)
 

@@ -555,6 +555,27 @@ agent's kickoff notices are sent as before, and so are those of a member
 `ensureMember()` spawns. A gateway of 0.9.22 or earlier does not read the
 option: the request is served and the notices are sent.
 
+## Attach a stored worker session
+
+Use `handle.attachSession(role, agentIdentity, sessionId)` when the
+worker is absent and you want its saved session. Unlike `ensureMember`,
+the **profile comes first**. For example, after restarting `rpc_gateway`
+with the same persistent state and mob definition:
+
+```typescript
+const handle = rt.mobHandle();
+const snapshot = await handle.attachSession(
+  "researcher", "scout", savedSessionId,
+);
+console.log(snapshot.status, snapshot.currentSessionId);
+```
+
+Use the `currentSessionId` you saved from `await handle.memberStatus("scout")`
+before retiring the worker. The result is a `RichMemberSnapshot`. If the
+worker might already exist, check its status rather than attaching twice.
+See [Attach an existing session](/api/rpc#attach-an-existing-session) for
+requirements and errors.
+
 ## Member restore
 
 Every roster identity is a member of the gateway's mob from ready, and is

@@ -283,6 +283,54 @@ The Python SDK exposes this as `MetaBuilder.role_migrations([...])`, taking
 conflicting pair raises `ValueError`, and an omitted or empty list emits no
 `role_migrations` key at all. The TypeScript SDK has no equivalent surface.
 
+### Choose gateway directories
+
+For the Console and HTTP binary **`meta_gateway`**, write one `meta/init`
+JSON line to stdin. Read the reply before using `result.http_base_url`.
+Closing stdin does not stop this binary. This example uses five existing
+sibling directories relative to the gateway process’s working directory.
+Serialize the request without line breaks when sending it:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "meta/init",
+  "params": {
+    "workspace_root": "workspace",
+    "project_root": "project",
+    "context_root": "context",
+    "runtime_root": "runtime",
+    "store_path": "data",
+    "persistent_sessions": true
+  }
+}
+```
+
+- `workspace_root` defaults to the working directory. The gateway looks
+  here for the workspace definition, configuration and deployment files.
+- `project_root` defaults to `workspace_root`. It roots the members’ file
+  tools. The gateway refuses `-32602` if that root is the state directory,
+  gateway home or configured provider credentials directory, or lies inside
+  one of them. Keep the working files separate from private state.
+- `context_root` defaults to `project_root`. It selects project conventions
+  such as `AGENTS.md`, hooks and skills. It does not move the file tools.
+- `runtime_root` defaults to `workspace_root`, not `project_root`. It holds
+  runtime artifacts such as tool process custody on Linux and macOS.
+- `store_path` defaults to `state` under `runtime_root`. Use a directory as
+  above for the gateway’s state. A non-directory path with an
+  extension selects a session database file instead; its parent becomes
+  the state directory.
+- `persistent_sessions` defaults to `false`. Set it to `true` to keep
+  sessions across starts. A state directory alone does not enable this:
+  even a nonpersistent launch can write a lock and continuity database.
+
+For **`rpc_gateway --persistent`**, the SDK’s stdio gateway, use the
+separate top-level `meta/init` parameter `persistent_state` for the state
+directory. The flag keeps the process serving requests; it does not select
+a durable store. Do not use the Console binary’s root settings to configure
+this gateway.
+
 ### Request format
 
 ```json
@@ -1719,6 +1767,7 @@ not establish that no identities are registered.
 | `meta/get_member` | `{member_id}` | `MobMemberListEntry`, or `-32602` when absent |
 | `meta/find_members` | `{label_key, label_value}` | `MobMemberListEntry[]` |
 | `meta/member_status` | `{member_id}` | `MobMemberSnapshot` (deep inspection) |
+| `meta/attach_existing_session` | `role`, `agent_identity`, `session_id` | Member status snapshot. See [Attach an existing session](#attach-an-existing-session). |
 | `meta/ensure_member` | see below | worker plane: `MobMemberListEntry` or `null`; identity plane: identity receipt |
 | `meta/spawn_member` (SDK/stdin only) | `{profile, meerkat_id, initial_message?, kickoff_notices?}`, or `{module_id}` | member form: `{accepted, meerkat_id}`, a member spawned from a profile of the mob's definition, which no roster row declares; `kickoff_notices` (`wired_peers` or `off`) says whether the phases of its kickoff are told to its wired peers. Module form: `{accepted, module_id}`. See [`meta/spawn_member`](#meta%2Fspawn_member) |
 | `meta/retire_member` | `{member_id}` | acceptance acknowledgement; an identity member is released, as by `meta/retire`, and keeps its incarnation |
@@ -2124,6 +2173,53 @@ no durable identity intent, the read returns `-32602`. A record created by
 `meta/identity/create` is not an adopted declaration: on a 0.9.29 SQLite
 gateway the read can return `-32603` with `unsupported identity row schema
 version 2`. Use `meta/identity/get` to inspect that agent’s saved settings.
+
+### Attach an existing session
+
+Use `meta/attach_existing_session` to bring a stored session back as a
+member, not to create a new session or transfer a conversation to someone
+else. Use the original mob, member identity and profile. This operation
+does not declare a role migration. The session must be available to the
+gateway, and the member must not already be present.
+
+For example, on `rpc_gateway`, save `current_session_id` from
+`meta/member_status` before retiring a worker. After restarting with the
+same persistent state, substitute that ID below. `role` names a profile
+with comms enabled, not the member’s name.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "meta/attach_existing_session",
+  "params": {
+    "role": "researcher",
+    "agent_identity": "scout",
+    "session_id": "01a29f2f-2e6f-7268-9dc3-99ce432e66c1"
+  }
+}
+```
+
+The result is a `meta/member_status` snapshot. Check `status` and
+`current_session_id`. It is not a turn result. A resume does not replay a
+first turn that already started, even if that turn was interrupted.
+
+- On the SDK gateway, missing or empty arguments and malformed session IDs
+  return `-32602`.
+- On the SDK gateway, a missing stored session, a session bound to another
+  member or a duplicate member can return `-32000`. Check the message.
+  A native binding conflict can be refused earlier with `-32602`.
+- If the reply is lost or the status lookup fails after spawning, check
+  `meta/member_status` before retrying. The worker may already be there.
+  On Meta 0.9.0 through 0.9.14 an interrupted or refused attach could
+  archive the session; see the warning under `resume_session_id` below.
+
+On the Console, access checks can make a session you cannot see look
+absent. Do not infer that a missing session was deleted.
+
+To use an existing worker or spawn it if absent, use the worker form
+of `meta/ensure_member` below. Its optional `resume_session_id` concerns
+creation, not replacing a running worker’s session.
 
 ### `meta/ensure_member`
 

@@ -1268,7 +1268,10 @@ as they were.
 - A side chat is never respawned or reset: its pane offers neither, and
   `meta/respawn`, `meta/respawn_member` and `meta/reset` refuse it
   (`side_chat_restart_refused`), since its successor would be no fork of the
-  agent. An agent's `mob_respawn` tool refuses it too, and `meta/reset_all`
+  agent. The built-in agent tools do not include a respawn command.
+  If your host adds a tool that calls the underlying mob handle directly,
+  check its policy separately. The Console refusal does not govern that call.
+  `meta/reset_all`
   reports it as a member it could not reset where a host declares a
   baseline member under its name. Close it and fork the agent again.
 - A side chat is never adopted as an identity:

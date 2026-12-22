@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Local Forge installations now accept the Meta 0.9.31 Python SDK wheel.
+  Native hosts still require a matching SDK and Toolkit pair.
 - In the local Forge and Connect workflow built from this source,
   a failed OAuth sign-in can now tell you which step failed after the
   browser returned. For example, check the app registration if the host

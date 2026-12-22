@@ -243,6 +243,20 @@ and grants in place. A receipt can show `build_release` as `deferred` or
 `blocked`. Check the agent again after the next delivery. Compare the
 effective model and each tool’s live availability with the saved settings.
 
+### Hosted GPT Live calls
+
+Checking readiness leaves a dormant member asleep. Opening a call can wake
+it through the team that owns the original session. If that session is
+gone, the host refuses the open rather than creating a replacement.
+
+When you supply an execution identity, Python’s `live_open_typed` and
+TypeScript’s `liveOpenTyped` now select WebRTC if you omit the transport.
+They reject other transports before sending the request. For a raw
+`meta/live/open` request with an execution identity, include
+`"transport": "webrtc"` explicitly. An invalid profile transport leaves
+an existing Console call in place. Without an execution identity, the
+typed methods still use the gateway default when you omit the transport.
+
 ### Local colonies and portable teams
 
 When using the Connect and Forge source workflow, check the controls

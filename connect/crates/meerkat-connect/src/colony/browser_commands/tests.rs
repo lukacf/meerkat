@@ -15,11 +15,32 @@ fn read(member: &str) -> Read {
 
 #[test]
 fn login_receipt_distinguishes_a_refused_account_from_an_uncertain_result() {
-    let mismatch = crate::http::ACCOUNT_MISMATCH;
-    assert_eq!(login_receipt(Err(mismatch)), Ok(mismatch));
-    assert_eq!(login_receipt(Err(UNCONFIRMED)), Err(UNCONFIRMED));
+    use login::{Failure, Refusal};
+
+    let mismatch = Refusal::AccountMismatch.message();
     assert_eq!(
-        login_receipt(Ok("signed in")),
+        login_receipt(Err(Failure::Refused(Refusal::AccountMismatch))),
+        Ok(mismatch)
+    );
+    // The very same words cannot promote an uncertain result to a receipt.
+    assert_eq!(
+        login_receipt(Err(Failure::Unconfirmed(mismatch))),
+        Err(mismatch)
+    );
+    let exchange = login::completion_error(&meerkat::McpOAuthError::TokenExchangeFailed {
+        server_name: "private-server".into(),
+        reason: "private-detail".into(),
+    });
+    assert_eq!(
+        login_receipt(Err(exchange)),
+        Ok(Refusal::Exchange.message())
+    );
+    let unsettled = login::completion_error(&meerkat::McpOAuthError::CommitUnsettled {
+        server_name: "private-server".into(),
+    });
+    assert!(login_receipt(Err(unsettled)).is_err());
+    assert_eq!(
+        login_receipt(Ok(())),
         Ok("Account authorized. Check member grants separately.")
     );
 }

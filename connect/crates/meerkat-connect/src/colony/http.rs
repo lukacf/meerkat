@@ -2,6 +2,7 @@
 //! cannot supply routes, account names, server parameters or login callbacks.
 #[cfg(test)]
 mod live_tests;
+pub(super) mod login;
 #[cfg(unix)]
 mod lookup;
 mod prompt;
@@ -486,11 +487,16 @@ impl<'a> Accounts<'a> {
         server: &Id,
         action: AccountAction,
     ) -> std::result::Result<&'static str, &'static str> {
+        self.account(server, action, self.browser_opener()).await
+    }
+
+    fn browser_opener(&self) -> impl FnOnce(String) -> std::io::Result<()> + Send + 'static {
         let guard = self.confinement.launch_guard();
-        self.account(server, action, move |url| {
-            meerkat::open_system_browser_guarded(&url, guard.as_deref())
-        })
-        .await
+        move |url| meerkat::open_system_browser_guarded(&url, guard.as_deref())
+    }
+
+    pub(super) async fn login(&self, server: &Id) -> std::result::Result<(), login::Failure> {
+        self.login_with(server, self.browser_opener()).await
     }
 
     async fn account(
@@ -499,6 +505,13 @@ impl<'a> Accounts<'a> {
         action: AccountAction,
         open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
     ) -> std::result::Result<&'static str, &'static str> {
+        if action == AccountAction::Login {
+            return self
+                .login_with(server, open)
+                .await
+                .map(|()| self.signed_in_message(server))
+                .map_err(login::Failure::message);
+        }
         let target = &self.target(server)?;
         if matches!(action, AccountAction::SetSlack | AccountAction::ReloadSlack) {
             if target.server_url() != slack::ENDPOINT {
@@ -537,53 +550,64 @@ impl<'a> Accounts<'a> {
                 Err("Sign-out unconfirmed. Check account status before retrying.")
             };
         }
-        let status = self.status(server).await?;
-        let signed_in = if self.sources.startup_servers().contains(server) {
+        Ok(match self.status(server).await?.phase {
+            HostMcpAuthPhase::Authorized => self.signed_in_message(server),
+            HostMcpAuthPhase::AuthorizationRequired => "Account sign-in required.",
+            HostMcpAuthPhase::ReauthRequired => "Account needs a new sign-in.",
+        })
+    }
+
+    fn signed_in_message(&self, server: &Id) -> &'static str {
+        if self.sources.startup_servers().contains(server) {
             "Account authorized. Startup still checks the required operation."
         } else {
             "Account authorized. Check member grants separately with /reads."
-        };
-        match (action, status.phase) {
-            (_, HostMcpAuthPhase::Authorized) => return Ok(signed_in),
-            (AccountAction::Login, _) => self.prepare_login(target).await?,
-            (_, HostMcpAuthPhase::AuthorizationRequired) => {
-                return Ok("Account sign-in required.");
-            }
-            (_, HostMcpAuthPhase::ReauthRequired) => {
-                return Ok("Account needs a new sign-in.");
-            }
         }
+    }
+
+    async fn login_with(
+        &self,
+        server: &Id,
+        open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
+    ) -> std::result::Result<(), login::Failure> {
+        let target = &self.target(server)?;
+        if self.status(server).await?.phase == HostMcpAuthPhase::Authorized {
+            return Ok(());
+        }
+        self.prepare_login(target).await?;
         let pending = match self.auth.mcp_begin_loopback_login(target, None).await {
             Ok(McpOAuthLoopbackBegin::Started(pending)) => pending,
-            Ok(McpOAuthLoopbackBegin::Joined(_)) => return Err("Sign-in already in progress."),
+            Ok(McpOAuthLoopbackBegin::Joined(_)) => {
+                return Err("Sign-in already in progress.".into());
+            }
             Err(HostAuthError::McpOAuth(McpOAuthError::Verification(
                 ConnectorOAuthRefusal::AccountMismatch,
             ))) => {
-                return Err(ACCOUNT_MISMATCH);
+                return Err(login::Failure::Refused(login::Refusal::AccountMismatch));
             }
             Err(_) => {
                 return Err(
-                    "Could not start sign-in. Verify the destination and account settings.",
+                    "Could not start sign-in. Verify the destination and account settings.".into(),
                 );
             }
         };
         if pending.launch_browser(open).await == McpOAuthBrowserLaunch::Failed {
             let _ = pending.close().await;
-            return Err("Could not confirm browser launch. Check account status before retrying.");
+            return Err(
+                "Could not confirm browser launch. Check account status before retrying.".into(),
+            );
         }
         match pending.complete(Duration::from_secs(180)).await {
-            Err(McpOAuthError::Verification(ConnectorOAuthRefusal::AccountMismatch)) => {
-                Err(ACCOUNT_MISMATCH)
-            }
+            Err(error) => Err(login::completion_error(&error)),
             Ok(_)
                 if self
                     .status(server)
                     .await
                     .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized) =>
             {
-                Ok(signed_in)
+                Ok(())
             }
-            _ => Err("Sign-in unconfirmed. Check account status before retrying."),
+            Ok(_) => Err(login::UNCONFIRMED),
         }
     }
 }
@@ -973,6 +997,43 @@ mod tests {
         assert_eq!(refusal, super::ACCOUNT_MISMATCH);
         assert!(!refusal.contains(SUBJECT));
         assert!(!refusal.contains("another-approved-subject"));
+        assert_eq!(
+            accounts.command(&server, AccountAction::Status).await,
+            "Account sign-in required."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_callback_with_failed_exchange_reports_the_stage_and_stays_signed_out() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let peer = McpOAuthFixture::spawn().await.unwrap();
+        peer.fail_token_exchange(true);
+        let mut doc: Value = serde_json::from_slice(DEST).unwrap();
+        let row = &mut doc["http_reads"][0];
+        row["url"] = json!(peer.mcp_url());
+        row["account"] = json!(SUBJECT);
+        row["raw_operation"] = json!("echo");
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let (_, owner) = http::Accounts::attach(&sources, None, &Default::default()).unwrap();
+        let accounts = owner.unwrap();
+        let server = Id::new("launch-documents").unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let refusal = accounts
+            .login_with(&server, move |url| {
+                handle.block_on(follow_authorize_url(&url))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            super::login::Failure::Refused(super::login::Refusal::Exchange)
+        );
+        let refusal = refusal.message();
+        assert!(refusal.contains("exchange the authorization code"));
+        assert!(!refusal.contains(SUBJECT));
+        for secret in ISSUED_SECRET_CANARIES {
+            assert!(!refusal.contains(secret));
+        }
         assert_eq!(
             accounts.command(&server, AccountAction::Status).await,
             "Account sign-in required."

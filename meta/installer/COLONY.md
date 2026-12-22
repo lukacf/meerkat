@@ -437,8 +437,14 @@ Enter the client secret only in the host’s separate two-minute window.
 Verify the app, client ID and account there first. Core stores the
 registered client on this computer.
 
-If the window closes or a response is lost, check the account before
-trying again. To change an installed secret, choose **Reload Slack secret**
+The browser callback only confirms that the host received Slack’s reply.
+Return to Forge and choose **Check account** before granting access. If
+Forge still shows **Sign-in required**, leave access ungranted. For an
+exchange failure, check the app registration and client settings. For a
+permissions mismatch, check that the app requests only the reviewed
+user scope. If a response is lost, refresh the account before trying again.
+
+To change an installed secret, choose **Reload Slack secret**
 at startup or **Review Slack secret reload** for a running colony. Confirm
 the replacement in the new window. Sign-in and grants stay unchanged.
 

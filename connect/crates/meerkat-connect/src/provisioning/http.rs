@@ -183,7 +183,10 @@ impl HttpOffer {
         &self.offer
     }
 
-    #[cfg(any(test, feature = "remote-mcpb"))]
+    #[cfg(any(
+        test,
+        all(feature = "agent-host", any(target_os = "linux", target_os = "macos"))
+    ))]
     pub(super) fn read(&self) -> &FixedHttpRead {
         &self.read
     }
@@ -210,7 +213,10 @@ impl HttpOffer {
     }
 
     /// Public reads must still have this definition when attached.
-    #[cfg(any(test, feature = "remote-mcpb"))]
+    #[cfg(any(
+        test,
+        all(feature = "agent-host", any(target_os = "linux", target_os = "macos"))
+    ))]
     pub(super) fn matches_definition(&self, tool: &meerkat_core::ToolDef) -> bool {
         self.definition.as_ref().is_none_or(|expected| {
             public::definition_digest(tool)

@@ -21403,6 +21403,13 @@ macro_rules! meerkat_catalog_machine_dsl {
                 !self.admission_idempotency_inputs.contains_key(idempotency_key)
                 || self.admission_idempotency_inputs.get_cloned(idempotency_key).get("value") == input_id
             }
+            // Archive releases exactly the key recorded for this input.
+            // Recovery may replay that pair, but replacing the key would
+            // leave the old key pointing at an archived input.
+            guard "input_unkeyed_or_same_idempotency_key" {
+                !self.input_idempotency_keys.contains_key(input_id)
+                || self.input_idempotency_keys.get_cloned(input_id) == Some(idempotency_key)
+            }
             update {
                 self.admission_idempotency_inputs.insert(idempotency_key, input_id);
                 self.input_idempotency_keys.insert(input_id, idempotency_key);

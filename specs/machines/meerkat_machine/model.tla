@@ -12514,6 +12514,7 @@ RegisterAcceptedIdempotencyIdle(input_id, idempotency_key) ==
     /\ phase = "Idle"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ admission_idempotency_inputs' = MapSet(admission_idempotency_inputs, idempotency_key, input_id)
@@ -12525,6 +12526,7 @@ RegisterAcceptedIdempotencyAttached(input_id, idempotency_key) ==
     /\ phase = "Attached"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ admission_idempotency_inputs' = MapSet(admission_idempotency_inputs, idempotency_key, input_id)
@@ -12536,6 +12538,7 @@ RegisterAcceptedIdempotencyRunning(input_id, idempotency_key) ==
     /\ phase = "Running"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ admission_idempotency_inputs' = MapSet(admission_idempotency_inputs, idempotency_key, input_id)
@@ -12547,6 +12550,7 @@ RegisterAcceptedIdempotencyRetired(input_id, idempotency_key) ==
     /\ phase = "Retired"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ admission_idempotency_inputs' = MapSet(admission_idempotency_inputs, idempotency_key, input_id)
@@ -12558,6 +12562,7 @@ RegisterAcceptedIdempotencyStopped(input_id, idempotency_key) ==
     /\ phase = "Stopped"
     /\ (input_id \in DOMAIN input_phases)
     /\ ((IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE (idempotency_key \in DOMAIN admission_idempotency_inputs)) /\ (IF ~((idempotency_key \in DOMAIN admission_idempotency_inputs)) THEN TRUE ELSE ((admission_idempotency_inputs)[idempotency_key] = input_id)))
+    /\ (IF ~((input_id \in DOMAIN input_idempotency_keys)) THEN TRUE ELSE ((IF (input_id \in DOMAIN input_idempotency_keys) THEN Some((IF input_id \in DOMAIN input_idempotency_keys THEN input_idempotency_keys[input_id] ELSE "None")) ELSE None) = Some(idempotency_key)))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ admission_idempotency_inputs' = MapSet(admission_idempotency_inputs, idempotency_key, input_id)

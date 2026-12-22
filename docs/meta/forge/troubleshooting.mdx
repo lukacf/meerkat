@@ -4,12 +4,32 @@ description: "Messages that Forge and its packages print, what they mean and wha
 icon: "life-ring"
 ---
 
-*Mirrored from Meerkat Meta main at [ba75be729396](https://github.com/lukacf/meerkat/commit/ba75be7293962901e2bfe5e446efd1ca5dbb06a0) on 2026-12-22; Meta version 0.9.30 at that commit.*
+*Mirrored from Meerkat Meta main at [dc5abdd7b5bb](https://github.com/lukacf/meerkat/commit/dc5abdd7b5bb4068cc4987eaabf9f9544dfadbb4) on 2026-12-22; Meta version 0.9.31 at that commit.*
 
 Forge reports problems as messages in its terminal, in its pages, or in the
 terminal of an installed package. Most recovery actions keep your saved setups,
 private settings and installed state; prefer the action Forge offers over
 manual changes to its folders.
+
+## Slack still shows Sign-in required
+
+A browser callback means the host received Slack’s reply. It does not
+confirm that you signed in. Return to Forge and choose **Check account**.
+If the status is unknown or still says **Sign-in required**, leave access
+ungranted. If you see **Sign-in unconfirmed** or lose the response, check
+the account before trying again.
+
+In the 0.9.31 local colony workflow, Forge can tell you which step failed:
+
+- **The host could not exchange the authorization code.** Check the Slack
+  app registration and client settings. Enter a client secret only in the
+  host’s separate protected window.
+- **The provider permissions did not match the reviewed access.** Check
+  that the Slack app requests only the user scope you reviewed. Do not
+  expand the grant to clear the error.
+
+Once Forge shows **Signed in**, verify the account and scope. Signing in
+and granting an agent access are separate steps.
 
 ## Starting Forge
 

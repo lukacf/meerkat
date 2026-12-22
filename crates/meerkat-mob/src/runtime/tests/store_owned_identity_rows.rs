@@ -2391,6 +2391,99 @@ async fn selected_model_review_return_before_wake_cannot_revive_a_discarded_choi
     );
 }
 
+// A turn can return before the session's last mutation guard drops.
+// The actor returns pending because the gate holder may need the actor.
+async fn edit_selected_model(
+    mob: &StoreOwnedMob,
+    session: &SessionId,
+    operation_id: &str,
+    before: &CreatedIdentitySpec,
+    changed: &CreatedIdentitySpec,
+    force_contention: bool,
+) -> crate::runtime::IdentityUpdateOutcome {
+    use crate::runtime::DeclaredEntryOutcome;
+    let adapter = mob.service.enable_runtime_adapter();
+    let original = mob.row("alpha").await;
+    assert_eq!(original.spec.as_ref(), Some(before));
+    let registration = adapter
+        .current_session_registration_witness(session)
+        .await
+        .unwrap();
+    let digest = spec_digest(before);
+    let pending = format!("build update of session '{session}'");
+    let edited = tokio::time::timeout(STEP, async {
+        let mut held = if force_contention {
+            Some(
+                adapter
+                    .hold_session_mutation_gate_for_test(session)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        loop {
+            match mob.update(operation_id, changed.clone(), &digest).await {
+                Err(MobError::LifecycleOperationPending { intent }) if intent == pending => {
+                    assert_eq!(mob.row("alpha").await, original);
+                    assert!(
+                        mob.handle
+                            .identity_operation(operation_id)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(
+                        adapter
+                            .current_session_registration_witness(session)
+                            .await
+                            .as_ref(),
+                        Some(&registration)
+                    );
+                    drop(held.take());
+                    // Queue behind any real holder before retrying the same edit.
+                    drop(
+                        adapter
+                            .hold_session_mutation_gate_for_test(session)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                Ok(edited) => {
+                    assert!(held.is_none(), "edit committed while ingress was held");
+                    break edited;
+                }
+                Err(error) => panic!("unexpected model edit error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the edit commits after the session gate is released");
+    assert!(matches!(
+        edited.change,
+        IdentityChangeOutcome::Committed { .. }
+    ));
+    match &edited.applied {
+        Some(DeclaredEntryOutcome::Kept) => assert!(mob.seated_dormant("alpha")),
+        Some(DeclaredEntryOutcome::Deferred {
+            reason: MobError::LifecycleOperationPending { .. },
+        }) => {
+            // A terminal notice accepted before the edit can still be draining.
+            // The committed edit owns the release without any further update.
+            let mut changes = mob.handle.machine_state_changes();
+            tokio::time::timeout(STEP, async {
+                while !mob.seated_dormant("alpha") {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("the released member stays seated once prior work drains");
+        }
+        _ => panic!("unexpected committed model edit: {edited:?}"),
+    }
+    edited
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn selected_model_update_changes_then_resets_on_the_same_session_without_waking() {
     for selected in [false, true] {
@@ -2405,10 +2498,8 @@ async fn selected_model_update_changes_then_resets_on_the_same_session_without_w
             .check_identity_model_update(&changed)
             .await
             .unwrap();
-        let edited = mob
-            .update("edit", changed.clone(), &spec_digest(&before))
-            .await
-            .unwrap();
+        // Exercise both the ordinary handoff and a deliberately busy gate.
+        let edited = edit_selected_model(&mob, &session, "edit", &before, &changed, selected).await;
         assert_eq!(answer_kind(edited.applied.as_ref().unwrap()), "kept");
         assert!(mob.seated_dormant("alpha"));
         assert_eq!(builds_on(&mob, &session).await.len(), 1);
@@ -2449,9 +2540,7 @@ async fn selected_model_update_changes_then_resets_on_the_same_session_without_w
             Some("gpt-5.5")
         );
         let reset = inheriting_role(&changed, "worker");
-        mob.update("clear", reset.clone(), &spec_digest(&changed))
-            .await
-            .unwrap();
+        edit_selected_model(&mob, &session, "clear", &changed, &reset, false).await;
         assert!(mob.seated_dormant("alpha"));
         let renamed = reset.clone().with_display_name("Renamed");
         mob.update("rename", renamed.clone(), &spec_digest(&reset))
@@ -2994,48 +3083,9 @@ async fn selected_model_update_and_close_leave_nonterminal_operations_running() 
             .fail_operation(&operation, "finished".into())
             .unwrap();
     }
-    // The actor only tries the session mutation gate. A holder can
-    // outlive the last operation. A pending admission must leave the
-    // row and receipt untouched before retrying the same edit.
     let edit = before.clone().with_model_override("gpt-5.4");
-    let digest = spec_digest(&before);
-    tokio::time::timeout(STEP, async {
-        loop {
-            match mob.update("edit", edit.clone(), &digest).await {
-                Ok(_) => break,
-                Err(MobError::LifecycleOperationPending { .. }) => {
-                    assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&before));
-                    assert!(
-                        mob.handle
-                            .identity_operation("edit")
-                            .await
-                            .unwrap()
-                            .is_none()
-                    );
-                    drop(
-                        adapter
-                            .hold_session_mutation_gate_for_test(&session)
-                            .await
-                            .expect("the original session remains registered"),
-                    );
-                }
-                Err(error) => panic!("edit after operations ended: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("the edit commits once the session gate is free");
+    edit_selected_model(&mob, &session, "edit", &before, &edit, false).await;
     assert_eq!(mob.row("alpha").await.spec.as_ref(), Some(&edit));
-    // A terminal notice accepted before the edit can still be draining.
-    // The committed edit owns the release without any further update.
-    let mut changes = mob.handle.machine_state_changes();
-    tokio::time::timeout(STEP, async {
-        while !mob.seated_dormant("alpha") {
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("the released member stays seated once prior work drains");
     assert_eq!(mob.session("alpha").await, session);
 }
 

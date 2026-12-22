@@ -37,7 +37,11 @@ process belongs on a host that keeps sessions.
 
 ## Deploy locally with Forge
 
-For the browser workflow, set `VERSION=0.9.31` and follow the
+For Ubuntu 24.04 on x86-64 or macOS 15 on Apple silicon, follow the
+[Forge quickstart](/meta/forge/quickstart#run-a-local-colony) to download
+Connect and Forge together, verify the files and install the shortcut.
+
+To build from source instead, set `VERSION=0.9.31` and follow the
 [Forge source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
 on a private Linux or macOS desktop. Keep the checkout and Forge home in
 place. Reinstall the shortcut after changing the checkout. For 0.9.28,
@@ -71,9 +75,9 @@ any history it needs.
 **Choose an installation.** Set `VERSION=0.9.31` and follow the [source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
 on Linux or macOS. Use a clean Git checkout of `v0.9.31`, not a source ZIP.
 To run an existing export, build the standalone commands without starting Forge.
-For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md)
-only if [Releases](https://github.com/lukacf/meerkat/releases) lists a separate
-`colony-v` release for your platform. The [standalone Forge ZIPs](/meta/forge/quickstart)
+For a prebuilt installation, [download Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31)
+and [verify the files](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
+The [standalone Forge ZIPs](/meta/forge/quickstart#choose-a-standalone-zip)
 are a different distribution.
 
 1. **Review the export.** Check the roster, prompts, models, workflow transfers

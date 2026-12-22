@@ -6,6 +6,8 @@ icon: "wrench"
 
 Meerkat's tool system is trait-based. You implement `AgentToolDispatcher`, and the engine handles dispatch, parallel execution, and result injection. MCP servers are first-class -- register them and their tools appear alongside your custom tools with no code changes.
 
+**Examples** · [Implement custom tools in Rust](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/006-custom-tools-rs) or [register a stdio MCP server with the CLI](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/010-mcp-tool-server-sh).
+
 ## Mental model
 
 At the concept level, tools answer one question: **how does the agent act on the world?**

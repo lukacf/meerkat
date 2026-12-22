@@ -487,11 +487,11 @@ Bundle `dashboard-copilot.mobpack` and embed it in your observability or release
 
 ## Example library
 
-See runnable examples:
+Examples for 0.9.31:
 
-- `examples/028-mobpack-release-triage-sh` for a signed release-triage mobpack that is packed, inspected, validated, and deployed end to end
-- `examples/029-web-incident-war-room-sh` for a browser-deployable SEV war room with source-controlled mobpack inputs and kickoff prompts
-- `examples/030-web-dashboard-copilot-sh` for an embeddable dashboard copilot that emits a web bundle plus sample host-integration assets
+- [Release triage](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/028-mobpack-release-triage-sh): pack, sign, inspect and validate an archive offline. This example does not deploy the team.
+- [Incident response](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/029-web-incident-war-room-sh) and [dashboard copilot](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/030-web-dashboard-copilot-sh): build browser bundles that initialize the runtime. The host still needs to create the mob and its UI.
+- [Mini Diplomacy](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/031-wasm-mini-diplomacy-sh): run multiple mobs in the browser. Use a private local environment. A key supplied to a page is visible to scripts on that page; never ship a shared key in a public bundle.
 
 ## See also
 

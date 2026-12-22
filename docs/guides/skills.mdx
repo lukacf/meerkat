@@ -155,10 +155,13 @@ as a file mode (`mode: '0755'`): unquoted, `0755` resolves as the decimal
 
 ## Capability gating
 
-Skills are filtered by their `requires_capabilities` field before being shown or injected:
+A session can use a skill only if it provides **all** the capabilities in
+`requires_capabilities`. An empty list adds no capability requirements.
 
-- A skill is included only if **all** its required capabilities are available in the current build/config.
-- A skill with an empty `requires_capabilities` list is always available.
+`is_active: true` in `skills/list` does not guarantee that a particular
+session can use the skill. For example, a server can list an active skill
+that requires `builtins`, but a turn requesting it through `skill_refs`
+fails on a session created with `enable_builtins: false`.
 
 ## Capability companion skills
 
@@ -807,6 +810,13 @@ UUID, then use its typed `SkillKey` through an API surface.
 </Warning>
 
 ### 2. Programmatic typed `skill_refs` (per-turn, recommended)
+
+For both examples below, call `skills/list` on your RPC server and
+choose active skills whose [capability requirements](#capability-gating)
+your session meets.
+Replace each example pair of
+`source_uuid` and `skill_name` together with the values from one entry’s
+`key`. Use your own `session_id` for `turn/start`.
 
 Pass tagged `skill_refs` in API requests to resolve and inject skills for a specific turn:
 

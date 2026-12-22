@@ -767,6 +767,18 @@ names, use `artifacts/schemas/rpc-methods.json`.
 
 Create a new session and run the first turn. Set `initial_turn` to `"deferred"` to return a pending `session_id` without running the first turn; that returned `session_id` is valid for the first `turn/start`, including sessions created with inline `external_tools`.
 
+**Before running the full request**, configure access to the selected
+model. The two skills are examples, not built-ins. If you don’t need
+skills, omit both `preload_skills` and `skill_refs` from `params` and
+remove the comma after `provider_params`.
+
+To use skills, call `skills/list` on a server that advertises it. Choose
+entries with `is_active: true` whose required capabilities the session
+provides. For example, this request disables built-ins, so avoid skills
+that require `builtins`. Copy `source_uuid` and `skill_name` together
+from `key`, replacing the pair in **each** array. Keep `"kind": "structured"`
+only in `skill_refs`. If a first-turn reference can’t resolve, the turn fails.
+
 <CodeGroup>
 ```json Request (minimal)
 {
@@ -848,6 +860,18 @@ During execution, `session/event` notifications are emitted (see
   The user prompt as a string or typed content-block array, for example
   `[{"type":"text","text":"Hello"}]`. Media support depends on the selected
   model/provider; see [model capabilities](/reference/capability-matrix).
+</ParamField>
+
+<ParamField body="preload_skills" type="object[] | null">
+  Skill keys to preload into the session’s system prompt. A missing preload
+  can leave the session running without that skill. See
+  [preload failures](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ParamField>
+
+<ParamField body="skill_refs" type="object[] | null">
+  Structured skill references for the first turn. Use `kind: "structured"`
+  with each skill’s source UUID and name. Omit this field to request no
+  additional skills for that turn.
 </ParamField>
 
 <ParamField body="injected_context" type="ContentInput[] | null" default="null">
@@ -1791,7 +1815,10 @@ left out.
 
 ### turn/start
 
-Start a new turn on an existing session.
+Start a new turn on an existing session. Use the `session_id` returned
+by `session/create`. Omit `skill_refs` if you don’t need a skill, or
+replace the example’s `source_uuid` and `skill_name` with an active
+key from `skills/list` compatible with the session’s capabilities.
 
 <CodeGroup>
 ```json Request
@@ -6251,20 +6278,27 @@ with no typed data (the second exception
 
 ### Model settings on a busy session
 
-On a session that holds a provider-neutral reasoning effort level, anything
-that changes the model identity needs a session with no unfinished work; plain
-turns and true repeats of the level queue. On a session that holds none, only
-setting a level needs a session with no unfinished work; everything else
-queues as on 0.9.14. "Busy" in the table is `-32002` (`SESSION_BUSY`) with
-`error.data` `{"kind": "reasoning_effort_change_needs_idle_session"}`,
-answered at once, with nothing stored. It applies to `turn/start` and
-`mob/turn_start` while the session has an unfinished turn or queued input, and
-on a deferred session while its first turn is still building it.
+A busy session has an unfinished turn or queued input. The same rule
+applies while the first turn builds a deferred session. For `turn/start`
+and `mob/turn_start`, check whether the session already holds a
+provider-neutral reasoning effort level:
 
-| The session | A plain turn | Repeats its level with `reasoning_effort` | Sets or changes the level | Clears the level | Changes the model, the provider, the self-hosted server, the provider params or the auth binding |
-|---|---|---|---|---|---|
-| holds a provider-neutral level | queued | queued | busy | busy | busy |
-| holds none | queued | nothing to repeat | busy | queued | queued |
+| Request | Result |
+|---|---|
+| Plain turn | Queued with or without a level |
+| Repeat level | Queued if a level is set; otherwise nothing to repeat |
+| Set or change level | Busy with or without a level |
+| Clear level | Busy if a level is set; queued otherwise |
+| Name a model setting | Busy if a level is set; queued otherwise |
+
+**Busy** means an immediate `-32002` (`SESSION_BUSY`) with `error.data`
+`{"kind": "reasoning_effort_change_needs_idle_session"}`. Nothing is
+stored.
+
+A repeat sets only `reasoning_effort` to its current value. A model
+setting here means `model`, `provider`, `self_hosted_server_id`,
+`provider_params` or `auth_binding`. If the request also sets a level,
+use the “Set or change level” row.
 
 On an autonomous mob member (`runtime_mode` `autonomous_host`, the default)
 the unfinished work can be the member's own: a turn it started for its

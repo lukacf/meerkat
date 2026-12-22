@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [4a42b3619416](https://github.com/lukacf/meerkat/commit/4a42b3619416e0081aaf55ffe2711a092a848bab) on 2026-12-22; Meta version 0.9.31 at that commit.*
+*Mirrored from Meerkat Meta main at [23867e08d3ef](https://github.com/lukacf/meerkat/commit/23867e08d3ef6e822b6e3403849c33396f4b4eea) on 2026-12-22; Meta version 0.9.31 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -556,6 +556,27 @@ sent. The option is per spawn and exists on this method only: a long-term
 agent's kickoff notices are sent as before, and so are those of a member
 `ensureMember()` spawns. A gateway of 0.9.22 or earlier does not read the
 option: the request is served and the notices are sent.
+
+## Attach a stored worker session
+
+Use `handle.attachSession(role, agentIdentity, sessionId)` when the
+worker is absent and you want its saved session. Unlike `ensureMember`,
+the **profile comes first**. For example, after restarting `rpc_gateway`
+with the same persistent state and mob definition:
+
+```typescript
+const handle = rt.mobHandle();
+const snapshot = await handle.attachSession(
+  "researcher", "scout", savedSessionId,
+);
+console.log(snapshot.status, snapshot.currentSessionId);
+```
+
+Use the `currentSessionId` you saved from `await handle.memberStatus("scout")`
+before retiring the worker. The result is a `RichMemberSnapshot`. If the
+worker might already exist, check its status rather than attaching twice.
+See [Attach an existing session](/meta/api/rpc#attach-an-existing-session) for
+requirements and errors.
 
 ## Member restore
 

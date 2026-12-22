@@ -3590,14 +3590,6 @@ restored). It answers `INVALID_PARAMS` (-32602) with data kind
 nothing is opened or restored. Open the member's channel with
 `mob/member_live_open`.
 
-Durable member role migration is not part of `mob/spawn`, profiles, or any
-public JSON-RPC/SDK params. The one-shot `resume_from_role` declaration exists
-only on trusted in-process `SpawnMemberSpec` and the private remote-host
-`MaterializeLaunchMode::Resume` wire. It authorizes one exact cold migration
-from the stored predecessor role while keeping mob ID, member identity,
-session, and transcript fixed; live sessions and mismatched declarations fail
-closed.
-
 A `mob/spawn` or `mob/spawn_many` item with a `placement` is carried by this
 server and refused by it: every mob the stock server builds carries tools of
 its own, and a member built on another host cannot carry such tools. The
@@ -3606,8 +3598,42 @@ in the message, and nothing is built on the member host. See "Not every host
 places a member" under
 [Multi-Host Placement](/guides/mobs#multi-host-placement).
 
-A `mob/spawn` or `mob/spawn_many` item whose `launch_mode` resumes an existing
-session delivers the member's first turn (its kickoff or `initial_message`) only
+### Resume a member session
+
+Use **one `mob/spawn` request per session**. A `mob/spawn_many` entry in
+`specs` rejects `launch_mode` as an unknown field (`-32602`). Omitting
+`launch_mode` on a single spawn starts a fresh session.
+
+For example, suppose the mob `demo` still exists, its `researcher` profile
+has comms enabled and the previous `scout` member has retired. Substitute
+the `current_session_id` you saved from `mob/member_status` before retirement:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "mob/spawn",
+  "params": {
+    "mob_id": "demo",
+    "profile": "researcher",
+    "agent_identity": "scout",
+    "runtime_mode": "turn_driven",
+    "launch_mode": {
+      "mode": "resume",
+      "bridge_session_id": "01a29f30-289e-71b5-a98f-c80601c970d9"
+    }
+  }
+}
+```
+
+The result identifies the member (`mob_id`, `agent_identity`, `member_ref`).
+Check `mob/member_status` for the active session. Keep the same mob,
+member identity and profile. The public `mob/spawn` contract does not
+provide `resume_from_role`. For a one-time cold migration with the same
+mob, member and session, a trusted Rust host can declare the exact
+predecessor on `SpawnMemberSpec`. See [Durable role migration](/guides/mobs#durable-role-migration).
+
+A resume delivers the member's first turn (its kickoff or `initial_message`) only
 while that session's first turn has never started, and then once. Otherwise the
 resume runs no kickoff and does not deliver `initial_message`; a first turn that
 started and was interrupted is not re-run. A placed member follows the same rule;

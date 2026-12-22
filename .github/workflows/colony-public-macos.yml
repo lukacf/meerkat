@@ -1,0 +1,111 @@
+name: Public Connect and Forge download on Apple silicon
+
+# Update the source and three size/digest pairs from an independently verified
+# public release. A pull request exercises the new pins before they reach main.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/colony-public-macos.yml
+  workflow_dispatch:
+    inputs:
+      native:
+        description: Also deploy and stop the offline example team
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      VERSION: '0.9.31'
+      SOURCE_SHA: '261e04888a9222b1f62906e60aea930887fb7574'
+      # Size in bytes and SHA-256, in archive, index and checksum order.
+      ARCHIVE: '307685948 1eef0f9bc3f8598652959f4701af9ffe483a7ff486f9d2bc352693362b5537dc'
+      INDEX: '309 0850c0634782f6adea66beeef923577e877bf6a046fd8855a00547f4a900254f'
+      CHECKSUM: '232 c72f44f56bbebe0459892826d922230f7179e70765a29d4ffc86dd25ccc58d00'
+    steps:
+      - name: Check out the release's offline fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Verify the three public assets and exercise the downloaded programs
+        shell: bash
+        env:
+          NATIVE: ${{ github.event_name == 'pull_request' || inputs.native }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" \
+            VERSION="$VERSION" SOURCE_SHA="$SOURCE_SHA" ARCHIVE="$ARCHIVE" \
+            INDEX="$INDEX" CHECKSUM="$CHECKSUM" NATIVE="$NATIVE" \
+            "$(command -v python3)" -ISB - <<'PY'
+          import hashlib, json, os, platform, re, runpy, subprocess, sys, tarfile, tempfile
+          from pathlib import Path
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          require(sys.platform == 'darwin' and platform.machine() == 'arm64' and platform.mac_ver()[0].startswith('15.')
+                  and sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12),
+                  'Use native CPython 3.12 on macOS 15 arm64')
+          version, source, native = (os.environ[k] for k in ('VERSION', 'SOURCE_SHA', 'NATIVE'))
+          require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) and re.fullmatch('[a-f0-9]{40}', source)
+                  and native in ('true', 'false'), 'Invalid release selection')
+          tag = 'colony-v' + version
+          stem = f'meerkat-connect-forge-{version}-macos-arm64'
+          base = f'https://github.com/lukacf/meerkat/releases/download/{tag}/'
+
+          def download(folder, suffix, key):
+              size, expected = os.environ[key].split()
+              require(re.fullmatch('[1-9][0-9]*', size) and re.fullmatch('[a-f0-9]{64}', expected), 'Invalid pin')
+              path = folder / (stem + suffix)
+              status = subprocess.check_output([
+                  '/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--location',
+                  '--proto', '=https', '--proto-redir', '=https', '--max-redirs', '5',
+                  '--connect-timeout', '30', '--max-time', '480', '--max-filesize', size,
+                  '--output', path, '--write-out', '%{http_code}', base + path.name,
+              ])
+              require(status == b'200' and path.stat().st_size == int(size), 'Wrong response or size')
+              with path.open('rb') as stream:
+                  digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+              require(digest == expected, f'Wrong SHA-256 for {path.name}')
+              print(path.name, size, digest, flush=True)
+              return path, digest
+
+          with tempfile.TemporaryDirectory() as tmp:
+              work = Path(tmp).resolve()
+              archive, digest = download(work, '.tar.gz', 'ARCHIVE')
+              index, index_digest = download(work, '-index.json', 'INDEX')
+              checksum, _ = download(work, '.tar.gz.sha256', 'CHECKSUM')
+              require(json.loads(index.read_bytes()) == {
+                  'schema': 1, 'version': version, 'target': 'macos-arm64', 'commit': source, 'python': '3.12',
+                  'archive': archive.name, 'size': archive.stat().st_size, 'sha256': digest,
+              }, 'Wrong release index')
+              lines = f'{digest}  {archive.name}\n{index_digest}  {index.name}\n'
+              require(checksum.read_bytes() == lines.encode(), 'Wrong archive or index checksum')
+              if native == 'true':
+                  # Packaging's smoke runs prepare-only first, then the offline team.
+                  suite = runpy.run_path(str(Path('meta/scripts/connect-forge-downloads.py').resolve()))
+                  suite['smoke'](archive, work / 'check', stem)
+              else:
+                  with tarfile.open(archive) as bundle:
+                      bundle.extractall(work, filter='data')
+                  home = work / 'home'
+                  home.mkdir(mode=0o700)
+                  subprocess.run([work / stem / 'meta-forge', 'serve', '--colony', '--prepare-only'],
+                                 cwd=work, check=True, timeout=180, stdin=subprocess.DEVNULL,
+                                 env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'PYTHON_BIN': sys.executable})
+              print(f'Passed {tag} at {source} on macOS {platform.mac_ver()[0]} arm64, '
+                    f'CPython {platform.python_version()}, native team test={native}')
+          PY

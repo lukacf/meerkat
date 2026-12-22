@@ -60,6 +60,8 @@ them.
 - The bounded TLA+ model now exercises fallback and model changes and
   checks how a run starter settles using its current reservation serial.
   These changes extend verification coverage only.
+- The CLI and provider guides now use `gpt-6.3-astra` in their model
+  selection and reasoning effort examples.
 - The Rust, Python, TypeScript and Web starter examples select Claude
   Sonnet 5.6 explicitly. The Anthropic default remains Opus 5.5.
   The Rust guide shows how to inspect `RequestReasoningEffortResolved`

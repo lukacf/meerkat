@@ -37,8 +37,8 @@ process belongs on a host that keeps sessions.
 
 ## Deploy locally with Forge
 
-For the browser workflow, set `VERSION=0.9.30` and follow the
-[Forge source setup](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md)
+For the browser workflow, set `VERSION=0.9.31` and follow the
+[Forge source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
 on a private Linux or macOS desktop. Keep the checkout and Forge home in
 place. Reinstall the shortcut after changing the checkout. For 0.9.28,
 use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
@@ -53,7 +53,7 @@ use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/me
    team. Reopen the launcher and use **My deployments** to manage it.
 
 In **Manage colony**, check whether the running deployment lets you
-[add a read without stopping](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md#add-a-read-without-stopping).
+[add a read without stopping](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#add-a-read-without-stopping).
 If the option is missing, review the stop and restart plan. Adding a source
 and granting a member access are separate decisions.
 
@@ -68,10 +68,10 @@ Members can ask for data in their replies, but cannot message peers or open
 interactive questions. For a recurring task, supply a reviewed source for
 any history it needs.
 
-**Choose an installation.** Set `VERSION=0.9.30` and follow the [source setup](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md)
-on Linux or macOS. Use a clean Git checkout of `v0.9.30`, not a source ZIP.
+**Choose an installation.** Set `VERSION=0.9.31` and follow the [source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
+on Linux or macOS. Use a clean Git checkout of `v0.9.31`, not a source ZIP.
 To run an existing export, build the standalone commands without starting Forge.
-For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/release/colony/README.md)
+For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md)
 only if [Releases](https://github.com/lukacf/meerkat/releases) lists a separate
 `colony-v` release for your platform. The [standalone Forge ZIPs](/meta/forge/quickstart)
 are a different distribution.
@@ -80,14 +80,14 @@ are a different distribution.
    and requested tools. Save the JSON and keep the **Project and SHA-256**
    line separately so the destination operator can verify the exact file.
 2. **Open it on the destination.** Configure the team’s models locally. Follow
-   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/v0.9.30/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/v0.9.31/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
    to open the file and enter the review line. For each required read, supply
    only the excerpt or route the member needs. Check the member, resource and
    scope before approving the team. Read results may reach the model and stay
    in history.
 3. **Review later requests separately.** A member asking for a missing read
    does not gain access. Inspect `/reads`, finish outstanding turns and
-   [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.30/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
+   [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.31/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
    Applying this terminal update restarts the team. Check `/reads` again
    because row numbers can change. Grant the member access separately before testing the read.
 

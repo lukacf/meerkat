@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.31
+
 ### Upgrade
 
 - Pair `@rkat/meta-sdk` with the 0.9.31 gateway. No SDK API changes

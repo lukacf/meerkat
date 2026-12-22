@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.31] - 2026-12-22
+
 ### Fixed
 
 - In the local Forge and Connect workflow built from this source,

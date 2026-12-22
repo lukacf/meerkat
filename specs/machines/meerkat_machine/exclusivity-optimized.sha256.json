@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "e9845f997bcd3b43b8899ef6487a3c4846c31a84520ac99722659b5e26aa3c12",
+    "model_sha256": "3031910b90bde80502e6eafa36bae23997f51408ad623ad075cd7911ad52a78e",
     "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "6d6d47a7c501cff1ba8091d410c9fc6c161ade3a8584671dae233a5072ea4d12",
-    "output_companion_sha256": "e8ed2c3e41eeb6a9d59a209f4858eb826afd825afea45000db3ea8e220ac6c35",
+    "incoming_companion_sha256": "f56f5f6c138cc8a9c0e548bc90e14374ae0d65298b139d447c095db62952ae1c",
+    "output_companion_sha256": "b15942f40755eab86f061127d93b904a474ce1a614997d50611f2e3c05afa553",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -1431,30 +1431,6 @@
       "SettleRetainedRunNotRetainedStopped": [
         "OptionRunIdValues"
       ],
-      "SettleStarterJobEndedTurnReservationKeptAttached": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptIdle": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptRunning": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedAttached": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedIdle": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedRunning": [
-        "0..2",
-        "BOOLEAN"
-      ],
       "SpawnDrainAttached": [
         "DrainModeValues"
       ],
@@ -2715,24 +2691,6 @@
       "SettleRetainedRunNotRetainedStopped": [
         "run_id"
       ],
-      "SettleStarterJobEndedTurnReservationKeptAttached": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptIdle": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptRunning": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedAttached": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedIdle": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedRunning": [
-        "reservation"
-      ],
       "SpawnDrainAttached": [
         "mode"
       ],
@@ -2911,10 +2869,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "e9845f997bcd3b43b8899ef6487a3c4846c31a84520ac99722659b5e26aa3c12",
+    "model_sha256": "3031910b90bde80502e6eafa36bae23997f51408ad623ad075cd7911ad52a78e",
     "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "6d6d47a7c501cff1ba8091d410c9fc6c161ade3a8584671dae233a5072ea4d12",
-    "output_companion_sha256": "26563f10dd38cc14ff596eccf1d428cd9a1ebd75018b8e78ccb7dfc2a8031734",
+    "incoming_companion_sha256": "f56f5f6c138cc8a9c0e548bc90e14374ae0d65298b139d447c095db62952ae1c",
+    "output_companion_sha256": "a5aa30f84f85d889c7e099bc04b8ea0cd1a5707da4cf2f02a972d84fdd503533",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -16135,30 +16093,6 @@
       ],
       "SettleRetainedRunNotRetainedStopped": [
         "OptionRunIdValues"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptAttached": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptIdle": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptRunning": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedAttached": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedIdle": [
-        "0..2",
-        "BOOLEAN"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedRunning": [
-        "0..2",
-        "BOOLEAN"
       ],
       "SpawnDrainAttached": [
         "DrainModeValues"
@@ -30170,24 +30104,6 @@
       ],
       "SettleRetainedRunNotRetainedStopped": [
         "run_id"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptAttached": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptIdle": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationKeptRunning": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedAttached": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedIdle": [
-        "reservation"
-      ],
-      "SettleStarterJobEndedTurnReservationReleasedRunning": [
-        "reservation"
       ],
       "SpawnDrainAttached": [
         "mode"

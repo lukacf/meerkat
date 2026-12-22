@@ -9,6 +9,26 @@ terminal of an installed package. Most recovery actions keep your saved setups,
 private settings and installed state; prefer the action Forge offers over
 manual changes to its folders.
 
+## Slack still shows Sign-in required
+
+A browser callback means the host received Slack’s reply. It does not
+confirm that you signed in. Return to Forge and choose **Check account**.
+If the status is unknown or still says **Sign-in required**, leave access
+ungranted. If you see **Sign-in unconfirmed** or lose the response, check
+the account before trying again.
+
+In the 0.9.31 local colony workflow, Forge can tell you which step failed:
+
+- **The host could not exchange the authorization code.** Check the Slack
+  app registration and client settings. Enter a client secret only in the
+  host’s separate protected window.
+- **The provider permissions did not match the reviewed access.** Check
+  that the Slack app requests only the user scope you reviewed. Do not
+  expand the grant to clear the error.
+
+Once Forge shows **Signed in**, verify the account and scope. Signing in
+and granting an agent access are separate steps.
+
 ## Starting Forge
 
 ### A source checkout instead of a package

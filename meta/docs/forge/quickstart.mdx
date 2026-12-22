@@ -6,20 +6,21 @@ icon: "play"
 
 ## Run a local colony
 
-On a private Linux or macOS desktop, set `VERSION=0.9.30` and
-[prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md#prepare-the-checkout).
-Follow [Start a colony with Forge](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md#start-a-colony-with-forge)
+On a private Linux or macOS desktop, set `VERSION=0.9.31` and
+[prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout).
+Follow [Start a colony with Forge](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#start-a-colony-with-forge)
 to install the browser shortcut. Keep the checkout, Python environment and
 private Forge home in place. Reinstall the shortcut if you change the checkout.
 
 **Prefer a prebuilt download?** Use the Connect and Forge companion only if
 [Releases](https://github.com/lukacf/meerkat/releases) lists a matching
 `colony-v` archive for your platform. Follow the [verification and shortcut
-instructions](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/release/colony/README.md#verify-and-unpack)
+instructions](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack)
 with CPython 3.12 of the same architecture. This is a separate installation
 from the standalone ZIPs below.
 
-For older releases, follow the [0.9.29 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)
+For older releases, see the [0.9.30 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md),
+the [0.9.29 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)
 or the [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 After installation, open **Meerkat Forge** from your desktop.
@@ -33,7 +34,9 @@ After installation, open **Meerkat Forge** from your desktop.
 3. Choose **Connect services or manage colony**. Set up model access for
    the team separately. Choose **Review team and services** and check each
    operation and recipient before approval. Optional sources need a separate
-   grant after deployment.
+   grant after deployment. For Slack, choose **Check account** after
+   returning from the browser. If [sign-in is still required](/forge/troubleshooting#slack-still-shows-sign-in-required),
+   resolve it before granting access.
 4. **Deploy** to authorize the local host to start the team. Wait for
    the running status, then choose **Open in Meta Console**.
 5. In Forge, open **My deployments** and **Manage colony**. Try one
@@ -41,7 +44,7 @@ After installation, open **Meerkat Forge** from your desktop.
    you close the browser. Scheduling does not renew access.
 
 If you lose the tab during setup, reopen **Meerkat Forge** and look in
-**Your setups** before resending a message. See the [colony guide](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md#returning-to-your-colony)
+**Your setups** before resending a message. See the [colony guide](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#returning-to-your-colony)
 to reconnect to a running team.
 
 ## Choose a standalone ZIP

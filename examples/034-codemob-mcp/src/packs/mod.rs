@@ -232,8 +232,8 @@ mod tests {
             "the OpenAI role mix should include gpt-6.3-astra: {models:?}"
         );
         assert!(
-            models.iter().any(|model| model == "claude-opus-5-5"),
-            "the Anthropic role mix should include claude-opus-5-5: {models:?}"
+            models.iter().any(|model| model == "claude-opus-5-6"),
+            "the Anthropic role mix should include claude-opus-5-6: {models:?}"
         );
         assert!(
             models.iter().any(|model| model == "gemini-4-carbon"),

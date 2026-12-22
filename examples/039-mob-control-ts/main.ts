@@ -30,7 +30,7 @@ import type {
   RunStartedEvent,
 } from "@rkat/sdk";
 
-const MODEL = "claude-sonnet-5-5";
+const MODEL = "claude-sonnet-5-6";
 const MOB_ID = "newsdesk";
 const EDITOR = "editor-1";
 const RESEARCHER = "researcher-1";

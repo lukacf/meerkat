@@ -2,7 +2,7 @@
 id = "note-transfer"
 
 [profiles.editor]
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 runtime_mode = "turn_driven"
 external_addressable = true
 [profiles.editor.tools]
@@ -10,7 +10,7 @@ comms = true
 workgraph = true
 
 [profiles.reviewer]
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 runtime_mode = "turn_driven"
 external_addressable = true
 [profiles.reviewer.tools]

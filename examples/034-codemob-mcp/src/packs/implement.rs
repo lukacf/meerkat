@@ -40,7 +40,7 @@ impl Pack for ImplementPack {
         profiles.insert(
             ProfileName::from("implementer"),
             turn_driven_profile(
-                resolve_model(overrides, "implementer", "claude-sonnet-5-5"),
+                resolve_model(overrides, "implementer", "claude-sonnet-5-6"),
                 "implementer-skill",
                 "Implementation agent — produces the solution",
                 pp,

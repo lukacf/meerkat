@@ -78,7 +78,7 @@ cat > "$MOB_RUNTIME/definition.json" <<JSON
   "id": "diplomacy-runtime",
   "profiles": {
     "default": {
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "peer_description": "default"
     }
   }

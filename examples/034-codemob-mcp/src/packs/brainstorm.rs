@@ -56,7 +56,7 @@ impl Pack for BrainstormPack {
                 "synthesizer",
                 "synthesizer-skill",
                 "Idea synthesizer",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             ),
         ];
 

@@ -22,13 +22,14 @@ The reasoning-effort part needs Meerkat 0.9.15 or later, in the SDK and in
 the runtime it talks to: an older runtime makes the SDK raise
 `CapabilityUnavailableError` before it sends anything.
 
+The Anthropic path selects Sonnet 5.6 and needs a 0.9.30 or newer runtime.
 The OpenAI path uses `gpt-6.3-astra`; the runtime it talks to must have that
 model in its catalog.
 
 ## Supported Providers
 | Provider | Models | Env Var |
 |----------|--------|---------|
-| Anthropic | `claude-opus-5-5`, `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
+| Anthropic | `claude-opus-5-6`, `claude-sonnet-5-6` | `ANTHROPIC_API_KEY` |
 | OpenAI | `gpt-6.3-astra` | `OPENAI_API_KEY` |
 | Gemini | `gemini-4-hydrogen` | `GEMINI_API_KEY` |
 

@@ -5,8 +5,8 @@
 export type Provider = "anthropic" | "openai" | "gemini";
 
 export const MODEL_PROVIDER: Record<string, Provider> = {
-  "claude-sonnet-5-5": "anthropic",
-  "claude-opus-5-5": "anthropic",
+  "claude-sonnet-5-6": "anthropic",
+  "claude-opus-5-6": "anthropic",
   "gpt-6.3-astra": "openai",
   "gemini-4-hydrogen": "gemini",
   "gemini-4-carbon": "gemini",

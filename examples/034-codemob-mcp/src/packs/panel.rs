@@ -42,7 +42,7 @@ impl Pack for PanelPack {
                 "moderator",
                 "moderator-skill",
                 "Neutral moderator — keeps discussion productive",
-                resolve_model(overrides, "moderator", "claude-opus-5-5"),
+                resolve_model(overrides, "moderator", "claude-opus-5-6"),
             ),
             (
                 "purist",
@@ -66,7 +66,7 @@ impl Pack for PanelPack {
                 "veteran",
                 "veteran-skill",
                 "Industry veteran — 20 years of war stories",
-                resolve_model(overrides, "veteran", "claude-sonnet-5-5"),
+                resolve_model(overrides, "veteran", "claude-sonnet-5-6"),
             ),
         ];
 

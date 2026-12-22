@@ -55,7 +55,7 @@ impl Pack for RedTeamPack {
         profiles.insert(
             ProfileName::from("judge"),
             turn_driven_profile(
-                resolve_model(overrides, "judge", "claude-opus-5-5"),
+                resolve_model(overrides, "judge", "claude-opus-5-6"),
                 "judge-skill",
                 "Judge — balanced assessment",
                 pp,

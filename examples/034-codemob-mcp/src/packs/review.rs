@@ -56,7 +56,7 @@ impl Pack for ReviewPack {
                 "synthesizer",
                 "synthesizer-skill",
                 "Review synthesizer",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             ),
         ];
 

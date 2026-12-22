@@ -501,7 +501,7 @@ mod tests {
         agents.insert(
             "critic".to_string(),
             UserAgentConfig {
-                model: "claude-sonnet-5-5".to_string(),
+                model: "claude-sonnet-5-6".to_string(),
                 skill: "You critique plans.".to_string(),
                 peer_description: "Critic".to_string(),
             },

@@ -4732,190 +4732,274 @@ GuardEnabled_RecoverSupervisorBindingInitializing ==
     /\ phase = "Initializing"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingIdle ==
     /\ phase = "Idle"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingAttached ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingRunning ==
     /\ phase = "Running"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingRetired ==
     /\ phase = "Retired"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingStopped ==
     /\ phase = "Stopped"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorBindingDestroyed ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptInitializing ==
     /\ phase = "Initializing"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptIdle ==
     /\ phase = "Idle"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptAttached ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptRunning ==
     /\ phase = "Running"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptRetired ==
     /\ phase = "Retired"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptStopped ==
     /\ phase = "Stopped"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverRevokedSupervisorReceiptDestroyed ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingInitializing ==
     /\ phase = "Initializing"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingIdle ==
     /\ phase = "Idle"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingAttached ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingRunning ==
     /\ phase = "Running"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingRetired ==
     /\ phase = "Retired"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingStopped ==
     /\ phase = "Stopped"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
 GuardEnabled_RecoverSupervisorRevocationPendingDestroyed ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
     /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
     /\ (supervisor_revoked_peer_id = None)
 
-GuardEnabled_RecoverSupervisorRotationOperationInitializing(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationInitializing(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Initializing"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationIdle(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationIdle(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Idle"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationAttached(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationAttached(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Attached"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationRunning(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationRunning(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Running"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationRetired(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationRetired(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Retired"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationStopped(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationStopped(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Stopped"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
-GuardEnabled_RecoverSupervisorRotationOperationDestroyed(operation_id, arg_phase, rejection) ==
+GuardEnabled_RecoverSupervisorRotationOperationDestroyed(operation_id, arg_phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch) ==
     /\ phase = "Destroyed"
     /\ (session_id # None)
-    /\ (IF (supervisor_rotation_phase = None) THEN TRUE ELSE (IF (supervisor_rotation_phase = Some("Completed")) THEN TRUE ELSE (supervisor_rotation_phase = Some("Rejected"))))
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase = None)
+    /\ (supervisor_revoke_pending_peer_id = None)
+    /\ (supervisor_publish_pending_peer_id = None)
+    /\ (supervisor_revoked_peer_id = None)
     /\ (IF ((arg_phase = "Rejected") /\ (rejection # None)) THEN TRUE ELSE ((arg_phase # "Rejected") /\ (rejection = None)))
     /\ (IF ((arg_phase # "PreviousRevokePending") /\ (arg_phase # "NextPublishPending")) THEN TRUE ELSE ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)))
+    /\ (IF ((arg_phase # "Completed") /\ (arg_phase # "Rejected")) THEN TRUE ELSE (IF ~((operation_id \in DOMAIN supervisor_rotation_terminal_phases)) THEN TRUE ELSE (((IF (operation_id \in DOMAIN supervisor_rotation_terminal_phases) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_phases THEN supervisor_rotation_terminal_phases[operation_id] ELSE "None")) ELSE None) = Some(arg_phase)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_rejections) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_rejections THEN supervisor_rotation_terminal_rejections[operation_id] ELSE "None")) ELSE None) = rejection) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_names THEN supervisor_rotation_terminal_previous_names[operation_id] ELSE "None")) ELSE None) = Some(previous_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_peer_ids THEN supervisor_rotation_terminal_previous_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(previous_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_addresses THEN supervisor_rotation_terminal_previous_addresses[operation_id] ELSE "None")) ELSE None) = Some(previous_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_signing_public_keys THEN supervisor_rotation_terminal_previous_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(previous_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_previous_epochs THEN supervisor_rotation_terminal_previous_epochs[operation_id] ELSE 0)) ELSE None) = Some(previous_epoch)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_names) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_names THEN supervisor_rotation_terminal_next_names[operation_id] ELSE "None")) ELSE None) = Some(next_name)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_peer_ids THEN supervisor_rotation_terminal_next_peer_ids[operation_id] ELSE "None")) ELSE None) = Some(next_peer_id)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_addresses THEN supervisor_rotation_terminal_next_addresses[operation_id] ELSE "None")) ELSE None) = Some(next_address)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_signing_public_keys THEN supervisor_rotation_terminal_next_signing_public_keys[operation_id] ELSE "None")) ELSE None) = Some(next_signing_public_key)) /\ ((IF (operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs) THEN Some((IF operation_id \in DOMAIN supervisor_rotation_terminal_next_epochs THEN supervisor_rotation_terminal_next_epochs[operation_id] ELSE 0)) ELSE None) = Some(next_epoch)))))
 
 GuardEnabled_RecoverSupervisorRotationTerminalReceiptInitializing(operation_id, arg_phase, rejection) ==
     /\ phase = "Initializing"

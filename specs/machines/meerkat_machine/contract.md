@@ -8384,6 +8384,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8393,6 +8396,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8402,6 +8408,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8411,6 +8420,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8420,6 +8432,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8429,6 +8444,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8438,6 +8456,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8447,6 +8468,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8456,6 +8480,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8465,6 +8492,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8474,6 +8504,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8483,6 +8516,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8492,6 +8528,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8501,6 +8540,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8510,7 +8552,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8520,7 +8564,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8530,7 +8576,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8540,7 +8588,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8550,7 +8600,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8560,7 +8612,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8570,7 +8624,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8579,10 +8635,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationOperationIdle`
@@ -8590,10 +8650,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationOperationAttached`
@@ -8601,10 +8665,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationOperationRunning`
@@ -8612,10 +8680,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Running`
 
 ### `RecoverSupervisorRotationOperationRetired`
@@ -8623,10 +8695,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationOperationStopped`
@@ -8634,10 +8710,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationOperationDestroyed`
@@ -8645,10 +8725,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
   - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Destroyed`
 
 ### `RecoverSupervisorRotationTerminalReceiptInitializing`

@@ -294,6 +294,118 @@ fn conflicting_full_states_name_the_invariant_in_all_six_dispatch_phases() {
     assert_eq!(cells, 24);
 }
 
+fn assert_recovery_refused(authority: &mut Authority, input: Input) {
+    let before = authority.state().clone();
+    let error = authority
+        .apply(input)
+        .expect_err("conflicting supervisor record");
+    assert!(
+        matches!(
+            error,
+            Error::GuardRejected {
+                phase: Phase::Idle,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        authority.state(),
+        &before,
+        "refusal must not change authority or history"
+    );
+}
+
+#[test]
+fn supervisor_recovery_restores_one_current_record_and_independent_history() {
+    let current = |id| {
+        [
+            Input::RecoverSupervisorBinding {
+                name: "previous".into(),
+                peer_id: "previous-peer".into(),
+                address: "previous-address".into(),
+                signing_public_key: "previous-key".into(),
+                epoch: 0,
+            },
+            Input::RecoverSupervisorRevocationPending {
+                name: "previous".into(),
+                peer_id: "previous-peer".into(),
+                address: "previous-address".into(),
+                signing_public_key: "previous-key".into(),
+                epoch: 0,
+            },
+            Input::RecoverRevokedSupervisorReceipt {
+                peer_id: "previous-peer".into(),
+                signing_public_key: "previous-key".into(),
+                epoch: 0,
+            },
+            recovery(id, RotationPhase::PreviousRevokePending, false),
+            recovery(id, RotationPhase::NextPublishPending, false),
+            recovery(id, RotationPhase::Completed, false),
+            recovery(id, RotationPhase::Rejected, false),
+        ]
+    };
+    for first in current("current") {
+        let mut authority = registered();
+        authority.apply(first).expect("restore current record");
+        for second in current("other") {
+            assert_recovery_refused(&mut authority, second);
+        }
+        authority
+            .apply(recovery("history", RotationPhase::Completed, true))
+            .expect("history after current");
+    }
+    for second in current("current") {
+        let mut authority = registered();
+        authority
+            .apply(recovery("history", RotationPhase::Rejected, true))
+            .expect("independent history");
+        authority.apply(second).expect("current after history");
+    }
+}
+
+#[test]
+fn supervisor_recovery_cannot_rewrite_a_retained_terminal_receipt() {
+    for terminal in [RotationPhase::Rejected, RotationPhase::Completed] {
+        let mut authority = registered();
+        authority
+            .apply(recovery("operation", terminal, true))
+            .expect("history first");
+        let other = if terminal == RotationPhase::Completed {
+            RotationPhase::Rejected
+        } else {
+            RotationPhase::Completed
+        };
+        assert_recovery_refused(&mut authority, recovery("operation", other, false));
+        macro_rules! mismatch {
+            ($field:ident, $value:expr) => {{
+                let mut input = recovery("operation", terminal, false);
+                let Input::RecoverSupervisorRotationOperation { $field, .. } = &mut input else {
+                    panic!("expected current rotation")
+                };
+                *$field = $value;
+                assert_recovery_refused(&mut authority, input);
+            }};
+        }
+        if terminal == RotationPhase::Rejected {
+            mismatch!(rejection, Some(Rejection::OperationConflict));
+        }
+        mismatch!(previous_name, "changed".into());
+        mismatch!(previous_peer_id, "changed".into());
+        mismatch!(previous_address, "changed".into());
+        mismatch!(previous_signing_public_key, "changed".into());
+        mismatch!(previous_epoch, 1);
+        mismatch!(next_name, "changed".into());
+        mismatch!(next_peer_id, "changed".into());
+        mismatch!(next_address, "changed".into());
+        mismatch!(next_signing_public_key, "changed".into());
+        mismatch!(next_epoch, 2);
+        authority
+            .apply(recovery("operation", terminal, false))
+            .expect("identical current after history");
+    }
+}
+
 #[test]
 fn current_terminal_operation_may_retain_its_own_terminal_receipt() {
     for terminal in [RotationPhase::Completed, RotationPhase::Rejected] {

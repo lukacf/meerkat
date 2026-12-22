@@ -6,7 +6,7 @@ download includes the Forge UI, Python dependencies and native tools.
 Forge needs **CPython 3.12** on the same architecture as the download.
 You can run the native tools independently.
 
-This guide targets 0.9.30. You can
+This guide targets 0.9.31. You can
 [add a tool to a running colony](#add-a-read-without-stopping),
 [review a write](#review-one-service-write) or
 [run a private game studio](#run-a-private-game-studio).

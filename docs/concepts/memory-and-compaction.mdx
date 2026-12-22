@@ -12,6 +12,9 @@ Meerkat handles long-running conversations with two related but distinct systems
 Compaction keeps the active session within practical context limits.
 Memory gives the agent a way to retrieve discarded context later.
 
+**Examples** · Compare [context compaction](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/013-context-compaction-rs) and [semantic recall](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/014-semantic-memory-rs) in Rust.
+The recall example keeps its index only for the life of the process.
+
 ## Why this is a concept
 
 This is not just an implementation detail or optional addon. It shapes how Meerkat thinks about:

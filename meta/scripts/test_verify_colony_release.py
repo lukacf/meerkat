@@ -159,7 +159,7 @@ class ColonyRelease(unittest.TestCase):
         self.assertEqual(self.calls, self.public)
         self.assertEqual(self.tags, [f"v{VERSION}", f"meta-v{VERSION}", f"colony-v{VERSION}"])
         self.assertEqual(result["tag"], self.tags[-1])
-        self.assertEqual(self.receipts[0][2:], [str(check.CHECK), "--target", self.args.target,
+        self.assertEqual(self.receipts[0][2:], [str(check.CHECK), "--companion", "--target", self.args.target,
                          "--receipt", str(self.args.receipt), "--release-commit", SHA, "--version", VERSION,
                          *map(str, self.public)])
 

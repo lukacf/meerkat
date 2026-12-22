@@ -171,7 +171,13 @@ fn deep_session_llm_profiles_retain_the_same_checked_calls_and_delta_binders() {
     );
 
     let checked = witness(&explicit.exclusivity_model);
-    assert!(checked == witness(&automatic.exclusivity_model));
+    // Compare the entire companion without printing both models on failure.
+    assert!(
+        checked
+            .bytes()
+            .eq(witness(&automatic.exclusivity_model).bytes()),
+        "explicit and automatic profiles must use the same checked dispatch"
+    );
     let (_, next) = checked.split_once("\nExclusivityNext ==\n").expect("next");
     let binder = r"\E tool_visibility_delta \in SessionToolVisibilityDeltaValues : ";
     assert_eq!(next.matches(binder).count(), CHANGES.len());

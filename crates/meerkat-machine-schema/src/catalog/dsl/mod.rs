@@ -3545,7 +3545,18 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
         ],
         input_variant_ids(MEERKAT_MACHINE_RUNTIME_INTERNAL_INPUTS),
     )
-    .with_ci_step_limit(1);
+    .with_ci_step_limit(1)
+    // The current serial can exceed the default unsigned sample. Both
+    // settlement guards require this exact ticket, even after a reset.
+    .with_input_field_domain(
+        input_variant_id("SettleStarterJobEndedTurnReservation"),
+        crate::identity::FieldId::from_trusted_catalog_literal("reservation"),
+        crate::InputFieldDomainKind::StateField(
+            crate::identity::FieldId::from_trusted_catalog_literal(
+                "starter_turn_reservation_serial",
+            ),
+        ),
+    );
     metadata.command_plans = meerkat_queue_to_run_command_plans();
     metadata
 }

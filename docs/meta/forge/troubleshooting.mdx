@@ -4,7 +4,7 @@ description: "Messages that Forge and its packages print, what they mean and wha
 icon: "life-ring"
 ---
 
-*Mirrored from Meerkat Meta main at [6f16c68bf4dc](https://github.com/lukacf/meerkat/commit/6f16c68bf4dc47d4621d3ef8a25bc32ec5c41597) on 2026-12-20; Meta version 0.9.29 at that commit.*
+*Mirrored from Meerkat Meta main at [ba75be729396](https://github.com/lukacf/meerkat/commit/ba75be7293962901e2bfe5e446efd1ca5dbb06a0) on 2026-12-22; Meta version 0.9.30 at that commit.*
 
 Forge reports problems as messages in its terminal, in its pages, or in the
 terminal of an installed package. Most recovery actions keep your saved setups,
@@ -191,16 +191,19 @@ in their paths. Correct them while Forge is stopped, then restart it. See
 
 When no model provider is available, the send button reads **Connect your
 guide** and opens provider setup without sending your idea. Open **Guide
-settings**, choose a provider, enter its key, choose **Save locally**, then
-**Start guide**. Saving does not test the key; the next guide message does.
+settings**, choose a provider, enter its key and choose **Save locally**.
+Choose **Continue** to return to your draft. Review it and choose **Send to
+guide** to start the guide and check provider access. To prepare the guide
+before sending your idea, open **Guide controls** and choose **Start guide**.
 
 ### The provider rejects the key
 
-Wait for current work to finish. In **Guide settings**, choose **Stop setup
-team** and wait for the confirmed stop. Enter a replacement key for the same
-provider, choose **Save locally**, then **Start guide**. Return to the
-conversation and use its offered retry; the failed answer is not resent
-automatically.
+Wait for current work to finish. Open **Guide settings** and expand
+**Advanced guide controls**. If the guide is running, choose **Stop setup
+team** and wait for confirmation. Under **Advanced model settings**, enter a
+replacement key for the same provider and choose **Save locally**. Under
+**Advanced guide controls**, choose **Start guide**. Your conversation stays saved.
+Choose **Return to conversation** and retry the message when you’re ready.
 
 ```text
 This provider is configured by the server environment and cannot be replaced here.

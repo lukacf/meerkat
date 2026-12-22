@@ -4,22 +4,27 @@ description: "Deploy a local colony in the browser or install an application fro
 icon: "play"
 ---
 
-*Mirrored from Meerkat Meta main at [dc5abdd7b5bb](https://github.com/lukacf/meerkat/commit/dc5abdd7b5bb4068cc4987eaabf9f9544dfadbb4) on 2026-12-22; Meta version 0.9.31 at that commit.*
+*Mirrored from Meerkat Meta main at [4a42b3619416](https://github.com/lukacf/meerkat/commit/4a42b3619416e0081aaf55ffe2711a092a848bab) on 2026-12-22; Meta version 0.9.31 at that commit.*
 
 ## Run a local colony
 
-On a private Linux or macOS desktop, set `VERSION=0.9.31` and
+On a private desktop, [download Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31).
+Choose all three files for the same target: the archive, index and checksum.
+Forge needs CPython 3.12 for that architecture.
+
+- Ubuntu 24.04 on x86-64: `linux-x86_64`
+- macOS 15 on Apple silicon: `macos-arm64`
+
+[Verify the files and install the shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack)
+before starting Forge. Both builds have GitHub attestations. The macOS
+download has no Apple Developer ID signature or notarization. Keep the
+extracted directory intact. The standalone ZIPs below are a separate distribution.
+
+**Building from source instead?** On Linux or macOS, set `VERSION=0.9.31` and
 [prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout).
 Follow [Start a colony with Forge](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#start-a-colony-with-forge)
 to install the browser shortcut. Keep the checkout, Python environment and
 private Forge home in place. Reinstall the shortcut if you change the checkout.
-
-**Prefer a prebuilt download?** Use the Connect and Forge companion only if
-[Releases](https://github.com/lukacf/meerkat/releases) lists a matching
-`colony-v` archive for your platform. Follow the [verification and shortcut
-instructions](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack)
-with CPython 3.12 of the same architecture. This is a separate installation
-from the standalone ZIPs below.
 
 For older releases, see the [0.9.30 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md),
 the [0.9.29 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)

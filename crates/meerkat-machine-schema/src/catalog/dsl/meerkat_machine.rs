@@ -19366,11 +19366,17 @@ macro_rules! meerkat_catalog_machine_dsl {
         // fresh RegisterSession transition has established the runtime shell.
         // Recovery never emits live trust; the session-owned rotation worker
         // resumes any pending generated revoke/publish obligation separately.
+        // A snapshot has one current supervisor record. A pending transition
+        // or revoked receipt occupies that slot even while unbound. Independent
+        // terminal history may arrive before or after the current record.
         transition RecoverSupervisorBinding {
             per_phase [Initializing, Idle, Attached, Running, Retired, Stopped, Destroyed]
             on input RecoverSupervisorBinding { name, peer_id, address, signing_public_key, epoch }
             guard "session_registered" { self.session_id != None }
             guard "supervisor_unbound" { self.supervisor_binding_kind == SupervisorBindingKind::Unbound }
+            guard "no_rotation_pending" { self.supervisor_rotation_phase == None }
+            guard "no_pending_revoke" { self.supervisor_revoke_pending_peer_id == None }
+            guard "no_pending_publish" { self.supervisor_publish_pending_peer_id == None }
             guard "no_revoked_receipt" { self.supervisor_revoked_peer_id == None }
             update {
                 self.supervisor_binding_kind = SupervisorBindingKind::Bound;
@@ -19388,6 +19394,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input RecoverRevokedSupervisorReceipt { peer_id, signing_public_key, epoch }
             guard "session_registered" { self.session_id != None }
             guard "supervisor_unbound" { self.supervisor_binding_kind == SupervisorBindingKind::Unbound }
+            guard "no_rotation_pending" { self.supervisor_rotation_phase == None }
+            guard "no_pending_revoke" { self.supervisor_revoke_pending_peer_id == None }
+            guard "no_pending_publish" { self.supervisor_publish_pending_peer_id == None }
             guard "no_revoked_receipt" { self.supervisor_revoked_peer_id == None }
             update {
                 self.supervisor_revoked_peer_id = Some(peer_id);
@@ -19402,7 +19411,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input RecoverSupervisorRevocationPending { name, peer_id, address, signing_public_key, epoch }
             guard "session_registered" { self.session_id != None }
             guard "supervisor_unbound" { self.supervisor_binding_kind == SupervisorBindingKind::Unbound }
+            guard "no_rotation_pending" { self.supervisor_rotation_phase == None }
             guard "no_pending_revoke" { self.supervisor_revoke_pending_peer_id == None }
+            guard "no_pending_publish" { self.supervisor_publish_pending_peer_id == None }
             guard "no_revoked_receipt" { self.supervisor_revoked_peer_id == None }
             update {
                 self.supervisor_revoke_pending_name = Some(name);
@@ -19432,12 +19443,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 next_epoch
             }
             guard "session_registered" { self.session_id != None }
-            guard "no_incomplete_rotation" {
-                self.supervisor_rotation_phase == None
-                || self.supervisor_rotation_phase == Some(SupervisorRotationPhase::Completed)
-                || self.supervisor_rotation_phase == Some(SupervisorRotationPhase::Rejected)
-            }
             guard "supervisor_unbound" { self.supervisor_binding_kind == SupervisorBindingKind::Unbound }
+            guard "no_rotation_pending" { self.supervisor_rotation_phase == None }
+            guard "no_pending_revoke" { self.supervisor_revoke_pending_peer_id == None }
+            guard "no_pending_publish" { self.supervisor_publish_pending_peer_id == None }
+            guard "no_revoked_receipt" { self.supervisor_revoked_peer_id == None }
             guard "rejection_matches_phase" {
                 (phase == SupervisorRotationPhase::Rejected && rejection != None)
                 || (phase != SupervisorRotationPhase::Rejected && rejection == None)
@@ -19446,6 +19456,24 @@ macro_rules! meerkat_catalog_machine_dsl {
                 (phase != SupervisorRotationPhase::PreviousRevokePending
                     && phase != SupervisorRotationPhase::NextPublishPending)
                 || !self.supervisor_rotation_terminal_phases.contains_key(operation_id)
+            }
+            // The pending-ID exclusion above is separate. A terminal current
+            // operation may repeat a retained receipt only if every field agrees.
+            guard "terminal_operation_matches_receipt" {
+                (phase != SupervisorRotationPhase::Completed && phase != SupervisorRotationPhase::Rejected)
+                || !self.supervisor_rotation_terminal_phases.contains_key(operation_id)
+                || (self.supervisor_rotation_terminal_phases.get_copied(operation_id) == Some(phase)
+                    && self.supervisor_rotation_terminal_rejections.get_copied(operation_id) == rejection
+                    && self.supervisor_rotation_terminal_previous_names.get_cloned(operation_id) == Some(previous_name)
+                    && self.supervisor_rotation_terminal_previous_peer_ids.get_cloned(operation_id) == Some(previous_peer_id)
+                    && self.supervisor_rotation_terminal_previous_addresses.get_cloned(operation_id) == Some(previous_address)
+                    && self.supervisor_rotation_terminal_previous_signing_public_keys.get_cloned(operation_id) == Some(previous_signing_public_key)
+                    && self.supervisor_rotation_terminal_previous_epochs.get_copied(operation_id) == Some(previous_epoch)
+                    && self.supervisor_rotation_terminal_next_names.get_cloned(operation_id) == Some(next_name)
+                    && self.supervisor_rotation_terminal_next_peer_ids.get_cloned(operation_id) == Some(next_peer_id)
+                    && self.supervisor_rotation_terminal_next_addresses.get_cloned(operation_id) == Some(next_address)
+                    && self.supervisor_rotation_terminal_next_signing_public_keys.get_cloned(operation_id) == Some(next_signing_public_key)
+                    && self.supervisor_rotation_terminal_next_epochs.get_copied(operation_id) == Some(next_epoch))
             }
             update {
                 self.supervisor_rotation_operation_id = Some(operation_id);

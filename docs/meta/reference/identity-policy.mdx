@@ -4,7 +4,7 @@ description: "The host's rules for changes of long-term agents: who may create, 
 icon: "id-card"
 ---
 
-*Mirrored from Meerkat Meta main at [6f16c68bf4dc](https://github.com/lukacf/meerkat/commit/6f16c68bf4dc47d4621d3ef8a25bc32ec5c41597) on 2026-12-20; Meta version 0.9.29 at that commit.*
+*Mirrored from Meerkat Meta main at [ba75be729396](https://github.com/lukacf/meerkat/commit/ba75be7293962901e2bfe5e446efd1ca5dbb06a0) on 2026-12-22; Meta version 0.9.30 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -91,14 +91,15 @@ harmless one: it stops the agent until an unarchive, and it is refused
 | `peers` | Which agents a new or updated agent may list as peers: `rules` (each `{id, target, outcome, reason?}`) and `default`. A peer outcome is `allow`, `require_approval` or `deny` (the default). |
 | `approval` | Which outcome each change gets: `rules`, `default` (`{"kind": "deny"}` unless the host says otherwise) and `timeouts_ms`, the decision timeout per change class (24 hours for `create`, 4 hours for the others, at most 7 days). Its member `tools` holds the rules for a change of an agent's tools, which is no change class: see [Rules for a change of tools](#rules-for-a-change-of-tools). |
 | `preparation` | Which profiles' new agents the host prepares before their first use: `{"<profile>": {"mode": "required"}}`. See [Preparation](#preparation). A profile the policy does not name needs none. |
-| `model_choices` | Maps each profile name to the model IDs the host permits as overrides when creating an agent. A missing or empty list allows no override. |
+| `model_choices` | Maps each profile to the model IDs the host offers when creating an agent or, from 0.9.30, updating one. A missing or empty list offers no new selection. A caller may still request a reset to the profile default. |
 
 For example, add `"model_choices": {"assistant": ["gpt-5.4-mini"]}` to
 `runtime_options.identity_creation` to offer one choice for `assistant`.
-The profile still supplies the default. Listing an ID does not grant
-permission to create an agent. Use the choices the
-[identity directory returns for that profile](/meta/guides/long-term-agents#4-create-update-archive-and-remove),
-not the model catalog.
+The profile still supplies the default. Listing an ID grants no
+permission to create or change an agent. For a new agent, use the
+[profile's directory choices](/meta/guides/long-term-agents#4-create-update-archive-and-remove).
+For an [update](/meta/api/rpc#meta%2Fidentity%2Fupdate), use the choices
+`meta/identity/get` returns for that agent and caller.
 
 ## Preparation
 
@@ -167,7 +168,7 @@ A rule is `{change, requester, target, outcome}`.
 |-------|------------|
 | `create` | A new agent |
 | `descriptive` | An update of the display name, the instructions, the context or the labels that are no authority field |
-| `capability` | An update of who reaches the agent and how it runs: its `addressability` and its `runtime_mode_override` |
+| `capability` | An update of `addressability`, `runtime_mode_override` or, from 0.9.30, a model selection or reset (`model` or `clear_model`) |
 | `peers` | Peers added or removed |
 | `authority` | An authority field set. A rule that lets it through without a human decision is refused at init |
 | `profile` | A move to another profile: the agent then has that profile's model, tools and skills, on the same conversation |

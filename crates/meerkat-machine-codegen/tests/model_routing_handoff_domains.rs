@@ -21,11 +21,12 @@ fn with_records(components: MachineSchema) -> Result<TypedMachineSchema, TypedSc
     )
 }
 
-const DOMAINS: [&str; 4] = [
+const DOMAINS: [&str; 5] = [
     "ModelRoutingHandoffRecordValuesDeep",
     "OperationSourceValuesDeep",
     "PeerEndpointValuesDeep",
     "SetOfPeerEndpointValuesDeep",
+    "SessionToolVisibilityDeltaValuesDeep",
 ];
 const FAMILIES: [&str; 11] = [
     "ImportCommittedModelRoutingHandoffFirst",
@@ -104,7 +105,7 @@ fn explicit_domain_repairs_change_only_the_declared_deep_values() {
     }
     assert_eq!(
         reverted, original,
-        "only the four explicit Deep domain definitions change in the shared model"
+        "only the five explicit Deep domain definitions change in the shared model"
     );
     assert!(operator(&model, "CiStateConstraint").contains("model_step_count <= 1"));
     assert!(operator(&model, "DeepStateConstraint").contains("model_step_count <= 8"));

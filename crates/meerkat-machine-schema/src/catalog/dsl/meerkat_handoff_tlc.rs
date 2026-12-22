@@ -83,6 +83,37 @@ fn operation_sources() -> Vec<TlcValue> {
     .collect()
 }
 
+// Keep both automatic samples. The field sampler pairs All with TRUE and
+// Allow({}) with FALSE. A fallback or reconfiguration that keeps the same
+// All visibility state needs both change flags FALSE and no revision bump.
+fn visibility_deltas() -> Vec<TlcValue> {
+    let field = FieldId::from_trusted_catalog_literal;
+    let all = TlcValue::Record(BTreeMap::from([(
+        field("tag"),
+        TlcValue::String("All".into()),
+    )]));
+    let allow_empty = TlcValue::Record(BTreeMap::from([
+        (field("tag"), TlcValue::String("Allow".into())),
+        (field("names"), TlcValue::Set(vec![])),
+    ]));
+    let delta = |filter: &TlcValue, changed| {
+        TlcValue::Record(BTreeMap::from([
+            (field("previous_capability_base_filter"), filter.clone()),
+            (field("current_capability_base_filter"), filter.clone()),
+            (
+                field("committed_visible_set_changed"),
+                TlcValue::Bool(changed),
+            ),
+            (field("revision_bumped"), TlcValue::Bool(changed)),
+        ]))
+    };
+    vec![
+        delta(&all, true),
+        delta(&allow_empty, false),
+        delta(&all, false),
+    ]
+}
+
 fn endpoint(index: u8, peer: &str) -> TlcValue {
     TlcValue::Record(
         [
@@ -128,6 +159,10 @@ pub(super) fn model() -> MachineTlcModel {
                         TlcValue::Set(vec![first, second]),
                         TlcValue::Set(vec![matching]),
                     ],
+                ),
+                (
+                    NamedTypeId::from_trusted_catalog_literal("SessionToolVisibilityDelta"),
+                    visibility_deltas(),
                 ),
                 (
                     NamedTypeId::from_trusted_catalog_literal("ModelRoutingHandoffRecord"),

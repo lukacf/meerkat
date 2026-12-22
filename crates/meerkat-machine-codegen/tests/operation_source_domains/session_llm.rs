@@ -77,7 +77,12 @@ fn session_llm_generated_records_match_fields_and_rust_aliases() {
             .iter()
             .map(|field| field.name.as_str())
             .collect();
-        for (profile, count) in [("Ci", 0), ("Deep", 2)] {
+        let deep_count = if name == "SessionToolVisibilityDelta" {
+            3
+        } else {
+            2
+        };
+        for (profile, count) in [("Ci", 0), ("Deep", deep_count)] {
             let rows = samples(&model, name, profile);
             assert_eq!(rows.len(), count, "preserve bounded representative count");
             for row in rows {
@@ -117,6 +122,11 @@ fn session_llm_generated_helpers_and_malformed_shape_controls() {
     let helper_names = [
         "meerkat_tool_visibility_filter_names",
         "meerkat_session_llm_filter_has_view_image_only",
+        "meerkat_session_llm_filter_allows_view_image",
+        "meerkat_session_llm_visibility_state_allows_view_image",
+        "meerkat_session_llm_expected_next_visibility_revision",
+        "meerkat_session_llm_expected_next_staged_visibility_revision",
+        "meerkat_session_llm_visibility_reconfigure_plan_matches",
         "meerkat_session_llm_capability_base_filter_matches",
         "meerkat_session_llm_hydrated_capability_base_filter_matches",
         "meerkat_session_llm_profile_provenance_matches",
@@ -155,11 +165,17 @@ Spec == Init /\ [][Next]_step
     );
     let positive = format!(
         r#"{preamble}
-Checked == /\ step = 0
+Checked ==
+ /\ step = 0
  /\ Cardinality(SessionLlmCapabilitySurfaceValuesDeep) = 2
  /\ Cardinality(SessionLlmIdentityValuesDeep) = 2
  /\ Cardinality(SessionToolVisibilityStateValuesDeep) = 2
- /\ Cardinality(SessionToolVisibilityDeltaValuesDeep) = 2
+ /\ Cardinality(SessionToolVisibilityDeltaValuesDeep) = 3
+ /\ \E d \in SessionToolVisibilityDeltaValuesDeep, v \in SessionToolVisibilityStateValuesDeep,
+       c \in SessionLlmCapabilitySurfaceValuesDeep :
+       /\ meerkat_session_llm_hydrated_capability_base_filter_matches(None, "Unresolved", AllFilter)
+       /\ meerkat_session_llm_capability_base_filter_matches(c, AllFilter)
+       /\ meerkat_session_llm_visibility_reconfigure_plan_matches(v, v, AllFilter, AllFilter, TRUE, TRUE, TRUE, 1, 1, 1, d)
  /\ \A c \in SessionLlmCapabilitySurfaceValuesDeep :
        /\ c.image_tool_results \in BOOLEAN
        /\ meerkat_session_llm_hydrated_capability_base_filter_matches(Some(c), "Resolved", IF c.image_tool_results THEN AllFilter ELSE DenyImage)

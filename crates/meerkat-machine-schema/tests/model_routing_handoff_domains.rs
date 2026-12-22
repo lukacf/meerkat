@@ -31,7 +31,7 @@ fn domain() -> Vec<ModelRoutingHandoffRecord> {
     let view = schema.view();
     let model = view.tlc_model.as_ref().expect("explicit handoff model");
     assert!(model.ci.named_values.is_empty());
-    assert_eq!(model.deep.named_values.len(), 4);
+    assert_eq!(model.deep.named_values.len(), 5);
     assert_eq!(model.ci_limits.step_limit, 1);
     assert_eq!(model.ci_limits.seq_limit, 1);
     assert_eq!(model.ci_limits.set_limit, 1);

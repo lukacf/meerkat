@@ -89,7 +89,7 @@ def release_checks(args, files, version):
     require(not rc.git("status", "--porcelain", "--untracked-files=no"), "use a clean release checkout")
     # The Connect checker reads pins and exceptions from this checkout,
     # checks the scanner commits and freshness, then hashes every file.
-    rc.run([sys.executable, "-I", str(CHECK), "--target", args.target,
+    rc.run([sys.executable, "-I", str(CHECK), "--companion", "--target", args.target,
             "--receipt", str(args.receipt), "--release-commit", sha, "--version", version,
             *(str(p) for p in files)])
     require_green(args.ci_run_id, args.ci_attempt, sha, rc.MAIN, ".github/workflows/ci.yml", "push")

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Write the upload receipts of a staging directory from its two full scan reports. Runs where the scans ran.
 
+Use --companion with one --target for the Connect and Forge bundle. Each
+receipt covers exactly that platform's archive, index and checksum and
+records colony-TARGET. This mode reads release/colony/upload-receipt-pins.json.
+
   python3 -I release-upload-receipt-write.py --privacy-report REPORT --credential-report REPORT \\
       --version N.N.N --target TARGET --receipt NEW_RECEIPT.json \\
       [--target TARGET --receipt NEW_RECEIPT.json ...] [acceptance bindings]
@@ -229,7 +233,7 @@ def read(label: str, path: Path, schema, problems: list) -> tuple[dict, dict, di
     return report, shared, rows
 
 
-def checkout_of_this_tool(problems: list):
+def checkout_of_this_tool(problems: list, *, companion=False):
     """(the upload receipt check's module, its view of the checkout this tool runs from: the commit and
     the files that commit holds); (None, None) with the reason in problems. The writer reads the
     checkout as the check reads it, through the check's own git call."""
@@ -243,15 +247,19 @@ def checkout_of_this_tool(problems: list):
         problems.append(f"pins: {CHECK_NAME} is not beside this tool: the checkout is read as the check reads it")
         return None, None
     try:
-        return check, check.Checkout()
+        return check, check.Checkout(companion=companion)
     except check.Refused as error:
         problems.extend(error.reasons)
         return None, None
 
 
-def name_rules(check, checkout, problems: list):
+def name_rules(check, checkout, targets, problems: list):
     """The name rules of the pins file this checkout's commit holds; None with the reason in problems."""
     try:
+        if checkout.companion:
+            # A companion scan covers one platform, with no staging across commits.
+            _, _, names = checkout.pins(targets[0])
+            return names
         sections, _ = checkout.sections()
     except check.Refused as error:
         problems.extend(error.reasons)
@@ -265,6 +273,8 @@ def scan_file_is_its_commits(label: str, report: dict, checkout, problems: list)
     commit, stated = report.get("tool_commit"), report.get("tool_sha256")
     if checkout is None or not isinstance(commit, str) or not COMMIT.match(commit) or not digest(stated):
         return  # each of these has its own reason
+    if checkout.companion and commit != checkout.commit:
+        problems.append(f"{label}: tool_commit is not the companion release checkout")
     held = checkout.blob_sha256(commit, Path(__file__).resolve().with_name(SCAN_FILES[label]))
     if held is None:
         problems.append(f"{label}: tool_commit is not a commit of this checkout that holds {SCAN_FILES[label]}: "
@@ -291,6 +301,7 @@ def class_list_is_its_commits(label: str, report: dict, checkout, problems: list
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
+    parser.add_argument("--companion", action="store_true", help="use the committed Connect and Forge companion policy")
     parser.add_argument("--target", action="append", required=True, help="a target of the files; once per receipt")
     parser.add_argument("--receipt", type=Path, action="append", required=True,
                         help="the receipt to write for the --target at the same place: a new file")
@@ -302,6 +313,8 @@ def main() -> int:
         parser.add_argument(f"--{name}-file", type=Path)
     args = parser.parse_args()
     try:
+        if args.companion and len(args.target) != 1:
+            raise Usage("--companion requires one platform per receipt invocation")
         if len(args.target) != len(args.receipt):
             raise Usage("--target and --receipt are given in pairs: one receipt for each target")
         if not all(TARGET.match(target) for target in args.target):
@@ -322,7 +335,7 @@ def main() -> int:
         return 2
     problems: list[str] = []
     scans = {}
-    check, checkout = checkout_of_this_tool(problems)
+    check, checkout = checkout_of_this_tool(problems, companion=args.companion)
 
     label = "privacy report"
     privacy = read(label, args.privacy_report, PRIVACY_SCHEMA, problems)
@@ -452,11 +465,11 @@ def main() -> int:
                 problems.append(f"payload: the two reports name other bytes for {name}")
         if not common:
             problems.append("payload: the two reports name no file in common")
-        names = name_rules(check, checkout, problems) if checkout is not None else None
+        names = name_rules(check, checkout, args.target, problems) if checkout is not None else None
         if names is not None:
             unknown = [target for target in args.target if target not in names.rules]
             if unknown:
-                problems.append(f"pins: release/{check.PINS_FILE.name} has no name rule for the target {', '.join(unknown)}")
+                problems.append(f"pins: {checkout.pins_label} has no name rule for the target {', '.join(unknown)}")
             elif args.version is None:
                 problems.append("payload: --version is required: the file names of every target are held to the release's version")
             else:
@@ -470,6 +483,8 @@ def main() -> int:
                     else:
                         payloads[homes[0]].append({"name": name, "bytes": privacy_rows[name][0], "sha256": privacy_rows[name][1]})
                 for target in args.target:
+                    if args.companion and len(payloads[target]) != len(check.COMPANION_SUFFIXES):
+                        problems.append("payload: companion requires exactly three files for one platform")
                     if not payloads[target]:
                         problems.append(f"payload: no file is a file of the target {target}")
 
@@ -481,7 +496,8 @@ def main() -> int:
     # All or nothing: every receipt of the call, or none of them.
     written, lines = [], []
     for target, path in zip(args.target, args.receipt):
-        raw = (json.dumps({"schema": SCHEMA, "target": target, "payload": payloads[target], **scans},
+        identity = check.receipt_target(target, args.companion)
+        raw = (json.dumps({"schema": SCHEMA, "target": identity, "payload": payloads[target], **scans},
                           indent=2, sort_keys=True) + "\n").encode()
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -494,7 +510,7 @@ def main() -> int:
             stream.write(raw)
         written.append(path)
         lines.append("UPLOAD-RECEIPT WRITTEN target=%s files=%d receipt_sha256=%s" % (
-            target, len(payloads[target]), hashlib.sha256(raw).hexdigest()))
+            identity, len(payloads[target]), hashlib.sha256(raw).hexdigest()))
     print("\n".join(lines))
     return 0
 

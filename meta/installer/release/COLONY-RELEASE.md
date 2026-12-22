@@ -45,7 +45,7 @@ candidate came from. Release requires the private owner checks below.
 
 ```bash
 gh run view "${RUN:?}" --attempt "${ATTEMPT:?}" --repo "$repo"
-targets=(linux-x86_64) # Add macos-arm64 here only with its own reviewed scan pins.
+targets=(linux-x86_64 macos-arm64) # Use only the platforms selected by the release owner.
 common=(--sha "$sha" --ref "$REF" --run-id "$RUN" --attempt "$ATTEMPT")
 for target in "${targets[@]}"; do
   dir="$work/$target"
@@ -75,8 +75,18 @@ platform, run the body separately for each. Use the existing
 [scan procedure](../../../connect/release/CONNECT-CANDIDATE.md#scan-the-release-payload-for-private-text)
 to resolve findings. Keep all inputs, reports, receipts and logs private.
 
-The [committed pins](../../../connect/release/upload-receipt-pins.json)
-govern each target. A missing pin blocks that target. Have the owner land
+The [companion pins](../../../connect/release/colony/upload-receipt-pins.json)
+govern each target. The writer and checker both require `--companion` for
+this release. The receipt identifies the platform as `colony-linux-x86_64`
+or `colony-macos-arm64`. A standalone Connect receipt cannot authorize this
+download, even if the same operator scanned both products.
+
+Derive the withheld member list from the companion's actual inputs for each
+platform. The packager's committed empty list applies only after verifying
+that the selected inputs omit no private members. Record the reviewed
+digests of the name list, its generated rules, the withheld list, both
+detector builds and their corresponding default rules. Keep the underlying
+inputs private. A missing pin blocks that target. Have the owner land
 the correct reviewed pins before selecting the release commit. Never borrow
 another target's pins. Scan the exact three files listed below for each
 target. Each target gets one compact receipt. Receipts expire within 24
@@ -98,11 +108,11 @@ for target in "${targets[@]}"; do
   python3 -IB connect/scripts/connect-candidate.py credential-scan \
     --gitleaks-pinned "${PINNED:?}" --gitleaks-current "${CURRENT:?}" \
     --output "$private/credential" "${files[@]}"
-  python3 -IB connect/scripts/release-upload-receipt-write.py \
+  python3 -IB connect/scripts/release-upload-receipt-write.py --companion \
     --privacy-report "$private/privacy/report.json" \
     --credential-report "$private/credential/report.json" \
     --version "$VERSION" --target "$target" --receipt "$private/receipt.json"
-  python3 -IB connect/scripts/release-upload-receipt-check.py \
+  python3 -IB connect/scripts/release-upload-receipt-check.py --companion \
     --target "$target" --receipt "$private/receipt.json" \
     --release-commit "$sha" --version "$VERSION" "${files[@]}"
 done

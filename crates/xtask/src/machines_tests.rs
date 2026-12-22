@@ -2761,7 +2761,14 @@ fn meerkat_rotation_witness_tlc_controls() {
     fs::write(dir.path().join("exclusivity.tla"), &companion).expect("companion");
     fs::write(dir.path().join("exclusivity-ci.cfg"), &config).expect("config");
     let budget = TlcRunBudget::resolve(Some(4), Some(180)).expect("budget");
-    let positive = run_meerkat_rotation_witness(dir.path(), &projection, budget);
+    let positive = run_meerkat_rotation_witness(
+        dir.path(),
+        &projection,
+        TlcRunBudget {
+            cap: MEERKAT_ROTATION_WITNESS_CAP,
+            ..budget
+        },
+    );
     assert!(
         positive.result.is_ok(),
         "{}\n{:?}",

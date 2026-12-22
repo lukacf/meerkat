@@ -142,6 +142,53 @@ ExclusivityNext ==
 }
 
 #[test]
+fn deep_session_llm_profiles_retain_the_same_checked_calls_and_delta_binders() {
+    let mut components = schema();
+    let explicit = rendered(&components).verification;
+    components
+        .tlc_model
+        .as_mut()
+        .expect("profile")
+        .deep
+        .named_values
+        .retain(|ty, _| ty.as_str() != "SessionToolVisibilityDelta");
+    let automatic = rendered(&components).verification;
+    for (model, count) in [(&explicit.model, 3), (&automatic.model, 2)] {
+        let domain = model
+            .lines()
+            .find(|line| line.starts_with("SessionToolVisibilityDeltaValuesDeep == "))
+            .expect("Deep delta domain");
+        assert_eq!(domain.matches("revision_bumped |->").count(), count);
+    }
+
+    let cfg = explicit.exclusivity_deep_cfg;
+    assert_eq!(cfg, automatic.exclusivity_deep_cfg);
+    assert!(cfg.contains("SPECIFICATION ExclusivitySpec\n"));
+    assert!(cfg.contains("  NoAmbiguousTransition\n"));
+    assert!(cfg.contains("  DeepStateConstraint\n"));
+    assert!(
+        cfg.contains("SessionToolVisibilityDeltaValues <- SessionToolVisibilityDeltaValuesDeep")
+    );
+
+    let checked = witness(&explicit.exclusivity_model);
+    assert!(checked == witness(&automatic.exclusivity_model));
+    let (_, next) = checked.split_once("\nExclusivityNext ==\n").expect("next");
+    let binder = r"\E tool_visibility_delta \in SessionToolVisibilityDeltaValues : ";
+    assert_eq!(next.matches(binder).count(), CHANGES.len());
+    for (step, action) in CHANGES {
+        let call = format!("Checked_{action}(");
+        let (prefix, args) = next
+            .lines()
+            .find_map(|line| line.split_once(&call))
+            .unwrap_or_else(|| panic!("missing {action}"));
+        assert!(prefix.contains(&format!("model_step_count = {step} ")));
+        assert!(prefix.contains(binder), "{action}");
+        assert!(args.contains("tool_visibility_delta"), "{action}");
+        assert!(args.contains(&format!("{action} postcondition")));
+    }
+}
+
+#[test]
 fn deep_session_llm_tlc_controls() {
     if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
         return;

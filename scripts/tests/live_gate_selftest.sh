@@ -267,6 +267,36 @@ done <<'LINES'
         let live_slot = host.slot();
 LINES
 
+# The Console retires active mob members. Exercise both sides of the
+# change from the old boolean to typed retirement results.
+meta_src=meta/crates/meerkat-meta/src
+expect_line 1 "removing the Console retirement flag classified live" \
+  retire-flag "$meta_src/console_aggregator/mod.rs" '        Ok(live_retired_any)' removed
+expect_line 1 "a member retirement call classified live" \
+  retire-call "$meta_src/console_aggregator/mod.rs" '    retirement::retire_live_member(handle, id)'
+expect_line 1 "a member retirement declaration classified live" \
+  retire-decl "$meta_src/console_aggregator/retirement.rs" 'pub(crate) async fn retire_live_member('
+expect_line 1 "a member retirement import classified live" \
+  retire-import "$meta_src/http_console.rs" 'use crate::console_aggregator::retirement::{RetireOutcome, retire_live_member};'
+expect_line 1 "a member retirement error classified live" \
+  retire-error "$meta_src/http_console.rs" '    Err(err) => live_retire_error(id, &err),'
+expect_line 1 "the Console retirement route test classified live" \
+  retire-test "$meta_src/http_console/tests/retirement.rs" \
+  'async fn console_retire_keeps_typed_live_errors_through_every_console_route()'
+
+# Keep Live references beside those names, including removed lines,
+# other identifiers, runfile names and the same spelling in other files.
+expect_line 0 "retirement hid a Live argument" \
+  retire-live "$meta_src/http_console.rs" '    live_retire_error(id, &live_session.error)'
+expect_line 0 "retirement hid a removed Live type" \
+  retire-removed "$meta_src/console_aggregator/retirement.rs" 'fn retire_live_member(id: LiveChannelId) {}' removed
+expect_line 0 "retirement hid a longer name" \
+  retire-longer "$meta_src/http_console.rs" '    retire_live_member_channel(id);'
+expect_line 0 "retirement hid a runfile" \
+  retire-runfile "$meta_src/http_console.rs" '    include_bytes!("retire_live_member");'
+expect_line 0 "retirement hid a name outside its module" \
+  retire-elsewhere "$meta_src/voice.rs" '    retire_live_member(id);'
+
 # A scenario runs the harness's artifact runner and its test, each with the
 # libraries it links, built as dependencies. A file that is compiled only
 # into its own package's tests is in neither program, so the names on its

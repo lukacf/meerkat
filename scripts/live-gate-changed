@@ -65,18 +65,33 @@ live_content_pattern='live_|Live[A-Z]|gpt_live|GptLive|realtime|Realtime'
 # holds it, so that taking one out leaves the rest of the line as it was.
 order_slot_names='[A-Za-z0-9_]*(live_slot|WorkOrderLiveSlot)[A-Za-z0-9_]*'
 
+# In these Console modules "live" distinguishes an active mob member
+# from a registered identity. Only discount those exact retirement names
+# where they are used. Keep quoted paths and any adjacent Live input.
+filter_names() {
+  local names
+  case "$1" in
+    crates/meerkat-workgraph/*) sed -E "s/${order_slot_names}//g"; return ;;
+    meta/crates/meerkat-meta/src/console_aggregator/mod.rs)
+      names='live_retired_any|retire_live_member' ;;
+    meta/crates/meerkat-meta/src/console_aggregator/retirement.rs)
+      names='retire_live_member' ;;
+    meta/crates/meerkat-meta/src/http_console.rs)
+      names='retire_live_member|live_retire_error' ;;
+    meta/crates/meerkat-meta/src/http_console/tests/retirement.rs)
+      names='console_retire_keeps_typed_live_errors_through_every_console_route' ;;
+    *) cat; return ;;
+  esac
+  sed -E '/"/!s/(^[+-]|[[:space:]:,(])('"$names"')([[:space:](),;}]|$)/\1_\3/g'
+}
+
 # The changed lines of one path as the content rule reads them. The whole
 # diff is read before matching (grep -q under pipefail would end the pipe
 # early and report git's SIGPIPE as "no match").
 changed_lines() {
   local path="$1"
-  if [[ "$path" == crates/meerkat-workgraph/* ]]; then
-    git diff --unified=0 "$merge_base" "$head" -- "$path" \
-      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' | sed -E "s/${order_slot_names}//g"
-  else
-    git diff --unified=0 "$merge_base" "$head" -- "$path" \
-      | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) '
-  fi
+  git diff --unified=0 "$merge_base" "$head" -- "$path" \
+    | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' | filter_names "$path"
 }
 
 # Every hit in the diff's order: "path <file>" by the path rule, "name <file>"

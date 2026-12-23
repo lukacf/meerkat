@@ -16532,6 +16532,14 @@ svg[data-svg=fit],
 .meta-action-error {
   color: var(--crit-ink);
 }
+.meta-retirement-notice > span {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+}
+.meta-retirement-notice > span > span {
+  display: block;
+}
 .meta-action-error > button,
 .meta-update-notice > button {
   position: sticky;

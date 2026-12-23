@@ -70728,6 +70728,52 @@ function accessSaveNotice(failure2, edit) {
   }
 }
 
+// console/src/lib/retirement.ts
+function retirementFailure(error48, identity2, door) {
+  const rpc2 = error48?.rpcError;
+  if (rpc2?.code !== -32e3) return null;
+  const base = { identity: identity2, door, observation: null };
+  switch (rpc2.data?.kind) {
+    case "mob_retirement_admission_pending":
+      return rpc2.data.authority_retained === false ? { ...base, kind: "unconfirmed", message: "The gateway didn\u2019t confirm whether it accepted the retirement request." } : null;
+    case "mob_retirement_in_progress":
+      return rpc2.data.authority_retained === true ? { ...base, kind: "in_progress", message: "The gateway accepted the retirement request. Teardown was still in progress when it replied." } : null;
+    case "mob_retirement_stuck":
+      return rpc2.data.authority_retained === true ? { ...base, kind: "stuck", message: "The gateway reported a stuck retirement. Check the agent before taking further action." } : null;
+    case "identity_wake_retryable":
+      return "The gateway refused to release ".concat(identity2, ". Wait for the agent to become idle before trying again.");
+    default:
+      return null;
+  }
+}
+function retirementCleanupWarning(result, identity2) {
+  const warning = result?.cleanup_warning;
+  if (!warning) return null;
+  const detail = typeof warning.message === "string" ? warning.message.trim() : "";
+  return {
+    kind: "cleanup_warning",
+    identity: identity2,
+    message: "The retire request succeeded, but cleanup needs attention.".concat(detail ? " " + detail : "")
+  };
+}
+function retirementObservation(result, identity2) {
+  const record15 = result;
+  const owner = typeof record15?.identity === "object" ? record15.identity : record15;
+  if (owner?.identity === identity2) {
+    switch (owner.retirement_settlement) {
+      case "in_progress":
+        return { settlement: "in_progress", message: "The last check found retirement in progress." };
+      case "stuck":
+        return { settlement: "stuck", message: "The last check found retirement stuck. Investigate before trying again." };
+    }
+    const observed = owner.health ?? owner.state;
+    if (typeof observed === "string" && observed.trim()) {
+      return { message: "The last check reported \u201C".concat(observed.trim(), "\u201D for the agent. Completion is unconfirmed.") };
+    }
+  }
+  return { message: "The last check couldn\u2019t confirm the agent\u2019s state." };
+}
+
 // console/src/lib/agent-status.ts
 function distinctAgentGroup(role, group, section) {
   const stem = (value) => value.trim().toLowerCase().replace(/s$/, "");
@@ -74481,41 +74527,36 @@ function topologyWiringRoles(capabilities) {
 // console/src/panels/ConsoleNotices.tsx
 var import_react71 = __toESM(require("react"));
 var import_jsx_runtime99 = require("react/jsx-runtime");
-function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
+function ConsoleNotices({ error: error48, panelErrors, update, dismiss, retirement, checkRetirement, dismissRetirement }) {
   const stack = import_react71.default.useRef(null);
-  const previous3 = import_react71.default.useRef(null);
   import_react71.default.useLayoutEffect(() => {
-    if (error48 && stack.current) stack.current.scrollTop = 0;
-  }, [error48]);
-  if (!error48 && !update && !panelErrors.length) return null;
+    if ((error48 || retirement) && stack.current) stack.current.scrollTop = 0;
+  }, [error48, retirement]);
+  const stuck = retirement && retirement.kind !== "cleanup_warning" && (retirement.observation?.settlement ?? retirement.kind) === "stuck";
+  if (!error48 && !retirement && !update && !panelErrors.length) return null;
   return /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)("div", { ref: stack, className: "meta-notices", children: [
     error48 && /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)("div", { className: "meta-action-error", "data-testid": "console-action-error", role: "alert", children: [
       /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("span", { children: error48 }),
-      /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(
-        IconButton,
-        {
-          label: "Dismiss error",
-          glyph: "close",
-          "data-testid": "console-action-error-dismiss",
-          onFocus: (event) => {
-            const from = event.relatedTarget;
-            previous3.current = from instanceof HTMLElement ? from : null;
-          },
-          onClick: (event) => {
-            const button = event.currentTarget;
-            const shell = button.closest(".meta-shell");
-            const from = previous3.current;
-            dismiss();
-            if (button === button.ownerDocument.activeElement) {
-              if (from && shell?.contains(from) && !from.closest("[inert]")) from.focus({ preventScroll: true });
-              if (button === button.ownerDocument.activeElement) {
-                shell?.querySelector('.shell[data-drawer="sidebar"] .sidebar, .shell[data-drawer="rail"] .rail, main:not([inert])')?.focus({ preventScroll: true });
-              }
-            }
-          }
-        }
-      )
+      /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(DismissNotice, { label: "Dismiss error", testId: "console-action-error-dismiss", dismiss })
     ] }),
+    retirement && /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)(
+      "div",
+      {
+        className: "meta-retirement-notice ".concat(stuck ? "meta-action-error" : "meta-update-notice"),
+        "data-testid": "console-retirement-notice",
+        role: stuck ? "alert" : "status",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("strong", { children: retirement.identity }),
+            " \xB7 ",
+            retirement.message,
+            retirement.kind !== "cleanup_warning" && /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("span", { children: retirement.observation?.message ?? "Checking agent status\u2026" })
+          ] }),
+          retirement.kind !== "cleanup_warning" && /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", disabled: !retirement.observation, onClick: checkRetirement, children: "Check status" }),
+          /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(DismissNotice, { label: "Dismiss retirement notice", testId: "console-retirement-dismiss", dismiss: dismissRetirement })
+        ]
+      }
+    ),
     panelErrors.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("div", { className: "meta-action-error", role: "alert", children: /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)("span", { children: [
       "Custom panels could not load: ",
       panelErrors.join("; ")
@@ -74525,6 +74566,33 @@ function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
       /* @__PURE__ */ (0, import_jsx_runtime99.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", onClick: () => window.location.reload(), children: "Reload" })
     ] })
   ] });
+}
+function DismissNotice({ label: label2, testId, dismiss }) {
+  const previous3 = import_react71.default.useRef(null);
+  return /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(
+    IconButton,
+    {
+      label: label2,
+      glyph: "close",
+      "data-testid": testId,
+      onFocus: (event) => {
+        const from = event.relatedTarget;
+        previous3.current = from instanceof HTMLElement ? from : null;
+      },
+      onClick: (event) => {
+        const button = event.currentTarget;
+        const shell = button.closest(".meta-shell");
+        const from = previous3.current;
+        dismiss();
+        if (button === button.ownerDocument.activeElement) {
+          if (from && shell?.contains(from) && !from.closest("[inert]")) from.focus({ preventScroll: true });
+          if (button === button.ownerDocument.activeElement) {
+            shell?.querySelector('.shell[data-drawer="sidebar"] .sidebar, .shell[data-drawer="rail"] .rail, main:not([inert])')?.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
+  );
 }
 
 // console/src/panels/workbench-layout.tsx
@@ -125189,7 +125257,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9561577a98c9".trim() : "";
+  const named = true ? "5d9e92ed5bdf".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {
@@ -128827,6 +128895,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const [loadingHistory, setLoadingHistory] = import_react161.default.useState({});
   const [error48, setError] = import_react161.default.useState(null);
   const [actionError, setActionError] = import_react161.default.useState("");
+  const [retirement, setRetirement] = import_react161.default.useState(null);
   const [runStopNotices, setRunStopNotices] = import_react161.default.useState({});
   const [sideChatsOffered, setSideChatsOffered] = import_react161.default.useState(false);
   const [sideChatNotices, setSideChatNotices] = import_react161.default.useState({});
@@ -132763,20 +132832,57 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       setActionError(errorMessage(error49));
     }
   }
+  async function checkRetirement(notice) {
+    if (notice.kind === "cleanup_warning") return;
+    const checking = { ...notice, observation: null };
+    setRetirement(checking);
+    const { identity: identity2, door } = notice;
+    const currentDoor = memberDoorForRequest(identity2);
+    const result = currentDoor.mobId === door.mobId && currentDoor.identity === door.identity ? inspectIdentityViaHeadless(identity2, AUTOMATIC).catch(() => null) : null;
+    void loadExperience().catch(() => {
+    });
+    const observation2 = retirementObservation(await result, identity2);
+    setRetirement((current) => current === checking ? { ...checking, observation: observation2 } : current);
+  }
+  async function retireIdentity(identity2) {
+    const door = memberDoorForRequest(identity2);
+    try {
+      const result = await executeHeadlessCommand(
+        CONSOLE_COMMAND_NAMES2.retireIdentity,
+        identityWorkbenchTarget(identity2, "chat"),
+        { identity: identity2 }
+      );
+      setActionError("");
+      setRetirement(retirementCleanupWarning(result, identity2));
+      return true;
+    } catch (error49) {
+      const outcome = retirementFailure(error49, identity2, door);
+      if (outcome && typeof outcome !== "string") {
+        setActionError("");
+        void checkRetirement(outcome);
+      } else {
+        setRetirement(null);
+        setActionError(typeof outcome === "string" ? outcome : errorMessage(error49));
+      }
+      return false;
+    }
+  }
   async function onLifecycleAction(identity2, method) {
     if (consoleReadOnly) return;
-    const command = method === "meta/retire" ? CONSOLE_COMMAND_NAMES2.retireIdentity : method === "meta/respawn" ? CONSOLE_COMMAND_NAMES2.respawnIdentity : CONSOLE_COMMAND_NAMES2.resetIdentity;
-    try {
-      await executeHeadlessCommand(command, identityWorkbenchTarget(identity2, "chat"), {
-        identity: identity2
-      });
-      setActionError("");
-    } catch (lifecycleError) {
-      setActionError(errorMessage(lifecycleError));
-      return;
+    if (method === "meta/retire") {
+      if (!await retireIdentity(identity2)) return;
+    } else {
+      const command = method === "meta/respawn" ? CONSOLE_COMMAND_NAMES2.respawnIdentity : CONSOLE_COMMAND_NAMES2.resetIdentity;
+      try {
+        await executeHeadlessCommand(command, identityWorkbenchTarget(identity2, "chat"), { identity: identity2 });
+        setActionError("");
+      } catch (error49) {
+        setActionError(errorMessage(error49));
+        return;
+      }
     }
-    const nextAgents = await loadExperience();
-    if (method !== "meta/retire") return;
+    const nextAgents = await loadExperience().catch(() => null);
+    if (!nextAgents || method !== "meta/retire") return;
     if (nextAgents.some(
       (agent) => agent.identity === identity2 || agent.member_id === identity2
     ))
@@ -132847,18 +132953,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
   }
   async function onCloseSideChat(panelId, identity2) {
-    if (consoleReadOnly) return;
-    try {
-      await executeHeadlessCommand(
-        CONSOLE_COMMAND_NAMES2.retireIdentity,
-        identityWorkbenchTarget(identity2, "chat"),
-        { identity: identity2 }
-      );
-      setActionError("");
-    } catch (closeError) {
-      setActionError(errorMessage(closeError));
-      return;
-    }
+    if (consoleReadOnly || !await retireIdentity(identity2)) return;
     dock.closePanel(panelId);
     setSideChatNotices((current) => {
       if (!(identity2 in current)) return current;
@@ -134330,6 +134425,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           {
             panelErrors: panelState.errors,
             error: actionError,
+            retirement,
+            checkRetirement: () => {
+              if (retirement) void checkRetirement(retirement);
+            },
+            dismissRetirement: () => setRetirement(null),
             update: bundleIsStale ? bundleNotice : null,
             dismiss: () => setActionError("")
           }

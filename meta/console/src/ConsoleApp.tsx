@@ -128,6 +128,7 @@ import {
   type TimelineDerivation,
 } from "./lib/adapters";
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
+import { retirementCleanupWarning, retirementFailure, retirementObservation, type RetirementNotice } from "./lib/retirement";
 import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
 import { createCompletionCheck, createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
@@ -1842,6 +1843,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // Recoverable per-action failures (e.g. an access-denied send). Rendered
   // as a dismissible banner inside the shell — never the fatal error screen.
   const [actionError, setActionError] = React.useState("");
+  const [retirement, setRetirement] = React.useState<RetirementNotice | null>(null);
   // Last run-stop receipt summary per identity (shown in the chat header).
   const [runStopNotices, setRunStopNotices] = React.useState<Record<string, string>>({});
   // Side chats: whether this gateway offers `meta/fork_member`, the notice
@@ -7181,31 +7183,68 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // LIFECYCLE ACTIONS
   // =========================================================================
 
+  async function checkRetirement(notice: RetirementNotice) {
+    if (notice.kind === "cleanup_warning") return;
+    const checking = { ...notice, observation: null };
+    setRetirement(checking);
+    // Refresh the roster independently. Only inspect the original member,
+    // even if its row has disappeared or the team has gone to sleep.
+    const { identity, door } = notice;
+    const currentDoor = memberDoorForRequest(identity);
+    const result = currentDoor.mobId === door.mobId && currentDoor.identity === door.identity
+      ? inspectIdentityViaHeadless(identity, AUTOMATIC).catch(() => null)
+      : null;
+    void loadExperience().catch(() => {});
+    const observation = retirementObservation(await result, identity);
+    // A delayed read cannot restore a dismissed notice or replace a newer one.
+    setRetirement(current => current === checking ? { ...checking, observation } : current);
+  }
+
+  // Both Retire and Close side chat wait for a successful command response
+  // before navigating away. Checking an uncertain outcome only issues reads.
+  async function retireIdentity(identity: string): Promise<boolean> {
+    const door = memberDoorForRequest(identity);
+    try {
+      const result = await executeHeadlessCommand(
+        CONSOLE_COMMAND_NAMES.retireIdentity,
+        identityWorkbenchTarget(identity, "chat"),
+        { identity },
+      );
+      setActionError("");
+      setRetirement(retirementCleanupWarning(result, identity));
+      return true;
+    } catch (error) {
+      const outcome = retirementFailure(error, identity, door);
+      if (outcome && typeof outcome !== "string") {
+        setActionError("");
+        void checkRetirement(outcome);
+      } else {
+        setRetirement(null);
+        setActionError(typeof outcome === "string" ? outcome : errorMessage(error));
+      }
+      return false;
+    }
+  }
+
   async function onLifecycleAction(
     identity: string,
     method: "meta/retire" | "meta/respawn" | "meta/reset",
   ) {
     if (consoleReadOnly) return;
-    const command =
-      method === "meta/retire"
-        ? CONSOLE_COMMAND_NAMES.retireIdentity
-        : method === "meta/respawn"
-          ? CONSOLE_COMMAND_NAMES.respawnIdentity
-          : CONSOLE_COMMAND_NAMES.resetIdentity;
-    try {
-      await executeHeadlessCommand(command, identityWorkbenchTarget(identity, "chat"), {
-        identity,
-      });
-      setActionError("");
-    } catch (lifecycleError) {
-      // Capability/grant gates and RPC failures surface in the action-error
-      // banner instead of escaping as an unhandled rejection (the callers all
-      // `void` this promise).
-      setActionError(errorMessage(lifecycleError));
-      return;
+    if (method === "meta/retire") {
+      if (!await retireIdentity(identity)) return;
+    } else {
+      const command = method === "meta/respawn" ? CONSOLE_COMMAND_NAMES.respawnIdentity : CONSOLE_COMMAND_NAMES.resetIdentity;
+      try {
+        await executeHeadlessCommand(command, identityWorkbenchTarget(identity, "chat"), { identity });
+        setActionError("");
+      } catch (error) {
+        setActionError(errorMessage(error));
+        return;
+      }
     }
-    const nextAgents = await loadExperience();
-    if (method !== "meta/retire") return;
+    const nextAgents = await loadExperience().catch(() => null);
+    if (!nextAgents || method !== "meta/retire") return;
     if (
       nextAgents.some(
         (agent) => agent.identity === identity || agent.member_id === identity,
@@ -7293,18 +7332,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   /// Close a side chat: retire its member and close its pane. The source
   /// agent is not touched.
   async function onCloseSideChat(panelId: string, identity: string) {
-    if (consoleReadOnly) return;
-    try {
-      await executeHeadlessCommand(
-        CONSOLE_COMMAND_NAMES.retireIdentity,
-        identityWorkbenchTarget(identity, "chat"),
-        { identity },
-      );
-      setActionError("");
-    } catch (closeError) {
-      setActionError(errorMessage(closeError));
-      return;
-    }
+    if (consoleReadOnly || !await retireIdentity(identity)) return;
     dock.closePanel(panelId);
     setSideChatNotices((current) => {
       if (!(identity in current)) return current;
@@ -9139,6 +9167,9 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       <ConsoleNotices
         panelErrors={panelState.errors}
         error={actionError}
+        retirement={retirement}
+        checkRetirement={() => { if (retirement) void checkRetirement(retirement); }}
+        dismissRetirement={() => setRetirement(null)}
         update={bundleIsStale ? bundleNotice : null}
         dismiss={() => setActionError("")}
       />

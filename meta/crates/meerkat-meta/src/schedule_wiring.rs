@@ -575,6 +575,49 @@ impl SourceRunners for ScheduleSourceRunners {
     }
 }
 
+/// A launch without the steward must leave its timers dormant, including
+/// those created before the host label existed. Other host runnables may
+/// still be registered. An enabled steward maintains its own cadence in
+/// [`ensure_steward_dream_schedule`].
+pub(crate) async fn pause_absent_steward(
+    service: &ScheduleService,
+    host: Option<&dyn ScheduleRunnableHost>,
+) -> Result<(), String> {
+    let name =
+        HostRunnableName::parse(STEWARD_DREAM_RUNNABLE).map_err(|error| error.to_string())?;
+    if host.is_some_and(|host| host.probe_runnable(&name) == meerkat::RunnableProbe::Registered) {
+        return Ok(());
+    }
+
+    // A damaged neighbour must not keep a healthy dream timer running.
+    let (schedules, unreadable) = service
+        .list_with_row_faults()
+        .await
+        .map_err(|error| format!("list schedules: {error}"))?;
+    let mut failed = None;
+    for schedule in schedules
+        .into_iter()
+        .filter(crate::console_schedules::is_steward_schedule)
+    {
+        if let Err(error) = service
+            .selected_by_target(&schedule)
+            .pause_for_target()
+            .await
+        {
+            failed.get_or_insert_with(|| {
+                format!(
+                    "pause steward dream schedule {}: {error}",
+                    schedule.schedule_id
+                )
+            });
+        }
+    }
+    if !unreadable.is_empty() {
+        failed.get_or_insert_with(|| format!("{} unreadable schedule rows", unreadable.len()));
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 /// Keep the one durable schedule that drives the steward dream runnable at
 /// `cadence`. The host's own schedule names the reserved host-runnable target
 /// and carries [`STEWARD_DREAM_LABEL`]. Idempotent across boots against the
@@ -605,12 +648,7 @@ pub async fn ensure_steward_dream_schedule(
         .map_err(|error| format!("list schedules: {error}"))?;
     let (mut hosts, mut others): (Vec<Schedule>, Vec<Schedule>) = schedules
         .into_iter()
-        .filter(|schedule| {
-            matches!(
-                &schedule.target,
-                TargetBinding::HostRunnable(binding) if binding.runnable == runnable
-            )
-        })
+        .filter(crate::console_schedules::is_steward_schedule)
         .partition(|schedule| schedule.config.labels.contains_key(STEWARD_DREAM_LABEL));
     hosts.sort_by_cached_key(|schedule| {
         (
@@ -13138,6 +13176,158 @@ schedule = true
 
     fn carries_the_hosts_label(schedule: &meerkat::Schedule) -> bool {
         schedule.config.labels.contains_key(STEWARD_DREAM_LABEL)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disabled_steward_stops_due_work_across_boots_and_reuses_the_timer() {
+        use crate::mob_composition_manifest::CompositionAuthority::{
+            Authoritative, NonAuthoritative,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SCHEDULE_STORE_FILE);
+        let open =
+            || ScheduleService::new(Arc::new(SqliteScheduleStore::open(&path).expect("open")));
+        let now = chrono::Utc::now();
+        let service = open();
+        ensure_steward_dream_schedule(&service, Duration::from_hours(6), now)
+            .await
+            .expect("enable");
+        let [active]: [Schedule; 1] = dream_schedules(&service)
+            .await
+            .try_into()
+            .expect("one dream");
+        drop(service);
+        age_first_occurrence(&path, chrono::Utc::now() - chrono::Duration::seconds(5));
+
+        let candidate = ScheduleLaunch::boot(dir.path(), NonAuthoritative, None).await;
+        assert_eq!(
+            candidate
+                .attached
+                .service
+                .get(&active.schedule_id)
+                .await
+                .expect("read"),
+            active
+        );
+        candidate.shutdown().await;
+
+        let executor = ScheduleLaunch::boot(dir.path(), Authoritative, None).await;
+        assert!(executor.host.is_some());
+        let paused = executor
+            .attached
+            .service
+            .get(&active.schedule_id)
+            .await
+            .expect("retained");
+        assert_eq!(paused.phase, SchedulePhase::Paused);
+        assert!(paused.paused_for_target());
+        executor.shutdown().await;
+
+        let service = open();
+        pause_absent_steward(&service, Some(&HostRunnableRegistry::new()))
+            .await
+            .expect("disable again");
+        assert_eq!(dream_schedules(&service).await, [paused]);
+        let store = service.store();
+        let lease = acquire_test_executor_lease(store.as_ref(), "dream-test").await;
+        let claims = store
+            .claim_due_occurrences(
+                &lease,
+                meerkat::ClaimDueRequest {
+                    owner_id: "dream-test".to_string(),
+                    limit: 8,
+                    lease_duration: chrono::Duration::seconds(60),
+                },
+            )
+            .await
+            .expect("claim scan");
+        store.release_executor_lease(lease).await.expect("release");
+        assert!(
+            claims.transitions.is_empty(),
+            "the due dream must stay paused"
+        );
+        let occurrences = service
+            .list_occurrences(&active.schedule_id)
+            .await
+            .expect("occurrences");
+        assert!(occurrences.iter().any(
+            |row| row.due_at_utc <= chrono::Utc::now() && row.phase == OccurrencePhase::Pending
+        ));
+
+        ensure_steward_dream_schedule(&service, Duration::from_mins(30), now)
+            .await
+            .expect("re-enable");
+        let mut registered = HostRunnableRegistry::new();
+        registered
+            .register(
+                runnable_name(STEWARD_DREAM_RUNNABLE),
+                Arc::new(RecordingRunnable::default()),
+            )
+            .expect("steward");
+        pause_absent_steward(&service, Some(&registered))
+            .await
+            .expect("registered");
+        let [resumed]: [Schedule; 1] = dream_schedules(&service)
+            .await
+            .try_into()
+            .expect("one dream");
+        assert_eq!(resumed.schedule_id, active.schedule_id);
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+        assert!(!resumed.paused_for_target());
+        assert_eq!(dream_interval_seconds(&resumed), 1800);
+    }
+
+    #[tokio::test]
+    async fn disabled_steward_pauses_only_the_reserved_target_including_legacy_and_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = chrono::Utc::now();
+        let (service, _) = seed_sqlite_schedule(dir.path(), now + chrono::Duration::hours(1)).await;
+        let [other]: [Schedule; 1] = service
+            .list()
+            .await
+            .expect("list")
+            .try_into()
+            .expect("one other");
+        let other = service
+            .update(
+                &other.schedule_id,
+                UpdateScheduleRequest {
+                    labels: Some(BTreeMap::from([(
+                        STEWARD_DREAM_LABEL.to_string(),
+                        "1".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("unrelated target with the same label");
+        for labelled in [true, true, false] {
+            seed_dream_schedule(&service, 3600, labelled).await;
+        }
+        let mut registry = HostRunnableRegistry::new();
+        registry
+            .register(
+                runnable_name("watchdog.fixture"),
+                Arc::new(RecordingRunnable::default()),
+            )
+            .expect("another runnable");
+        pause_absent_steward(&service, Some(&registry))
+            .await
+            .expect("disable");
+        let schedules = service.list().await.expect("list");
+        assert_eq!(dream_target_count(&schedules), 3);
+        assert!(
+            schedules
+                .iter()
+                .all(|row| row == &other || row.phase == SchedulePhase::Paused)
+        );
+        ensure_steward_dream_schedule(&service, Duration::from_hours(1), now)
+            .await
+            .expect("enable");
+        let schedules = service.list().await.expect("list");
+        assert_eq!(dream_target_count(&schedules), 1);
+        assert!(schedules.contains(&other));
     }
 
     /// The schedule a start creates on a fresh store carries the host's

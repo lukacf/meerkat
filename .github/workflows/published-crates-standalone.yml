@@ -68,7 +68,10 @@ jobs:
         shard: ["1", "2", "3", "4", "5", "6", "7", "8", isolated]
     env:
       RUSTC_WRAPPER: sccache
-      CARGO_BUILD_JOBS: "4"
+      # The isolated build lost its runner on Dec 22 and 23. On Dec 23
+      # the last sample had 75 MiB available and no free swap. Avoid
+      # overlapping rustc processes on this job alone.
+      CARGO_BUILD_JOBS: ${{ matrix.shard == 'isolated' && '1' || '4' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -159,9 +162,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # A single lib-test compile can fill a 16 GiB runner (see nightly.yml).
+      # Use nightly's memory guard for all four commands that can compile.
+      # Stop any previous cache server so each phase starts its compiler
+      # processes inside its own group. Only the server stop is optional.
       - name: Standalone census, phase 1 of 4 (naive build)
         if: ${{ !cancelled() && matrix.shard == 'isolated' && steps.packaging.outcome == 'success' }}
         run: >-
+          sccache --stop-server >/dev/null 2>&1 || true;
+          bash scripts/run-memory-limited census-naive-build
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
           --partitions 8
@@ -183,6 +192,8 @@ jobs:
       - name: Standalone census, phase 2 of 4 (tests)
         if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
+          sccache --stop-server >/dev/null 2>&1 || true;
+          bash scripts/run-memory-limited census-test
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
           --partitions 8
@@ -204,6 +215,8 @@ jobs:
       - name: Standalone census, phase 3 of 4 (standalone test names)
         if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
+          sccache --stop-server >/dev/null 2>&1 || true;
+          bash scripts/run-memory-limited census-list-standalone
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
           --partitions 8
@@ -225,6 +238,8 @@ jobs:
       - name: Standalone census, phase 4 of 4 (workspace test names, report)
         if: ${{ !cancelled() && matrix.shard == 'isolated' }}
         run: >-
+          sccache --stop-server >/dev/null 2>&1 || true;
+          bash scripts/run-memory-limited census-list-workspace
           python3 scripts/published_crates_standalone_jobs.py run
           --job "${{ matrix.shard }}"
           --partitions 8

@@ -2413,12 +2413,24 @@ class CensusWorkflow(unittest.TestCase):
     def test_no_job_may_fail_and_leave_the_gate_green(self):
         self.assertNotIn("continue-on-error", "\n".join(self.lines()))
 
-    # The words every census step starts the jobs script with.
+    # The jobs script gets the same arguments inside the memory guard.
     RUN = (
         'python3 scripts/published_crates_standalone_jobs.py run --job "${{ matrix.shard }}" '
         '--partitions 8 --isolate "${STANDALONE_CENSUS_ISOLATED}" '
         '--out "${{ runner.temp }}/standalone-census"'
     ).split()
+    STOP_CACHE = "sccache --stop-server >/dev/null 2>&1 || true;"
+
+    def phase_command(self, phase):
+        command = [*self.RUN, "--phase", phase]
+        if phase == pcs.CENSUS_PACKAGING:
+            return command
+        return [*self.STOP_CACHE.split(), "bash", "scripts/run-memory-limited", f"census-{phase}", *command]
+
+    def test_only_the_isolated_build_serializes_compilers(self):
+        jobs = [line.strip() for line in self.lines() if "CARGO_BUILD_JOBS" in line]
+        self.assertEqual(jobs, ["CARGO_BUILD_JOBS: ${{ matrix.shard == 'isolated' && '1' || '4' }}"])
+
     OUT = "${{ runner.temp }}/standalone-census"
     PHASE_IF = "${{ matrix.shard == 'isolated' }}"
     # The naive build: when the packaging step itself passed, whatever the
@@ -2479,15 +2491,14 @@ class CensusWorkflow(unittest.TestCase):
         # A phase's exit status is its step's: nothing forgives it, and the
         # later phases start whatever it was (only a cancelled job stops them).
         self.assertNotIn("continue-on-error", text)
-        self.assertNotIn("|| true", text)
+        self.assertNotIn("|| true", text.replace(self.STOP_CACHE, ""))
         # The packaging starts only when what is before it passed, and the
         # naive build only when the packaging step passed: the one-step
         # census does not build after a failed packaging either.
         self.assertEqual([step["if"] for step in phases],
                          [self.PHASE_IF, self.NAIVE_IF, *[self.LATER_PHASE_IF] * 3])
-        for step in phases:
-            self.assertEqual(step["run"][: len(self.RUN)], self.RUN)
-            self.assertEqual(len(step["run"]), len(self.RUN) + 2, "the jobs script is the step's whole command")
+        for step, phase in zip(phases, pcs.CENSUS_STEPS, strict=True):
+            self.assertEqual(step["run"], self.phase_command(phase))
         # The gate is the one it was: it reads the census job's result.
         self.assertTrue(CENSUS_WORKFLOW.read_text().endswith(self.GATE))
 
@@ -2625,7 +2636,7 @@ class CensusWorkflow(unittest.TestCase):
         self.assertEqual([(step["name"], step["if"], step["run"]) for step in whole],
                          [("Standalone census", f"${{{{ matrix.shard != '{pcj.ISOLATED}' }}}}", self.RUN)])
         for step in started:
-            self.assertEqual(step["run"][: len(self.RUN)], self.RUN, step["name"])
+            self.assertEqual(step["run"].count(self.RUN[1]), 1, step["name"])
         self.assertNotIn("STANDALONE_CENSUS_ARGS", text)
         self.assertNotIn("--shard", text)
         self.assertNotIn("published-crates-standalone-census", text)
@@ -2637,7 +2648,7 @@ class CensusWorkflow(unittest.TestCase):
         # Exactly the census's steps, in its order: the packaging, then the
         # same commands, each once.
         self.assertEqual([steps[index]["run"] for index in phased],
-                         [[*self.RUN, "--phase", phase] for phase in pcs.CENSUS_STEPS])
+                         [self.phase_command(phase) for phase in pcs.CENSUS_STEPS])
         self.assertEqual([steps[index]["name"] for index in phased], [
             "Standalone census, packaging (before phase 1)",
             "Standalone census, phase 1 of 4 (naive build)",

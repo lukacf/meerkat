@@ -2077,6 +2077,14 @@ pub async fn spawn_gateway_schedule_host<B: SessionAgentBuilder + 'static>(
         );
         return (None, tokio::spawn(async {}));
     }
+    // Both gateways can inherit a due dream from a previous launch. Only
+    // the executor may pause it, before the driver can claim an occurrence.
+    if let Err(error) =
+        crate::schedule_wiring::pause_absent_steward(&schedule_service, runnable_host.as_deref())
+            .await
+    {
+        tracing::error!(%error, "failed to reconcile disabled steward schedules");
+    }
     // The firing driver discards its own tick errors upstream, so the claim
     // watchdog is the only thing that turns "everything stays pending
     // forever" into a row-level diagnosis.

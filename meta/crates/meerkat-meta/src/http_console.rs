@@ -82,6 +82,7 @@ use crate::access::{
 use crate::access::{AccessGroup, AccessRule};
 
 use crate::blob_store::{BinaryBlobPayload, BinaryBlobStore, is_valid_blob_id_value};
+use crate::console_aggregator::retirement::{RetireOutcome, active_retirement, retire_live_member};
 use crate::console_aggregator::{
     ConsoleActorKind, ConsoleCursor, ConsoleFrame, ConsoleFrameSourceKind, ConsoleIdentityRecord,
     ConsoleLogError, ConsoleLogResult, ConsoleLogStore, ConsoleMemberScope,
@@ -19523,14 +19524,116 @@ async fn respawn_live_console_member_response(
     }
 }
 
-async fn retire_console_member(
-    handle: &MobHandle,
-    runtime_member_id: &AgentIdentity,
-) -> Result<(), String> {
-    handle
-        .retire(runtime_member_id.clone())
-        .await
-        .map_err(|err| err.to_string())
+/// Project the public retirement facts only. Core's complete structured
+/// payload can include a private session, a nested cause and its own data.
+/// The shared wrappers describe this same operation, unlike a stuck cause.
+fn live_retire_error(id: Value, mut error: &meerkat_mob::MobError) -> Value {
+    use meerkat_mob::MobError;
+
+    while let MobError::SharedRetirementFailure(inner) | MobError::SharedLifecycleFailure(inner) =
+        error
+    {
+        error = inner;
+    }
+    let (kind, message, retryable, retained) = match error {
+        MobError::MemberRetirementAdmissionPending { .. } => (
+            "mob_retirement_admission_pending",
+            "Retirement admission has not been confirmed.",
+            true,
+            false,
+        ),
+        MobError::RetirementInProgress { .. } | MobError::MemberRetirementInProgress { .. } => (
+            "mob_retirement_in_progress",
+            "Retirement was admitted and is still in progress.",
+            true,
+            true,
+        ),
+        MobError::MemberRetirementStuck { .. } => (
+            "mob_retirement_stuck",
+            "Retirement is stuck and requires operator intervention.",
+            false,
+            true,
+        ),
+        _ => return internal_error(id, format!("retire failed: {error}")),
+    };
+    response_value(
+        id,
+        None,
+        Some(JsonRpcError {
+            code: -32000,
+            message: message.to_string(),
+            data: Some(json!({
+                // Console and Core clients respectively use these discriminators.
+                "error": kind, "kind": kind,
+                "retryable": retryable, "authority_retained": retained,
+            })),
+        }),
+    )
+}
+
+fn retire_cleanup_warning(identity: &str) -> Value {
+    json!({
+        "kind": "stale_member_cleanup_failed_after_identity_retire",
+        "identity": identity,
+        "message": "A stale member could not be cleaned up after retirement.",
+    })
+}
+
+async fn aggregate_retire_response(
+    id: Value,
+    identity: &str,
+    canonical_identity: &str,
+    store: Option<&ConsoleEventStore>,
+    result: ConsoleLogResult<RetireOutcome>,
+) -> Value {
+    match result {
+        Ok(RetireOutcome::Unknown) => response_value(
+            id,
+            None,
+            Some(JsonRpcError {
+                code: -32001,
+                message: format!("unknown identity: {identity}"),
+                data: None,
+            }),
+        ),
+        Ok(outcome) => {
+            let mut detail = json!({});
+            if outcome == RetireOutcome::RetiredWithCleanupWarning {
+                detail["cleanup_warning"] = retire_cleanup_warning(canonical_identity);
+            }
+            if let Some(store) = store {
+                store
+                    .record_lifecycle(canonical_identity, "identity_retired", detail.clone())
+                    .await;
+            }
+            detail["identity"] = json!(canonical_identity);
+            response_value(id, Some(detail), None)
+        }
+        Err(err) => {
+            if let Some(mob_error) = err.downcast_ref::<meerkat_mob::MobError>() {
+                return live_retire_error(id, mob_error);
+            }
+            // The shared Console need not expose the runtime's private
+            // session or local name to report a retryable release refusal.
+            if let Some(crate::identity_first::IdentityRuntimeError::IdentityWakeRetryable {
+                ..
+            }) = err.downcast_ref::<crate::identity_first::IdentityRuntimeError>()
+            {
+                return response_value(
+                    id,
+                    None,
+                    Some(JsonRpcError {
+                        code: -32000,
+                        message:
+                            "The live session could not be released. Try again when it is idle."
+                                .to_string(),
+                        data: Some(json!({"kind": "identity_wake_retryable", "retryable": true})),
+                    }),
+                );
+            }
+            internal_error(id, format!("retire failed: {err}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -19583,7 +19686,9 @@ async fn retire_console_member_ids(
     member_ids: Vec<AgentIdentity>,
 ) -> Result<(), String> {
     for member_id in member_ids {
-        retire_console_member(handle, &member_id).await?;
+        retire_live_member(handle, &member_id)
+            .await
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -19853,12 +19958,14 @@ async fn handle_console_aggregator_rpc(
             let Some(aggregator) = &console_aggregator else {
                 return console_aggregator_unavailable(response_id);
             };
-            match Box::pin(aggregator.inspect_identity(identity)).await {
-                Ok(Some(inspection)) => response_value(
-                    response_id,
-                    Some(Box::pin(aggregator.presented_inspection(None, &inspection)).await),
-                    None,
-                ),
+            match Box::pin(aggregator.inspect_identity_with_retirement(None, identity)).await {
+                Ok(Some((inspection, retirement))) => {
+                    let mut body = Box::pin(aggregator.presented_inspection(None, &inspection)).await;
+                    if let Some(retirement) = retirement {
+                        body["identity"]["retirement_settlement"] = json!(retirement);
+                    }
+                    response_value(response_id, Some(body), None)
+                }
                 Ok(None) => response_value(
                     response_id,
                     None,
@@ -19969,21 +20076,10 @@ async fn handle_console_aggregator_rpc(
             let Some(aggregator) = &console_aggregator else {
                 return console_aggregator_unavailable(response_id);
             };
-            match Box::pin(aggregator.retire_identity(identity)).await {
-                Ok(true) => {
-                    response_value(response_id, Some(json!({ "identity": identity })), None)
-                }
-                Ok(false) => response_value(
-                    response_id,
-                    None,
-                    Some(JsonRpcError {
-                        code: -32001,
-                        message: format!("unknown identity: {identity}"),
-                        data: None,
-                    }),
-                ),
-                Err(err) => internal_error(response_id, format!("retire failed: {err}")),
-            }
+            Box::pin(aggregate_retire_response(
+                response_id, identity, identity, None,
+                Box::pin(aggregator.retire_identity_for_console(identity)).await,
+            )).await
         }
         "meta/reset_all" => {
             let Some(_aggregator) = &console_aggregator else {
@@ -21764,17 +21860,20 @@ async fn handle_console_runtime_rpc_with_visibility(
             // The identity is looked for in the mob the request is served
             // for: another mob's identity of the same name is another
             // identity.
-            match Box::pin(aggregator.inspect_identity_of_mob(
+            match Box::pin(aggregator.inspect_identity_with_retirement(
                 governance.served_mob.stored.as_ref(),
                 identity,
             ))
             .await
             {
-                Ok(Some(inspection)) => {
+                Ok(Some((inspection, retirement))) => {
                     let mut answer = Box::pin(aggregator.presented_inspection(
                         governance.served_mob.stored.as_ref(),
                         &inspection,
                     )).await;
+                    if let Some(retirement) = retirement {
+                        answer["identity"]["retirement_settlement"] = json!(retirement);
+                    }
                     name_inspected_member(&mut answer, runtime.mob_id());
                     response_value(response_id, Some(answer), None)
                 }
@@ -22673,8 +22772,8 @@ async fn handle_console_runtime_rpc_with_visibility(
                 }
             }
             if let Some(aggregator) = &console_aggregator {
-                return match Box::pin(aggregator.inspect_identity(identity)).await {
-                    Ok(Some(inspection)) => {
+                return match Box::pin(aggregator.inspect_identity_with_retirement(None, identity)).await {
+                    Ok(Some((inspection, retirement))) => {
                         let phase = if let Some(store) = &console_events {
                             store
                                 .response_phase_for_identity(&inspection.identity.identity)
@@ -22682,10 +22781,13 @@ async fn handle_console_runtime_rpc_with_visibility(
                         } else {
                             None
                         };
-                        let row = console_identity_inspect_json_from_record(
+                        let mut row = console_identity_inspect_json_from_record(
                             &inspection,
                             phase,
                         );
+                        if let Some(retirement) = retirement {
+                            row["retirement_settlement"] = json!(retirement);
+                        }
                         let body = Box::pin(aggregator.presented_identity(&inspection.identity, row)).await;
                         response_value(response_id, Some(body), None)
                     }
@@ -22730,12 +22832,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                 None
             };
             let member = Some(alias.member.agent_identity.clone());
-            let row = console_identity_inspect_json_for_identity(
+            let mut row = console_identity_inspect_json_for_identity(
                 &alias.identity,
                 &alias.member,
                 alias.session_id,
                 phase,
             );
+            if let Some(retirement) = active_retirement(&handle, &alias.member) {
+                row["retirement_settlement"] = json!(retirement);
+            }
             let body = Box::pin(presentation::presented(&handle, member, row)).await;
             response_value(response_id, Some(body), None)
         })
@@ -22813,11 +22918,8 @@ async fn handle_console_runtime_rpc_with_visibility(
                                 .await
                                 .err()
                                 .map(|error| {
-                                    json!({
-                                        "kind": "stale_member_cleanup_failed_after_identity_retire",
-                                        "identity": cleanup_identity.as_str(),
-                                        "message": error,
-                                    })
+                                    tracing::warn!(%error, "stale console member cleanup failed after durable identity retire");
+                                    retire_cleanup_warning(cleanup_identity.as_str())
                                 })
                         },
                     )
@@ -22860,7 +22962,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                             let mid = crate::member_comms_id::mob_member_id(
                                 alias.runtime_member_id.as_str(),
                             );
-                            return match retire_console_member(&handle, &mid).await {
+                            return match retire_live_member(&handle, &mid).await {
                                 Ok(()) => {
                                     if let Some(store) = &console_events {
                                         store
@@ -22877,9 +22979,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                                         None,
                                     )
                                 }
-                                Err(err) => {
-                                    internal_error(response_id, format!("retire failed: {err}"))
-                                }
+                                Err(err) => live_retire_error(response_id, &err),
                             };
                         }
                     }
@@ -22893,34 +22993,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     Ok(None) => identity.to_string(),
                     Err(_) => identity.to_string(),
                 };
-                return match Box::pin(aggregator.retire_identity(identity)).await {
-                    Ok(true) => {
-                        if let Some(store) = &console_events {
-                            store
-                                .record_lifecycle(
-                                    &canonical_identity,
-                                    "identity_retired",
-                                    json!({}),
-                                )
-                                .await;
-                        }
-                        response_value(
-                            response_id,
-                            Some(json!({ "identity": canonical_identity })),
-                            None,
-                        )
-                    }
-                    Ok(false) => response_value(
-                        response_id,
-                        None,
-                        Some(JsonRpcError {
-                            code: -32001,
-                            message: format!("unknown identity: {identity}"),
-                            data: None,
-                        }),
-                    ),
-                    Err(err) => internal_error(response_id, format!("retire failed: {err}")),
-                };
+                return Box::pin(aggregate_retire_response(
+                    response_id, identity, &canonical_identity, console_events.as_ref(),
+                    Box::pin(aggregator.retire_identity_for_console(identity)).await,
+                )).await;
             }
             let live_alias = match lookup_member_alias_with_session(
                 &handle,
@@ -22944,7 +23020,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                 return response_value(response_id, None, Some(err));
             }
             let mid = crate::member_comms_id::mob_member_id(alias.runtime_member_id.as_str());
-            match retire_console_member(&handle, &mid).await {
+            match retire_live_member(&handle, &mid).await {
                 Ok(()) => {
                     if let Some(store) = &console_events {
                         store
@@ -22957,7 +23033,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                         None,
                     )
                 }
-                Err(err) => internal_error(response_id, format!("retire failed: {err}")),
+                Err(err) => live_retire_error(response_id, &err),
             }
         })
         .await,
@@ -24354,7 +24430,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             // Parity with the SDK dispatcher and the identity-named console
             // paths: a completed-disposal cleanup miss reads as retired.
-            match retire_console_member(
+            match retire_live_member(
                 &runtime.handle(),
                 &crate::member_comms_id::mob_member_id(&member_id),
             )
@@ -26051,7 +26127,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     // society, or one no check covered. The answer says
                     // whether it is gone.
                     if let Some(member_id) = error.seated_child_to_retire() {
-                        let retired = match retire_console_member(&runtime.handle(), member_id).await
+                        let retired = match retire_live_member(&runtime.handle(), member_id).await
                         {
                             Ok(()) => true,
                             Err(retire_error) => {
@@ -27807,7 +27883,7 @@ async fn reset_all_live_console_agents(
         for (mob_id, identity) in delegate_members {
             match Box::pin(state.handle_for(&MobId::from(mob_id.as_str()))).await {
                 Ok(handle) => {
-                    match retire_console_member(
+                    match retire_live_member(
                         &handle,
                         &crate::member_comms_id::mob_member_id(identity.as_str()),
                     )
@@ -27824,7 +27900,7 @@ async fn reset_all_live_console_agents(
                         Err(err) => failures.push(json!({
                             "identity": identity,
                             "mob_id": mob_id,
-                            "error": err,
+                            "error": err.to_string(),
                         })),
                     }
                 }
@@ -28126,7 +28202,7 @@ async fn reset_all_live_console_agents(
         } else {
             // A live-only member nobody declared: neither registered nor in the
             // baseline. It has no durable owner to reset to, so it is retired.
-            match retire_console_member(
+            match retire_live_member(
                 &handle,
                 &crate::member_comms_id::mob_member_id(runtime_member_id),
             )
@@ -28147,7 +28223,7 @@ async fn reset_all_live_console_agents(
                 }
                 Err(err) => failures.push(json!({
                     "identity": identity,
-                    "error": err,
+                    "error": err.to_string(),
                 })),
             }
         }
@@ -30284,6 +30360,7 @@ mod tests {
     mod memory_guard_store;
     mod purge;
     mod refusal_form;
+    mod retirement;
 
     /// §10.3 fail-closed panel guard. Operator-scope rows are cross-mob
     /// personal facts, so they need their OWN grant: folding the operator

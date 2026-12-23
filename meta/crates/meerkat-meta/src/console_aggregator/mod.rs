@@ -54,6 +54,7 @@ mod retention;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod retention_tests;
+pub(crate) mod retirement;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
@@ -3275,6 +3276,25 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         identity: &str,
     ) -> ConsoleLogResult<Option<ConsoleIdentityInspection>> {
+        Ok(
+            Box::pin(self.inspect_identity_with_retirement(mob, identity))
+                .await?
+                .map(|(inspection, _)| inspection),
+        )
+    }
+
+    /// Observe the very member authorized by this lookup, on its own mob.
+    /// A declared identity releases its materialization separately.
+    pub(crate) async fn inspect_identity_with_retirement(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        identity: &str,
+    ) -> ConsoleLogResult<
+        Option<(
+            ConsoleIdentityInspection,
+            Option<retirement::ActiveRetirement>,
+        )>,
+    > {
         let mob = self.mob_of_a_lookup(mob);
         let mob = mob.as_ref();
         let entries = self
@@ -3382,10 +3402,13 @@ impl MetaConsoleAggregator {
                     false,
                 );
             }
-            return Ok(Some(ConsoleIdentityInspection {
-                peers: record.topology_peers.clone(),
-                identity: record,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    peers: record.topology_peers.clone(),
+                    identity: record,
+                },
+                None,
+            )));
         }
         let mut runtime_id_matches = Vec::new();
         for entry in &entries {
@@ -3477,10 +3500,13 @@ impl MetaConsoleAggregator {
                     false,
                 );
             }
-            return Ok(Some(ConsoleIdentityInspection {
-                peers: record.topology_peers.clone(),
-                identity: record,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    peers: record.topology_peers.clone(),
+                    identity: record,
+                },
+                None,
+            )));
         }
 
         let live_matches = Box::pin(self.resolve_visible_members_of(mob, identity)).await;
@@ -3595,16 +3621,28 @@ impl MetaConsoleAggregator {
                 .iter()
                 .map(|peer| crate::member_comms_id::runtime_alias_str(peer.as_str()).into_owned())
                 .collect();
-            return Ok(Some(ConsoleIdentityInspection {
-                identity: record,
-                peers,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    identity: record,
+                    peers,
+                },
+                retirement::active_retirement(&resolved.handle, &resolved.member),
+            )));
         }
 
         Ok(None)
     }
 
     pub async fn retire_identity(&self, identity: &str) -> ConsoleLogResult<bool> {
+        Ok(Box::pin(self.retire_identity_for_console(identity)).await?
+            != retirement::RetireOutcome::Unknown)
+    }
+
+    pub(crate) async fn retire_identity_for_console(
+        &self,
+        identity: &str,
+    ) -> ConsoleLogResult<retirement::RetireOutcome> {
+        use retirement::RetireOutcome;
         let entries = self
             .inner
             .runtimes
@@ -3705,18 +3743,16 @@ impl MetaConsoleAggregator {
                             .err()
                     },
                 )
-                .await
-                .map_err(|err| -> ConsoleLogError {
-                    format!("retire failed for {identity}: {err}").into()
-                })?;
+                .await?;
             if let Some(err) = cleanup_error {
                 tracing::warn!(
                     identity,
                     error = %err,
                     "stale console member cleanup failed after durable identity retire"
                 );
+                return Ok(RetireOutcome::RetiredWithCleanupWarning);
             }
-            return Ok(true);
+            return Ok(RetireOutcome::Retired);
         }
         let matches = Box::pin(self.resolve_visible_members(identity)).await;
         if matches.len() > 1 {
@@ -3730,7 +3766,7 @@ impl MetaConsoleAggregator {
             )
             .into());
         }
-        let mut live_retired_any = false;
+        let mut outcome = RetireOutcome::Unknown;
         for resolved in matches {
             let Some(record) = identity_record_for_resolved_member(&resolved).await else {
                 continue;
@@ -3814,25 +3850,18 @@ impl MetaConsoleAggregator {
                         .unwrap_or_else(|| resolved.runtime_identity.clone());
                 identity_runtime
                     .retire_member_alias_tracked(&parsed_identity, &expected_alias)
-                    .await
-                    .map_err(|err| -> ConsoleLogError {
-                        format!("retire failed for {identity}: {err}").into()
-                    })?;
-                live_retired_any = true;
+                    .await?;
+                outcome = RetireOutcome::Retired;
                 continue;
             }
-            resolved
-                .handle
-                .retire(crate::member_comms_id::mob_member_id(
-                    resolved.runtime_identity.as_str(),
-                ))
-                .await
-                .map_err(|err| -> ConsoleLogError {
-                    format!("retire failed for {identity}: {err}").into()
-                })?;
-            live_retired_any = true;
+            retirement::retire_live_member(
+                &resolved.handle,
+                &crate::member_comms_id::mob_member_id(resolved.runtime_identity.as_str()),
+            )
+            .await?;
+            outcome = RetireOutcome::Retired;
         }
-        Ok(live_retired_any)
+        Ok(outcome)
     }
 
     pub async fn clear_timeline_frames(&self) -> ConsoleLogResult<()> {

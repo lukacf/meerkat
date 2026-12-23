@@ -994,30 +994,33 @@ async fn an_mcp_wait_still_owes_its_wake_when_the_real_timer_completed_before_in
     });
     slot.install(gate.clone());
     let nobody = meerkat_core::SessionId::new();
-    // Keep the original owed-wake row's deadline. The gate, not scheduler
-    // starvation or a late argument, forces the ordering after real admission.
-    let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(300);
-    let arguments = json!({
-        "id": item,
-        "until": "closed",
-        "deadline_at": deadline.to_rfc3339(),
-        "waiter": { "kind": "session", "session_id": nobody.to_string() },
+    // Start the 300 ms window when the task runs. If admission or arming
+    // fails, the task returns without ever notifying the gate.
+    let mut opening = tokio::spawn(async move {
+        let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+        let arguments = json!({
+            "id": item,
+            "until": "closed",
+            "deadline_at": deadline.to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": nobody.to_string() },
+        });
+        let result =
+            meerkat::handle_unscoped_workgraph_tools_call(&service, WAIT, &arguments).await;
+        (deadline, result)
     });
-    let opening = tokio::spawn(async move {
-        meerkat::handle_unscoped_workgraph_tools_call(&service, WAIT, &arguments).await
-    });
-    gate.armed.notified().await;
+    tokio::select! {
+        () = gate.armed.notified() => {}
+        result = &mut opening => panic!("wait returned before the arm gate: {result:?}"),
+    }
     let (requested, timer_id) = gate
         .seen
         .lock()
         .expect("arm observation")
         .clone()
         .expect("the real timer returned an id");
-    assert_eq!(requested.deadline_at, deadline, "no deadline was changed");
-    assert!(
-        chrono::Utc::now() < deadline,
-        "the real timer armed before the unchanged deadline"
-    );
+    // The observer can resume after the deadline. Use the store's
+    // admission time and the real occurrence to prove the ordering.
+    let due = requested.due_at();
     let timer = meerkat::ScheduleId::parse(&timer_id).expect("real timer id");
     let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
     assert!(
@@ -1037,6 +1040,10 @@ async fn an_mcp_wait_still_owes_its_wake_when_the_real_timer_completed_before_in
         .get(&timer)
         .await
         .expect("the armed timer");
+    assert_eq!(
+        scheduled.trigger,
+        meerkat::TriggerSpec::Once { due_at_utc: due }
+    );
     assert!(
         matches!(
             &scheduled.target,
@@ -1060,6 +1067,11 @@ async fn an_mcp_wait_still_owes_its_wake_when_the_real_timer_completed_before_in
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let completed = completed.expect("the real timer handler completed while insert was held");
+    assert_eq!(completed.due_at_utc, due);
+    assert!(
+        completed.completed_at_utc.is_some_and(|at| at >= due),
+        "the real timer completed at or after its due time"
+    );
     assert!(
         waits
             .wait(
@@ -1080,10 +1092,10 @@ async fn an_mcp_wait_still_owes_its_wake_when_the_real_timer_completed_before_in
         "HELD_INSERT timer_completed={} wait_absent=true observed_at={} deadline={}",
         serde_json::to_string(&completed).expect("occurrence receipt"),
         chrono::Utc::now(),
-        deadline
+        requested.deadline_at
     );
     gate.release.notify_one();
-    let result = opening.await.expect("the original open task returns");
+    let (deadline, result) = opening.await.expect("the original open task returns");
     eprintln!("HELD_INSERT original_open_result={result:?}");
     let receipt =
         result.expect("the original eligible wait is admitted after the real arm returns");
@@ -1096,8 +1108,14 @@ async fn an_mcp_wait_still_owes_its_wake_when_the_real_timer_completed_before_in
         Some(timer_id.as_str())
     );
     assert!(
-        chrono::Utc::now() > deadline,
-        "release occurred after the original deadline"
+        opened.created_at < deadline,
+        "the store admitted the wait with a future deadline"
+    );
+    assert_eq!(requested.deadline_at, deadline, "no deadline was changed");
+    assert_eq!(
+        opened.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter),
+        meerkat::WorkWaitWakeState::Owed,
+        "the open itself owes the wake before any later delivery pass"
     );
     slot.install(real_timer);
     let mut stored = stored_wait(&state, &opened).await;

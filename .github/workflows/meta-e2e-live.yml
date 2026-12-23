@@ -21,6 +21,9 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_INCREMENTAL: "0"
+  # Match the Python SDK job in meta-ci.yml. Omit debug information to
+  # reduce the cold gateway build's memory and disk footprint.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 concurrency:
   group: meta-e2e-live
@@ -34,8 +37,7 @@ jobs:
   e2e-live:
     name: e2e-live (real rpc_gateway, real Anthropic turns)
     runs-on: ubuntu-24.04
-    # The gateway builds from source with no cache (below), about 20
-    # minutes on this runner, before the live turns.
+    # The gateway builds from source before any live turns.
     timeout-minutes: 60
     # The provider secret reaches only the step that makes the real calls,
     # and the job restores no cache and no sccache object: nothing it runs

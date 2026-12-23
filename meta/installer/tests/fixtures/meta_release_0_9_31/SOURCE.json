@@ -2,53 +2,53 @@
   "assets": {
     "checksums-trailing.sha256": {
       "bytes": 684,
-      "sha256": "1f5ef009b749095f903e1017958bf515f474eb788887c61e30d56c1aae506d8b"
+      "sha256": "230e6f8ac2732b4ee3349fd8305c81d51ad838b3bcf539b3d1121974129cd688"
     },
     "checksums.sha256": {
       "bytes": 1062,
-      "sha256": "8442b364799952c391154fad2acd6b86198836aaf988b77dd135a54a539196a2"
+      "sha256": "7566a8044fdcb4cdecb0df7a3e9a55e0e74ef5027cfa74eb4dc91e84e6b146a7"
     },
     "index-trailing.json": {
       "bytes": 468,
-      "sha256": "da8b239eb1903924de3f5d2796abe4d534fd937c658af80a74538e0bbe676cdd"
+      "sha256": "7b07d0856008a9287c1d94beeadd155f66cdc9d1d977f8dc75222df1cb598e2d"
     },
     "index.json": {
       "bytes": 656,
-      "sha256": "e8e6cf723af35dee7c21da7d0370231517403f949ce089dfcad2095647feb422"
+      "sha256": "1c039cd18c6b24c49b40cd615585ed66a7039c58a0630a333956bcaafcba2a27"
     }
   },
   "binaries": {
     "aarch64-apple-darwin": {
-      "rpc_gateway": 592407856
+      "rpc_gateway": 592474896
     },
     "x86_64-unknown-linux-gnu": {
-      "meta_gateway": 632293304,
-      "rpc_gateway": 650519536
+      "meta_gateway": 632315744,
+      "rpc_gateway": 650557032
     }
   },
   "guide_gateways": {
     "aarch64-apple-darwin": {
-      "archive_sha256": "9302f360f29d006e973d304bbca4608c7f662b77d49b637f9b6113f5847a3d6d",
-      "archive_size": 144165960,
+      "archive_sha256": "13b32ac168717cc546942e984d68bc2aced0024e8929e6a42bbcb3a9ba2caef1",
+      "archive_size": 144175204,
       "member": "rpc_gateway",
-      "sha256": "ff6bec12aec8b70d2393613beffd85b79feb40d5094928c96399a2807ec98f70",
-      "size": 592407856,
-      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.30/meta-rpc-gateway-0.9.30-aarch64-apple-darwin.tar.gz"
+      "sha256": "ed49fe9ee5ebf5b78282f23b837fbeb1458066947ec7b334086ebf71e8790afc",
+      "size": 592474896,
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.31/meta-rpc-gateway-0.9.31-aarch64-apple-darwin.tar.gz"
     },
     "x86_64-unknown-linux-gnu": {
-      "archive_sha256": "18ccad299b0d30b175f61ddcb64b25e3d9ed4fc65879b190cc61af31c10ee5c2",
-      "archive_size": 148951263,
+      "archive_sha256": "8da53e615bcb0f6818d5727a9e6de2cdc25317ab77aae45973fe6f8e63af505f",
+      "archive_size": 148954549,
       "member": "rpc_gateway",
-      "sha256": "274baf561482ce886a7bdcc5418fe60e04ae460f0adda9041f12bd96a3782fa9",
-      "size": 650519536,
-      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.30/meta-rpc-gateway-0.9.30-x86_64-unknown-linux-gnu.tar.gz"
+      "sha256": "fd395a8c6ad06752f0ef008cc7e2858e1b6d364c3eff1e7e8503a7d90333a4a7",
+      "size": 650557032,
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.31/meta-rpc-gateway-0.9.31-x86_64-unknown-linux-gnu.tar.gz"
     }
   },
-  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.30",
+  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.31",
   "storage_reports": {
     "cases": {
       "boot-apply": "the same directory, --apply",
-      "boot-dry": "after the first boot of the starter agent team package on the 0.9.30 runtime (rpc_gateway, meerkat-meta 0.9.30), before its --apply, dry run",
+      "boot-dry": "after the first boot of the starter agent team package on the 0.9.31 runtime (rpc_gateway, meerkat-meta 0.9.31), before its --apply, dry run",
       "boot-dry2": "the same directory after --apply, dry run",
       "empty-dry": "a new empty state directory, dry run",
       "predecessor-dry": "a directory holding an empty mobkit_metadata.sqlite3, dry run"
@@ -77,6 +77,6 @@
         "sha256": "c25adad12f29803f4c954f5bcc90843fc01d3d31f108be58b2b59834cb367264"
       }
     },
-    "tool": "meta_gateway 0.9.30 x86_64-unknown-linux-gnu from meta-gateway-0.9.30-x86_64-unknown-linux-gnu.tar.gz"
+    "tool": "meta_gateway 0.9.31 x86_64-unknown-linux-gnu from meta-gateway-0.9.31-x86_64-unknown-linux-gnu.tar.gz"
   }
 }

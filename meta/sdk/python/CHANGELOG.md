@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.32
+
 ### Upgrade
 
 - Pair `meerkat-meta` with the 0.9.32 gateway. Moving from 0.9.31

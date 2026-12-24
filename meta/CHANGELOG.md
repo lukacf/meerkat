@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.32] - 2026-12-24
+
 ### Breaking
 
 - **Console RPC clients handling retirement errors (behavior change).**

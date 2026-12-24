@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [23867e08d3ef](https://github.com/lukacf/meerkat/commit/23867e08d3ef6e822b6e3403849c33396f4b4eea) on 2026-12-22; Meta version 0.9.31 at that commit.*
+*Mirrored from Meerkat Meta main at [64d8a98f0973](https://github.com/lukacf/meerkat/commit/64d8a98f09736cd0ce7bd693fd0fa64b59b03c23) on 2026-12-24; Meta version 0.9.32 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -4779,6 +4779,29 @@ once. See [An agent placed on a member host](#an-agent-placed-on-a-member-host).
 ### `meta/console/inspect_identity`
 
 Return `{identity: ConsoleIdentityRecord, peers: string[]}` for one console identity. From 0.9.15 an agent for which no member is seated is decided on its own record (its profile as its role, and its labels), as a seated agent is decided on its member. The record includes health and addressability; affordances are projected by `/console/experience`, not this response. An identity whose last wake Core held for the audited-endpoint repair (a `session_repair_required` hold) reports `health: "needs_repair"`, and the console status and inspect payloads carry the hold as `session_repair` (the same object as `meta/member_health.session_repair_required`), which the console renders as the **needs repair** state with the two repair commands. Older servers may only support the legacy `meta/inspect_identity`; the headless console controller keeps that as a compatibility fallback.
+
+#### Checking a retirement from the Console
+
+On `POST /console/rpc`, a `meta/retire` call for a live member can return
+JSON-RPC error code `-32000` while the outcome is still unresolved. Read
+`error.data.kind` to distinguish the following answers.
+
+| Kind | What the gateway confirmed |
+| --- | --- |
+| `mob_retirement_admission_pending` | Admission is unconfirmed. The caller cannot assume teardown began. |
+| `mob_retirement_in_progress` | Core accepted the retirement and still owns teardown. |
+| `mob_retirement_stuck` | Core retained the retirement but cannot finish without intervention. |
+
+Use **Check status** to read the member again without repeating the command.
+When available, `meta/console/inspect_identity` returns
+`identity.retirement_settlement` as `in_progress` or `stuck` for the
+current incarnation. A roster label, a missing field or an inaccessible
+member cannot confirm that a particular request completed.
+
+For a long-term agent, a busy release (`identity_wake_retryable`) means
+the gateway refused to release its materialization. A successful result
+with a `cleanup_warning` means the release succeeded and separate cleanup
+needs attention.
 
 ### `meta/console/query_timeline`
 

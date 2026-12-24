@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.9.32
+
+### Upgrade
+
+- Pair `@rkat/meta-sdk` with the 0.9.32 gateway. Moving from 0.9.31
+  requires no TypeScript SDK API changes.
+- To reconnect a stored worker after a restart, save `currentSessionId`
+  from `await handle.memberStatus(name)` before retirement. With the same
+  mob and persistent state, check that the worker is absent, then call
+  `await handle.attachSession(role, name, savedSessionId)`. Pass the
+  original profile first.
+
 ## 0.9.31
 
 ### Upgrade

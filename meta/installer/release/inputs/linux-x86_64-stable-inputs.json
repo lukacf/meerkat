@@ -5,12 +5,12 @@
   "status": "Stable inputs of the next Linux target. forge-release.py does not read this file; the Linux target in forge-release-inputs.json changes only when every pending input is final.",
   "files": {
     "guide/rpc_gateway": {
-      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.31/meta-rpc-gateway-0.9.31-x86_64-unknown-linux-gnu.tar.gz",
-      "archive_size": 148954549,
-      "archive_sha256": "8da53e615bcb0f6818d5727a9e6de2cdc25317ab77aae45973fe6f8e63af505f",
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.32/meta-rpc-gateway-0.9.32-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_size": 149091002,
+      "archive_sha256": "64245d44d69a5e8192ff1d47af9887fde28a512e3e460dd8bda9243a2265764e",
       "member": "rpc_gateway",
-      "size": 650557032,
-      "sha256": "fd395a8c6ad06752f0ef008cc7e2858e1b6d364c3eff1e7e8503a7d90333a4a7"
+      "size": 650696384,
+      "sha256": "58325b69d86f5e576c52253136c71b020a645cb57c4e7d9a56a3477874a41506"
     },
     "native/collection/evidence.json": {
       "url": "https://github.com/lukacf/meerkat-meta/releases/download/forge-native-v0.3.1/forge-service-host-0.3.1-linux-x86_64.evidence.json",
@@ -101,15 +101,15 @@
       "size": 674503,
       "sha256": "e411b67a9b45370468e04ca62584e1b34d6dd3e1ce14601f31db01ecf2ea6095"
     },
-    "guide/meerkat_meta-0.9.31-py3-none-any.whl": {
-      "url": "https://files.pythonhosted.org/packages/ad/dc/4bed02aee6fa0edc765113786d26b76e566919b224c771c32f6d25616513/meerkat_meta-0.9.31-py3-none-any.whl",
+    "guide/meerkat_meta-0.9.32-py3-none-any.whl": {
+      "url": "https://files.pythonhosted.org/packages/7a/cc/d861f848eb086b0aecd91025479e83dc9c9020d841719c5d314b9310c7e7/meerkat_meta-0.9.32-py3-none-any.whl",
       "size": 360370,
-      "sha256": "a7e4f9a6527dc7f87a0d26778659b4b7aa01c8ade9f1241c15619403ae7b047c"
+      "sha256": "400d33487dc80f913b051be7e8bd826cf2895e55756e76e0ae8ab98bd9abfc94"
     }
   },
   "pending_files": {},
   "gateway": "guide/rpc_gateway",
-  "guide_sdk": "guide/meerkat_meta-0.9.31-py3-none-any.whl",
+  "guide_sdk": "guide/meerkat_meta-0.9.32-py3-none-any.whl",
   "ordinary_gateway": "ordinary/rpc_gateway",
   "native_programs": {
     "collection": {

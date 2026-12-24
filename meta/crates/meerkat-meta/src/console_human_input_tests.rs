@@ -2245,24 +2245,42 @@ async fn console_send_selected_skills_member_lane_admission_refusal_surfaces_typ
         ..h.request("member-lane-refusal", HUMAN)
     };
     let accepted = h.aggregator.send(request).await.unwrap();
-    h.wait_status(&accepted, ConsoleFrameStatus::DeliveryFailed)
-        .await;
-    let frames = h
-        .aggregator
-        .query_timeline(ConsoleTimelineQuery {
-            identity: Some(accepted.identity.clone()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .frames;
-    let failure = frames
-        .iter()
-        .find(|frame| {
-            frame.kind == "message_delivery_failed"
-                && frame.parent_frame_id.as_deref() == Some(accepted.input_frame_id.as_str())
-        })
-        .expect("a typed delivery failure frame");
+    // The input records the refusal with the status change. The separate
+    // timeline message is appended after that commit.
+    let failure = tokio::time::timeout(WAIT, async {
+        loop {
+            let frames = h
+                .aggregator
+                .query_timeline(ConsoleTimelineQuery {
+                    identity: Some(accepted.identity.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .frames;
+            if let Some(input) = frames.iter().find(|frame| {
+                frame.id == accepted.input_frame_id
+                    && frame.status == ConsoleFrameStatus::DeliveryFailed
+            }) {
+                assert_eq!(
+                    input.payload["delivery_failure"]["data"]["kind"],
+                    "host_human_input_unsupported",
+                    "{:?}",
+                    input.payload
+                );
+                if let Some(failure) = frames.into_iter().find(|frame| {
+                    frame.kind == "message_delivery_failed"
+                        && frame.parent_frame_id.as_deref()
+                            == Some(accepted.input_frame_id.as_str())
+                }) {
+                    break failure;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a failed input and its typed delivery failure frame");
     assert_eq!(
         failure.payload["data"]["kind"], "host_human_input_unsupported",
         "{:?}",

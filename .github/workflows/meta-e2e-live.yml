@@ -37,8 +37,9 @@ jobs:
   e2e-live:
     name: e2e-live (real rpc_gateway, real Anthropic turns)
     runs-on: ubuntu-24.04
-    # The gateway builds from source before any live turns.
-    timeout-minutes: 60
+    # A cold gateway build can take an hour. Leave time for the real
+    # provider turns and gateway shutdown in the same job.
+    timeout-minutes: 90
     # The provider secret reaches only the step that makes the real calls,
     # and the job restores no cache and no sccache object: nothing it runs
     # beside the secret was built by another run.

@@ -55,6 +55,36 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.32
+
+From 0.9.31, follow the [usual steps](#steps). Upgrade the gateway and
+SDKs together. This patch adds no storage migration.
+
+### Rust hosts that register idempotency keys directly
+
+When replaying `MeerkatMachineInput::RegisterAcceptedIdempotency`,
+reuse the original `input_id` and `idempotency_key`. A different key
+for the same retained input now fails and leaves the original mapping
+intact. Even a consumed input keeps its key until you archive it with
+`ArchiveTerminalInput`. Include the original key when archiving.
+
+If recovery fails, check the saved registrations for multiple keys
+assigned to one input. The upgrade does not repair inconsistent snapshots.
+
+### Meta gateways and Console clients
+
+If the memory steward is disabled, the active gateway pauses its saved
+dream timers on startup. To resume them, enable the steward and restart
+the gateway. It keeps one timer at the configured interval.
+
+If you call `meta/retire` through the Console, check `error.data.kind`
+on a `-32000` response. For `mob_retirement_admission_pending`, acceptance
+is unconfirmed. For `mob_retirement_in_progress`, the gateway accepted
+the request. Check the agent’s status before retrying. Investigate
+`mob_retirement_stuck` before taking further action. A successful
+reply with `cleanup_warning` means retirement succeeded and cleanup
+needs attention.
+
 ## Upgrading to 0.9.31
 
 From 0.9.30, follow the [usual steps](#steps) and upgrade the gateway

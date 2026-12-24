@@ -35,6 +35,24 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust hosts that replay input registrations (behavior change).**
+  `MeerkatMachineInput::RegisterAcceptedIdempotency` now rejects a
+  second key for the same retained input. Replaying the original pair
+  still works. Previously, replacing the key could leave the first key
+  pointing to an archived input.
+
+### Documentation
+
+- To resume a member over Core RPC, use one `mob/spawn` request per
+  session. The RPC reference shows the resume parameters, how to pick
+  compatible skill keys from `skills/list` and when a saved reasoning
+  effort prevents a model change on a busy session.
+- The guides link to versioned examples for sessions, tools and live
+  audio. The mobpack guide separates offline archive checks from
+  deploying and running a team.
+
 ## [0.9.31] - 2026-12-22
 
 ### Breaking

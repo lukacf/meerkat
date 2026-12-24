@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- **Console RPC clients handling retirement errors (behavior change).**
+  For live member retirement, `meta/retire` now reports unconfirmed
+  admission, ongoing teardown and stuck retirement as structured
+  `-32000` errors. Check `error.data.kind` before retrying. A successful
+  result can include a `cleanup_warning` if a stale member remains.
+
+### Fixed
+
+- The Console distinguishes a refusal from a request whose acceptance
+  is still unknown, a retirement in progress and a stuck retirement.
+  Choose **Check status** to inspect the agent without sending another
+  retirement request.
+- When the active gateway starts with the memory steward disabled, it
+  pauses the steward’s saved dream timers before processing due work.
+  Other schedules keep running. Re-enabling the steward restores one
+  timer at the configured interval.
+
+### Forge and documentation
+
+- Forge teams generated from this source with the public Meta runtime
+  use 0.9.31 and its model catalog. The Linux Guide packaging inputs
+  pair the 0.9.31 gateway and Python SDK. Native host pairings are unchanged.
+- The Forge guide covers setup from 0.9.31 source and Slack sign-in
+  recovery. After returning from Slack, choose **Check account** in Forge
+  to confirm sign-in before granting access.
+- The RPC guide explains which gateway directories to use. Pass a state
+  directory as `store_path` for `meta_gateway` or as `persistent_state`
+  for `rpc_gateway --persistent`. The Python and TypeScript guides show
+  how to reconnect a stored worker session.
+
 ## [0.9.31] - 2026-12-22
 
 ### Fixed

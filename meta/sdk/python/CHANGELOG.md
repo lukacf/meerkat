@@ -4,6 +4,16 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.32 gateway. Moving from 0.9.31
+  requires no Python SDK API changes.
+- To reconnect a stored worker after a restart, save `current_session_id`
+  from `await handle.member_status(name)` before retirement. With the same
+  mob and persistent state, check that the worker is absent, then call
+  `await handle.attach_session(role, name, saved_session_id)`. Pass the
+  original profile first.
+
 ## 0.9.31
 
 ### Upgrade

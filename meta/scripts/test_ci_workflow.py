@@ -123,7 +123,7 @@ def _lib_cases(features, cases):
         'own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
         'if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
         f'./scripts/repo-cargo nextest run -p meerkat-meta --features "{features},{UNIT_PART_FEATURES}" --lib '
-        '-E "${cases}" --no-tests=pass --no-fail-fast'
+        '-E "${cases}" --no-tests=fail --no-fail-fast'
     )
 
 
@@ -140,14 +140,12 @@ LIB_TEST_STEPS = {
         '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
         '--message-format json --lib -E "${cases}" > "${inventory}"\n'
         '  python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"\n'
-        '  empty=fail\n'
         'else\n'
         '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
         '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
-        '  empty=pass\n'
         'fi\n'
         './scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
-        '--lib -E "${cases}" --no-tests="${empty}" --no-fail-fast',
+        '--lib -E "${cases}" --no-tests=fail --no-fail-fast',
     ),
 }
 # The one implementation of the 30-second resource readings and of the
@@ -522,6 +520,21 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn(SETUP_RUST, [uses_of(step) for step in steps_of(meta["jobs"]["meta-checks"])])
         live = load(E2E_LIVE_WORKFLOW)["jobs"]["e2e-live"]
         self.assertIn(SETUP_RUST, [uses_of(step) for step in steps_of(live)])
+
+    def test_every_nextest_run_fails_an_empty_selection(self):
+        runs = []
+        for job, spec in load(CI_WORKFLOW)["jobs"].items():
+            for step in steps_of(spec):
+                script = step.get("run", "").replace("\\\n", "")
+                for line in script.splitlines():
+                    if not re.match(r"\s*(?:\./scripts/repo-cargo|cargo-nextest) nextest run\b", line):
+                        continue
+                    runs.append(job)
+                    policy = [word for word in shlex.split(line, comments=True) if word.startswith("--no-tests")]
+                    self.assertEqual(policy, ["--no-tests=fail"], line)
+        self.assertCountEqual(runs, ["test-python", "rust-unit", "rust-examples", "rust-examples",
+                                     "rust-conformance", "rust-integration", "rust-extension-state-lib",
+                                     "rust-voice-lib"])
 
     def test_cargo_runs_one_package_from_the_root_wrapper(self):
         """Cargo runs from the repository's root through ./scripts/repo-cargo,
@@ -2085,9 +2098,8 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertIsNotNone(match, selection)
                 lines = tests.splitlines()
                 self.assertRegex(lines[0], r"^cases='test\([a-z_]+\)( \| test\([a-z_]+\))*'$")
-                empty = '"${empty}"' if voice else "pass"
                 self.assertEqual(lines[-1], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
-                                 + ' -E "${cases}" --no-tests=' + empty + ' --no-fail-fast')
+                                 + ' -E "${cases}" --no-tests=fail --no-fail-fast')
                 self.assertEqual(sum("repo-cargo" in line for line in lines), 2 if voice else 1)
                 for line in lines:
                     self.assertNotIn("--timings", line)
@@ -2316,8 +2328,8 @@ class CiWorkflowTests(unittest.TestCase):
         tests = steps[names.index("Bin tests and meta-extension-state's suite")]
         self.assertLess(names.index("Build every example"), names.index("Bin tests and meta-extension-state's suite"))
         self.assertEqual(tests["run"].strip().splitlines(), [
-            "./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-fail-fast",
-            "./scripts/repo-cargo nextest run -p meta-extension-state --no-fail-fast",
+            "./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-tests=fail --no-fail-fast",
+            "./scripts/repo-cargo nextest run -p meta-extension-state --no-tests=fail --no-fail-fast",
         ])
         self.assertEqual(tests["working-directory"], ".")
         self.assertEqual(tests["env"], {"RUST_MIN_STACK": "16777216"})

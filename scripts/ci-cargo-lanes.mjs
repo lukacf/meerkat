@@ -303,6 +303,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   HOOK_SCRIPT,
+  binaryId,
   checkHookCoverage,
   excludedTestsFilter,
   hookModel,
@@ -1291,6 +1292,45 @@ function parseMakeFeatureMatrix(byName) {
 }
 
 const LIBRARY_KINDS = ["lib", "rlib", "cdylib", "dylib", "staticlib", "proc-macro"];
+// These targets build test harnesses but have no lib/bin cases. Keep
+// building them. A zero is only expected for a whole row of these IDs,
+// and the job checks the actual compiled inventory before accepting it.
+const EMPTY_UNIT_BINARIES = new Set([
+  "mcp-test-server",
+  "mcp-test-server::bin/mcp-test-server",
+  "meerkat-agent-build-authority",
+  "meerkat-client",
+  "meerkat-machine-derive",
+  "meerkat-machine-dsl",
+  "meerkat-mob-adaptive",
+  "meerkat-providers",
+  "meta-store-conformance",
+  "surface-build-fixtures::bin/embedded_min",
+  "surface-build-fixtures::bin/runtime_backed_min",
+  "surface-build-fixtures::bin/workgraph_audience_scene",
+]);
+
+export function emptyUnitBinaries(ids) {
+  return ids.length > 0 && ids.every((id) => EMPTY_UNIT_BINARIES.has(id));
+}
+
+export const LIVE_ROUNDTRIP = "surface-build-fixtures::live_roundtrip";
+
+export function closureNoTests(ids) {
+  return emptyUnitBinaries(ids) || (ids.length === 1 && ids[0] === LIVE_ROUNDTRIP) ? "warn" : "fail";
+}
+
+function plannedEmptyUnits(row, byName) {
+  if (row.filter || row.partition || row.unit_part || row.known_reds) return {};
+  const ids = row.packages.flatMap((name) => {
+    const pkg = byName.get(name);
+    return pkg.targets
+      .filter((target) => target.test !== false && target.kind.some((kind) => kind === "bin" || LIBRARY_KINDS.includes(kind)))
+      .map((target) => binaryId(pkg, target));
+  });
+  return emptyUnitBinaries(ids) ? { empty_units: ids.join(" ") } : {};
+}
+
 function targetFlags(pkgs, { tests }) {
   const kinds = new Set(pkgs.flatMap((pkg) => pkg.targets.flatMap((target) => target.kind)));
   const flags = [];
@@ -2804,7 +2844,7 @@ function hookParityRows({ scope, byName, laneFeatures, selections, model, maxTes
       profile: CLOSURE_LIB_PROFILE,
       filter,
       binaries: [...libPackages],
-      no_tests: "warn",
+      no_tests: closureNoTests(libPackages),
       rust_min_stack: HOOK_TEST_STACK,
     });
   }
@@ -2919,7 +2959,7 @@ function hookParityRows({ scope, byName, laneFeatures, selections, model, maxTes
       profile: CLOSURE_TEST_PROFILE,
       ...(filter ? { filter } : {}),
       binaries,
-      no_tests: "warn",
+      no_tests: closureNoTests(binaries),
       rust_min_stack: productStack(bin.product) ?? HOOK_TEST_STACK,
       estimated_minutes: estimatedMinutes(lines + LINK_COST_PER_DEP * union.size + TEST_TARGET_COST * binaries.length),
     });
@@ -4031,7 +4071,8 @@ function plan(args) {
       const flags = targetFlags(row.packages.map((name) => byName.get(name)), { tests: false })
         .filter((flag) => !(row.unit_part > 1 && flag === "--bins"));
       if (flags.length === 0) throw new Error(`unit row ${row.name} has no lib or bin target`);
-      return { ...row, package_flags: withTestFeatures(row.package_flags, byName), targets: flags.join(" ") };
+      const empty = key === "unit_shards" || key === "main_unit_shards" ? plannedEmptyUnits(row, byName) : {};
+      return { ...row, ...empty, package_flags: withTestFeatures(row.package_flags, byName), targets: flags.join(" ") };
     });
   }
   // Long rows first (see the header).
@@ -4282,6 +4323,7 @@ function matrixOf(shards, { placeholder = true } = {}) {
     name: shard.name,
     packages: shard.package_flags,
     ...(shard.targets ? { targets: shard.targets } : {}),
+    ...(shard.empty_units ? { empty_units: shard.empty_units } : {}),
     ...(shard.test_flags ? { tests: shard.test_flags } : {}),
     ...(shard.transition_exclusivity_mode ? { transition_exclusivity_mode: shard.transition_exclusivity_mode } : {}),
     ...(shard.rust_min_stack ? { rust_min_stack: String(shard.rust_min_stack) } : {}),

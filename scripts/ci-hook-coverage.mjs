@@ -269,7 +269,7 @@ const LIB_KINDS = new Set(["lib", "rlib", "dylib", "cdylib", "staticlib"]);
 // nextest's binary id of a Cargo target: the package for a lib (or
 // proc-macro) test, package::name for an integration test, package::bin/name
 // for a bin.
-function binaryId(pkg, target) {
+export function binaryId(pkg, target) {
   const kind = nextestKind(target);
   if (kind === "lib" || kind === "proc-macro") return pkg.name;
   if (kind === "bin") return `${pkg.name}::bin/${target.name}`;

@@ -183,7 +183,11 @@ The handler receives the raw occurrence with `schedule_id`, `occurrence_id`,
 throwing or rejecting fails the occurrence attempt. A handler returning
 nothing acknowledges completion with JSON `null`. Return values cross the
 callback bridge but are not stored as schedule results. Use `occurrence_id`
-to deduplicate external side effects.
+to deduplicate external side effects across restarts. If completion was
+not recorded, the handler can receive the same `occurrence_id` again.
+There is no `delivery_idempotency_key` field. A recorded handler error
+ends the occurrence as `delivery_failed`; throwing does not request a retry.
+See [Host runnable callbacks](/concepts/scheduling#host-runnable-callbacks).
 
 Declaring a name creates no schedule. A schedule targeting
 `{target_kind: "host_runnable", runnable: "local.collect"}` must exist on

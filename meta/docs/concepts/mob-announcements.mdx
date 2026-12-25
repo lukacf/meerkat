@@ -80,6 +80,13 @@ A subscriber can be:
   contact directory files that mob with a pinned key and this gateway holds a
   signing key.
 
+**Private members and side chats.** An owner with the required Console
+access can subscribe a private member that the announcement service
+serves. Ownership alone does not make a member eligible. In the gateway's
+own mob, `meta/fork_member` creates a side chat, not a registered identity.
+Using that unregistered alias in `meta/mob_announcements/subscriptions/put`
+can return `unknown_member` even to the person who opened the chat.
+
 Members announce and subscribe for themselves through the `mob_announcements`
 tool bundle (`mob_announce` and `mob_subscription`) when their profile lists
 it in `tools.rust_bundles`. A member of a mob a member created gets them only

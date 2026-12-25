@@ -47,9 +47,22 @@ pipeline has four parts:
 3. The host claims each occurrence before target delivery.
 4. The terminal firing result is written back to the same store.
 
-This makes restart recovery and duplicate suppression properties of the
-schedule domain itself. Callers do not poll a tick oracle or keep a second
-schedule registry.
+### Recover after an outage
+
+Choose `misfire_policy` explicitly in `meerkat_schedule_create`. Use `skip`
+when stale work should not run. Its 30-second grace period is shorter than
+the default 60-second claim lease. If the gateway stops after claiming an
+occurrence but before recording dispatch, the grace period can expire
+before the next driver can claim it. For work worth doing late, set
+`catch_up_within` with `window_seconds` long enough for the expected
+outage, lease expiry and restart delays. This window runs from the due
+time, not from restart.
+
+Read `meerkat_schedule_occurrences` for the schedule. A `misfired` row is
+a final record, not a pending delivery. If the store already recorded
+admission, recovery can proceed even after the window closes. For an
+admitted session input the driver looks up the original outcome rather
+than submitting a second input. An application callback can run again.
 
 ## Targets
 
@@ -112,6 +125,20 @@ the schedule tools over a schedule store of its own
 itself and its schedule service states no realm: a create spec that names
 a `realm_id` is refused when it is written, and one that names none is
 taken.
+
+### Host runnable callbacks
+
+The Python and TypeScript handlers receive `schedule_id`, `occurrence_id`,
+`due_at` and optional `payload`. They do not receive the native Rust
+`delivery_idempotency_key`. Use `occurrence_id` for each external effect:
+for example, pass it as the idempotency key to a billing service. A
+`schedule_id` alone would also suppress the next scheduled charge.
+
+If the gateway stops after the charge but before recording completion,
+recovery can call the handler again with the same `occurrence_id`. Keep
+deduplication durable across restarts. A recorded handler error is
+different: a Python exception or TypeScript throw or rejection ends the
+occurrence as `delivery_failed`. Raising an error does not request a retry.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle

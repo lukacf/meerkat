@@ -6,6 +6,7 @@ checks are production code. No operating-system service or native agent runs.
 import asyncio
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import uuid
@@ -699,7 +700,53 @@ async def test_a_previous_version_that_reports_steps_and_then_waits_for_admissio
     manager.steps_end_after = .6
     manager.admission_ends_after = .6
     manager.behaviors = ["ack-only", "following-then-pending"]
-    await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 30)
+
+    # Let the loop clock run only as far as the next poll. Slow status
+    # checks must not let the worker's timers skip a whole startup phase.
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    through = real_time()
+    # If polling stalls, resume real time at the transaction deadline.
+    guard = through + services.SERVICE_UPDATE_TIMEOUT
+
+    def clock():
+        wall = real_time()
+        return min(wall, through) if wall < guard else wall
+
+    async def poll(delay, result=None):
+        wake = clock() + delay
+
+        def advance():
+            nonlocal through
+            through = max(through, math.nextafter(wake, math.inf))
+
+        # Arm concurrent sleeps before advancing just past their wake times.
+        loop.call_soon(advance)
+        done = asyncio.Event()
+        timer = loop.call_at(wake, done.set)
+        try:
+            await done.wait()
+            return result
+        finally:
+            timer.cancel()
+
+    phases = []
+    status = services.background_status
+
+    async def observe(directory, manager):
+        state = await status(directory, manager)
+        if len(manager.starts) == 2:
+            phase = "steps" if state.get("startup_steps") else state.get("health")
+            if phase in {"steps", "pending", "ready"} and phase not in phases:
+                phases.append(phase)
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", clock)
+        patch.setattr(asyncio, "sleep", poll)
+        patch.setattr(services, "background_status", observe)
+        await asyncio.wait_for(services.update_background(directory, manager, "update", update_id=identity), 30)
+    assert phases == ["steps", "pending", "ready"]
     result = read_receipt(directory)
     assert result["update"]["status"] == "rolled-back" and result["build_id"] == old["build_id"]
     assert result["health"] == "ready" and result["startup_steps"] is None and result["admission_health"] is None

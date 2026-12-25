@@ -1183,7 +1183,11 @@ fn parse_gateway_modules(params: &Value) -> (Vec<ModuleConfig>, Vec<PreSpawnData
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-2",
+    feature = "unit-voice"
+))]
 mod tests {
     use super::*;
 
@@ -15029,7 +15033,11 @@ fn gateway_strict_live_binding_authority(
 
 #[cfg(test)]
 #[cfg(feature = "openai-live")]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 pub(crate) mod paired_live_fixture {
     use super::*;
 

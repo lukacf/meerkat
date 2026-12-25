@@ -229,7 +229,7 @@ function unitPartLanes(rows, label) {
     const features = tokens[at + 1].split(",");
     for (const feature of added) assert.equal(features.filter((name) => name === feature).length, 1, `${label}: ${row.name} passes ${feature} once`);
     assert.deepEqual(
-      features.filter((name) => name === split.split || name.startsWith(split.part)),
+      features.filter((name) => name === split.split || name.startsWith(split.part) || split.subsets?.includes(name)),
       added,
       `${label}: ${row.name} passes the split feature and its own part only`,
     );
@@ -3396,17 +3396,22 @@ if (section()) {
     // build. The plan refuses them in the default set, behind another
     // feature, with an expansion of their own, in a workspace dependency,
     // and when the declared part features are not exactly the planned ones.
-    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    assert.deepEqual(split.subsets, ["unit-voice"]);
+    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`), ...split.subsets];
     const real = WORKSPACE_BY_NAME.get("meerkat-meta");
     const withFeatures = (features) => new Map([...WORKSPACE_BY_NAME, ["meerkat-meta", { ...real, features }]]);
     const all = [...WORKSPACE_BY_NAME.values()];
     checkUnitSplitPackages(WORKSPACE_BY_NAME, all);
     assert.deepEqual(
-      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part)).sort(),
+      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part) || split.subsets.includes(feature)).sort(),
       [...names].sort(),
-      "meerkat-meta declares exactly the split feature and one feature per part",
+      "meerkat-meta declares the split feature, each numbered part and the voice subset",
     );
     for (const feature of names) assert.deepEqual(real.features[feature], [], `${feature} enables nothing`);
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, "openai-live": [...real.features["openai-live"], "unit-voice"] }), all),
+      /feature openai-live enables unit-voice: a unit split feature is named by a unit row only/,
+    );
     assert.throws(
       () => checkUnitSplitPackages(withFeatures({ ...real.features, default: [...(real.features.default ?? []), split.split] }), all),
       /feature default enables unit-split: a unit split feature is named by a unit row only, never by the default set/,

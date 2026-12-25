@@ -281,7 +281,11 @@ impl PublicGptLiveInstructionsPreface for MemberPreface {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-3",
+    feature = "unit-voice"
+))]
 mod tests {
     use super::*;
 

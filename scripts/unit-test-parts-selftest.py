@@ -203,6 +203,70 @@ def main():
         LIB.replace('feature = "unit-part-2"\n', 'feature = "unit-part-2",\n').replace("items_after_test_module)\n", "items_after_test_module),\n"),
     )
 
+    # The voice harness has no ownership of its own. The same dependency
+    # closure has to be visible from both the numbered and the voice build.
+    name = "two_tests::exercises_console_voice"
+    nested = "two_tests::gateway_openai_live_registration::runs"
+    helper = "\n#[cfg(test)]\n" + GATE + "\nmod helper_tests;\n"
+    fixture = Crate(tool, LIB + helper, extra={
+        "two_tests.rs": "#[test]\nfn exercises_console_voice() { super::helper_tests::help(); }\n",
+        "helper_tests.rs": "pub fn help() {}\n",
+    }, modules={"1": ["one_tests"], "2": ["helper_tests", "two_tests"]})
+    try:
+        code, said = fixture.run("check")
+        hold("a new matching function needs a voice gate", code == 1 and "wrong unit-voice gate" in said, said)
+        code, said = fixture.run("apply")
+        hold("apply includes the helper", code == 0 and fixture.text("lib.rs").count('feature = "unit-voice"') == 2, said)
+        code, said = fixture.run("check")
+        hold("voice gates are valid", code == 0, said)
+        code, said = fixture.run("plan")
+        hold("multi-line voice gates are stable", code == 0 and "rewrite 0 gate" in said, said)
+
+        def write(path, body):
+            target = os.path.join(fixture.home.name, path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(body)
+            return target
+
+        def listing(path, names):
+            testcases = {n: {"filter-match": {"status": "matches"}} for n in names}
+            return write(path, json.dumps({"rust-suites": {"meerkat-meta": {"status": "listed", "testcases": testcases}}}))
+
+        shared = "console_voice_common"
+        one, two = listing("one.json", [shared]), listing("two.json", [name])
+        code, inventory = fixture.run("voice-inventory", one, two)
+        hold("numbered union", code == 0 and json.loads(inventory)["matches"] == [shared, name], inventory)
+        write("scripts/unit-voice-tests.json", inventory)
+        code, said = fixture.run("voice-eligible")
+        hold("numbered evidence enables voice", code == 0, said)
+        code, said = fixture.run("voice-verify", listing("both.json", [name, shared]))
+        hold("voice covers both parts", code == 0, said)
+        code, said = fixture.run("voice-verify", two)
+        hold("missing shared case fails", code == 1 and shared in said, said)
+        code, said = fixture.run("voice-verify", listing("extra.json", [name, shared, nested]))
+        hold("new case needs evidence", code == 1 and nested in said, said)
+        code, said = fixture.run("voice-inventory", two, one)
+        hold("part filters must be honored", code == 1 and "does not belong" in said, said)
+        write("crate/src/one_tests.rs", TESTS + "generate_tests!(new);\n")
+        code, said = fixture.run("check")
+        hold("unrelated changes preserve numbered ownership", code == 0, said)
+        code, said = fixture.run("voice-eligible")
+        hold("changed macro input requires numbered fallback", code == 1 and "exclusions changed" in said, said)
+        generated = listing("generated.json", ["one_tests::console_voice_generated"])
+        code, said = fixture.run("voice-inventory", generated, two)
+        hold("a generated case must compile in the voice harness", code == 1 and "voice harness omits" in said, said)
+        write("crate/src/two_tests.rs", "mod gateway_openai_live_registration {\n" + TESTS + "}\n")
+        code, said = fixture.run("apply")
+        hold("nested match keeps only the direct gate", code == 0 and fixture.text("lib.rs").count('feature = "unit-voice"') == 1, said)
+        write("crate/src/two_tests.rs", TESTS)
+        code, said = fixture.run("apply")
+        hold("last match removed", code == 0 and "unit-voice" not in fixture.text("lib.rs"), said)
+    finally:
+        fixture.close()
+
+    refused("a stray voice gate", LIB + '#[cfg(feature = "unit-voice")]\nfn f() {}\n', REFUSAL)
+
     # A test module is read whatever stands above its `mod` line.
     third = {"extra": {"three_tests.rs": TESTS}}
     accepted(

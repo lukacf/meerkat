@@ -467,7 +467,7 @@ export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime
 // its features, or is requested by a workspace dependency, and the lanes
 // self-test fails when a release workflow names one.
 export const UNIT_SPLIT_PACKAGES = [
-  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", list: "ci/meerkat-meta-unit-parts.json" },
+  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", subsets: ["unit-voice"], list: "ci/meerkat-meta-unit-parts.json" },
 ];
 const HEAVY_ANCHOR = "meerkat-mob";
 
@@ -2668,8 +2668,14 @@ export function checkUnitSplitPackages(byName, packages) {
     const pkg = byName.get(split.package);
     if (!pkg) throw new Error(`unit split names unknown package ${split.package}`);
     if (!Number.isInteger(split.parts) || split.parts < 2) throw new Error(`unit split of ${split.package} needs at least two parts`);
-    const wanted = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
-    const declared = Object.keys(pkg.features).filter((feature) => feature === split.split || feature.startsWith(split.part));
+    // A subset is a filtered harness. It must be as inert as a numbered
+    // part and never leak into ordinary rows through feature unification.
+    // The planner also reads older checkouts (e.g. the scratch worktree
+    // in the cross-crate link test). The lanes self-test requires every
+    // declared subset in this checkout, the planner guards any it sees.
+    const subsets = (split.subsets ?? []).filter((feature) => Object.hasOwn(pkg.features, feature));
+    const wanted = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`), ...subsets];
+    const declared = Object.keys(pkg.features).filter((feature) => feature === split.split || feature.startsWith(split.part) || subsets.includes(feature));
     if (declared.sort().join(",") !== [...wanted].sort().join(",")) {
       throw new Error(`unit split of ${split.package} needs exactly the features ${wanted.join(", ")}; the package declares ${declared.join(", ") || "none of them"}`);
     }

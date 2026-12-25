@@ -38,6 +38,8 @@ import {
   GUARD_LANE_INPUTS,
   HOSTED_RUNNER_EXCLUDED_BINARIES,
   HOSTED_RUNNER_EXCLUDED_TESTS,
+  LIVE_ROUNDTRIP,
+  closureNoTests,
   MOB_CHAIN_CLIPPY_HEADS,
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
@@ -612,7 +614,7 @@ function assertHookParity(plan, label) {
   for (const row of plan.closure_test_rows) {
     assert.ok(row.binaries.length > 0, `${label}: ${row.name} names its binaries`);
     assert.ok(["ci-unit", "ci-integration"].includes(row.profile), `${label}: ${row.name} profile ${row.profile}`);
-    assert.ok(["warn", "fail"].includes(row.no_tests), `${label}: ${row.name} no-tests policy`);
+    assert.equal(row.no_tests, closureNoTests(row.binaries), `${label}: ${row.name} no-tests policy`);
     // Core's rows run on the hook's stack; a product's on its own test
     // stack (ci/products.json test_stack) when it sets one.
     const productStack = PRODUCTS.find((product) => product.name === row.product && product.name !== CORE)?.testStack;
@@ -2410,6 +2412,9 @@ if (section()) {
         const where = `${label}: ${key} ${row.name}`;
         // The unit jobs run `${TARGETS}` and refuse any other value.
         assert.ok(["--lib", "--bins", "--lib --bins"].includes(row.targets), `${where}: targets ${row.targets}`);
+        if (key.includes("feature") || row.filter || row.partition || row.unit_part || row.known_reds) {
+          assert.equal(row.empty_units, undefined, where);
+        }
         const flags = row.targets.split(" ");
         const lib = row.packages.some((name) => LIB_KINDS.some((kind) => kinds.get(name).has(kind)));
         const bins = row.packages.some((name) => kinds.get(name).has("bin"));
@@ -2429,6 +2434,16 @@ if (section()) {
     run(["--format", "github", "--", "Cargo.lock"]).stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
   );
   const mainRows = ["main_unit_shard_matrix", "main_unit_rest_shard_matrix"].flatMap((key) => JSON.parse(lines[key]).include);
+  // Keep a conformance-only PR's deferral and its push job for the gate.
+  // A light package like meerkat-client runs in the PR itself.
+  const conformance = ["meta/crates/meta-store-conformance/src/lib.rs"];
+  const pr = ["--event", "pull_request"];
+  assert.deepEqual(planFor(conformance, pr).unit_deferred, ["meta-store-conformance"]);
+  assert.deepEqual(planFor(conformance).main_unit_shards.map((row) => row.empty_units), ["meta-store-conformance"]);
+  const client = planFor(["crates/meerkat-client/src/lib.rs"], pr);
+  assert.deepEqual(client.unit_shards.map((row) => row.empty_units), ["meerkat-client"]);
+  assert.equal(mainRows.find((row) => row.name === "meta-store-conformance")?.empty_units, "meta-store-conformance");
+  assert.equal(mainRows.find((row) => row.packages === "-p rkat")?.empty_units, undefined);
   assert.equal(mainRows.find((row) => row.packages === "-p rkat")?.targets, "--bins", "the matrix carries a row's targets");
   // The three unit jobs run the row's targets.
   const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
@@ -3907,8 +3922,11 @@ if (section()) {
   const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
   const lint = "Clippy (changed packages, the shard's targets, all features)";
   const mainUnitTests = "Unit tests (workspace shard, lib and bin targets)";
+  const archive = ciWorkflow.split("cargo-nextest nextest run --archive-file")[1].split("\n\n")[0];
+  assert.match(archive, /--no-tests=fail --no-fail-fast --status-level fail --final-status-level fail$/);
+  assert.doesNotMatch(archive, /EMPTY_UNITS/);
   const unitRow = { PACKAGES: "-p a", TARGETS: "--lib --bins", MIN_STACK: "", PARTITION: "", FILTER: "", KNOWN_REDS: "", KNOWN_RED_COUNT: "" };
-  const unitCommand = "nextest run -p a --lib --bins --profile ci-pr --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail";
+  const unitCommand = "nextest run -p a --lib --bins --profile ci-pr --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail";
   const steps = [
     { job: "clippy", name: lint },
     { job: "clippy-rest", name: lint },
@@ -3950,7 +3968,13 @@ if (section()) {
   try {
     mkdirSync(join(scratch, "scripts"));
     const stub = (name, script) => writeFileSync(join(scratch, "scripts", name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
-    stub("repo-cargo", 'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"');
+    assert.equal(spawnSync("git", ["init", "-q", scratch]).status, 0);
+    symlinkSync(resolve(here, "ci-verify-row-binaries.mjs"), join(scratch, "scripts/ci-verify-row-binaries.mjs"));
+    stub("repo-cargo", [
+      'if [[ $2 == list ]]; then echo "$INVENTORY"; exit 0; fi',
+      'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"',
+      'exit "${RUN_RC:-0}"',
+    ].join("\n"));
     // Each prints a path for a row that needs it, and nothing for any other.
     stub("mcp-test-server-fixture", "exit 0");
     stub("connect-test-python", "exit 0");
@@ -3975,6 +3999,28 @@ if (section()) {
       for (const line of lines.slice(lines.indexOf("        run: |") + 1)) {
         if (!line.startsWith("          ")) break;
         body.push(line.slice(10));
+      }
+      if (row === unitRow) {
+        assert.ok(lines.includes("          EMPTY_UNITS: ${{ matrix.empty_units }}"));
+        const id = "meta-store-conformance";
+        const empty = (overrides) => spawnSync("bash", ["-c", body.join("\n")], {
+          cwd: scratch,
+          encoding: "utf8",
+          env: {
+            ...callerEnv, ...row, META_ROW: "false", RUNNER_TEMP: scratch,
+            PACKAGES: "-p " + id, TARGETS: "--lib", EMPTY_UNITS: id, RUN_RC: "4",
+            INVENTORY: JSON.stringify({ "rust-suites": { [id]: { status: "listed", testcases: {} } } }),
+            ...overrides,
+          },
+        });
+        const planned = empty({});
+        assert.equal(planned.status, 0, planned.stderr);
+        assert.match(planned.stdout, /::notice::0 selected by plan .*meta-store-conformance/);
+        assert.equal(empty({ EMPTY_UNITS: "" }).status, 4, "an unplanned zero fails");
+        assert.equal(empty({ FILTER: "test(foo)" }).status, 4, "a filtered zero fails");
+        assert.equal(empty({ RUN_RC: "100" }).status, 100, "test failure survives");
+        assert.notEqual(empty({ INVENTORY: "{}" }).status, 0, "a missing inventory fails");
+        console.log(`${job} fixture: unplanned zero failed (4), test failure preserved (100), ${planned.stdout.trim().split("\n").at(-1)}`);
       }
       const output = (metaRow, memory) => {
         const result = spawnSync("bash", ["-c", body.join("\n")], {
@@ -5219,6 +5265,23 @@ if (section()) {
   const ignored = { "filter-match": { status: "mismatch", reason: "ignored" } };
   const defaultFiltered = { "filter-match": { status: "mismatch", reason: "default-filter" } };
   try {
+    const lib = "meta-store-conformance";
+    assert.equal(closureNoTests([lib, "p"]), "fail");
+    assert.equal(closureNoTests([LIVE_ROUNDTRIP]), "warn");
+    assert.equal(verify({ p: suite({}) }, ["p"]).status, 1);
+    assert.equal(verify({ p: suite({ t: ignored }) }, ["p"]).status, 1);
+    assert.equal(verify({ [lib]: suite({}), p: suite({}) }, [lib, "p"]).status, 1);
+    for (const invalid of [suite({ t: match }), suite({ t: ignored }), { status: "listed" }, suite({}, "skipped")]) {
+      assert.equal(verify({ [lib]: invalid }, ["--empty-units", lib]).status, 1);
+    }
+    assert.equal(verify({ [lib]: suite({}), p: suite({}) }, ["--empty-units", lib]).status, 1);
+    const live = { live_embedded_min_roundtrip: ignored, live_runtime_backed_min_roundtrip: ignored };
+    const checked = verify({ [LIVE_ROUNDTRIP]: suite(live) }, [LIVE_ROUNDTRIP]);
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.match(checked.stdout, /0 selected by plan .*2 ignored/);
+    for (const invalid of [{}, { ...live, extra: ignored }, { one: ignored, two: ignored }]) {
+      assert.equal(verify({ [LIVE_ROUNDTRIP]: suite(invalid) }, [LIVE_ROUNDTRIP]).status, 1);
+    }
     assert.equal(verify({ "p::a": suite({ t1: match, t2: ignored }), p: suite({ t3: match }) }, ["p::a", "p"]).status, 0);
     assert.equal(verify({ "p::a": suite({ t1: match }) }, ["p::a", "p::b"]).status, 1, "a missing binary fails");
     assert.equal(verify({ "p::a": suite({ t1: match }), "q::a": suite({ t1: match }) }, ["p::a"]).status, 1, "an extra binary fails");

@@ -1923,6 +1923,7 @@ jobs:
           FILTER: ${{ matrix.filter }}
           KNOWN_REDS: ${{ matrix.known_reds }}
           KNOWN_RED_COUNT: ${{ matrix.known_red_count }}
+          EMPTY_UNITS: ${{ matrix.empty_units }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a unit lane"; exit 1; }
@@ -1977,9 +1978,18 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
-            --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail
+            --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( rc != 0 )); then
+            # Only nextest's no-tests exit can be a planned empty unit row.
+            [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"
+            # shellcheck disable=SC2086
+            ./scripts/repo-cargo nextest list ${PACKAGES} ${TARGETS} --profile ci-pr --message-format json > "${RUNNER_TEMP}/unit-list.json"
+            # shellcheck disable=SC2086
+            node scripts/ci-verify-row-binaries.mjs "${RUNNER_TEMP}/unit-list.json" --empty-units ${EMPTY_UNITS}
+          fi
           if [[ -n "${KNOWN_REDS}" ]]; then
             # Each known red must still fail, within the ci-known-reds bound: a
             # fixed test leaves the known-red list and its debt page, and a
@@ -3045,6 +3055,7 @@ jobs:
           FILTER: ${{ matrix.filter }}
           KNOWN_REDS: ${{ matrix.known_reds }}
           KNOWN_RED_COUNT: ${{ matrix.known_red_count }}
+          EMPTY_UNITS: ${{ matrix.empty_units }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a main unit lane"; exit 1; }
@@ -3099,9 +3110,18 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
-            --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail
+            --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( rc != 0 )); then
+            # Only nextest's no-tests exit can be a planned empty unit row.
+            [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"
+            # shellcheck disable=SC2086
+            ./scripts/repo-cargo nextest list ${PACKAGES} ${TARGETS} --profile ci-pr --message-format json > "${RUNNER_TEMP}/unit-list.json"
+            # shellcheck disable=SC2086
+            node scripts/ci-verify-row-binaries.mjs "${RUNNER_TEMP}/unit-list.json" --empty-units ${EMPTY_UNITS}
+          fi
           if [[ -n "${KNOWN_REDS}" ]]; then
             # Each known red must still fail, within the ci-known-reds bound: a
             # fixed test leaves the known-red list and its debt page, and a
@@ -3306,6 +3326,7 @@ jobs:
           FILTER: ${{ matrix.filter }}
           KNOWN_REDS: ${{ matrix.known_reds }}
           KNOWN_RED_COUNT: ${{ matrix.known_red_count }}
+          EMPTY_UNITS: ${{ matrix.empty_units }}
         run: |
           set -euo pipefail
           [[ -n "${PACKAGES}" ]] || { echo "::error::empty package list in a main unit lane"; exit 1; }
@@ -3356,9 +3377,18 @@ jobs:
             export TOOLKIT_SHARED_TEST_PYTHON="${connect_python}" TOOLKIT_D5_TEST_PYTHON="${connect_python}"
             echo "Connect test Python: ${connect_python}"
           fi
+          rc=0
           # shellcheck disable=SC2086
           ./scripts/repo-cargo nextest run ${PACKAGES} ${TARGETS} --profile ci-pr "${partition_args[@]}" "${filter_args[@]}" \
-            --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail
+            --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail || rc=$?
+          if (( rc != 0 )); then
+            # Only nextest's no-tests exit can be a planned empty unit row.
+            [[ $rc == 4 && -n "${EMPTY_UNITS}" && -z "${PARTITION}${FILTER}${KNOWN_REDS}" ]] || exit "$rc"
+            # shellcheck disable=SC2086
+            ./scripts/repo-cargo nextest list ${PACKAGES} ${TARGETS} --profile ci-pr --message-format json > "${RUNNER_TEMP}/unit-list.json"
+            # shellcheck disable=SC2086
+            node scripts/ci-verify-row-binaries.mjs "${RUNNER_TEMP}/unit-list.json" --empty-units ${EMPTY_UNITS}
+          fi
           if [[ -n "${KNOWN_REDS}" ]]; then
             # Each known red must still fail, within the ci-known-reds bound: a
             # fixed test leaves the known-red list and its debt page, and a
@@ -3668,7 +3698,7 @@ jobs:
           export RUST_MIN_STACK="${MIN_STACK:-8388608}"
           cargo-nextest nextest run --archive-file "${RUNNER_TEMP}/nextest-archive/nextest-${ARCHIVE}.tar.zst" \
             --workspace-remap "${GITHUB_WORKSPACE}" --partition "${PARTITION}" --profile ci-pr \
-            --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail
+            --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail
 
   closure-check:
     name: Closure check (${{ matrix.name }})

@@ -1096,8 +1096,8 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
         run: |
-          ./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-fail-fast
-          ./scripts/repo-cargo nextest run -p meta-extension-state --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-tests=fail --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meta-extension-state --no-tests=fail --no-fail-fast
 
   # meta-store-conformance's suite, on a pull request that reaches the rust
   # lane (the root CI runs it on the push). Selected alone, as the root CI's
@@ -1148,7 +1148,7 @@ jobs:
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/repo-cargo nextest run -p meta-store-conformance --no-fail-fast
+        run: ./scripts/repo-cargo nextest run -p meta-store-conformance --no-tests=fail --no-fail-fast
 
   # meerkat-meta's integration tests with default features, on a pull
   # request that reaches the integration lane (the root CI's closure-tests
@@ -1261,7 +1261,7 @@ jobs:
           read -r -a patterns <<< "${TESTS}"
           tests=()
           for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done
-          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast
       # The held-question rows of the two SDKs (three each) need a question
       # set that is pending before a gateway starts, which no SDK call opens,
       # so test-python and test-typescript skip them. They run here, in the
@@ -1719,7 +1719,7 @@ jobs:
       # two words), in nextest: its filter can also keep a part after the
       # first to the tests under its own modules, which Cargo's name filters
       # cannot, so a case in an ungated module runs in the first part only.
-      # A part that holds none of the cases passes.
+      # Each numbered part owns matching tests. Fail if it runs none.
       - name: Extension-state lib tests
         working-directory: .
         env:
@@ -1729,7 +1729,7 @@ jobs:
           cases='test(extension_) | test(document_mcp_child_supply)'
           own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
           if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -2160,7 +2160,7 @@ jobs:
           PY
       # Check the dedicated harness's actual nextest inventory before
       # running the same filter. A discrepancy or an empty selection fails.
-      # Numbered parts keep their ownership filters and may be empty.
+      # Each numbered part must also run cases under its ownership filter.
       - name: Voice lib cases
         working-directory: .
         env:
@@ -2172,13 +2172,11 @@ jobs:
             inventory="${RUNNER_TEMP}/voice-nextest-list.json"
             ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
             python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"
-            empty=fail
           else
             own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
             if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-            empty=pass
           fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests="${empty}" --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports

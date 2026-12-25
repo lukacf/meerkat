@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.33] - 2026-12-25
+
 ### Added
 
 - Rust hosts can now verify the original message behind a standing

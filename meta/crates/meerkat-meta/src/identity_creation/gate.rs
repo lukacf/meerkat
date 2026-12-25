@@ -223,6 +223,10 @@ impl InstructionCapture for GatewayCapture {
             .is_some()
     }
 
+    async fn refused(&self) {
+        self.writer.refused().await;
+    }
+
     async fn committed(&self, receipt: &IdentityChangeReceipt) -> bool {
         self.writer.committed(receipt).await
     }

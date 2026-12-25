@@ -215,12 +215,15 @@ impl Archive {
         {
             Some(completed) => completed,
             None => {
-                self.finish_pending(
-                    runtime,
-                    Author::new(runtime, human, name, fences)?,
-                    message_id,
-                )
-                .await?;
+                // Another reader may complete the exact link between
+                // either lookup and our write. Only trust the reload.
+                let _ = self
+                    .finish_pending(
+                        runtime,
+                        Author::new(runtime, human, name, fences)?,
+                        message_id,
+                    )
+                    .await;
                 self.store.load(message_id, reader).await?
             }
         };
@@ -295,6 +298,12 @@ impl InstructionOriginWriter for Writer {
 
 #[async_trait]
 impl GatewayInstructionWriter for Writer {
+    async fn refused(&self) {
+        if !self.store.discard_uncommitted(&self.original.source).await {
+            tracing::warn!("Could not clean up a refused instruction reservation");
+        }
+    }
+
     async fn committed(&self, receipt: &IdentityChangeReceipt) -> bool {
         receipt.validate().is_ok()
             && receipt.mob_id == self.author.mob

@@ -44,6 +44,7 @@ pub trait InstructionOriginWriter: Sync {
 /// could be a replay or a concurrent writer's win.
 #[async_trait]
 pub(crate) trait GatewayInstructionWriter: InstructionOriginWriter + Send {
+    async fn refused(&self);
     async fn committed(&self, receipt: &meerkat_mob::IdentityChangeReceipt) -> bool;
 }
 

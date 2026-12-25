@@ -132,6 +132,46 @@ async fn unavailable(app: &Router, bearer: &str, method: &str, params: &Value) {
     assert!(!response.to_string().contains("café"));
 }
 
+/// The mob's temporary hold is retryable. The failed save must leave
+/// neither an operation nor an archive reservation consuming this request.
+async fn refuse_during_hold(app: &Router, author: &str, edit: &Value, before: &Value) {
+    const HOLD: &str = "meta/identity/changes_hold";
+    let held = console_rpc_as(app, Some(author), HOLD, json!({"held": true})).await;
+    assert_eq!(held["result"], json!({"held": true}), "{held}");
+
+    let refused = console_rpc_as(app, Some(author), SAVE, edit.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["kind"], "changes_held",
+        "{refused}"
+    );
+    assert_eq!(refused["error"]["data"]["retryable"], true, "{refused}");
+    assert!(refused.get("result").is_none());
+    let operation = console_rpc_as(
+        app,
+        Some(author),
+        "meta/identity/operation",
+        json!({"request_id": edit["request_id"]}),
+    )
+    .await;
+    assert_eq!(operation["result"]["outcome"], "unknown", "{operation}");
+    let after = record(app, author).await;
+    for field in [
+        "spec_digest",
+        "spec_revision",
+        "instructions",
+        "instruction_status",
+    ] {
+        assert_eq!(
+            after.get(field),
+            before.get(field),
+            "{field} changed during hold"
+        );
+    }
+
+    let released = console_rpc_as(app, Some(author), HOLD, json!({"held": false})).await;
+    assert_eq!(released["result"], json!({"held": false}), "{released}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_author_can_reopen_a_saved_and_applied_original_until_withdrawal() {
     let dir = tempfile::tempdir().expect("temporary host");
@@ -156,6 +196,8 @@ async fn only_the_author_can_reopen_a_saved_and_applied_original_until_withdrawa
         "name": NAME, "request_id": "save-original", "words": WORDS,
         "expected_spec_digest": before["spec_digest"], "include_forks": true
     });
+    refuse_during_hold(&app, &author, &edit, &before).await;
+    // Retry the exact request, including its request_id and expected digest.
     let saved = console_rpc_as(&app, Some(&author), SAVE, edit.clone()).await;
     assert_eq!(saved["result"]["change"]["outcome"], "done", "{saved}");
     assert_eq!(saved["result"]["original"]["retained"], true, "{saved}");
@@ -210,7 +252,13 @@ async fn only_the_author_can_reopen_a_saved_and_applied_original_until_withdrawa
     );
     unavailable(&app, &other, READ, &lookup).await;
     unavailable(&app, &other, WITHDRAW, &lookup).await;
-    let read = console_rpc_as(&app, Some(&author), READ, lookup.clone()).await;
+    // Both callers can observe the pending link. Whichever completes
+    // it first, each must independently verify the same saved revision.
+    let (read, concurrent) = tokio::join!(
+        console_rpc_as(&app, Some(&author), READ, lookup.clone()),
+        console_rpc_as(&app, Some(&author), READ, lookup.clone()),
+    );
+    assert_eq!(concurrent["result"], read["result"], "{concurrent}");
     assert_eq!(read["result"]["words"], WORDS, "{read}");
     let source: InstructionMessageRef =
         serde_json::from_value(read["result"]["source"].clone()).expect("whole source");

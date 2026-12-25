@@ -15,7 +15,9 @@ use rusqlite::{Transaction, params};
 use sha2::{Digest, Sha256};
 
 use crate::identity_creation::Sha256Digest;
-use crate::identity_first::runtime::instruction_origin::{InstructionEdit, InstructionOriginLink};
+use crate::identity_first::runtime::instruction_origin::{
+    InstructionEdit, InstructionMessageRef, InstructionOriginLink,
+};
 
 pub(super) const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_EDIT_BYTES: usize = 32 * 1024;
@@ -243,6 +245,34 @@ impl Store {
         })
         .await
         .unwrap_or(false)
+    }
+
+    // Each request has a fresh host-minted message ID. Never delete by
+    // operation alone: a competing request may have won that reservation.
+    pub(super) async fn discard_uncommitted(&self, source: &InstructionMessageRef) -> bool {
+        let source = source.clone();
+        self.transaction(false, move |tx, now| {
+            let id = &source.message_id;
+            let Some(edit) = reservation(tx, now, id, &source.speaker) else {
+                return Some(());
+            };
+            if edit.source == source {
+                tx.execute(
+                    "DELETE FROM instruction_originals
+                     WHERE message = ?1 AND operation = ?2 AND reservation = ?3
+                       AND receipt IS NULL AND completion IS NULL",
+                    params![
+                        message_key(id),
+                        operation_key(&edit)?,
+                        serde_json::to_vec(&edit).ok()?
+                    ],
+                )
+                .ok()?;
+            }
+            Some(())
+        })
+        .await
+        .is_some()
     }
 
     // Only the live, non-replayed commit path supplies this acknowledgement.

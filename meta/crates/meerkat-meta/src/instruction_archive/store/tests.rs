@@ -73,6 +73,28 @@ async fn acknowledge(store: &Store, link: &InstructionOriginLink) -> bool {
 }
 
 #[tokio::test]
+async fn refusal_releases_only_its_own_uncommitted_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private");
+    let store = Store::open(path.clone(), 3600).await.unwrap();
+    let mut link = observation();
+    let first = link.edit.clone();
+    let expires = first.source.authored_at.timestamp_millis() + 3_600_000;
+    link.edit.source.message_id.push('2');
+    assert!(store.reserve(&first, WORDS, expires).await);
+    assert!(store.discard_uncommitted(&link.edit.source).await);
+    assert!(!store.reserve(&link.edit, WORDS, expires).await);
+    assert!(store.discard_uncommitted(&first.source).await);
+    drop(store);
+    let store = Store::open(path, 3600).await.unwrap();
+    assert!(store.reserve(&link.edit, WORDS, expires).await);
+    assert!(store.discard_uncommitted(&first.source).await);
+    assert!(acknowledge(&store, &link).await);
+    assert!(store.discard_uncommitted(&link.edit.source).await);
+    assert!(store.complete(&link).await);
+}
+
+#[tokio::test]
 async fn only_a_matching_fresh_commit_can_complete_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("private");

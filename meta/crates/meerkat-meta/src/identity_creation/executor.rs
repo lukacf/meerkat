@@ -1099,6 +1099,8 @@ pub(super) trait InstructionCapture: Send + Sync {
 
     async fn reserve(&self, update: &StoreOwnedIdentityUpdate) -> bool;
 
+    async fn refused(&self);
+
     async fn committed(&self, receipt: &IdentityChangeReceipt) -> bool;
 }
 
@@ -1567,6 +1569,8 @@ async fn commit_update(
     if let Some(capture) = executor.capture.as_deref()
         && !capture.reserve(&change).await
     {
+        // A post-reservation check may have failed before submission.
+        capture.refused().await;
         return refused(capture_unavailable());
     }
     let (mut committed, capture_receipt) = match commit
@@ -1597,6 +1601,11 @@ async fn commit_update(
         Err(error) => {
             let answered = executor.after_core_error(commit, error).await?;
             if answered.outcome.refusal().is_some() {
+                // Release this request's private copy only on a definite
+                // refusal. A lost reply or a recovered commit is not one.
+                if let Some(capture) = executor.capture.as_deref() {
+                    capture.refused().await;
+                }
                 return Ok(answered);
             }
             (answered, None)

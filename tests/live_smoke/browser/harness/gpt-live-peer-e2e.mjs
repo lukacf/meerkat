@@ -373,7 +373,12 @@ async function prepare(command) {
       };
       state.playing.set(id, play);
       state.lastFixtureStartMs = play.started_ms;
-      state.pushTimeline('fixture_start', { id, name: fixtureName, duration_ms: Math.round(buffer.duration * 1000), speech_ms: play.speech_ms });
+      // A scheduled fixture can start well after it was armed. Include
+      // transcript deltas in its boundary, even though the timeline omits them.
+      state.pushTimeline('fixture_start', {
+        id, name: fixtureName, duration_ms: Math.round(buffer.duration * 1000), speech_ms: play.speech_ms,
+        event_count_at_start: state.events.length,
+      });
       const ended = new Promise((resolve) => {
         source.onended = () => {
           state.playing.delete(id);

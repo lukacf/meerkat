@@ -3350,6 +3350,12 @@ changelog. `rpc_gateway` has no runtime registry.
 
 ### Private instruction originals on the SDK gateway
 
+<Note>
+These flags are in development. The 0.9.33 `rpc_gateway` does not accept
+them. The [Rust host API](/concepts/roster#verify-the-original-message-from-a-rust-host)
+is available in 0.9.33 for hosts that keep their own archive.
+</Note>
+
 An operator can let an authenticated author save a new whole message as
 a standing instruction for one member and its forks. The archive is off
 by default. Supply both arguments on the stock gateway process to enable it.

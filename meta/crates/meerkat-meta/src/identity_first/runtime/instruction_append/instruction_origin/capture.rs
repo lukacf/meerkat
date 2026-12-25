@@ -38,6 +38,15 @@ pub trait InstructionOriginWriter: Sync {
     async fn complete(&self, link: &InstructionOriginLink) -> bool;
 }
 
+/// The stock gateway records the authority digest only on a fresh native
+/// commit, while it still has the answer. A later read can then complete
+/// the edit after the member runs. A receipt found by operation id alone
+/// could be a replay or a concurrent writer's win.
+#[async_trait]
+pub(crate) trait GatewayInstructionWriter: InstructionOriginWriter + Send {
+    async fn committed(&self, receipt: &meerkat_mob::IdentityChangeReceipt) -> bool;
+}
+
 /// A successful reservation before submission. An interrupted capture or a
 /// replay supplies no new link. The normal write and its consent belong to
 /// the host. This value cannot authorize or perform them.
@@ -200,9 +209,27 @@ impl PendingInstructionEdit {
             return None;
         };
         receipt.validate().ok()?;
+        Self::complete_archived(
+            runtime,
+            self.0.clone(),
+            Sha256Digest::parse(&receipt.authority_digest)?,
+            archive,
+        )
+        .await
+    }
+
+    /// The gateway reopens its own reservation and the digest it retained
+    /// on the fresh commit. Neither value comes from the reader. Verification
+    /// still loads and checks the native receipt and the applied slot.
+    pub(crate) async fn complete_archived(
+        runtime: &MobRuntime,
+        edit: InstructionEdit,
+        receipt_digest: Sha256Digest,
+        archive: &dyn InstructionOriginWriter,
+    ) -> Option<InstructionOriginLink> {
         let link = InstructionOriginLink {
-            edit: self.0.clone(),
-            receipt_digest: Sha256Digest::parse(&receipt.authority_digest)?,
+            edit,
+            receipt_digest,
         };
         let section = link.verify(runtime).await?;
         if !link.edit.authorized(archive, &section) || !archive.complete(&link).await {

@@ -189,6 +189,9 @@ impl ConsoleAuditIntent {
 /// one whose id a row cannot keep whole, names a blank mob: such a row is
 /// an administrator's alone.
 fn target_of_a_request(request: &JsonRpcRequest) -> Identifiers {
+    if super::instruction_original::is_method(&request.method) {
+        return super::instruction_original::audit_target(&request.params);
+    }
     let mut target = audit_target(&request.params);
     if request.method != crate::rpc::mob_hosting::MOBS_CREATE {
         return target;

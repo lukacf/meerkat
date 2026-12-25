@@ -4,6 +4,7 @@ mod alerts;
 pub(crate) mod audit;
 mod every_mob;
 mod files;
+mod instruction_original;
 mod mcp_apps;
 pub(crate) mod mcp_door;
 mod mcp_tokens;
@@ -29,6 +30,9 @@ mod every_mob_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_lists_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod instruction_original_journey_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod memory_dream_run_guidance_tests;
@@ -3615,8 +3619,8 @@ pub async fn console_rpc_handler(
     uri: Uri,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
-    let private_transport = is_private_voice_transport(&request);
-    let response = console_rpc_with_resolver(state, voice, None, headers, uri, request).await;
+    let private_transport = is_private_rpc_transport(&request);
+    let response = console_rpc_with_resolver(state, voice, None, headers, uri, request, None).await;
     console_rpc_response(response, private_transport)
 }
 
@@ -3626,6 +3630,7 @@ pub async fn console_rpc_handler(
 /// answer names the door ([`mcp_door::CONSOLE_MCP_FEATURE`]).
 async fn console_rpc_route(
     State(state): State<ConsoleJsonState>,
+    archive: Option<axum::Extension<crate::instruction_archive::Archive>>,
     voice: Option<axum::Extension<crate::console_voice::ConsoleVoiceController>>,
     resolver: Option<axum::Extension<crate::unified_runtime::MobResolver>>,
     headers: HeaderMap,
@@ -3636,20 +3641,29 @@ async fn console_rpc_route(
     let personal = mcp_tokens::available(&state);
     let names_the_door = mcp_door::mounted(&state)
         && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
-    let private_transport = is_private_voice_transport(&request);
-    let (status, Json(mut response)) =
-        console_rpc_with_resolver(state, voice, resolver, headers, uri, request).await;
+    let private_transport = is_private_rpc_transport(&request);
+    let (status, Json(mut response)) = console_rpc_with_resolver(
+        state,
+        voice,
+        resolver,
+        headers,
+        uri,
+        request,
+        archive.map(|axum::Extension(archive)| archive),
+    )
+    .await;
     if names_the_door {
         mcp_door::advertise(&mut response, personal);
     }
     console_rpc_response((status, Json(response)), private_transport)
 }
 
-fn is_private_voice_transport(request: &Value) -> bool {
+fn is_private_rpc_transport(request: &Value) -> bool {
+    let method = request.get("method").and_then(Value::as_str);
     matches!(
-        request.get("method").and_then(Value::as_str),
+        method,
         Some(crate::console_voice::VOICE_PREPARE_METHOD | meerkat_live::LIVE_WEBRTC_ANSWER_METHOD)
-    )
+    ) || method.is_some_and(instruction_original::is_method)
 }
 
 fn console_rpc_response(
@@ -3673,6 +3687,7 @@ async fn console_rpc_with_resolver(
     headers: HeaderMap,
     uri: Uri,
     request: Value,
+    archive: Option<crate::instruction_archive::Archive>,
 ) -> (StatusCode, Json<Value>) {
     // Parse the request early so we can check the method for auth gating.
     let parsed_request = match serde_json::from_value::<JsonRpcRequest>(request) {
@@ -3704,7 +3719,14 @@ async fn console_rpc_with_resolver(
     // In a debug build their combined frames can exhaust the default Tokio
     // worker stack on a Console send before the response is written.
     let (status, response) = meerkat_runtime::stack_relief::box_in_own_frame(move || {
-        console_rpc_for_caller(state, voice, resolver, auth_context, parsed_request)
+        console_rpc_for_caller(
+            state,
+            voice,
+            resolver,
+            auth_context,
+            parsed_request,
+            archive,
+        )
     })
     .await;
     (status, Json::<Value>(response))
@@ -3724,6 +3746,7 @@ pub(crate) async fn console_rpc_for_caller(
     resolver: Option<crate::unified_runtime::MobResolver>,
     auth_context: ConsoleHttpAuthContext,
     parsed_request: JsonRpcRequest,
+    archive: Option<crate::instruction_archive::Archive>,
 ) -> (StatusCode, Value) {
     let response_id = parsed_request.id.clone().unwrap_or(Value::Null);
     let method = parsed_request.method.clone();
@@ -3746,6 +3769,7 @@ pub(crate) async fn console_rpc_for_caller(
                     resolver.as_ref(),
                     &auth_context,
                     parsed_request,
+                    archive,
                 )
                 .await
             }
@@ -3758,6 +3782,7 @@ pub(crate) async fn console_rpc_for_caller(
                             resolver.as_ref(),
                             &auth_context,
                             parsed_request,
+                            archive,
                         )
                         .await
                     },
@@ -5302,10 +5327,25 @@ async fn console_rpc_answer(
     resolver: Option<&crate::unified_runtime::MobResolver>,
     auth_context: &ConsoleHttpAuthContext,
     mut parsed_request: JsonRpcRequest,
+    archive: Option<crate::instruction_archive::Archive>,
 ) -> (StatusCode, Value) {
     if let Some(refusal) = malformed_params_refusal(&parsed_request) {
         return (StatusCode::OK, refusal);
     }
+    let original = match instruction_original::Request::take(
+        archive,
+        state,
+        auth_context,
+        &mut parsed_request,
+    ) {
+        Ok(original) => original,
+        Err(error) => {
+            return (
+                StatusCode::OK,
+                response_value(parsed_request.id.unwrap_or(Value::Null), None, Some(error)),
+            );
+        }
+    };
     // `member_mob_id` is taken first, from the request's shape alone: a
     // method that does not take it refuses it before anything else of the
     // request is read.
@@ -5369,7 +5409,7 @@ async fn console_rpc_answer(
             );
         }
     };
-    if is_console_mutating_rpc_method(&request_method)
+    if (is_console_mutating_rpc_method(&request_method) || original.is_some())
         && let Err(refusal) = auth_context.refuse_other_caller(expected_caller_scope.as_deref())
     {
         return (
@@ -5560,6 +5600,10 @@ async fn console_rpc_answer(
     // A send's `notice` parameter, read once at the door.
     let send_notice =
         ConsoleSendNotice::of_method_params(parsed_request.method.as_str(), &parsed_request.params);
+    let mut governance = ConsoleSendGovernance::for_request(state, auth_context)
+        .serving(&request_mob)
+        .noticing(send_notice);
+    governance.instruction_original = original;
     let response_value = Box::pin(handle_console_runtime_rpc_with_visibility(
         &request_mob.runtime,
         state.module_runtime.clone(),
@@ -5582,9 +5626,7 @@ async fn console_rpc_answer(
         request_mob.workgraph.as_ref(),
         request_mob.topology.as_ref(),
         state.mob_announcements.get(),
-        &ConsoleSendGovernance::for_request(state, auth_context)
-            .serving(&request_mob)
-            .noticing(send_notice),
+        &governance,
         &console_topology_apply_scope(auth_context),
     ))
     .await;
@@ -7791,6 +7833,8 @@ pub(crate) struct ConsoleSendGovernance {
     pub(crate) fire: Option<Arc<crate::schedule_wiring::ConsoleFire>>,
     /// The current read check for a signed-in human's required file pins.
     pub(crate) file_admission: Option<Arc<dyn crate::console_aggregator::ConsoleFileAdmission>>,
+    /// Only the HTTP door can bind an original to this one request.
+    instruction_original: Option<Box<instruction_original::Request>>,
 }
 
 impl ConsoleSendGovernance {
@@ -7822,6 +7866,7 @@ impl ConsoleSendGovernance {
             // A request's send is no schedule's fire.
             fire: None,
             file_admission: None,
+            instruction_original: None,
         }
     }
 
@@ -10204,6 +10249,12 @@ fn host_plane_member_stated(params: &Value) -> Option<&'static str> {
 }
 
 fn is_console_mutating_rpc_method(method: &str) -> bool {
+    if matches!(
+        method,
+        instruction_original::SAVE | instruction_original::WITHDRAW
+    ) {
+        return true;
+    }
     if let Some(operation) = crate::approval_operations::resolve(method) {
         return operation.console().is_some() && operation.writes();
     }
@@ -12027,7 +12078,10 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | crate::rpc::identity_methods::IDENTITY_GET
         | crate::rpc::identity_methods::IDENTITY_PLAN
         | crate::rpc::identity_methods::IDENTITY_SETTLE_PREPARATION
-        | crate::rpc::identity_methods::IDENTITY_TOOLS_READ => NAMED_AGENT,
+        | crate::rpc::identity_methods::IDENTITY_TOOLS_READ
+        | instruction_original::SAVE
+        | instruction_original::READ
+        | instruction_original::WITHDRAW => NAMED_AGENT,
         crate::rpc::identity_methods::IDENTITY_LIST
         | crate::rpc::identity_methods::IDENTITY_DIRECTORY
         | crate::rpc::identity_methods::IDENTITY_OPERATION
@@ -20639,6 +20693,22 @@ async fn handle_console_runtime_rpc_with_visibility(
         {
             return response_value(response_id, response.result, response.error);
         }
+    }
+
+    // A request for a private original cannot fall back to a plain update
+    // or an ordinary record read if its dedicated handling fails.
+    if let Some(original) = &governance.instruction_original {
+        let answer = Box::pin(original.answer(
+            runtime,
+            identity_runtime.as_deref(),
+            access_view,
+            &request,
+            can_mutate,
+        )).await;
+        return match answer {
+            Ok(result) => response_value(response_id, Some(result), None),
+            Err(error) => response_value(response_id, None, Some(error)),
+        };
     }
 
     // The family of changes and reads of the mob's long-term agents, served

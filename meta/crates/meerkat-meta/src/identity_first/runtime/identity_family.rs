@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::IdentityRuntime;
+use super::instruction_origin::{GatewayInstructionWriter, InstructionMessageRef};
 use crate::identity_creation::{IdentityFamily, PeerVisibility};
 use crate::identity_first::AgentIdentity;
 
@@ -205,6 +206,22 @@ impl IdentityRuntime {
         seen: Option<Arc<dyn PeerVisibility>>,
     ) -> Option<crate::identity_creation::ServedFamily> {
         self.identity_family.for_a_caller(seen)
+    }
+
+    /// Only this runtime's launch gate may carry a gateway's selection
+    /// for one authenticated save. The ordinary family stays unchanged.
+    pub(crate) fn identity_family_for_instruction_edit(
+        &self,
+        seen: Option<Arc<dyn PeerVisibility>>,
+        runtime: crate::MobRuntime,
+        source: InstructionMessageRef,
+        writer: Arc<dyn GatewayInstructionWriter>,
+    ) -> Option<crate::identity_creation::ServedFamily> {
+        if !std::ptr::eq(self, runtime.installed_identity_runtime()?.as_ref()) {
+            return None;
+        }
+        self.identity_family
+            .for_instruction_edit(seen, runtime, source, writer)
     }
 
     /// The mob this runtime serves, as the handle its composition gave

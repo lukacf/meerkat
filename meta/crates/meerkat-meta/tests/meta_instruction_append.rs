@@ -47,6 +47,8 @@ use tokio::sync::{mpsc, watch};
 
 #[path = "support/custody_wait.rs"]
 mod custody_wait;
+#[path = "meta_instruction_append/instruction_origin.rs"]
+mod instruction_origin;
 #[path = "support/llm_usage.rs"]
 mod llm_usage;
 

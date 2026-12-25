@@ -166,6 +166,7 @@ mod tool_grant_seat;
 use build_preparation::{admission_door_refusal_of, door_refusal_of};
 pub(crate) use declare::HostedIdentities;
 pub(crate) use instruction_append::console::console_instruction_status;
+pub use instruction_append::instruction_origin;
 pub use instruction_append::{
     INSTRUCTIONS_NAMESPACE, RESERVED_INSTRUCTION_NAMESPACE_PREFIX,
     is_reserved_instruction_namespace,

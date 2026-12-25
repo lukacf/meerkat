@@ -81,6 +81,7 @@
 //! removed.
 
 pub(crate) mod console;
+pub mod instruction_origin;
 
 use std::collections::{BTreeMap, BTreeSet};
 

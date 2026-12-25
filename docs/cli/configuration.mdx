@@ -294,9 +294,16 @@ stream_inactivity_timeout = "2m"
 `rkat` confines the shell, command hooks and MCP stdio servers its agents
 launch as the composed `[confinement]` section states (see
 [OS process confinement](/concepts/configuration#os-process-confinement) for
-the section, its modes and how documents compose). The workspace preset's root
-is the project root: `--context-root`, else the nearest ancestor of the
-working directory containing `.rkat`, else the working directory.
+the section, its modes and how documents compose). The workspace preset uses `--context-root` or,
+if you omit it, the current working directory. It does not walk up to
+`.rkat`. Below, “project” means this workspace.
+
+For example, run `rkat` from `/work/app/src` without `--context-root`.
+Even if `/work/app/.rkat` supplies the realm state, the workspace is
+`/work/app/src`. To confine processes to the whole app instead, pass
+`--context-root /work/app`. This also changes the context used to derive
+the default realm. `--state-root` selects storage, not the confinement
+boundary. See [Default realm behavior](#default-realm-behavior).
 
 ```toml
 # ~/.rkat/config.toml: confine every launch kind of every realm.
@@ -407,9 +414,8 @@ With every launch kind confined, `rkat` refuses a command whose confined
 processes could change its realm state, user config document or credential
 store (see [the host's own
 inputs](/concepts/configuration#the-host%E2%80%99s-own-inputs)). On macOS the
-workspace preset protects `<project>/.rkat`, where the default realm state
-lives. On Linux it cannot, so start with `--state-root <dir>` outside the
-project:
+workspace preset protects `<project>/.rkat`. On Linux, if the realm state
+would be inside the workspace, choose a `--state-root <dir>` outside it:
 
 ```bash
 rkat --state-root ~/.local/share/meerkat/realms --confinement workspace \

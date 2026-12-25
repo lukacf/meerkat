@@ -294,6 +294,8 @@ export async function fetchWithConsoleTimeout<T>(
     try {
       return await consume(response);
     } catch (error) {
+      // Body decoders may wrap an abort as invalid JSON or an HTTP failure.
+      signal?.throwIfAborted();
       throw timedOut() ?? error;
     }
   } finally {
@@ -459,7 +461,7 @@ async function rpc<T>(
   timeoutMs = DEFAULT_CONSOLE_FETCH_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetchWithConsoleTimeout(
+  const result = await fetchWithConsoleTimeout(
     `${baseUrl}${CONSOLE_RPC_PATHS.jsonRpc}`,
     {
       method: "POST",
@@ -474,13 +476,13 @@ async function rpc<T>(
     "console rpc",
     timeoutMs,
     signal,
+    async (response) => {
+      if (!response.ok) {
+        throw await consoleResponseFailure(`${method} request failed`, response);
+      }
+      return consoleResponseJson(method, response);
+    },
   );
-
-  if (!response.ok) {
-    throw await consoleResponseFailure(`${method} request failed`, response);
-  }
-
-  const result = await consoleResponseJson(method, response);
   if (result.error) {
     const typedError = normalizeConsoleInteractionRejectedError(result.error) as ConsoleGatewayInteractionRejectedError | null;
     if (typedError) {

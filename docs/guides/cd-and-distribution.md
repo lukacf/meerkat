@@ -334,10 +334,12 @@ have no `crates/` directory, gets no binary asked on either backend. On the
 GitHub-hosted backend it stops in the check, which finds no `crates/`
 directory to read. On the BuildBuddy backend it stops earlier in the
 packaging step: the step looks for the built binaries under `crates/` in the
-build output, finds none and fails before the check runs. For a later one of
-those releases the BuildBuddy backend
-builds with that release's own launcher, which links Linux x86_64 as before,
-so the check fails the rebuilt binaries; on the GitHub-hosted backend the
+build output, finds none and fails before the check runs.
+
+For 0.8.42 through 0.9.14, a recovery that reaches the Linux x86_64
+build on BuildBuddy uses the tag's own launcher. Its old link settings can
+produce binaries that fail the check even if the original archive came from
+a different lane (as in 0.8.50). On the GitHub-hosted backend the
 rebuilt binaries are built with Cargo and are not linked that way. Whether
 the check then passes there is not established.
 
@@ -921,11 +923,15 @@ and Linux and macOS arm64 packaging even when they request
 owner's BuildBuddy releases cross-compile it on BuildBuddy
 (`release-build-macos-x86`, for macOS 11.0) and run and inspect it on a hosted
 Apple silicon runner; every other release cross-compiles it on that runner.
-An asset recovery of a tag cut before its launcher pinned that minimum would
-build Intel macOS on BuildBuddy for macOS 13.0, which the inspection refuses,
-so the BuildBuddy job refuses such a tag before it builds: recover its assets
+The first Core release with that Intel deployment target in the BuildBuddy
+launcher was 0.9.12. Older tags lack that pin. The BuildBuddy job
+refuses a missing pin before building: the shared minimum of 13.0 is too
+new for the inspection. Recover such assets
 on the GitHub-hosted backend (`RELEASE_BACKEND=github-hosted VERSION=vX.Y.Z
-make release-assets`).
+make release-assets`). This avoids the Intel deployment-target issue only;
+it does not guarantee the older tree passes the registration check described
+under [Binary artifacts](#binary-artifacts).
+
 Windows packaging and every
 credentialed registry publish still run on GitHub-hosted runners, and the exact-main GitHub Actions CI requirement remains
 in force. This release

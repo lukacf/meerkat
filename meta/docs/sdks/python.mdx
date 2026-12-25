@@ -96,50 +96,14 @@ async def main():
 asyncio.run(main())
 ```
 
-<Warning>
-Known issue, noted 2026-11-13: on `meerkat-meta` releases through 0.9.14, the
-Python SDK's `subscribe_agent` and `subscribe_mob` deliver a run's events
-late or not at all, and a loop that waits for `run_completed` can wait
-without end. See the
-[known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)
-for the affected releases and what to do.
-</Warning>
-
-On an affected release, keep the `ensure_member` line and replace the
-`handle.send(...)` line and the watch loop: read the member's `tokens_used`
-before the send, then wait until it is greater:
-
-```python
-        # Read the member's token count before the send
-        before = (await handle.member_status("agent-1")).tokens_used
-        await handle.send("agent-1", "Hello")
-
-        # Wait until the count is greater: it grows when a run ends
-        loop = asyncio.get_running_loop()
-        done_by = loop.time() + 120
-        while True:
-            status = await handle.member_status("agent-1")
-            if status.tokens_used > before:
-                break
-            if loop.time() > done_by:
-                raise TimeoutError("no run of agent-1 ended within 120 seconds")
-            await asyncio.sleep(0.5)
-        print(status.output_preview)
-```
-
-`tokens_used` grows once per run, when the run ends, and only for a run that
-called the model and whose provider reported usage: a run that fails before
-that, or a provider that reports no usage, ends this wait in the
-`TimeoutError`. It counts every run of the member, whoever started it, so the
-wait shows that a run ended, not that yours did; in this sample nothing else
-sends to `agent-1`. `status.status` and `status.is_final` describe the
-member, not the run.
-
-Confirmed by runs on the published 0.9.14 packages: the count changes once,
-when a run ends, also for a run with tool calls, and a run the provider
-refused left it unchanged. Read from the source: a provider that reports no
-usage adds nothing, and a run started by another sender (a peer or a schedule)
-counts as well.
+<Note>
+**Python SDK 0.9.0 through 0.9.14 only:** `subscribe_agent` and
+`subscribe_mob` could buffer short runs indefinitely. This also affected
+the SDK's ASGI event routes, not the gateway or TypeScript SDK. The
+buffering bug was fixed in 0.9.15. Use subscriptions on current versions;
+`tokens_used` is not a completion signal for a specific send. If you
+cannot upgrade, see the [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14).
+</Note>
 
 ## Durable detached tools
 
@@ -489,7 +453,7 @@ await rt.reconcile()                  # In-process roster reconciliation
 ```
 
 <Warning>
-Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the
+On Meta 0.9.9 through 0.9.14, restarting a persistent host before a respawned identity woke could destroy its child mobs and delegates. See [respawn behavior and exceptions from 0.9.15](/api/rpc#identity-lifecycle-methods) and the
 [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)
 for the affected releases, how it happens and what to do.
 </Warning>
@@ -1122,14 +1086,10 @@ async for event in handle.subscribe_mob():
 
 Observation is independent of delivery. Subscribe before or after sending — the stream is continuous.
 
-<Warning>
-Known issue, noted 2026-11-13: on `meerkat-meta` releases through 0.9.14, the
-Python SDK's `subscribe_agent` and `subscribe_mob` deliver a run's events
-late or not at all, and a loop that waits for `run_completed` can wait
-without end. See the
-[known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)
-for the affected releases and what to do.
-</Warning>
+<Note>
+On Python SDK 0.9.0 through 0.9.14, a short run's events could stay
+buffered. Upgrade to 0.9.15 or later. See [Quick start](#quick-start).
+</Note>
 
 ### Token usage on completion events
 
@@ -1993,14 +1953,10 @@ async for event in runtime.mob_handle().subscribe_agent(f"personal:{user_id}"):
     forward_to_slack(event)
 ```
 
-<Warning>
-Known issue, noted 2026-11-13: on `meerkat-meta` releases through 0.9.14, the
-Python SDK's `subscribe_agent` and `subscribe_mob` deliver a run's events
-late or not at all, and a loop that waits for `run_completed` can wait
-without end. See the
-[known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)
-for the affected releases and what to do.
-</Warning>
+<Note>
+On Python SDK 0.9.0 through 0.9.14, a short run's events could stay
+buffered. Upgrade to 0.9.15 or later. See [Quick start](#quick-start).
+</Note>
 
 Reserve `ensure_member` for **ephemeral workers** (helpers a parent spawns
 and an idle-retire label reaps) — the worker plane. See the
@@ -3450,7 +3406,7 @@ from meerkat_meta.errors import (
 ## Advanced API
 
 These methods are available for power users and module-system internals.
-Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`reconcile` instead. Known issue, noted 2026-11-13: on `meerkat-meta` releases through 0.9.14, the Python SDK's `subscribe_agent` and `subscribe_mob` deliver a run's events late or not at all, and a loop that waits for `run_completed` can wait without end. See the [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14) for the affected releases and what to do.
+Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`reconcile` instead. For Python SDKs before 0.9.15, see the [subscription warning](#quick-start).
 
 | Method | Return type | Description |
 |--------|-------------|-------------|

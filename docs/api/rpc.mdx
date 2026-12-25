@@ -511,7 +511,7 @@ route or sink preserves its budget.
 ## Request cancellation
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -2024,7 +2024,7 @@ Only a mechanical failure is `-32603`.
 </ParamField>
 
 <ParamField body="model" type="string | null" default="from session">
-  Model override for this turn. On pending (deferred) sessions this sets the model before materialization. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
+  Model override for this turn. On pending (deferred) sessions this sets the model before materialization. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Fixed in 0.9.15; upgrading does not restore lost mobs. In releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
 </ParamField>
 
 <ParamField body="provider" type="string | null" default="from session">
@@ -2418,7 +2418,8 @@ status (`session/input_status`) or recall again: an input the failed call did wi
 answers `already_terminal`), and one it did not withdraw is queued again and
 can be recalled, or is held by its run. Do not take `session/input_status` as
 that answer before the reload: until then it reads the live runtime, which
-can be ahead of the store after a failed write.
+can be ahead of the store after a failed write. This recovery path is
+described from source inspection, not a simulated storage failure.
 
 There is no REST route for the recall, and no mob-level method that reaches
 a member hosted on another host: call `session/recall_input` on the host that
@@ -3676,7 +3677,7 @@ with `-32602` and `data.kind` `resume_session_bound_to_another_member`
 seated.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.7.29 through 0.9.14 (0.6.0 through
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.7.29 through 0.9.14 (0.6.0 through
 0.7.28 not established), a
 `mob/spawn` that resumes an existing session can archive that session if the
 mob is stopped, completed, reset or destroyed, or the host shuts down, while
@@ -5361,6 +5362,11 @@ capability vocabulary member: an unavailable feature can have no row at all.
 A registered declaration can still report
 `{"NotCompiled":{"feature":"..."}}`; missing declarations are not automatically
 synthesized with that status.
+
+On affected Linux x86_64 release archives through 0.9.14, an empty
+list can indicate a build defect rather than disabled features. See
+[affected versions and exceptions](/guides/skills#built-in-skills).
+The registration fix shipped in 0.9.15.
 
 <CodeGroup>
 ```json Request

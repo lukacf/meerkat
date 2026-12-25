@@ -777,9 +777,11 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
 - `workspace`: the launched process reads and writes the host's workspace
   root and the `write` subtrees, reads the `read` subtrees, gets the
   `command_runtime_v1` platform baseline, and opens IP sockets only with
-  `network = "unrestricted"`. The workspace root is the CLI's project root
-  and a server's `--context-root`; a server started without `--context-root`
-  refuses to start with this mode instead of confining nothing. Command hooks
+  `network = "unrestricted"`. The workspace root is `--context-root`.
+  Without that flag, `rkat` uses the working directory and a server
+  refuses to start in this mode. Finding realm state in an ancestor’s
+  `.rkat` directory does not expand the workspace. See the
+  [CLI example](/cli/configuration#os-process-confinement). Command hooks
   and MCP stdio servers start in the workspace root; the shell keeps its own
   working directory.
 - `custom`: an explicit requirement in the confinement wire shape (see

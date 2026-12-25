@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { migrateConsoleWorkbenchTarget } from "@console-core";
+import { createHttpConsoleTransport as sharedTransport } from "../../../packages/console-core/src/headless";
+import { ensureAbortSignalAny } from "./fixtures/two-root-gateway";
+import { CONSOLE_COMMAND_NAMES, createHttpConsoleTransport } from "./headless";
 import { createSingleFlight } from "./single-flight";
 import {
   createWorkGraphReadQueue,
@@ -298,3 +302,93 @@ describe("queued WorkGraph reads", () => {
     expect(calls.at(-1)).toEqual(["more", false]);
   });
 });
+
+for (const [name, create] of [["stock", createHttpConsoleTransport], ["shared", sharedTransport]] as const) {
+  describe(`${name} WorkGraph snapshot`, () => {
+    const target = migrateConsoleWorkbenchTarget({ id: "workgraph", kind: "meta/workgraph", title: "WorkGraph" })!;
+    const request = { command: CONSOLE_COMMAND_NAMES.workgraphSnapshot, target, expectedCallerScope: "viewer" };
+
+    it("keeps a caller abort distinct and frees the queue after an unsent read", async () => {
+      const transport = create({ baseUrl: "http://gateway.test" });
+      const read = createWorkGraphReadQueue(createSingleFlight(), "team");
+      const caller = new AbortController();
+      const restore = ensureAbortSignalAny();
+      const fetchSnapshot = vi.fn(async (_url: unknown, init: RequestInit) => new Response(new ReadableStream({
+        start(body) {
+          init.signal!.addEventListener("abort", () => body.error(init.signal!.reason), { once: true });
+        },
+      })));
+      vi.stubGlobal("fetch", fetchSnapshot);
+      vi.useFakeTimers();
+      try {
+        const run = () => read("person", false, async () => {
+          await transport.executeCommand!({ ...request, signal: caller.signal });
+        });
+        const pending = run();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+        caller.abort();
+        await expect(pending).rejects.toBe(caller.signal.reason);
+        // Already aborted at dispatch. No request goes out and the next trigger can run.
+        await expect(run()).rejects.toBe(caller.signal.reason);
+        expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+        fetchSnapshot.mockResolvedValueOnce(Response.json({ result: { items: [] } }));
+        await read("owed", true, async () => {
+          expect((await transport.executeCommand!(request)).result).toEqual({ items: [] });
+        });
+        expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      } finally {
+        restore();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([200, 503])("releases a stalled HTTP %i body and services one owed refresh", async (status) => {
+      vi.useFakeTimers();
+      const transport = create({ baseUrl: "http://gateway.test", fetchTimeoutMs: 25 });
+      const read = createWorkGraphReadQueue(createSingleFlight(), "team");
+      const results: unknown[] = [];
+      const failures: unknown[] = [];
+      const fetchSnapshot = vi.fn(async (_url: unknown, init: RequestInit) => {
+        if (fetchSnapshot.mock.calls.length > 1) return Response.json({ result: { items: [] } });
+        // As with fetch, headers arrive immediately and abort errors the open body.
+        return new Response(new ReadableStream({
+          start(body) {
+            init.signal!.addEventListener("abort", () => body.error(init.signal!.reason), { once: true });
+          },
+        }), { status });
+      });
+      vi.stubGlobal("fetch", fetchSnapshot);
+      const schedule = createWorkGraphRefreshSchedule({
+        settleMs: 1, floorMs: 0, restFactor: 0,
+        refresh: ({ ledger }) => read("owed", ledger, async () => {
+          results.push((await transport.executeCommand!(request)).result);
+        }).catch(error => { failures.push(error); }),
+      });
+      try {
+        schedule.signal();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+        const init = fetchSnapshot.mock.calls[0][1];
+        expect(JSON.parse(String(init.body)).method).toBe("meta/workgraph/snapshot");
+        schedule.signal();
+        schedule.signal();
+        await vi.advanceTimersByTimeAsync(24);
+        expect(init.signal!.aborted).toBe(false);
+        expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(init.signal!.aborted).toBe(true);
+        expect(failures).toMatchObject([{ transportFailure: "timeout", timeoutMs: 25 }]);
+        expect(results).toEqual([]);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+        expect(results).toEqual([{ items: [] }]);
+      } finally {
+        schedule.stop();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+  });
+}

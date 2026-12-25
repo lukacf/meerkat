@@ -270,6 +270,48 @@ a test module by it still do.
   planner refuses them behind another feature or in a dependency, and no
   release workflow may name them.
 
+#### Voice library tests
+
+The pull request voice lane can build a single harness with
+`--features openai-live,unit-split,unit-voice`. Its filter still selects
+`test(console_voice) | test(gateway_openai_live_registration)`. The split
+tool adds a `unit-voice` branch to the gates of matching modules and the
+helpers they use, recursively. Every test keeps its original numbered
+part. Shared tests still compile and run when they match.
+
+`python3 -I scripts/unit-test-parts.py voice-eligible` checks the gates and
+the recorded exclusions. CI uses all three numbered parts if this check
+fails or the PR changes the selector or its recorded inventory. An
+edit to an omitted module or a local macro can generate a new test name
+that a source scan would miss. The fast lane also checks the selected
+names against the recorded union before running tests.
+
+To refresh that evidence, run the following from the repository root
+on Linux after `scripts/unit-test-parts.py apply`. Review the resulting
+diff and commit the inventory with the change. If a generated name
+would be omitted, put it under a matching module before refreshing.
+
+```bash
+set -euo pipefail
+tmp=$(mktemp -d)
+cases='test(console_voice) | test(gateway_openai_live_registration)'
+for part in 1 2 3; do
+  own=$(python3 -I scripts/unit-test-parts.py filter "$part")
+  selected="$cases"
+  if [[ -n "$own" ]]; then selected="($cases) & ($own)"; fi
+  ./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
+    --features "openai-live,unit-split,unit-part-$part" \
+    -E "$selected" --message-format json > "$tmp/$part.json"
+done
+python3 -I scripts/unit-test-parts.py voice-inventory \
+  "$tmp/1.json" "$tmp/2.json" "$tmp/3.json" > "$tmp/union.json"
+mv "$tmp/union.json" scripts/unit-voice-tests.json
+./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
+  --features openai-live,unit-split,unit-voice \
+  -E "$cases" --message-format json > "$tmp/voice.json"
+python3 -I scripts/unit-test-parts.py voice-verify "$tmp/voice.json"
+```
+
 ### Dependency builds for a Meerkat Core bump
 
 Meta's CI runs from the monorepo root (`.github/workflows/meta-ci.yml`) and

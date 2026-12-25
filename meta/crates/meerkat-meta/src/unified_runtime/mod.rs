@@ -55,7 +55,11 @@ pub mod builder;
 pub mod continuity_mirror;
 pub mod continuity_mirror_bigquery;
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 pub(crate) mod default_mob_methods_tests;
 /// Completes an application from a held identity bootstrap's held members,
 /// with the pass's [`crate::identity_first::HeldCompletion`]; see
@@ -6968,7 +6972,11 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;

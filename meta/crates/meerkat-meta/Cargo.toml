@@ -327,6 +327,9 @@ unit-split = []
 unit-part-1 = []
 unit-part-2 = []
 unit-part-3 = []
+# Together with unit-split and openai-live, compile only shared tests and
+# the modules needed by the voice lane. The numbered parts still own them.
+unit-voice = []
 # Calibration-harness seam for the memory Distiller (§8.4/§11); same contract
 # as the other calibration bins, fixture in / structured ops out.
 # `scripts/memory-evals --mode live` drives these binaries per fixture. Each is

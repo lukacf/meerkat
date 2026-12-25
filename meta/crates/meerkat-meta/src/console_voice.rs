@@ -20,7 +20,11 @@ use crate::live_wiring::{
 #[cfg(feature = "openai-live")]
 mod auth;
 #[cfg(all(test, feature = "openai-live"))]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 pub(crate) mod body_read_counting_store;
 #[cfg(feature = "openai-live")]
 pub(crate) mod capabilities;
@@ -1644,7 +1648,11 @@ pub(crate) mod readiness_test_support {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

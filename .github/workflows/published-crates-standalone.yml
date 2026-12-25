@@ -103,43 +103,20 @@ jobs:
           --isolate "${STANDALONE_CENSUS_ISOLATED}"
           --out "${{ runner.temp }}/standalone-census"
 
-      # The isolated job runs its crate's census as five steps (`--phase`),
-      # in the census's order and in one output directory: the packaging and
-      # unpacking, then one step per command of the check; and it uploads
-      # that directory's parts and logs after each. The check runs for
-      # hours, and a lost runner leaves no report: with a step and an
-      # upload per piece of the work, the pieces
-      # that finished keep their exit codes and logs, and the job's steps
-      # show which one was running: the packaging, or which command. Each
-      # command's phase prints its command's output into the
-      # step's log as it arrives, and every phase one line of the runner's
-      # free memory, free disk and load (each beside its total) at its
-      # start, every minute and at its end. Each of those lines is appended to
-      # logs/resources.log as it is printed, so the upload after a phase
-      # holds the lines printed up to then, also when the phase failed or
-      # was stopped: the upload after the packaging carries the runner's
-      # totals and its first lines. A lost runner uploads nothing more: what
-      # stays of its phase is whatever of the step's log was kept, and the
-      # earlier phases' uploads. The lines are the jobs script's own and not
-      # scripts/ci-resource-readings.sh's, which prints into the step's log
-      # only and has no load, no line at a phase's end and no kept file.
-      # The five steps do the work of the one-step census in its order (the
-      # same packaging, then the same four commands) and the
-      # last writes the same census.json, which exists only when every part
-      # does. A failed packaging fails its step, and the naive build then
-      # does not start, as it does not in the one-step census: the naive
-      # build starts exactly when the packaging step itself passed
-      # (`steps.packaging.outcome`), whatever the upload after the packaging
-      # did, and never after a cancel. A command's
-      # phase fails when its command fails, so the job fails as it
-      # does today; the later phases still run (`!cancelled()`), as the
-      # one-step census runs its later commands after a failed one, and one
-      # that finds an earlier part missing stops before its command. What a
-      # phase uploads is parts and logs under a name that says which phase:
-      # never the report, which only the last step uploads, and the gate
-      # reads the job's result and no part.
-      # scripts/test_published_crates_standalone.py holds the steps to the
-      # census's phases.
+      # The isolated job uses one directory for packaging, the four census
+      # commands and a build checkpoint before the tests. Upload parts and
+      # logs after each step so a lost runner leaves evidence of completed
+      # work. Only the final step writes census.json, using the original
+      # five parts. The checkpoint cannot supply a test verdict.
+      #
+      # Each phase streams command output and records memory, disk and load
+      # at the start, every minute and at the end in logs/resources.log.
+      # A runner lost mid-phase may leave only the previous upload.
+      #
+      # The naive build needs successful packaging, regardless of its upload.
+      # Later phases still run after failures unless cancelled. Each checks
+      # its required parts before running. A failed command fails its step,
+      # and the gate reads the job result.
       - name: Standalone census, packaging (before phase 1)
         id: packaging
         if: ${{ matrix.shard == 'isolated' }}
@@ -163,7 +140,7 @@ jobs:
           retention-days: 30
 
       # A single lib-test compile can fill a 16 GiB runner (see nightly.yml).
-      # Use nightly's memory guard for all four commands that can compile.
+      # Use nightly's memory guard for all commands that can compile.
       # Stop any previous cache server so each phase starts its compiler
       # processes inside its own group. Only the server stop is optional.
       - name: Standalone census, phase 1 of 4 (naive build)
@@ -183,6 +160,31 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: published-crates-standalone-${{ matrix.shard }}-phase-1-naive-build
+          path: |
+            ${{ runner.temp }}/standalone-census/parts
+            ${{ runner.temp }}/standalone-census/logs
+          if-no-files-found: warn
+          retention-days: 30
+
+      # The default build can pass while the declared features still
+      # require a long compile. Save that result before running any tests.
+      - name: Standalone census, phase 2 of 4 (build with declared features)
+        if: ${{ !cancelled() && matrix.shard == 'isolated' }}
+        run: >-
+          sccache --stop-server >/dev/null 2>&1 || true;
+          bash scripts/run-memory-limited census-test-build
+          python3 scripts/published_crates_standalone_jobs.py run
+          --job "${{ matrix.shard }}"
+          --partitions 8
+          --isolate "${STANDALONE_CENSUS_ISOLATED}"
+          --out "${{ runner.temp }}/standalone-census"
+          --phase test-build
+
+      - name: Upload census parts after the declared-feature build
+        if: ${{ always() && matrix.shard == 'isolated' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: published-crates-standalone-${{ matrix.shard }}-phase-2-test-build
           path: |
             ${{ runner.temp }}/standalone-census/parts
             ${{ runner.temp }}/standalone-census/logs

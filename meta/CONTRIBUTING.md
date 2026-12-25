@@ -122,7 +122,9 @@ request starts only the root CI's jobs that run on every event, so that
 `CI gate` reports; no lane runs for it. The one status check the rulesets on
 `main` require of a pull request is `Builder check`
 (`.github/workflows/builder-check.yml`), which checks formatting on a pull
-request and compiles each product on the push to `main`. The root CI
+request and compiles each product on the push to `main`. Edits confined to
+Meta pages or their mirror can reuse the last verified full main build
+when all intervening changes were also such edits. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release

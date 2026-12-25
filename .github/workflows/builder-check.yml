@@ -10,8 +10,8 @@ name: Builder check
 # toolkit-mobkit 9.5, meerkat-mob 7 to 8). The builder compiles and tests its
 # change before it pushes.
 #
-# A push to main compiles every product, so a change that breaks the build
-# shows as a failed run on main after its merge. Release candidates still
+# A push to main checks every product. Only Meta documentation edits
+# can reuse a verified full main build. Release candidates still
 # get the whole plan from ci.yml, and release.yml refuses a tag without that
 # run.
 #
@@ -116,13 +116,34 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 16
+
+      - name: Check for a full main build before Meta documentation edits
+        id: mirror
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Public evidence only. Missing history, a multi-commit push,
+          # an unavailable API or an inconclusive result keeps the build.
+          proof="${RUNNER_TEMP}/ci-builder-docs.mjs"
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" == "$(git rev-parse --verify HEAD^1)" ]] \
+            && git show "${BEFORE}:scripts/ci-builder-docs.mjs" > "$proof" \
+            && found="$(node "$proof")" \
+            && [[ "$found" =~ ^[0-9a-f]{40}\ [0-9]+\ [0-9]+$ ]]; then
+            echo "Meta documentation edits only. Reusing Builder commit, run and attempt $found"
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: ./.github/actions/setup-rust-ci
         with:
           components: rustfmt
 
       - name: Setup sccache
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: ./.github/actions/setup-sccache-ci
         with:
           bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
@@ -132,6 +153,7 @@ jobs:
           key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
 
       - name: Cache cargo registry
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           # Registry index and crate sources only, under the key ci.yml uses.
@@ -141,6 +163,7 @@ jobs:
           cache-on-failure: true
 
       - name: Compile the product
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         shell: bash
         env:
           PRODUCT: ${{ matrix.product }}
@@ -155,7 +178,7 @@ jobs:
           ./scripts/repo-cargo check "${packages[@]}"
 
       - name: Report the cache use
-        if: ${{ always() }}
+        if: ${{ always() && steps.mirror.outputs.reuse != 'true' }}
         continue-on-error: true
         run: sccache --show-stats
 

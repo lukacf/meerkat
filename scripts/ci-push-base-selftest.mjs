@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { builderBase } from "./ci-builder-docs.mjs";
 import { attestationArtifactName } from "./ci-push-base.mjs";
 import { FINDER_PATH } from "./ci-push-plan-base.mjs";
 
@@ -248,6 +249,68 @@ process.exit(5);
       git(cwd, "commit", "-q", "--allow-empty", "-m", message);
       return git(cwd, "rev-parse", "HEAD");
     };
+    // Builder has a different proof from CI. A green push whose jobs
+    // reused an earlier build cannot itself supply the evidence.
+    {
+      const cwd = join(scratch, "builder");
+      git(scratch, "init", "-q", "-b", "main", cwd);
+      mkdirSync(join(cwd, "docs/meta/api"), { recursive: true });
+      const edit = (path, text) => {
+        writeFileSync(join(cwd, path), text);
+        return commit(cwd, text);
+      };
+      const page = "docs/meta/api/rest.mdx";
+      mkdirSync(join(cwd, "meta/docs"), { recursive: true });
+      edit("meta/docs/guide.mdx", "source");
+      edit(page, "old");
+      const base = edit("docs/meta/_source.json", "{}");
+      edit("meta/docs/guide.mdx", "edited source");
+      const reused = edit(page, "update");
+      const head = edit("docs/meta/_source.json", '{"version":1}');
+      const success = { status: "completed", conclusion: "success" };
+      const push = (id, head_sha) => ({
+        ...success, id, head_sha, run_attempt: 2, repository: { full_name: REPO },
+        path: ".github/workflows/builder-check.yml", name: "Builder check", event: "push", head_branch: "main",
+      });
+      const full = push(10, base);
+      const newer = push(11, reused);
+      const jobs = (run, conclusion) => ["core", "meta", "connect"].map((product) => ({
+        ...success, name: `Compile (${product})`, run_id: run.id, head_sha: run.head_sha, run_attempt: run.run_attempt,
+        steps: [{ ...success, name: "Compile the product", conclusion }],
+      }));
+      const rows = jobs(full, "success");
+      const check = (tip, run = full, built = rows, latest = jobs(newer, "skipped")) => builderBase({
+        repository: REPO, cwd, head: tip, api(path) {
+          if (path.startsWith(`${REPO}/actions/workflows/builder-check.yml/runs?`)) return { workflow_runs: [newer, run] };
+          if (path === `${REPO}/actions/runs/11/attempts/2/jobs?per_page=100`) return { jobs: latest, total_count: 3 };
+          assert.equal(path, `${REPO}/actions/runs/10/attempts/2/jobs?per_page=100`);
+          return { jobs: built, total_count: built.length };
+        },
+      });
+      assert.equal(await check(head), full);
+      assert.equal(await check(head, full, rows, jobs(newer, "failure")), null);
+      assert.equal(await check(head, full, rows, jobs(newer, "success").slice(1)), null);
+      assert.equal(await check(head, full, rows, jobs(newer, "success")), newer);
+      assert.equal(await check(head, { ...full, event: "pull_request" }), null);
+      assert.equal(await check(head, { ...full, conclusion: "cancelled" }), null);
+      assert.equal(await check(head, full, rows.slice(1)), null);
+      assert.equal(await check(head, full, [{ ...rows[0], run_attempt: 1 }, ...rows.slice(1)]), null);
+      assert.equal(await check(head, full, jobs(full, "skipped")), null);
+      await assert.rejects(builderBase({ repository: REPO, cwd, head, api() { throw new Error("rate limit"); } }), /rate limit/);
+      const shallowBuilder = join(scratch, "builder-shallow");
+      git(scratch, "clone", "-q", "--depth", "1", `file://${cwd}`, shallowBuilder);
+      assert.equal(await builderBase({ repository: REPO, cwd: shallowBuilder, head, api: assert.fail }), null);
+      git(cwd, "update-index", "--chmod=+x", page);
+      git(cwd, "commit", "-q", "-m", "mode change");
+      assert.equal(await check(git(cwd, "rev-parse", "HEAD")), null);
+      assert.equal(await check(edit("meta/docs/schema.json", "{}")), null);
+      const code = edit("build.rs", "build");
+      assert.equal(await builderBase({ repository: REPO, cwd, head: code, api: assert.fail }), null);
+      assert.equal(await check(edit(page, "later docs")), null, "a coalesced build input still needs the compile");
+      git(cwd, "mv", "build.rs", "docs/meta/moved.mdx");
+      assert.equal(await check(commit(cwd, "rename")), null);
+    }
+
     // A finder that prints what the case asks for: the copy a pushed commit
     // could have planted. It records its arguments when it runs.
     const stub = [

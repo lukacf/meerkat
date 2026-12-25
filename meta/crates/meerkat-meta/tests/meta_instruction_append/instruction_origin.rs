@@ -257,8 +257,8 @@ async fn origin_follows_the_applied_edit_across_reopen_and_rechecks_disclosure()
         archive.grant.edit.applied.content_sha256
     );
     assert!(
-        !rig.request_messages("APPLY")
-            .to_string()
+        !serde_json::to_string(&rig.request_messages("APPLY"))
+            .unwrap()
             .contains("writers.example")
     );
     drop(archive);

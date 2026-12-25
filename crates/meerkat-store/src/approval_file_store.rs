@@ -937,6 +937,63 @@ mod tests {
         );
     }
 
+    /// A backup taken between human approval and effect entry keeps the
+    /// authenticated decision. It cannot restore the live owner's candidate,
+    /// even though the backup predates the only spend.
+    #[tokio::test]
+    async fn restoring_a_pre_spend_snapshot_cannot_repeat_the_approved_effect() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("approvals.json");
+        let backup = temp.path().join("backup.json");
+        let first = ApprovalService::with_store(Arc::new(
+            FileApprovalStore::open(&path).expect("open approval store"),
+        ))
+        .expect("approval service");
+        let live = consent::World::new(first.clone());
+        let id = live.request("call-once").await;
+        live.decide(&id, ApprovalDecision::Approve);
+        let approved = first.get(&id).expect("approved decision");
+        assert_eq!(approved.status, meerkat_core::ApprovalStatus::Approved);
+        assert!(
+            approved
+                .consent
+                .as_ref()
+                .expect("consent")
+                .consumed_at
+                .is_none()
+        );
+        std::fs::copy(&path, &backup).expect("copy the approved snapshot");
+
+        live.attempt(&id).await.expect("live effect enters");
+        let spent = first.get(&id).expect("spent decision");
+        assert!(
+            spent
+                .consent
+                .as_ref()
+                .expect("consent")
+                .consumed_at
+                .is_some()
+        );
+        assert_eq!(live.entered(), 1);
+        drop(live);
+        drop(first);
+
+        let restored = ApprovalService::with_store(Arc::new(
+            FileApprovalStore::open(&backup).expect("open the earlier snapshot"),
+        ))
+        .expect("restored approval service");
+        let reader = consent::World::new(restored.clone());
+        assert_eq!(restored.get(&id).expect("restored decision"), approved);
+        assert_eq!(
+            reader.attempt(&id).await.err(),
+            Some(meerkat_core::ToolError::ReviewUnavailable {
+                kind: meerkat_core::ReviewUnavailableKind::OwnerUnavailable,
+            })
+        );
+        assert_eq!(reader.entered(), 0);
+        assert_eq!(restored.get(&id).expect("unchanged decision"), approved);
+    }
+
     /// Native human consent through the public fenced tool entry, for the
     /// reopen test: one R3 tool, a team route where `lead-1` decides,
     /// and an effect that spends its consent at entry.

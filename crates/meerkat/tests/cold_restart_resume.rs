@@ -395,6 +395,7 @@ mod tests {
         // Only one party, item and scope stand on it. The chair can be a
         // host principal or one specific seated member.
         struct Chair {
+            left: std::sync::atomic::AtomicBool,
             party: WorkOrderParty,
             item: WorkItemId,
         }
@@ -402,6 +403,9 @@ mod tests {
         #[async_trait::async_trait]
         impl WorkRegisterHostFacts for Chair {
             async fn member_seat(&self, key: &WorkOwnerKey) -> WorkRegisterSeatAnswer {
+                if self.left.load(std::sync::atomic::Ordering::Relaxed) {
+                    return WorkRegisterSeatAnswer::NotSeated;
+                }
                 match self.party.seat() {
                     Some(seat) if self.party.owner_key() == Some(key) => {
                         WorkRegisterSeatAnswer::Seated(seat)
@@ -765,6 +769,7 @@ mod tests {
                 .await
                 .unwrap();
             let register = register.with_host_facts(Arc::new(Chair {
+                left: false.into(),
                 party: chair.party().clone(),
                 item: held.id.clone(),
             }));
@@ -1033,6 +1038,151 @@ mod tests {
                     WorkGrantSource::host_declaration("mob-definition/alpha").unwrap(),
                 )
             );
+            stand_down(&service, &machine).await;
+            #[cfg(feature = "session-compaction")]
+            Box::pin(check_replacement_digest(
+                &root,
+                &chair,
+                &owner.session,
+                &approval.affects[0],
+                &ruling,
+            ))
+            .await;
+        }
+
+        // The original source stays with its session. The same participant in
+        // a new session can still find the ruling through the reopened register.
+        #[cfg(feature = "session-compaction")]
+        async fn check_replacement_digest(
+            root: &std::path::Path,
+            chair: &WorkActor,
+            original: &SessionId,
+            work: &WorkItemId,
+            ruling: &WorkRulingId,
+        ) {
+            use meerkat::surface::{PersistentRuntimeExecutor, WorkDecisionDigestSelection};
+            use meerkat_core::{TranscriptRewriteSemantic, lifecycle::InputId};
+            let observer = Arc::new(RequestObserver {
+                client: super::TestClient::for_provider(meerkat_core::Provider::OpenAI),
+                rows: Mutex::default(),
+            });
+            let (service, machine) = super::build_service_with_client(
+                root,
+                meerkat_store::RealmBackend::Sqlite,
+                observer.clone(),
+            )
+            .await;
+            let session = Session::new();
+            let id = session.id().clone();
+            assert_ne!(&id, original);
+            let (_, register) = open_register(root);
+            let register = register.bound_to(chair.clone());
+            let host = Arc::new(Chair {
+                left: false.into(),
+                party: chair.party().clone(),
+                item: work.clone(),
+            });
+            let seated = register.with_host_facts(host.clone());
+            let selected = Arc::new(Mutex::new(None::<(InputId, WorkDecisionDigestSelection)>));
+            let next = selected.clone();
+            let sessions = service.clone();
+            let runtime = machine.clone();
+            Box::pin(super::materialize_session(
+                &service,
+                &machine,
+                session,
+                super::create_request(),
+                move |session_id| {
+                    let executor =
+                        PersistentRuntimeExecutor::new(sessions, runtime, session_id.clone());
+                    Box::new(
+                        executor.with_decision_digest_selector(move |destination, input| {
+                            let (expected, selection) = next.lock().unwrap().take()?;
+                            assert_eq!(destination, &session_id);
+                            assert_eq!(input, &expected);
+                            Some(selection)
+                        }),
+                    )
+                },
+            ))
+            .await
+            .unwrap();
+            let select = |reader: WorkRegisterService, topic: &str| {
+                observer.rows.lock().unwrap().clear();
+                let input = super::PromptInput::new("Check the release decision.", None);
+                *selected.lock().unwrap() = Some((
+                    input.header.id.clone(),
+                    WorkDecisionDigestSelection {
+                        register: reader,
+                        work: work.clone(),
+                        topic: WorkDecisionTopic::new(topic).unwrap(),
+                    },
+                ));
+                input
+            };
+            let observed = || {
+                assert!(selected.lock().unwrap().is_none());
+                let rows = observer.rows.lock().unwrap();
+                assert!(!rows.is_empty());
+                rows.iter()
+                    .flatten()
+                    .filter(|s| s.contains("workgraph_register_snapshot"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            for compact in [false, true] {
+                if compact {
+                    assert_eq!(
+                        machine.request_compaction(&id).await.unwrap(),
+                        meerkat_runtime::CompactionRequestReceipt::Requested,
+                    );
+                }
+                super::run_prompt_input(&machine, &id, select(seated.clone(), "release.cut")).await;
+                let rows = observed();
+                let [digest] = rows.as_slice() else {
+                    panic!("expected one request-only digest, got {rows:?}")
+                };
+                assert_eq!(
+                    observer.rows.lock().unwrap().last().unwrap().as_ref(),
+                    Some(digest)
+                );
+                assert!(digest.len() <= 2048);
+                let json: serde_json::Value = serde_json::from_str(digest).unwrap();
+                assert_eq!(json["matched"], 1);
+                assert_eq!(json["operative"][0]["ruling_id"], serde_json::json!(ruling));
+                assert_eq!(
+                    json["operative"][0]["decider"],
+                    serde_json::json!(chair.record())
+                );
+                assert_eq!(json["original_speaker"], "unavailable");
+                assert_eq!(json["grants_permission"], false);
+                for private in ["Check café", PARAPHRASE, "Final review.", "publisher"] {
+                    assert!(!digest.contains(private));
+                }
+                let document = service
+                    .load_committed_session_tolerating_tail(&id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !super::user_texts(&document)
+                        .iter()
+                        .any(|t| t.contains("workgraph_register_snapshot"))
+                );
+                if compact {
+                    let history = document.transcript_history_state().unwrap().unwrap();
+                    assert!(history.commits().any(|commit| commit.selection.semantic()
+                        == TranscriptRewriteSemantic::Compaction));
+                }
+            }
+            // The same binding and action must not reuse a previous digest
+            // once the host reports that the member has left its seat.
+            host.left.store(true, std::sync::atomic::Ordering::Relaxed);
+            super::run_prompt_input(&machine, &id, select(seated.clone(), "release.cut")).await;
+            assert!(observed().is_empty());
+            host.left.store(false, std::sync::atomic::Ordering::Relaxed);
+            super::run_prompt_input(&machine, &id, select(seated, "release.other")).await;
+            assert!(observed().is_empty());
             stand_down(&service, &machine).await;
         }
 
@@ -1569,6 +1719,7 @@ mod tests {
             ));
             let decider = register
                 .with_host_facts(Arc::new(Chair {
+                    left: false.into(),
                     party: chair.party().clone(),
                     item: before.responsibility.work,
                 }))

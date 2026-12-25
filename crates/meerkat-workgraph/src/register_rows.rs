@@ -1641,6 +1641,32 @@ async fn restoring_an_older_approval_preserves_its_audit_without_reviving_the_so
     };
     row.seated.version = receipt.responsibility_version;
     let proposal = receipt.proposal_id.unwrap();
+    // A reviewer reads the wording as permission for one publication.
+    // The source itself says nothing about permitting publication.
+    let interpretation = crate::WorkDecisionInterpretation {
+        quote: WORDS.to_owned(),
+        strength: crate::WorkDecisionStrength::Permission,
+        certainty: crate::WorkDecisionCertainty::High,
+        duration: crate::WorkDecisionDuration::Once,
+        context: "The labels were checked before this release.".into(),
+    };
+    let answer = row.seated.rig.request(
+        WorkRegisterInput::answer(
+            row.seated.responsibility.clone(),
+            row.seated.version,
+            proposal.clone(),
+            "Publish the release notes.",
+        )
+        .with_interpretation(interpretation.clone()),
+    );
+    let answered = committed(
+        row.seated
+            .rig
+            .as_actor("reviewer", 1)
+            .input(answer.clone())
+            .await,
+    );
+    row.seated.version = answered.responsibility_version;
     let ruling = row.approve(&proposal).await.ruling_id.unwrap();
     let owner = row.seated.responsibility.clone();
     let principal = row.host.owner_key().unwrap().clone();
@@ -1715,7 +1741,39 @@ async fn restoring_an_older_approval_preserves_its_audit_without_reviving_the_so
     let restored = reader.readback(&owner).await.unwrap();
     let trace = restored.decision_trace_by_id(&ruling).unwrap();
     assert_eq!(&trace.decision.ruling, approved.approval());
-    assert_eq!(trace.proposal.unwrap().id, proposal);
+    let recorded = trace.proposal.unwrap();
+    assert_eq!(recorded.id, proposal);
+    assert_eq!(recorded.question, WORDS);
+    assert_eq!(recorded.answers, approved.answers());
+    assert_eq!(recorded.answers[0].by, actor("reviewer", 1).record());
+    assert_eq!(
+        recorded.answers[0].interpretation.as_ref(),
+        Some(&interpretation)
+    );
+
+    // Replaying the historical answer can recover its receipt, but even
+    // changing just its duration must not upgrade the reviewer's reading.
+    let reviewer = reader.clone().bound_to(actor("reviewer", 1));
+    assert_eq!(
+        reviewer.input(answer.clone()).await.unwrap(),
+        WorkRegisterOutcome::Replayed { receipt: answered }
+    );
+    let standing = crate::WorkDecisionInterpretation {
+        duration: crate::WorkDecisionDuration::Standing,
+        ..interpretation
+    };
+    assert!(matches!(
+        reviewer
+            .input(WorkRegisterRequest::new(
+                answer.key,
+                answer.input.with_interpretation(standing)
+            ))
+            .await,
+        Ok(WorkRegisterOutcome::Conflict {
+            step: WorkRegisterStep::Answer,
+            ..
+        })
+    ));
 
     let mut archive = Archive {
         reader: &principal,
@@ -1739,29 +1797,58 @@ async fn restoring_an_older_approval_preserves_its_audit_without_reviving_the_so
             .await,
         Err(CitationError::Unavailable)
     ));
-    let mut current_source = MessageSource {
-        row: &row,
-        principal: &principal,
-        proposal: Some(&proposal),
-        message: Some(&message),
-        validity: Some(WorkInstructionValidity::Withdrawn),
+    let action = crate::WorkInstructionContextRequest {
+        session: row.session.id(),
+        slot: &row.slot,
+        responsibility: &owner,
+        proposal: &proposal,
+        ruling: &ruling,
+        work: &row.seated.plan.id,
+        topic: &WorkDecisionTopic::new("release.cut").unwrap(),
     };
-    assert!(matches!(
-        reader
+    let digest = restored
+        .decision_digest_for_action(action.work, action.topic)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(digest.as_str()).unwrap();
+    assert_eq!(
+        value["operative"][0]["ruling_id"],
+        serde_json::json!(ruling)
+    );
+    assert_eq!(value["grants_permission"], false);
+    assert!(!digest.as_str().contains("Publish the release notes."));
+
+    let elapsed = register.register_time_utc().await.unwrap() - chrono::Duration::days(1);
+    for validity in [
+        WorkInstructionValidity::Withdrawn,
+        WorkInstructionValidity::Until(elapsed),
+    ] {
+        let current_source = MessageSource {
+            row: &row,
+            principal: &principal,
+            proposal: Some(&proposal),
+            message: Some(&message),
+            validity: Some(validity),
+        };
+        let citation = reader
             .cite_operator_instruction_with_origin(&current_source, &row.slot, &owner, &proposal)
-            .await,
-        Err(CitationError::Withdrawn)
-    ));
-    // A second host answer supplies an already elapsed exclusive deadline.
-    current_source.validity = Some(WorkInstructionValidity::Until(
-        register.register_time_utc().await.unwrap() - chrono::Duration::days(1),
-    ));
-    assert!(matches!(
-        reader
-            .cite_operator_instruction_with_origin(&current_source, &row.slot, &owner, &proposal)
-            .await,
-        Err(CitationError::Expired)
-    ));
+            .await;
+        let context = reader
+            .operator_instruction_context(&current_source, &action)
+            .await;
+        for result in [citation.map(|_| ()), context.map(|_| ())] {
+            assert!(matches!(
+                (validity, result),
+                (
+                    WorkInstructionValidity::Withdrawn,
+                    Err(CitationError::Withdrawn)
+                ) | (
+                    WorkInstructionValidity::Until(_),
+                    Err(CitationError::Expired)
+                )
+            ));
+        }
+    }
+    assert_eq!(reader.readback(&owner).await.unwrap(), restored);
     assert_eq!(
         register.register_events(REALM, &namespace()).await.unwrap(),
         events

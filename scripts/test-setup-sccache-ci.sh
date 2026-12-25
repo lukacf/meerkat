@@ -386,7 +386,7 @@ run_start() {
   local wrapper_env=()
   if [[ -n "$wrapper" ]]; then wrapper_env=(RUSTC_WRAPPER="$wrapper"); fi
   local rc=0
-  env -i PATH="$TEST_ROOT/start-bin:$PATH" "${wrapper_env[@]}" GITHUB_ENV="$case_dir/github-env" \
+  env -i GITHUB_WORKSPACE="$REPO_ROOT" "${@:6}" PATH="$TEST_ROOT/start-bin:$PATH" "${wrapper_env[@]}" GITHUB_ENV="$case_dir/github-env" \
     RUNNER_TEMP="$case_dir/runner-temp" \
     BACKEND="$backend" RW_MODE="$rw_mode" SCCACHE_ERROR_LOG="$case_dir/sccache.log" \
     STUB_SCCACHE_MODE="$mode" STUB_STARTS="$case_dir/starts" \
@@ -419,6 +419,24 @@ run_start never-clippy never local READ_ONLY "$CLIPPY_WRAPPER"
 check "start never-clippy: every attempt was made" starts_are 6
 check "start never-clippy: the warning names the cause" warns_no_server
 keeps_its_wrapper "start never-clippy"
+
+check "start never-clippy: no native cache override" lacks_prefix github-env "CC_x86_64_unknown_linux_gnu="
+
+run_start clippy second gcs READ_ONLY "$CLIPPY_WRAPPER"
+check "Clippy: cc-rs can reuse cached native C objects" has_line github-env "CC_x86_64_unknown_linux_gnu=sccache cc"
+check "Clippy: the Rust wrapper stays in place" lacks_prefix github-env "RUSTC_WRAPPER="
+run_start clippy-writer second gcs READ_WRITE "$CLIPPY_WRAPPER"
+check "Clippy: a writer uses the same native compiler" has_line github-env "CC_x86_64_unknown_linux_gnu=sccache cc"
+for override in CC HOST_CC TARGET_CC CC_x86_64-unknown-linux-gnu CC_x86_64_unknown_linux_gnu; do
+  run_start "explicit-$override" second gcs READ_ONLY "$CLIPPY_WRAPPER" "$override=clang"
+  check "Clippy: keeps explicit $override" lacks_prefix github-env "CC_x86_64_unknown_linux_gnu="
+done
+run_start lto second gcs READ_ONLY "$CLIPPY_WRAPPER" RUSTFLAGS="-Clinker-plugin-lto"
+check "Clippy: leave cc-rs free to pick clang for LTO" lacks_prefix github-env "CC_x86_64_unknown_linux_gnu="
+run_start clippy-local second local READ_ONLY "$CLIPPY_WRAPPER"
+check "Clippy: local fallback stays unchanged" lacks_prefix github-env "CC_x86_64_unknown_linux_gnu="
+run_start plain second gcs READ_ONLY sccache
+check "sccache: cc-rs already wraps the default compiler" lacks_prefix github-env "CC_x86_64_unknown_linux_gnu="
 
 run_start second second local READ_ONLY
 check "start second: a server that starts on the second attempt is used" exit_is 0

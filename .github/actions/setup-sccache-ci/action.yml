@@ -250,3 +250,15 @@ runs:
         if [[ "${BACKEND}" == "gcs" && -n "${SCCACHE_ERROR_LOG:-}" ]]; then
           grep -E 'server has setup with' "${SCCACHE_ERROR_LOG}" | tail -1 || true
         fi
+        # cc-rs wraps native C compiles (including bundled SQLite) when
+        # Cargo's wrapper is named sccache. The Clippy and unit lanes use
+        # a different wrapper to keep the Meta test compiler's dep graph.
+        # Keep it and give cc-rs the same default Linux cc through sccache
+        # only when the shared backend started and no compiler was chosen.
+        if [[ "${BACKEND}" == gcs &&
+              "${RUSTC_WRAPPER:-}" == "${GITHUB_WORKSPACE}/scripts/ci-clippy-sccache-wrapper" &&
+              ! -v CC && ! -v HOST_CC && ! -v TARGET_CC && ! -v CC_x86_64_unknown_linux_gnu &&
+              "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" != *linker-plugin-lto* ]] &&
+            ! printenv CC_x86_64-unknown-linux-gnu >/dev/null; then
+          echo "CC_x86_64_unknown_linux_gnu=sccache cc" >> "${GITHUB_ENV}"
+        fi

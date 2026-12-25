@@ -64,8 +64,8 @@ name: Meta CI
 #   rust-voice               - the openai-live feature's voice integration
 #                              cases (a pull request also runs the gateway
 #                              binaries' voice cases)
-#   rust-voice-lib           - pull requests: that feature's lib voice cases,
-#                              a part of the unit-test build per leg (x3)
+#   rust-voice-lib           - pull requests: that feature's lib voice cases
+#                              in one verified part or all three unit parts
 #   console-backends         - the five acceptance backends and the incident
 #                              pack's two binaries, built once for the
 #                              console, console-browser and
@@ -179,6 +179,7 @@ jobs:
       console_perf: ${{ steps.classify.outputs.console_perf }}
       flow_editor: ${{ steps.classify.outputs.flow_editor }}
       meta: ${{ steps.classify.outputs.meta }}
+      voice_eligible: ${{ steps.voice.outputs.eligible }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -231,6 +232,26 @@ jobs:
           else
             grep -Ex "(${lanes// /|})=(true|false)" "${result}" >> "${GITHUB_OUTPUT}"
           fi
+      # The base classifier alone selects lanes. This check can only choose
+      # the layout of the PR voice lib job. Missing or inconclusive evidence
+      # keeps all three numbered parts.
+      - id: voice
+        working-directory: .
+        env:
+          EVENT: ${{ github.event_name }}
+          VOICE: ${{ steps.classify.outputs.voice }}
+        run: |
+          set -o pipefail
+          eligible=false
+          # A PR changing the selector or the inventory must run all
+          # numbered parts. Only execute the selector from the base here.
+          if [[ "${EVENT}" == pull_request && "${VOICE}" == true ]] &&
+             git show HEAD^1:scripts/unit-test-parts.py | cmp -s - scripts/unit-test-parts.py &&
+             git show HEAD^1:scripts/unit-voice-tests.json | cmp -s - scripts/unit-voice-tests.json &&
+             python3 -I scripts/unit-test-parts.py voice-eligible; then
+            eligible=true
+          fi
+          echo "eligible=${eligible}" >> "${GITHUB_OUTPUT}"
 
   # The checks that compile nothing: the repository contract tests, the
   # classifier and workflow contracts, version parity, publication and
@@ -1133,10 +1154,11 @@ jobs:
   # request that reaches the integration lane (the root CI's closure-tests
   # rows run them on the push), in six shards by test target name. Each
   # shard builds the library and links only its own targets. In run
-  # 50781230369 the former four shards spent 102, 590, 159 and 1038 s
-  # running tests alone. Give the gateway, Meta and WorkGraph groups
-  # separate workers. Keep meta_machines and decision_notice_at_opening
-  # together on shard 4 for the checker and the SDK seeds.
+  # 51802161894, shards 1 and 2 spent 388 and 593 seconds running
+  # tests after the build. Split the console and identity targets and
+  # put the attention ledger and host tool timeouts on different shards.
+  # Keep meta_machines and decision_notice_at_opening together on shard 4
+  # for the checker and the SDK seeds.
   # Selecting meerkat-meta alone, as
   # rust-unit does, keeps Core's crates the root CI's sccache objects. Every
   # integration test target of meerkat-meta matches exactly one pattern
@@ -1153,15 +1175,15 @@ jobs:
       matrix:
         include:
           - shard: 1
-            tests: "[ci]*"
+            tests: "i* cr*"
           - shard: 2
-            tests: "g*"
+            tests: "gateway_[!ah]* gating* go*"
           - shard: 3
-            tests: "[abfhlnsuvxyz]*"
+            tests: "[abfhlnsuvxyz]* gateway_a*"
           - shard: 4
-            tests: "[dor]* m[!e]* me[!t]* meta_[j-z]*"
+            tests: "[dor]* gateway_h* m[!e]* me[!t]* meta_[j-z]*"
           - shard: 5
-            tests: "meta_[a-i]* [ejkpqt]*"
+            tests: "c[!r]* meta_[a-i]* [ejkpqt]*"
           - shard: 6
             tests: "w*"
     runs-on: ubuntu-24.04
@@ -1801,15 +1823,15 @@ jobs:
   # runner this job alone can pass the budget, and it runs only for a pull
   # request that changes the feature's own inputs.
   rust-voice-lib:
-    name: rust-voice-lib (part ${{ matrix.part }}/3)
+    name: rust-voice-lib (part ${{ matrix.part == 'voice' && 'voice' || format('{0}/3', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.voice == 'true' && github.event_name == 'pull_request'
-    # The harness compiles in parts, a leg per part, as rust-unit-build's
-    # does and for the same reason; each of the job's cases runs in one leg.
+    # Only a positive eligibility result selects the dedicated harness.
+    # Keep the two possible matrices literal, independent of script output.
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: ${{ fromJSON(needs.changes.outputs.voice_eligible == 'true' && '["voice"]' || '[1,2,3]') }}
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1830,6 +1852,7 @@ jobs:
       id-token: write
     env:
       RUSTC_WRAPPER: sccache
+      VOICE_FEATURE: ${{ matrix.part == 'voice' && 'unit-voice' || format('unit-part-{0}', matrix.part) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -1891,7 +1914,7 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           PART: ${{ matrix.part }}
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib --timings --no-run
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1903,7 +1926,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part }} of 3"
+          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part == 'voice' && 'voice' || format('{0} of 3', matrix.part) }}"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -2135,11 +2158,9 @@ jobs:
               except Exception as error:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
-      # The tests, on the build of the step above: the same package, feature
-      # and stack, and the job's two cases (a test whose name holds one of
-      # the two words), in nextest, whose filter keeps a part after the first
-      # to the tests under its own modules (see rust-extension-state-lib). A
-      # part that holds none of the cases passes.
+      # Check the dedicated harness's actual nextest inventory before
+      # running the same filter. A discrepancy or an empty selection fails.
+      # Numbered parts keep their ownership filters and may be empty.
       - name: Voice lib cases
         working-directory: .
         env:
@@ -2147,9 +2168,17 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           cases='test(console_voice) | test(gateway_openai_live_registration)'
-          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
-          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
+          if [[ "${PART}" == voice ]]; then
+            inventory="${RUNNER_TEMP}/voice-nextest-list.json"
+            ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
+            python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"
+            empty=fail
+          else
+            own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+            if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+            empty=pass
+          fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests="${empty}" --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports

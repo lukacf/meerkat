@@ -84,6 +84,11 @@ UNIT_PARTS = [1, 2, 3]
 UNIT_PART_ENV = "${{ matrix.part }}"
 UNIT_PART_FEATURES = "unit-split,unit-part-${PART}"
 UNIT_PART_SELECTION = f"unit part {UNIT_PART_ENV} of {len(UNIT_PARTS)}"
+VOICE_PARTS = """${{ fromJSON(needs.changes.outputs.voice_eligible == 'true' && '["voice"]' || '[1,2,3]') }}"""
+VOICE_FEATURE = "${{ matrix.part == 'voice' && 'unit-voice' || format('unit-part-{0}', matrix.part) }}"
+VOICE_PART_NAME = " (part ${{ matrix.part == 'voice' && 'voice' || format('{0}/3', matrix.part) }})"
+VOICE_PART_SELECTION = "unit part ${{ matrix.part == 'voice' && 'voice' || format('{0} of 3', matrix.part) }}"
+VOICE_CASES = "test(console_voice) | test(gateway_openai_live_registration)"
 COMPILE_PATHS = {
     "rust-unit-build": (
         "Build the lib test archive",
@@ -98,9 +103,9 @@ COMPILE_PATHS = {
     ),
     "rust-voice-lib": (
         "Build the voice lib tests",
-        f'./scripts/repo-cargo test -p meerkat-meta --features "openai-live,{UNIT_PART_FEATURES}" --lib --timings --no-run',
+        './scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib --timings --no-run',
         "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, "
-        f"{UNIT_PART_SELECTION}",
+        f"{VOICE_PART_SELECTION}",
     ),
     "console-backends": (
         "Build console acceptance backends",
@@ -129,7 +134,20 @@ LIB_TEST_STEPS = {
     ),
     "rust-voice-lib": (
         "Voice lib cases",
-        _lib_cases("openai-live", "test(console_voice) | test(gateway_openai_live_registration)"),
+        f"cases='{VOICE_CASES}'\n"
+        'if [[ "${PART}" == voice ]]; then\n'
+        '  inventory="${RUNNER_TEMP}/voice-nextest-list.json"\n'
+        '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
+        '--message-format json --lib -E "${cases}" > "${inventory}"\n'
+        '  python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"\n'
+        '  empty=fail\n'
+        'else\n'
+        '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
+        '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
+        '  empty=pass\n'
+        'fi\n'
+        './scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
+        '--lib -E "${cases}" --no-tests="${empty}" --no-fail-fast',
     ),
 }
 # The one implementation of the 30-second resource readings and of the
@@ -541,8 +559,9 @@ class CiWorkflowTests(unittest.TestCase):
         # Two more than before the lib jobs' builds became steps of their
         # own (each of the two jobs gained one build command), one fewer
         # since the voice lib job runs its two cases in one nextest command,
-        # and one more for the SDK productization row that ends test-python.
-        self.assertEqual(len(commands), 26, commands)
+        # one more for the SDK productization row that ends test-python,
+        # and one inventory listing for the dedicated voice harness.
+        self.assertEqual(len(commands), 27, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
     def test_the_no_workspace_rule_passes_only_the_archive_remap_flag(self):
@@ -1894,6 +1913,9 @@ class CiWorkflowTests(unittest.TestCase):
                            "CARGO_TARGET_DIR": str(Path(tmp) / "target"), "STAND_IN_ARGUMENTS": str(arguments),
                            "STAND_IN_SECONDS": "2", "STAND_IN_STATUS": str(status), "PART": str(UNIT_PARTS[-1])}
                     self.assertEqual(step["env"]["PART"], UNIT_PART_ENV)
+                    if job_name == "rust-voice-lib":
+                        self.assertEqual(workflow["jobs"][job_name]["env"]["VOICE_FEATURE"], VOICE_FEATURE)
+                        env["VOICE_FEATURE"] = f"unit-part-{env['PART']}"
                     sink = open(output, "w") if output else None
                     try:
                         result = subprocess.run([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
@@ -1904,7 +1926,8 @@ class CiWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(arguments.read_text().split("\n"),
                                      shlex.split(command.replace("${RUNNER_TEMP}", str(runner_temp))
-                                                 .replace("${PART}", str(UNIT_PARTS[-1])))[1:])
+                                                 .replace("${PART}", str(UNIT_PARTS[-1]))
+                                                 .replace("${VOICE_FEATURE}", f"unit-part-{UNIT_PARTS[-1]}"))[1:])
                     if output is None:
                         readings = result.stdout.splitlines()
                         self.assertEqual(len(readings), 1, result.stdout)
@@ -2033,8 +2056,10 @@ class CiWorkflowTests(unittest.TestCase):
                 job = workflow["jobs"][name]
                 self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 150))
                 self.assertNotIn("continue-on-error", job)
-                self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
-                self.assertEqual(job["name"], f"{name} (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})")
+                voice = name == "rust-voice-lib"
+                parts = VOICE_PARTS if voice else UNIT_PARTS
+                self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": parts}})
+                self.assertEqual(job["name"], name + (VOICE_PART_NAME if voice else f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})"))
                 steps = steps_of(job)
                 names = [step.get("name") for step in steps]
                 build_name, build, _ = COMPILE_PATHS[name]
@@ -2055,13 +2080,15 @@ class CiWorkflowTests(unittest.TestCase):
                 selection = build.removesuffix(" --timings --no-run")
                 self.assertNotEqual(selection, build)
                 match = re.fullmatch(r'\./scripts/repo-cargo test -p meerkat-meta --features "([a-z,-]+),'
-                                     + re.escape(UNIT_PART_FEATURES) + r'" --lib', selection)
+                                     + re.escape("unit-split,${VOICE_FEATURE}" if voice else UNIT_PART_FEATURES)
+                                     + r'" --lib', selection)
                 self.assertIsNotNone(match, selection)
                 lines = tests.splitlines()
                 self.assertRegex(lines[0], r"^cases='test\([a-z_]+\)( \| test\([a-z_]+\))*'$")
+                empty = '"${empty}"' if voice else "pass"
                 self.assertEqual(lines[-1], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
-                                 + ' -E "${cases}" --no-tests=pass --no-fail-fast')
-                self.assertEqual(sum("repo-cargo" in line for line in lines), 1)
+                                 + ' -E "${cases}" --no-tests=' + empty + ' --no-fail-fast')
+                self.assertEqual(sum("repo-cargo" in line for line in lines), 2 if voice else 1)
                 for line in lines:
                     self.assertNotIn("--timings", line)
                     self.assertNotIn("--no-run", line)
@@ -2074,6 +2101,54 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in steps:
                     self.assertIsNone(re.search(r"swapon -|mkswap|fallocate|CARGO_BUILD_JOBS|--test-threads|RUST_TEST_THREADS",
                                                 str(step.get("run") or "") + str(step.get("env") or "")), step.get("name"))
+
+    def test_only_a_successful_voice_check_selects_the_dedicated_harness(self):
+        jobs = load(CI_WORKFLOW)["jobs"]
+        changes = jobs["changes"]
+        self.assertEqual(changes["outputs"]["voice_eligible"], "${{ steps.voice.outputs.eligible }}")
+        step, = [s for s in steps_of(changes) if s.get("id") == "voice"]
+        self.assertEqual(step["working-directory"], ".")
+        self.assertEqual(step["env"], {"EVENT": "${{ github.event_name }}", "VOICE": "${{ steps.classify.outputs.voice }}"})
+        self.assertEqual(jobs["rust-voice-lib"]["strategy"]["matrix"]["part"], VOICE_PARTS)
+        for status, event, lane, changed, expected in (
+            (0, "pull_request", "true", None, "true"),
+            (1, "pull_request", "true", None, "false"),
+            (2, "pull_request", "true", None, "false"),
+            (None, "pull_request", "true", None, "false"),
+            (0, "pull_request", "false", None, "false"),
+            (0, "push", "true", None, "false"),
+            (0, "pull_request", "true", "unit-test-parts.py", "false"),
+            (0, "pull_request", "true", "unit-voice-tests.json", "false"),
+        ):
+            with self.subTest(status=status, event=event, lane=lane, changed=changed), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "out"
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "unit-voice-tests.json").write_text("{}")
+                if status is not None:
+                    (scripts / "unit-test-parts.py").write_text(
+                        "import sys\nassert sys.flags.isolated and sys.argv[1:] == ['voice-eligible']\n"
+                        f"open('ran', 'w').close()\nprint('eligible=true')\nsys.exit({status})\n")
+                env = dict(PATH=os.environ["PATH"], EVENT=event, VOICE=lane, GITHUB_OUTPUT=str(output),
+                           GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                           GIT_AUTHOR_NAME="ci", GIT_AUTHOR_EMAIL="ci@example.invalid",
+                           GIT_COMMITTER_NAME="ci", GIT_COMMITTER_EMAIL="ci@example.invalid")
+
+                def git(*args):
+                    subprocess.run(["git", *args], cwd=tmp, env=env, check=True, capture_output=True)
+
+                git("init", "-q")
+                git("add", "-A")
+                git("commit", "--allow-empty", "-q", "-m", "base")
+                if changed:
+                    with (scripts / changed).open("a") as handle:
+                        handle.write("\n")
+                git("add", "-A")
+                git("commit", "--allow-empty", "-q", "-m", "head")
+                subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp, check=True, capture_output=True, env=env)
+                self.assertEqual(output.read_text(), f"eligible={expected}\n")
+                if changed:
+                    self.assertFalse((Path(tmp) / "ran").exists())
 
     def test_the_unit_build_adds_swap_before_its_compile(self):
         """rust-unit-build compiles the lib test harness once for the whole
@@ -2317,8 +2392,10 @@ class CiWorkflowTests(unittest.TestCase):
                 # it, which the report's selection states too.
                 split = name in WITH_READINGS
                 part_name = f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})" if split else ""
-                self.assertEqual(workflow["jobs"][name]["name"], name + part_name)
-                self.assertEqual(selection.endswith(f", {UNIT_PART_SELECTION}"), split, selection)
+                voice = name == "rust-voice-lib"
+                self.assertEqual(workflow["jobs"][name]["name"], name + (VOICE_PART_NAME if voice else part_name))
+                part_selection = VOICE_PART_SELECTION if voice else UNIT_PART_SELECTION
+                self.assertEqual(selection.endswith(f", {part_selection}"), split, selection)
                 before_runs.add(before["run"])
                 after_runs.add(after["run"])
                 upload = steps[-1]
@@ -2338,7 +2415,7 @@ class CiWorkflowTests(unittest.TestCase):
                 })
                 if split:
                     self.assertEqual(workflow["jobs"][name]["strategy"],
-                                     {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
+                                     {"fail-fast": False, "matrix": {"part": VOICE_PARTS if voice else UNIT_PARTS}})
                 else:
                     self.assertNotIn("strategy", workflow["jobs"][name])
         # One text for each added step, whichever job it stands in.

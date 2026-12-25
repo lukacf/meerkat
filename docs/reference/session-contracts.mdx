@@ -1262,7 +1262,17 @@ consumed: it stays durably queued, and the session's next start runs it, or
 ends it abandoned with reason `requeue_expired` when more than the
 Shutdown's max age has passed since the Shutdown kept it, however long before
 the Shutdown it was admitted. Every start that still finds it queued (after a
-crash before it ran, say) checks that age again. Retiring, archiving or
+crash before it ran, say) checks that age again.
+
+A read before the session reopens can still show `staged`. In a run on
+published `rkat-rpc` 0.9.16, a suspended input read `staged` after process
+restart, then `abandoned` for both `current_state` and `terminal_outcome`
+after the session reopened. No notification or log line identified the
+expiry. The store recorded `requeue_expired`; `session/input_status` did
+not report the cause. This run covered an input bound to a run, not a
+separate queued prompt. [Check retained inputs before retrying](/guides/upgrading#check-retained-inputs-after-a-graceful-stop).
+
+Retiring, archiving or
 destroying the session before a start runs it ends it as any other queued
 input: abandoned with reason `retired` (retire, archive) or `destroyed`. Do
 not resubmit it; after the restart, the same
@@ -1831,7 +1841,8 @@ interrupts a run.
   took in is already terminal (`Coalesced`, naming the later input), and a
   recall of the later input withdraws both contents. The answer names only
   the recalled input; it does not say that other content went with it.
-- An error is not an outcome. When the durable commit of the abandon fails,
+- **Recovery after a failed write (source inspection).** An error is not
+  an outcome. When the durable commit of the abandon fails,
   or a step after it does, the call returns that error, the session needs a
   reload, and it refuses a recall until then. The store decides what
   happened: after the reload (or a restart) the input is either queued

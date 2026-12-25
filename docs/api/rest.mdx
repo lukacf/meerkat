@@ -333,7 +333,7 @@ method does.
 REST request cancellation is opt-in and request-ID based.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -798,7 +798,7 @@ Continue an existing session.
 </ParamField>
 
 <ParamField body="model" type="string | null" default="from session">
-  Model override for this turn. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Known issue, noted 2026-11-13: in Meerkat 0.7.0 through 0.9.14, a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
+  Model override for this turn. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.7.0 through 0.9.14, a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
 </ParamField>
 
 <ParamField body="provider" type="string | null" default="from session">
@@ -929,7 +929,7 @@ run of a mob member and returns `MobStopMemberRunResult`
 Cancel an uncommitted in-flight request that previously supplied `X-Meerkat-Request-Id`.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -1285,6 +1285,11 @@ The catalog is resolved from built-in model metadata plus config-backed provider
 ### GET /capabilities
 
 Returns runtime capabilities with status resolved against config.
+
+On affected Linux x86_64 release archives through 0.9.14, an empty
+list can indicate a build defect rather than disabled features. See
+[affected versions and exceptions](/guides/skills#built-in-skills).
+The registration fix shipped in 0.9.15.
 
 ```json Response (abbreviated)
 {

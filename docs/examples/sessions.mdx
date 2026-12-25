@@ -758,7 +758,7 @@ the session identity. The persisted auth binding is re-resolved for the new
 model unless the surface explicitly supplies another binding.
 
 <Warning>
-Known issue, noted 2026-11-13. On Meerkat 0.7.0 through 0.9.14, when a turn
+Fixed in 0.9.15; upgrading does not restore lost mobs. On Meerkat 0.7.0 through 0.9.14, when a turn
 asks a running session for a different model, provider, provider parameters
 or credential that the host cannot apply, Meerkat permanently destroys the
 mobs the session owns: the agents it created, its delegates and its forks.

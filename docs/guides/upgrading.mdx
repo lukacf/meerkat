@@ -1660,61 +1660,96 @@ This section is for systems running 0.9.16. The full list of changes is in
 the CHANGELOG under `## [0.9.17]`; read its Breaking and Upgrade notes
 sections before you upgrade.
 
+### Before restarting servers
+
+- **Unix sockets:** if you reuse the same `[comms]` socket `address`,
+  stop the old process and wait for it to exit before starting the new
+  members. A live listener now blocks the new bind. If the processes
+  overlapped and a restored member is broken, restart the successor or
+  respawn the member after the old process exits. The listener checks
+  were tested on real sockets in one process; recovery after overlap
+  follows from the source, not a two-process test.
+- **REST and RPC clients:** list forwarded host names in `[rest] served_hosts`
+  and cross-origin browser origins in `[rest] allowed_origins` before
+  restarting `rkat-rest`. Handle `403` (`HOST_NOT_SERVED` or
+  `ORIGIN_NOT_ALLOWED`). Without an `Origin` header, don't expect a wildcard
+  CORS response. Don't send HTTP health checks to `rkat-rpc`: it closes
+  the connection without replying if the first line looks like an HTTP request.
+- **Persistent `meta_gateway`:** before starting without a definition file,
+  check `store_path` and `auth_config`. The gateway can now serve the stored
+  mob even when the launch settings differ. Omitting sign-in configuration
+  can leave the Console identifying nobody. Reload open Console pages.
+- **Console gateway clients:** match `meta/init` bootstrap errors by the
+  request ID, not a null ID or the old message. A composition mismatch
+  returns `-32019` with details in `error.data`; other bootstrap failures
+  can still return `-32603`. Accept `other_schedules` in `meta/schedule/list`
+  responses. Those entries are for inspection, not Console schedule edits.
+
+**Before rolling back Meta:** keep the default mob's `definition.json`.
+If going back to 0.9.9–0.9.16 on a state directory created by another
+version, copy the `definition` object from
+`<state directory>/event_log.sqlite3.composition.json` to
+`<workspace>/definition.json` before startup. Follow the
+[Meta 0.9.16 procedure](#meta-0-9-16). For state created by 0.9.17,
+this precaution comes from source inspection, not a rollback run.
+
 ### What was sent to a session that an earlier release had stopped
 
-This is for a host on which, before the upgrade, a session stopped running
-after a response to a peer request that carried no result. From 0.9.17
-such a response no longer stops the session (see Fixed in the CHANGELOG
-under `## [0.9.17]`, the entry that begins "Peer requests: a response to a
-peer request without a result no longer stops the requester"). What was
-sent to such a session while it was stopped:
+A peer response without a result could stop the requester before 0.9.17.
+Upgrading prevents that stop but does not replay everything sent while the
+requester was stopped. On the first restart, ordinary inputs queued behind
+that stop were abandoned even after a short interruption. New work ran.
 
-- At the first start on 0.9.17, an input that was queued behind the stop is
-  ended as abandoned and is not run, however soon after the stop that start
-  comes. Any start on 0.9.15 and 0.9.16 did the same. New work runs.
-- One exception was seen: a message that a Meta gateway took with an
-  idempotency key (`meta/send` with `idempotency_key`) is run at that
-  start, once. Sending it again under the same key makes no second input
-  and answers the session id and the input id.
-- No log line and no event reports an abandoned input to a host. A program
-  that embeds Meerkat and waits on the input in the same process is given
-  its end (read from the source).
-- Where the caller holds the input's id, its status can be asked:
-  JSON-RPC `session/input_status`, or `meta/send_status` on a Meta gateway,
-  reads `abandoned`, without a reason. A `meta/send` without a key answers
-  no input id.
+**Check before sending again.** A keyed `meta/send` was different: the
+retained prompt ran once on restart. Repeating the same send with the
+original key returned the session and input IDs without creating another
+input. An unkeyed send returned no input ID. Resend only work you have
+confirmed was lost; don't switch to a fresh key to check a keyed send.
 
-(Shown by runs on the published 0.9.15 and 0.9.16 and on a candidate build
-of 0.9.17.)
+These cases were observed on published 0.9.15 and 0.9.16 and development
+builds for 0.9.17. In the keyed cases the stop had not finished. Recovery
+completed it on startup, so time spent down did not exhaust the retention
+window. Do not rely on that behavior after a completed graceful stop.
 
-**Do:** after the first start on 0.9.17, send again what was sent to such a
-session while it was stopped. A `meta/send` that carried an idempotency key
-need not be sent again; if you do repeat it, use the same key, not a new
-one: the repeat makes no second input and answers the ids, with which its
-status can be asked.
+### Check retained inputs after a graceful stop
+
+A completed graceful stop can keep a durable prompt for the next start.
+The default limit is 15 minutes from the stop. Beyond that limit the input
+can expire (`requeue_expired`) rather than run. **A process restart alone
+may not have opened the session yet.**
+
+After the session reopens, use `session/input_status` with the input ID or
+idempotency key. For an admitted Meta send, use `meta/send_status` with
+`identity`, `session_id` and `input_id`. Neither status read gives the
+abandonment reason: `abandoned` alone does not establish expiry. Check
+whether work took effect before retrying. Announcement deliveries are a
+separate case: their handling result can name `requeue_expired`.
 
 ### A catalog model you had defined yourself: `gpt-6.2-astra`, `gpt-6.2-sol`
 
-Model IDs are unique across the catalog, `[models.<id>]` entries and
-self-hosted models, and 0.9.17 adds `gpt-6.2-astra` and `gpt-6.2-sol` to the
-catalog. A realm or project configuration, or a mob definition, that has
-`[models."gpt-6.2-astra"]` or `[models."gpt-6.2-sol"]` (quoted, as the ids
-contain dots) is refused with
-`model id '<id>' must be unique across built-in, custom, and self-hosted entries`:
-a configuration by configuration validation, a mob definition when one of
-its members is built. You have such an entry if you ran one of the models
-before the catalog listed it. (Read from the source, not run on 0.9.17. On
-the published 0.9.16, in one run each: `gpt-6.2-sol` ran with such an
-entry, and `rkat config patch` refused an entry for an id its catalog
-lists, `gpt-6.1-sol`, with this message.)
+Remove custom definitions for these IDs before upgrading. A duplicate
+model ID fails configuration validation at startup, even when the model
+isn't selected. `rkat-rpc` exits with status 1 and an SDK may report only
+that the process closed. A duplicate in a mob definition is refused when a
+member is built (source inspection).
 
-**Do:** remove the entry. The catalog row then serves the model with its own
-limits and reasoning effort levels (see [Providers](/concepts/providers)).
-After going back to 0.9.16 the catalog has no such row again: there
-`--model gpt-6.2-sol` is refused (`cannot infer provider from model
-'gpt-6.2-sol'`, or, with the provider named, `model 'openai:gpt-6.2-sol' is
-absent from the effective model registry`) until the entry is back (run on
-the published 0.9.16).
+The RPC patch and file edit below worked with a realm written by the
+published 0.9.16 server and a build containing the 0.9.17 catalog:
+
+- **Before upgrading:** send `config/patch` on 0.9.16 with the merge patch
+  `{"models": {"gpt-6.2-sol": null}}`. The model is then unavailable until
+  you upgrade.
+- **Standalone CLI:** to remove only this override without a running RPC
+  server, set `REALMS_DIR` to the directory containing your realm, not the
+  realm directory itself. For a realm named `cfg62`, run
+  `rkat --realm cfg62 --state-root "$REALMS_DIR" config patch --json '{"models":{"gpt-6.2-sol":null}}'`.
+  Do not use `config set` with an empty object: it replaces the whole configuration.
+- **File edit after a refused start:** stop the host and remove the
+  `[models."gpt-6.2-sol"]` table from the realm's `config.toml` directly.
+  A configuration request cannot reach the stopped server.
+
+Restart and use the catalog entry. If you roll back to 0.9.16, restore
+the saved custom entry before selecting that model again.
 
 ## Upgrading to 0.9.16
 
@@ -2147,6 +2182,20 @@ text meets a code it did not know, `profile_held_by_identity`. Rust code
 that matches `meerkat_mob::DiagnosticCode` exhaustively adds an arm for
 `ProfileHeldByIdentity`, which is appended last.
 
+### Members appear wired but cannot exchange messages
+
+On 0.8.26 through 0.9.14, adopting an identity or changing its tool
+declaration could leave `wired_to` intact while the agents lost trust in
+each other. Check the agents’ `peers` lists, not just the roster. From
+0.9.15 the rebuild restores trust for existing edges and retries failures.
+
+If you must stay on the affected version, repeat `mob/wire` for each
+existing pair on Core, or restart the host. On Meta restart the gateway:
+it doesn't serve `mob/wire`, and `reconcile_edges()` alone did not repair
+the loss after adoption. Repeat the repair after each subsequent change.
+These remedies were exercised on 0.9.14; the earlier range comes from
+source inspection.
+
 ### Schedules paused for their target and a rollback
 
 A schedule can be paused for its target (`ScheduleService::pause_for_target`):
@@ -2164,6 +2213,9 @@ mark was dropped stays paused when its target comes back: resume by name
 the schedules of the targets that take deliveries again and are still
 paused. The loss is on the safe side: such a schedule never fires at a
 target that takes no delivery.
+
+See the [rollback evidence and limits](#target-pause-rollback-evidence)
+for which operations were tested.
 
 ### Schedule tick reports are non-exhaustive (Rust)
 
@@ -3358,8 +3410,16 @@ in the Meta changelog: do not stop the process before the identity has
 answered one message. After a crash during a respawn, start 0.9.15 once more
 so that it finishes the rotation.
 
-**A schedule paused for its target.** Nothing is refused, and the pause is
-not lost. 0.9.14 has no such mark: it ignores `paused_for_target` and reads
+#### Target pause rollback evidence
+
+On the published Meta 0.9.14 gateway, startup, list and get preserved
+`paused_for_target`. Renaming a schedule or pausing it by name dropped the mark. On return
+to a development build for 0.9.15, unarchiving the target resumed only
+the untouched schedule. A manual resume worked for the renamed schedule.
+The triggers were in the future: this did not test firing. The snapshot
+sync and late acknowledgement cases below come from source inspection.
+
+The pause is not lost. 0.9.14 has no such mark: it ignores `paused_for_target` and reads
 the schedule as paused, so the schedule stays paused while rolled back, and
 nothing on 0.9.14 resumes it when its target takes deliveries again. Any
 write of the schedule by the earlier release while it is paused (an update,
@@ -5203,8 +5263,12 @@ eligibility with `PublishedConsentEligibility::observe` overrides
   started without a rotation: the call is refused retryable
   (`MobError::LifecycleOperationPending`) until that retirement finishes or is
   re-driven (`MobHandle::redrive_retirement`).
-- A retire that races a spawn of the same identity is refused
-  `MobError::LifecycleOperationPending`, retryable once the spawn settles.
+- If `MobHandle::retire` finds no member in the roster and the identity still
+  maps to no runtime when the mob checks it, the call returns `Ok(())` without
+  retiring anything. If a spawn commits membership after the roster read and
+  the identity still maps to that runtime when the mob checks it, the call
+  returns `MobError::LifecycleOperationPending`. Retry after the spawn settles
+  only if you intend to retire the newly spawned incarnation.
 - A spawn, a spawn policy's auto-spawn or a dormant seat of a local session
   member in a mob with no runtime (every profile `TurnDriven`, on a session
   service without a runtime adapter) is refused before anything of it exists,

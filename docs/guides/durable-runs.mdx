@@ -108,7 +108,7 @@ Meerkat does not look for open runs at start-up; a session nobody opens keeps
 its open run until its next open.
 
 <Warning>
-Known issue, noted 2026-11-13. On Meerkat 0.6.0 through 0.9.14, a stored
+Fixed in 0.9.15; upgrading does not restore lost mobs. On Meerkat 0.6.0 through 0.9.14, a stored
 session that is not running, which is the state of every session after a
 host restart, is rebuilt by the first turn sent to it. If that rebuild fails
 because something the session needs is unavailable at that moment, the

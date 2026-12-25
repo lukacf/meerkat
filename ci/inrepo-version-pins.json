@@ -284,23 +284,9 @@
     },
     {
       "path": "meta/docs/forge/quickstart.mdx",
-      "match": "^(?:lukacf/meerkat release meta-installer-v|meta-installer-)0\\.3\\.1$",
-      "at": "0.3.2",
-      "reason": "The published Linux installer is 0.3.1. The documented archive and attested source commit must remain available until users can download 0.3.2.",
-      "removed_by": "the Linux installer documentation refresh after 0.3.2 publication"
-    },
-    {
-      "path": "meta/docs/forge/quickstart.mdx",
       "match": "release forge-v0\\.3\\.0$|^meta-forge-0\\.3\\.0$",
       "reason": "Forge's install page downloads Forge 0.3.0 from the standalone repository; Forge 0.3.1 is released here as meta-installer-v0.3.1.",
       "removed_by": "the change that points Forge's install docs at its meta-installer releases in this repository"
-    },
-    {
-      "path": "meta/docs/forge/reference.mdx",
-      "match": "^(?:lukacf/meerkat release meta-installer-v|meta-installer-)0\\.3\\.1$",
-      "at": "0.3.2",
-      "reason": "The published Linux installer is 0.3.1. The documented archive and attested source commit must remain available until users can download 0.3.2.",
-      "removed_by": "the Linux installer documentation refresh after 0.3.2 publication"
     },
     {
       "path": "meta/docs/forge/reference.mdx",

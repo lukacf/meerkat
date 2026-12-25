@@ -55,18 +55,20 @@ to reconnect to a running team.
 ## Choose a standalone ZIP
 
 These developer previews build installable applications. **Meta installer
-0.3.1 is Linux only.** On Apple Silicon, use the earlier standalone Forge
+0.3.2 is Linux only.** On Apple Silicon, use the earlier standalone Forge
 release. Both ZIPs ship separately from Core and Meta.
 
 | Destination | Download | Application Meta and Toolkit |
 | --- | --- | --- |
-| Linux x86_64 with exactly glibc 2.39 | [Meta installer 0.3.1](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.1) | 0.9.10 |
+| Linux x86_64 with exactly glibc 2.39 | [Meta installer 0.3.2](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.2) | 0.9.10 |
 | Apple Silicon macOS 13.5 or newer | [Meta Forge 0.3.0](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) | 0.9.4 |
 
-Both ZIPs run the guide on Core and Meta 0.9.3. The agent teams they
-compile install Meta 0.9.6. The last column above applies to custom
-applications, not to the guide or agent teams. A source checkout is not a
-prepared ZIP and can select different runtimes. See [release packages](/forge/reference#releases).
+On Linux, the guide runs on Core and Meta 0.9.32. Agent teams built with
+this ZIP install Meta 0.9.32. On Apple Silicon, the guide runs on Core and
+Meta 0.9.3 and agent teams install Meta 0.9.6.
+
+The last column lists the SDK versions for custom applications. A source
+checkout can select different runtimes. See [release packages](/forge/reference#releases).
 
 ## Before you start
 
@@ -94,10 +96,10 @@ Building a custom application (rather than an agent team) has extra
 
     ```sh
     repo=lukacf/meerkat
-    release=https://github.com/$repo/releases/download/meta-installer-v0.3.1
-    archive=meta-installer-0.3.1-linux-x86_64.zip
+    release=https://github.com/$repo/releases/download/meta-installer-v0.3.2
+    archive=meta-installer-0.3.2-linux-x86_64.zip
     workflow=meta-installer-release.yml
-    source_sha=c711d90e656ffa4ced48e6071a25eb9828329d8e
+    source_sha=07baa1e767ead14f6dbb8bf5777ce2845e353848
     curl -fLO "$release/$archive" &&
       curl -fLO "$release/$archive.sha256" &&
       sha256sum -c "$archive.sha256"

@@ -146,8 +146,8 @@ does not.
 
 The [published ZIPs](/forge/quickstart) use separate versions for the guide,
 compiled agent teams and custom applications. Do not infer any of them from
-the current Core or Meta version. The table below describes **builds from
-source**, not the 0.3.1 or 0.3.0 ZIPs.
+the current Core or Meta version. The table describes **builds from source**.
+For a downloaded ZIP, check its [runtime versions](/forge/reference#version-and-runtimes).
 
 | Runtime | Used for | Release |
 | --- | --- | --- |
@@ -155,10 +155,11 @@ source**, not the 0.3.1 or 0.3.0 ZIPs.
 | Application runtime | Custom applications built by this Forge package | The Meta and Toolkit release of the product the inputs select, which can be an earlier release |
 | Agent team runtime | Every agent team package | The guide's Meta release, installed from its published assets |
 
-Toolkit is Connect's Python SDK. Applications without a connection setup
-helper use the Meta RPC gateway included in the package. Updating Forge does
-not upgrade an installed application or choose its gateway, so keep using the
-Forge copy that installed it. The package's `README.md` names its exact
+Toolkit is Connect's Python SDK. Connect applications use the Toolkit
+gateway with or without a connection setup helper. Ordinary applications
+use the bundled Meta RPC gateway. Updating Forge leaves an installed
+application and its gateway unchanged. Keep using the Forge copy that
+installed it. The package's `README.md` names its exact
 selections, and Forge's local `/api/capabilities` endpoint reports its own
 version and the runtimes it builds on.
 

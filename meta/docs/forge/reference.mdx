@@ -22,8 +22,9 @@ for 0.3.2 and `forge-candidate-` for 0.3.0.
 In the Linux 0.3.2 ZIP, open `standalone-manifest.json` and look for
 [`pairing`](#version-and-runtimes). The guide uses Core and Meta 0.9.32.
 Agent teams install Meta 0.9.32. Custom applications use Meta and Toolkit
-0.9.10, so only `application` appears in `trailing`. Applications without a
-connection setup helper use the bundled Meta 0.9.10 RPC gateway.
+0.9.10, so only `application` appears in `trailing`. Ordinary applications use
+the bundled Meta 0.9.10 RPC gateway. Connect applications use the Toolkit
+gateway, even when they have no connection setup helper.
 
 The Apple Silicon 0.3.0 ZIP has no `pairing` entry. Check its extracted
 `README.md` for the guide and application versions and
@@ -108,7 +109,7 @@ In the Linux 0.3.2 ZIP and builds from source, the local
 the public Meta release that agent teams install as
 `agent_team_runtime`, the Meta and Core release selected for Forge's own
 setup team as `guide_runtime`, and the Meta runtime and gateway selected for
-applications without a connection setup helper as `ordinary_runtime`.
+ordinary applications as `ordinary_runtime`.
 `guide_runtime` holds `sdk`, `version`, `core_version` and `gateway_sha256`,
 the digest of the selected gateway file (`null` for a selection that is no
 gateway file). It is `null` when the launcher selected no runtime for the
@@ -123,7 +124,7 @@ build time.
 | `forge` | The Forge release of the package. |
 | `guide` | The runtime of Forge's own setup team, with the keys of `guide_runtime`. |
 | `agent_team` | The public Meta release that agent teams install, with the keys of `agent_team_runtime`. |
-| `application` | The application runtime: `sdk` and `version` of its Meta SDK, `toolkit` with the `sdk` and `version` of its Toolkit, the `target` it was built for, and `gateway_sha256`, the digest of the Meta RPC gateway for applications without a connection setup helper (`null` when the package carries none). |
+| `application` | The application runtime: `sdk` and `version` of its Meta SDK, `toolkit` with the `sdk` and `version` of its Toolkit, the `target` it was built for, and `gateway_sha256`, the digest of the Meta RPC gateway for ordinary applications (`null` when the package carries none). |
 | `native_programs` | The `name` and `sha256` of each supplemental native program the package carries, by role; empty when it carries none. |
 | `trailing` | Which of `agent_team` and `application` are on another Meta release than `guide`. |
 
@@ -330,7 +331,7 @@ the setup the request created, or creates it if the request never arrived.
 | `launchkit/`, `web/` | Forge's server and prebuilt interface. |
 | `vendor/guide/` | The guide's Meta RPC gateway and Meta SDK wheel: the published artifacts of the package's Meta release. |
 | `vendor/product/` | The application runtime: Meta and Toolkit SDK wheels, the Connect gateway archive, dependency wheels and the model catalog. |
-| `vendor/ordinary/` | The Meta RPC gateway for applications without a connection setup helper. |
+| `vendor/ordinary/` | The Meta RPC gateway for ordinary applications. |
 | `checker-dependencies/` | The dependency closure for application DOM checks. |
 | `.venv/` | Created on first start: Forge's private Python environment. |
 | `.studio/` | Created by Forge: saved setups, drafts, provider settings and the setup team's state (or the folder `META_FORGE_HOME` names). |

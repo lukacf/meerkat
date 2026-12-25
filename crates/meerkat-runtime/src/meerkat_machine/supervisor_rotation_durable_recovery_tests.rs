@@ -433,6 +433,136 @@ async fn terminal_current_and_other_terminal_history_recover_with_distinct_autho
 }
 
 #[tokio::test]
+async fn ordinary_binding_change_persists_the_new_binding_and_both_terminal_receipts() {
+    use crate::store::SupervisorBindingReceipt;
+
+    let (runtime_id, bytes) = released_rows().pop().unwrap();
+    for phase in ["completed", "rejected"] {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        let rotation = &mut row["supervisor_authority"]["current"]["rotation"];
+        rotation["phase"] = json!(phase);
+        if phase == "rejected" {
+            rotation["rejection"] = json!("invalid_target");
+        }
+        for advance in [false, true] {
+            let fixture = Fixture::write(&runtime_id, &serde_json::to_vec(&row).unwrap());
+            let store = fixture.open();
+            let SupervisorAuthoritySnapshot::WithRotationHistory {
+                current,
+                mut terminal_receipts,
+            } = authority(&store, &fixture.runtime_id).await
+            else {
+                panic!("expected current and history");
+            };
+            let SupervisorAuthoritySnapshot::RotationOperation(receipt) = *current else {
+                panic!("expected terminal operation");
+            };
+            let live = expected_live_receipt(&receipt);
+            let mut binding = if phase == "completed" {
+                live.next
+            } else {
+                live.previous
+            };
+            assert!(
+                terminal_receipts
+                    .insert(receipt.operation_id(), receipt)
+                    .is_none()
+            );
+
+            let machine = MeerkatMachine::persistent_without_blobs(store.clone()).unwrap();
+            let session = &fixture.session_id;
+            machine.register_session(session.clone()).await.unwrap();
+            if advance {
+                binding.epoch += 1;
+                machine
+                    .stage_supervisor_authorize(
+                        session,
+                        binding.name.clone(),
+                        binding.peer_id.clone(),
+                        binding.address.clone(),
+                        binding.signing_public_key.clone(),
+                        binding.epoch,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                binding.address = "inproc://fresh-route".into();
+                machine
+                    .stage_supervisor_binding_route_refresh(
+                        session,
+                        binding.clone(),
+                        Some(binding.peer_id.clone()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            machine
+                .stage_supervisor_trust_published(session, binding.peer_id.clone(), binding.epoch)
+                .await
+                .unwrap();
+            assert_eq!(
+                authority(&store, &fixture.runtime_id).await,
+                SupervisorAuthoritySnapshot::WithRotationHistory {
+                    current: Box::new(SupervisorAuthoritySnapshot::Bound(
+                        SupervisorBindingReceipt::new(
+                            binding.name.clone(),
+                            binding.peer_id.clone(),
+                            binding.address.clone(),
+                            binding.signing_public_key.clone(),
+                            binding.epoch,
+                        )
+                    )),
+                    terminal_receipts: terminal_receipts.clone(),
+                }
+            );
+            // Reopen the exact committed bytes before unregister can change the row.
+            let cold = Fixture::write(&runtime_id, &fixture.raw());
+            machine.try_unregister_session(session).await.unwrap();
+            drop(machine);
+            drop(store);
+            fixture.close();
+
+            let restored = MeerkatMachine::persistent_without_blobs(cold.open()).unwrap();
+            let session = &cold.session_id;
+            restored.register_session(session.clone()).await.unwrap();
+            assert!(
+                restored
+                    .active_supervisor_rotation(session)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                restored.supervisor_binding(session).await,
+                SupervisorBinding::Bound {
+                    name: binding.name.clone(),
+                    peer_id: binding.peer_id.clone(),
+                    address: binding.address.clone(),
+                    signing_public_key: binding.signing_public_key.clone(),
+                    epoch: binding.epoch,
+                }
+            );
+            for receipt in terminal_receipts.values() {
+                assert_eq!(
+                    restored
+                        .observe_supervisor_rotation(
+                            session,
+                            receipt.operation_id().to_string(),
+                            &binding,
+                        )
+                        .await
+                        .unwrap(),
+                    SupervisorRotationObservation::Found(expected_live_receipt(receipt)),
+                );
+            }
+            restored.try_unregister_session(session).await.unwrap();
+            drop(restored);
+            cold.close();
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejected_invalid_target_evidence_is_valid_durable_history_and_current_data() {
     let (runtime_id, bytes) = released_rows().pop().unwrap();
     for rejection in ["invalid_target", "unsupported_protocol_version"] {

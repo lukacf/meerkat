@@ -17,13 +17,17 @@ use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
 };
 
 fn registered() -> Authority {
+    registered_with_id("session")
+}
+
+fn registered_with_id(session_id: &str) -> Authority {
     let mut authority = Authority::new();
     authority
         .apply_signal(Signal::Initialize)
         .expect("initialize");
     authority
         .apply(Input::RegisterSession {
-            session_id: SessionId("session".into()),
+            session_id: SessionId(session_id.into()),
             runtime_epoch_id: None,
             initial_run_start_holds: BTreeSet::new(),
         })
@@ -314,6 +318,377 @@ fn assert_recovery_refused(authority: &mut Authority, input: Input) {
         &before,
         "refusal must not change authority or history"
     );
+}
+
+fn aliased_rotation(id: &str, phase: RotationPhase, rejection: Option<Rejection>) -> Input {
+    Input::RecoverSupervisorRotationOperation {
+        operation_id: id.into(),
+        phase,
+        rejection,
+        previous_name: id.into(),
+        previous_peer_id: id.into(),
+        previous_address: id.into(),
+        previous_signing_public_key: id.into(),
+        previous_epoch: 0,
+        next_name: id.into(),
+        next_peer_id: id.into(),
+        next_address: id.into(),
+        next_signing_public_key: id.into(),
+        next_epoch: 0,
+    }
+}
+
+#[test]
+fn later_binding_changes_preserve_exact_terminal_receipts_and_typed_replay() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineEffect as Effect, SupervisorRotationSubmissionResultKind as Submission,
+    };
+
+    // Deep's terminal recoveries (677, ranks 32256 and 50688) alias all strings.
+    // The raw DSL accepts OperationConflict. The store rejects it as transient.
+    let id = "sessionid_1";
+    for phase in [RotationPhase::Completed, RotationPhase::Rejected] {
+        let rejection = (phase == RotationPhase::Rejected).then_some(Rejection::OperationConflict);
+        for (name, address, epoch) in [
+            (id, id, 1),      // AuthorizeSupervisor, rank 1
+            (id, "alpha", 0), // RefreshSupervisorBindingRoute, rank 19
+            ("alpha", id, 0),
+            ("alpha", "alpha", 0),
+            (id, id, 0),
+        ] {
+            let mut authority = registered_with_id(id);
+            authority
+                .apply(aliased_rotation(id, phase, rejection))
+                .expect("current operation");
+            let before = authority.state().clone();
+            let update = if epoch == 1 {
+                Input::AuthorizeSupervisor {
+                    name: name.into(),
+                    peer_id: id.into(),
+                    address: address.into(),
+                    signing_public_key: id.into(),
+                    epoch,
+                }
+            } else {
+                Input::RefreshSupervisorBindingRoute {
+                    name: name.into(),
+                    peer_id: id.into(),
+                    address: address.into(),
+                    signing_public_key: id.into(),
+                    epoch,
+                    sender_peer_id: Some(id.into()),
+                }
+            };
+            let publish = authority.apply(update).expect("ordinary binding update");
+            assert_eq!(
+                publish.effects(),
+                &[Effect::PublishSupervisorTrustEdge {
+                    local_endpoint: None,
+                    name: name.into(),
+                    peer_id: id.into(),
+                    address: address.into(),
+                    signing_public_key: Some(id.into()),
+                    epoch,
+                }]
+            );
+            authority
+                .apply(Input::SupervisorTrustEdgePublished {
+                    peer_id: id.into(),
+                    epoch,
+                })
+                .expect("ordinary publish commit");
+
+            let unchanged = (name, address, epoch) == (id, id, 0);
+            if unchanged {
+                assert_eq!(authority.state(), &before);
+            } else {
+                // The entire state must match recovery from a new Bound record
+                // and the original receipt, including every retained map.
+                let mut restored = registered_with_id(id);
+                restored
+                    .apply(Input::RecoverSupervisorBinding {
+                        name: name.into(),
+                        peer_id: id.into(),
+                        address: address.into(),
+                        signing_public_key: id.into(),
+                        epoch,
+                    })
+                    .expect("updated binding");
+                restored
+                    .apply(Input::RecoverSupervisorRotationTerminalReceipt {
+                        operation_id: id.into(),
+                        phase,
+                        rejection,
+                        previous_name: id.into(),
+                        previous_peer_id: id.into(),
+                        previous_address: id.into(),
+                        previous_signing_public_key: id.into(),
+                        previous_epoch: 0,
+                        next_name: id.into(),
+                        next_peer_id: id.into(),
+                        next_address: id.into(),
+                        next_signing_public_key: id.into(),
+                        next_epoch: 0,
+                    })
+                    .expect("original receipt");
+                assert_eq!(authority.state(), restored.state());
+            }
+
+            let committed = authority.state().clone();
+            for (target, sender, result, reason) in [
+                (id, id, Submission::ExistingTerminal, rejection),
+                (
+                    "other",
+                    id,
+                    Submission::Conflict,
+                    Some(Rejection::OperationConflict),
+                ),
+                (
+                    id,
+                    "stranger",
+                    Submission::Conflict,
+                    Some(if unchanged {
+                        Rejection::OperationConflict
+                    } else {
+                        Rejection::SenderMismatch
+                    }),
+                ),
+            ] {
+                let replay = authority
+                    .apply(Input::SubmitSupervisorRotation {
+                        operation_id: id.into(),
+                        next_name: target.into(),
+                        next_peer_id: id.into(),
+                        next_address: id.into(),
+                        next_signing_public_key: id.into(),
+                        next_epoch: 0,
+                        preflight_rejection: None,
+                        sender_peer_id: Some(sender.into()),
+                        sender_signing_public_key: Some(id.into()),
+                    })
+                    .expect("typed resolution for a retained ID");
+                let exact = result == Submission::ExistingTerminal;
+                assert_eq!(
+                    replay.effects(),
+                    &[Effect::SupervisorRotationSubmissionResolved {
+                        operation_id: id.into(),
+                        result,
+                        rejection: reason,
+                        previous_name: exact.then(|| id.into()),
+                        previous_peer_id: exact.then(|| id.into()),
+                        previous_address: exact.then(|| id.into()),
+                        previous_signing_public_key: exact.then(|| id.into()),
+                        previous_epoch: exact.then_some(0),
+                    }]
+                );
+                assert_eq!(authority.state(), &committed);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_pending_edges_require_operation_scoped_receipts() {
+    // The first Deep ticket for each input aliases every string and both epochs.
+    // A matching peer and epoch alone must not consume a rotation obligation.
+    let id = "sessionid_1";
+    let mut authority = registered_with_id(id);
+    authority
+        .apply(aliased_rotation(
+            id,
+            RotationPhase::PreviousRevokePending,
+            None,
+        ))
+        .expect("recover pending rotation");
+    for input in [
+        Input::SupervisorTrustEdgeRevoked {
+            peer_id: id.into(),
+            epoch: 0,
+        },
+        Input::SupervisorRotationPreviousRevoked {
+            operation_id: "other".into(),
+            peer_id: id.into(),
+            epoch: 0,
+        },
+    ] {
+        assert_recovery_refused(&mut authority, input);
+    }
+    authority
+        .apply(Input::SupervisorRotationPreviousRevoked {
+            operation_id: id.into(),
+            peer_id: id.into(),
+            epoch: 0,
+        })
+        .expect("advance to rotation publish");
+    assert_eq!(
+        authority.state().supervisor_rotation_phase,
+        Some(RotationPhase::NextPublishPending)
+    );
+    for input in [
+        Input::SupervisorTrustEdgePublished {
+            peer_id: id.into(),
+            epoch: 0,
+        },
+        Input::SupervisorTrustEdgePublishFailed {
+            peer_id: id.into(),
+            epoch: 0,
+            reason: "late feedback".into(),
+        },
+        Input::SupervisorRotationNextPublished {
+            operation_id: "other".into(),
+            peer_id: id.into(),
+            epoch: 0,
+        },
+    ] {
+        assert_recovery_refused(&mut authority, input);
+    }
+    authority
+        .apply(Input::SupervisorRotationNextPublished {
+            operation_id: id.into(),
+            peer_id: id.into(),
+            epoch: 0,
+        })
+        .expect("complete rotation");
+    assert_eq!(
+        authority
+            .state()
+            .supervisor_rotation_terminal_phases
+            .get(id),
+        Some(&RotationPhase::Completed)
+    );
+}
+
+#[test]
+fn pending_revoke_retry_respects_rotation_ownership() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineEffect as Effect, SupervisorBridgeCommandAdmissionResultKind as Admission,
+        SupervisorBridgeCommandRejectionKind as Rejection, SupervisorCleanupCommandKind as Command,
+    };
+
+    for rotation in [true, false] {
+        let mut authority = registered();
+        authority
+            .apply(if rotation {
+                recovery("operation", RotationPhase::PreviousRevokePending, false)
+            } else {
+                Input::RecoverSupervisorRevocationPending {
+                    name: "previous".into(),
+                    peer_id: "previous-peer".into(),
+                    address: "previous-address".into(),
+                    signing_public_key: "previous-key".into(),
+                    epoch: 0,
+                }
+            })
+            .expect("recover pending remove");
+        let before = authority.state().clone();
+        let peer = "previous-peer";
+        for (command_kind, target, epoch, sender, rejection) in [
+            (
+                Command::Revoke,
+                peer,
+                0,
+                peer,
+                rotation.then_some(Rejection::NotBound),
+            ),
+            (
+                Command::Revoke,
+                "other",
+                0,
+                peer,
+                Some(Rejection::StaleSupervisor),
+            ),
+            (
+                Command::Revoke,
+                peer,
+                1,
+                peer,
+                Some(Rejection::StaleSupervisor),
+            ),
+            (
+                Command::Revoke,
+                peer,
+                0,
+                "other",
+                Some(Rejection::SenderMismatch),
+            ),
+            (Command::Observe, peer, 0, peer, Some(Rejection::NotBound)),
+        ] {
+            let decision = authority
+                .apply(Input::ResolveSupervisorCleanupCommandAdmission {
+                    command_kind,
+                    supervisor_peer_id: target.into(),
+                    supervisor_epoch: epoch,
+                    sender_peer_id: Some(sender.into()),
+                })
+                .expect("typed cleanup decision");
+            assert_eq!(
+                decision.effects(),
+                &[Effect::SupervisorBridgeCommandAdmissionResolved {
+                    result: if rejection.is_some() {
+                        Admission::Reject
+                    } else {
+                        Admission::ResumePendingRevoke
+                    },
+                    rejection,
+                }]
+            );
+            assert_eq!(authority.state(), &before);
+        }
+
+        let generic = Input::RevokeSupervisor {
+            peer_id: peer.into(),
+            epoch: 0,
+        };
+        let specific = |id: &str| Input::ResumeSupervisorRotation {
+            operation_id: id.into(),
+        };
+        assert_recovery_refused(&mut authority, specific("other"));
+        let retry = if rotation {
+            assert_recovery_refused(&mut authority, generic);
+            specific("operation")
+        } else {
+            assert_recovery_refused(&mut authority, specific("operation"));
+            generic
+        };
+        let transition = authority.apply(retry).expect("owner retries removal");
+        assert_eq!(
+            transition.effects(),
+            &[Effect::RevokeSupervisorTrustEdge {
+                local_endpoint: None,
+                peer_id: peer.into(),
+                epoch: 0,
+            }]
+        );
+        assert_eq!(authority.state(), &before);
+    }
+}
+
+#[test]
+fn ordinary_pending_revoke_accepts_the_matching_trust_edge_receipt() {
+    let mut authority = registered();
+    authority
+        .apply(Input::RecoverSupervisorRevocationPending {
+            name: "previous".into(),
+            peer_id: "peer".into(),
+            address: "address".into(),
+            signing_public_key: "key".into(),
+            epoch: 1,
+        })
+        .expect("recover ordinary pending revoke");
+    authority
+        .apply(Input::SupervisorTrustEdgeRevoked {
+            peer_id: "peer".into(),
+            epoch: 1,
+        })
+        .expect("accept ordinary revoke receipt");
+    let state = authority.state();
+    assert_eq!(state.supervisor_revoke_pending_peer_id, None);
+    assert_eq!(state.supervisor_revoked_peer_id.as_deref(), Some("peer"));
+    assert_eq!(
+        state.supervisor_revoked_signing_public_key.as_deref(),
+        Some("key")
+    );
+    assert_eq!(state.supervisor_revoked_epoch, Some(1));
 }
 
 #[test]

@@ -33,9 +33,10 @@ scripts/release-rust-crates.sh lists.
       One step of NAME's census: PHASE is package (the packaging and
       unpacking the census starts with, and no command of the check), then
       one command each: naive-build, test, list-standalone, list-workspace.
-      The five, run in that order with the same DIR, do the work of the
-      census of NAME in its order: the same packaging, then the same four
-      commands. Each writes its part to DIR/parts; the last reads
+      The isolated job inserts test-build before test to record the
+      declared-feature build separately. It runs no tests and contributes
+      no verdict to census.json. Run the five required steps in order
+      with the same DIR. Each writes its part to DIR/parts. The last reads
       the parts and writes the census.json the unphased census of NAME
       writes, so that file exists only when every part does. The packaging
       fails as it fails in the unphased census (2 when `cargo package`
@@ -1400,12 +1401,16 @@ CENSUS_PACKAGING = "package"
 # The steps of a phased census, in the order the unphased census does the
 # same work.
 CENSUS_STEPS = (CENSUS_PACKAGING, *CENSUS_PHASES)
+# Keep the original five-step CLI and the unphased commands unchanged.
+# Only the isolated workflow requests the extra build receipt.
+ISOLATED_STEPS = (CENSUS_PACKAGING, "naive-build", "test-build", "test", "list-standalone", "list-workspace")
 # What each step's part holds beside `crate` and `phase`: for the packaging
 # the crate's unpacked directory in OUT/ws, which the commands build in; for
 # a command its exit code and what the row reads of its output.
 CENSUS_PART_MEMBERS = {
     CENSUS_PACKAGING: {"package": str},
     "naive-build": {"rc": int},
+    "test-build": {"rc": int},
     "test": {"rc": int, "results": list},
     "list-standalone": {"rc": int, "listing": str},
     "list-workspace": {"rc": int, "listing": str},
@@ -1423,9 +1428,13 @@ def census_phase(phase: str, crate: str, features: list[str], workspace_features
         rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log",
                     echo=echo)
         return {"rc": rc}
-    if phase == "test":
-        rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"], ws, standalone_env,
-                         logs / f"{crate}.test.log", echo=echo)
+    if phase in ("test-build", "test"):
+        command = [cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"]
+        if phase == "test-build":
+            command.append("--no-run")
+        rc, output = run(command, ws, standalone_env, logs / f"{crate}.{phase}.log", echo=echo)
+        if phase == "test-build":
+            return {"rc": rc}
         results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
         return {"rc": rc, "results": results}
     if phase == "list-standalone":
@@ -1437,7 +1446,7 @@ def census_phase(phase: str, crate: str, features: list[str], workspace_features
         rc, output = run([cargo(), "test", "-p", crate, *workspace_feature_args, "--", "--list", "--format", "terse"],
                          root, workspace_env, logs / f"{crate}.list-workspace.log", echo=echo)
         return {"rc": rc, "listing": output}
-    raise UsageError(f"--phase must be one of {', '.join(CENSUS_PHASES)}, got {phase!r}")
+    raise UsageError(f"--phase must be one of {', '.join(ISOLATED_STEPS[1:])}, got {phase!r}")
 
 
 def census_row(crate: str, features: list[str], stack: str, entry: dict, parts: dict[str, dict],
@@ -1537,7 +1546,12 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
         # reads every earlier part before it runs its command, so a phase out
         # of order stops here and not after the command's build.
         (crate,) = crates
-        earlier = {name: read_census_part(out, crate, name) for name in CENSUS_STEPS[: CENSUS_STEPS.index(phase)]}
+        # The checkpoint needs the same inputs as the test. A missing
+        # checkpoint must never prevent the actual test command from running.
+        before = "test" if phase == "test-build" else phase
+        earlier = {name: read_census_part(out, crate, name) for name in CENSUS_STEPS[: CENSUS_STEPS.index(before)]}
+        if phase == "test-build" and census_part_path(out, crate, "test").exists():
+            raise UsageError("test-build must precede test")
         if census_part_path(out, crate, phase).exists():
             raise UsageError(
                 f"the census of {crate} in {out} already has the part of phase `{phase}`: "
@@ -1987,7 +2001,7 @@ def main(argv: list[str]) -> int:
     census_parser.add_argument("--stack", choices=("mirror", "default"), default="mirror")
     census_parser.add_argument("--allow-dirty", action="store_true")
     census_parser.add_argument("--shard", default="1/1", help="K/N: test every Nth crate starting at the Kth")
-    census_parser.add_argument("--phase", choices=CENSUS_STEPS,
+    census_parser.add_argument("--phase", choices=ISOLATED_STEPS,
                                help="run this one step of the one selected crate's census")
     guard_parser = sub.add_parser("guard")
     guard_parser.add_argument("--crate", action="append", default=[])

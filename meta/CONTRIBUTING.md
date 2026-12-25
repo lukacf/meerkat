@@ -305,9 +305,15 @@ Container images are pinned by digest: the release build container in
 review and never automerges them. At each release, compare Meta's pinned
 container digests with Core's.
 
-**Tag pushes validate only. They do not build or publish.** Publication requires
-an explicit selection of accepted, immutable candidate artifacts. `make release`
-still means a local optimized build; it is not a publication command.
+**Tag pushes validate only. They do not build or publish.** The release owner
+selects the immutable candidate artifacts to publish. `make release` still means
+a local optimized build; it is not a publication command.
+
+**No external sign-off is required.** If the release is ahead of schedule,
+the release owner may offer the selected artifacts and hashes to downstream
+users for an optional check in parallel. Never delay tagging, promotion,
+publication or asset recovery to find a tester, wait for results or collect
+approval. This applies to both tiers, every platform and every archive.
 
 Prepare the release-version/dependency changes in a PR and merge it
 (`./scripts/repo-cargo release <version>` previews the version cut and changes
@@ -419,14 +425,14 @@ It adds the trailing archives, `index-trailing.json`,
 registry retry require the core tier only. Schema 1 selections and releases (up
 to v0.9.1) bind all five targets in one candidate and keep verifying as before.
 
-Give consumers the selected artifacts and hashes for acceptance. Acceptance is
-external to this workflow; the workflow does not claim to have performed consumer
-tests. If the source, run, attempt, archives, or signed executable bytes change,
-obtain a new candidate selection and repeat acceptance.
+`accepted-candidate` identifies the release owner's selection of immutable
+artifacts, not a consumer approval. If the source, run, attempt, archives or
+signed executable bytes change, obtain a new selection and verify it against
+the new candidate.
 
-After acceptance, the release owner creates `meta-vX.Y.Z` on the **same merged source
-SHA**. Its automatic workflow validates the tag and exact-main CI only. The owner
-then explicitly promotes the accepted selection:
+The release owner tags the **same merged source SHA** as `meta-vX.Y.Z`. The
+automatic workflow validates the tag and exact-main CI only. The owner then
+explicitly promotes the selected core candidate:
 
 ```bash
 make release-promote RELEASE_TAG=meta-vX.Y.Z \
@@ -466,11 +472,10 @@ successfully. It then forms the selection that attempt printed (the id, ZIP
 digest and manifest hash of its manifest artifact, all read from the run),
 forming it again for at most 10 minutes when GitHub fails transiently
 meanwhile, and adds the tier by the same add-only recovery as
-`release-assets-recover`, with every check of that recovery. What authorizes
-the trailing bytes here
-is the run and attempt you named and the manifest's attestation by that
-attempt, not a selection file you saved: name them only if you would have
-accepted that selection. Only the named attempt is read. If the run is
+`release-assets-recover`, with every check of that recovery. The release
+owner selects the trailing artifacts by naming the run and attempt. The
+workflow verifies the manifest's attestation from that attempt rather than
+using a saved selection file. Only the named attempt is read. If the run is
 re-run after the dispatch, the newer attempt is never read and its bytes are
 never added: a named attempt that had failed adds nothing, and one whose
 artifacts the re-run removed adds nothing. No other job waits for this one

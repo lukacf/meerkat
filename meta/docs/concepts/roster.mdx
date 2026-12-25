@@ -656,6 +656,12 @@ update's result:
 
 ### Verify the original message from a Rust host
 
+<Note>
+This Rust API is available in the [source tree](https://github.com/lukacf/meerkat/commit/8c8c30d16b2fa0af0eb82c35ffebd5de904b0c9e)
+after 0.9.32. The published 0.9.32 `meerkat-meta` crate does not include
+`instruction_origin`.
+</Note>
+
 A writing host can privately verify which message supplied a store-owned
 agent's standing instructions. This requires a local, persistent member
 and a host that retained the original and its link to the edit. The

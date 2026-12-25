@@ -51,6 +51,9 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_ref || github.sha }}
           fetch-depth: 0
+          # Keep every tag and commit for post-release ancestry. Fetch blobs
+          # for the candidate and any baseline the measurement actually reads.
+          filter: blob:none
 
       - name: Resolve candidate identity
         id: candidate

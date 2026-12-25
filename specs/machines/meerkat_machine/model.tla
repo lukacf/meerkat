@@ -39521,6 +39521,7 @@ RevokeSupervisorDestroyed(peer_id, epoch) ==
 RetryPendingSupervisorRevokeIdle(peer_id, epoch) ==
     /\ phase = "Idle"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Idle"
@@ -39531,6 +39532,7 @@ RetryPendingSupervisorRevokeIdle(peer_id, epoch) ==
 RetryPendingSupervisorRevokeAttached(peer_id, epoch) ==
     /\ phase = "Attached"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Attached"
@@ -39541,6 +39543,7 @@ RetryPendingSupervisorRevokeAttached(peer_id, epoch) ==
 RetryPendingSupervisorRevokeRunning(peer_id, epoch) ==
     /\ phase = "Running"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Running"
@@ -39551,6 +39554,7 @@ RetryPendingSupervisorRevokeRunning(peer_id, epoch) ==
 RetryPendingSupervisorRevokeRetired(peer_id, epoch) ==
     /\ phase = "Retired"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Retired"
@@ -39561,6 +39565,7 @@ RetryPendingSupervisorRevokeRetired(peer_id, epoch) ==
 RetryPendingSupervisorRevokeStopped(peer_id, epoch) ==
     /\ phase = "Stopped"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Stopped"
@@ -39571,6 +39576,7 @@ RetryPendingSupervisorRevokeStopped(peer_id, epoch) ==
 RetryPendingSupervisorRevokeDestroyed(peer_id, epoch) ==
     /\ phase = "Destroyed"
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id = Some(peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(epoch))
     /\ phase' = "Destroyed"
@@ -40321,6 +40327,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeIdle(command_kind, 
     /\ phase = "Idle"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40334,6 +40341,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeAttached(command_ki
     /\ phase = "Attached"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40347,6 +40355,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeRunning(command_kin
     /\ phase = "Running"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40360,6 +40369,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeRetired(command_kin
     /\ phase = "Retired"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40373,6 +40383,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeStopped(command_kin
     /\ phase = "Stopped"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40386,6 +40397,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeDestroyed(command_k
     /\ phase = "Destroyed"
     /\ (command_kind = "Revoke")
     /\ (supervisor_binding_kind = "Unbound")
+    /\ (supervisor_rotation_phase # Some("PreviousRevokePending"))
     /\ (supervisor_revoke_pending_peer_id # None)
     /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id))
     /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch))
@@ -40398,7 +40410,7 @@ ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeDestroyed(command_k
 ResolveSupervisorCleanupCommandAdmissionNotBoundIdle(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Idle"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb
@@ -40407,7 +40419,7 @@ ResolveSupervisorCleanupCommandAdmissionNotBoundIdle(command_kind, supervisor_pe
 ResolveSupervisorCleanupCommandAdmissionNotBoundAttached(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Attached"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb
@@ -40416,7 +40428,7 @@ ResolveSupervisorCleanupCommandAdmissionNotBoundAttached(command_kind, superviso
 ResolveSupervisorCleanupCommandAdmissionNotBoundRunning(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Running"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb
@@ -40425,7 +40437,7 @@ ResolveSupervisorCleanupCommandAdmissionNotBoundRunning(command_kind, supervisor
 ResolveSupervisorCleanupCommandAdmissionNotBoundRetired(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Retired"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb
@@ -40434,7 +40446,7 @@ ResolveSupervisorCleanupCommandAdmissionNotBoundRetired(command_kind, supervisor
 ResolveSupervisorCleanupCommandAdmissionNotBoundStopped(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Stopped"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb
@@ -40443,7 +40455,7 @@ ResolveSupervisorCleanupCommandAdmissionNotBoundStopped(command_kind, supervisor
 ResolveSupervisorCleanupCommandAdmissionNotBoundDestroyed(command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id) ==
     /\ phase = "Destroyed"
     /\ (supervisor_binding_kind # "Bound")
-    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (supervisor_revoke_pending_peer_id = None))
+    /\ (IF (command_kind # "Revoke") THEN TRUE ELSE (IF (supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (supervisor_revoke_pending_peer_id = Some(supervisor_peer_id)) /\ (supervisor_revoke_pending_epoch = Some(supervisor_epoch)) /\ (sender_peer_id = supervisor_revoke_pending_peer_id))))
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_5953de68413097cb

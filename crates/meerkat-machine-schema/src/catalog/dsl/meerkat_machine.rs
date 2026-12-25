@@ -45505,6 +45505,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "supervisor_unbound" {
                 self.supervisor_binding_kind == SupervisorBindingKind::Unbound
             }
+            // Only ResumeSupervisorRotation can retry the previous edge.
+            guard "revoke_not_owned_by_rotation" {
+                self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+            }
             guard "peer_id_matches_pending_revoke" {
                 self.supervisor_revoke_pending_peer_id == Some(peer_id)
             }
@@ -45829,6 +45833,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input ResolveSupervisorCleanupCommandAdmission { command_kind, supervisor_peer_id, supervisor_epoch, sender_peer_id }
             guard "revoke_command" { command_kind == SupervisorCleanupCommandKind::Revoke }
             guard "supervisor_unbound" { self.supervisor_binding_kind == SupervisorBindingKind::Unbound }
+            guard "revoke_not_owned_by_rotation" {
+                self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
+            }
             guard "pending_revoke_present" { self.supervisor_revoke_pending_peer_id != None }
             guard "supervisor_peer_id_matches_pending" { self.supervisor_revoke_pending_peer_id == Some(supervisor_peer_id) }
             guard "supervisor_epoch_matches_pending" { self.supervisor_revoke_pending_epoch == Some(supervisor_epoch) }
@@ -45848,6 +45855,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_pending_revoke_retry" {
                 command_kind != SupervisorCleanupCommandKind::Revoke
                 || self.supervisor_revoke_pending_peer_id == None
+                // A matching rotation retry is still unbound. Preserve the
+                // stale-supervisor and wrong-sender decisions for mismatches.
+                || (self.supervisor_rotation_phase == Some(SupervisorRotationPhase::PreviousRevokePending)
+                    && self.supervisor_revoke_pending_peer_id == Some(supervisor_peer_id)
+                    && self.supervisor_revoke_pending_epoch == Some(supervisor_epoch)
+                    && sender_peer_id == self.supervisor_revoke_pending_peer_id)
             }
             update {}
             to Idle

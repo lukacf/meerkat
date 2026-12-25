@@ -17510,6 +17510,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_supervisor_cannot_spend_the_pending_rotation_remove() {
+        use crate::meerkat_machine::dsl::SupervisorRotationPhase;
+        use std::sync::atomic::Ordering;
+
+        let (adapter, session_id) = bind_material_adapter().await;
+        let carrier = bootstrap_runtime(PEER_ID_RECEIVER, "inproc://receiver", Some("token"));
+        let attempts = Arc::clone(&carrier.remove_attempts);
+        let trusted = Arc::clone(&carrier.trusted_peer_ids);
+        let replies = Arc::clone(&carrier.sent_commands);
+        let runtime: Arc<dyn CommsRuntime> = Arc::new(carrier);
+        let spec = current_supervisor_bridge_spec();
+        let previous = TrustedPeerDescriptor::try_from(spec.clone()).expect("previous supervisor");
+        bind_supervisor_for_materialized_session(
+            &adapter,
+            &session_id,
+            runtime.as_ref(),
+            &previous,
+            1,
+        )
+        .await
+        .expect("publish previous route");
+        let bound =
+            BoundSupervisorState::from_binding(&adapter.supervisor_binding(&session_id).await)
+                .expect("previous binding");
+        let operation_id = SupervisorRotationOperationId::new().to_string();
+        let next = trusted_supervisor_descriptor(0xbb);
+        let submission = adapter
+            .submit_supervisor_rotation(
+                &session_id,
+                GeneratedSupervisorRotationSubmit {
+                    operation_id: operation_id.clone(),
+                    next: GeneratedSupervisorBinding {
+                        name: next.name.to_string(),
+                        peer_id: next.peer_id.as_str(),
+                        address: next.address.to_string(),
+                        signing_public_key: signing_public_key_for_descriptor(&next),
+                        epoch: 2,
+                    },
+                    preflight_rejection: None,
+                    sender_peer_id: Some(bound.peer_id.clone()),
+                    sender_signing_public_key: Some(bound.signing_public_key.clone()),
+                },
+            )
+            .await
+            .expect("submit rotation without starting its worker");
+        assert!(matches!(submission, SupervisorRotationSubmission::New(_)));
+
+        // Both paths reply NotBound. Only a normal pending revoke may also
+        // spend the removal authority after replying.
+        let retry = bridge_candidate(
+            &bound.peer_id,
+            &BridgeCommand::RevokeSupervisor(BridgeSupervisorPayload {
+                supervisor: spec,
+                epoch: bound.epoch,
+                protocol_version: SUPERVISOR_BRIDGE_PROTOCOL_VERSION,
+            }),
+        );
+        assert!(
+            try_handle_supervisor_bridge_command(&adapter, &session_id, &runtime, &retry).await
+        );
+        assert!(matches!(
+            recorded_bridge_replies(&replies).await.as_slice(),
+            [(
+                _,
+                BridgeReply::Rejected {
+                    cause: BridgeRejectionCause::NotBound,
+                    ..
+                }
+            )]
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert!(trusted.lock().await.contains(&bound.peer_id));
+
+        drive_supervisor_rotation(
+            &adapter,
+            &session_id,
+            &runtime,
+            SupervisorRotationDriveContext {
+                operation_id: &operation_id,
+                previous: &bound,
+                next: &next,
+                next_epoch: 2,
+                phase: SupervisorRotationPhase::PreviousRevokePending,
+            },
+        )
+        .await
+        .expect("rotation owns the removal and the checkpoint");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let peers = trusted.lock().await;
+        assert!(!peers.contains(&bound.peer_id));
+        assert!(peers.contains(&next.peer_id.to_string()));
+    }
+
+    #[tokio::test]
     async fn revoke_supervisor_failure_leaves_pending_checkpoint_and_retry_completes() {
         let supervisor = supervisor_bridge_spec();
         let runtime = Arc::new(bootstrap_runtime(

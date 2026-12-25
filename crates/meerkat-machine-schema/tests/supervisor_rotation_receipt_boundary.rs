@@ -559,6 +559,111 @@ fn rotation_pending_edges_require_operation_scoped_receipts() {
 }
 
 #[test]
+fn pending_revoke_retry_respects_rotation_ownership() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineEffect as Effect, SupervisorBridgeCommandAdmissionResultKind as Admission,
+        SupervisorBridgeCommandRejectionKind as Rejection, SupervisorCleanupCommandKind as Command,
+    };
+
+    for rotation in [true, false] {
+        let mut authority = registered();
+        authority
+            .apply(if rotation {
+                recovery("operation", RotationPhase::PreviousRevokePending, false)
+            } else {
+                Input::RecoverSupervisorRevocationPending {
+                    name: "previous".into(),
+                    peer_id: "previous-peer".into(),
+                    address: "previous-address".into(),
+                    signing_public_key: "previous-key".into(),
+                    epoch: 0,
+                }
+            })
+            .expect("recover pending remove");
+        let before = authority.state().clone();
+        let peer = "previous-peer";
+        for (command_kind, target, epoch, sender, rejection) in [
+            (
+                Command::Revoke,
+                peer,
+                0,
+                peer,
+                rotation.then_some(Rejection::NotBound),
+            ),
+            (
+                Command::Revoke,
+                "other",
+                0,
+                peer,
+                Some(Rejection::StaleSupervisor),
+            ),
+            (
+                Command::Revoke,
+                peer,
+                1,
+                peer,
+                Some(Rejection::StaleSupervisor),
+            ),
+            (
+                Command::Revoke,
+                peer,
+                0,
+                "other",
+                Some(Rejection::SenderMismatch),
+            ),
+            (Command::Observe, peer, 0, peer, Some(Rejection::NotBound)),
+        ] {
+            let decision = authority
+                .apply(Input::ResolveSupervisorCleanupCommandAdmission {
+                    command_kind,
+                    supervisor_peer_id: target.into(),
+                    supervisor_epoch: epoch,
+                    sender_peer_id: Some(sender.into()),
+                })
+                .expect("typed cleanup decision");
+            assert_eq!(
+                decision.effects(),
+                &[Effect::SupervisorBridgeCommandAdmissionResolved {
+                    result: if rejection.is_some() {
+                        Admission::Reject
+                    } else {
+                        Admission::ResumePendingRevoke
+                    },
+                    rejection,
+                }]
+            );
+            assert_eq!(authority.state(), &before);
+        }
+
+        let generic = Input::RevokeSupervisor {
+            peer_id: peer.into(),
+            epoch: 0,
+        };
+        let specific = |id: &str| Input::ResumeSupervisorRotation {
+            operation_id: id.into(),
+        };
+        assert_recovery_refused(&mut authority, specific("other"));
+        let retry = if rotation {
+            assert_recovery_refused(&mut authority, generic);
+            specific("operation")
+        } else {
+            assert_recovery_refused(&mut authority, specific("operation"));
+            generic
+        };
+        let transition = authority.apply(retry).expect("owner retries removal");
+        assert_eq!(
+            transition.effects(),
+            &[Effect::RevokeSupervisorTrustEdge {
+                local_endpoint: None,
+                peer_id: peer.into(),
+                epoch: 0,
+            }]
+        );
+        assert_eq!(authority.state(), &before);
+    }
+}
+
+#[test]
 fn ordinary_pending_revoke_accepts_the_matching_trust_edge_receipt() {
     let mut authority = registered();
     authority

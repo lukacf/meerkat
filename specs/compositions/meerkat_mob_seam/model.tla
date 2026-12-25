@@ -82484,6 +82484,7 @@ meerkat_RetryPendingSupervisorRevokeIdle(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Idle"
@@ -82508,6 +82509,7 @@ meerkat_RetryPendingSupervisorRevokeAttached(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Attached"
@@ -82532,6 +82534,7 @@ meerkat_RetryPendingSupervisorRevokeRunning(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Running"
@@ -82556,6 +82559,7 @@ meerkat_RetryPendingSupervisorRevokeRetired(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Retired"
@@ -82580,6 +82584,7 @@ meerkat_RetryPendingSupervisorRevokeStopped(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Stopped"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Stopped"
@@ -82604,6 +82609,7 @@ meerkat_RetryPendingSupervisorRevokeDestroyed(arg_peer_id, arg_epoch) ==
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Destroyed"
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch))
        /\ meerkat_phase' = "Destroyed"
@@ -84201,6 +84207,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeIdle(arg_co
        /\ meerkat_phase = "Idle"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84229,6 +84236,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeAttached(ar
        /\ meerkat_phase = "Attached"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84257,6 +84265,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeRunning(arg
        /\ meerkat_phase = "Running"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84285,6 +84294,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeRetired(arg
        /\ meerkat_phase = "Retired"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84313,6 +84323,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeStopped(arg
        /\ meerkat_phase = "Stopped"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84341,6 +84352,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionAcceptedPendingRevokeDestroyed(a
        /\ meerkat_phase = "Destroyed"
        /\ (packet.payload.command_kind = "Revoke")
        /\ (meerkat_supervisor_binding_kind = "Unbound")
+       /\ (meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))
        /\ (meerkat_supervisor_revoke_pending_peer_id # None)
        /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))
        /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))
@@ -84368,7 +84380,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundIdle(arg_command_kind, a
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Idle"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Idle"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -84392,7 +84404,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundAttached(arg_command_kin
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Attached"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Attached"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -84416,7 +84428,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundRunning(arg_command_kind
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Running"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Running"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -84440,7 +84452,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundRetired(arg_command_kind
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Retired"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Retired"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -84464,7 +84476,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundStopped(arg_command_kind
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Stopped"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Stopped"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -84488,7 +84500,7 @@ meerkat_ResolveSupervisorCleanupCommandAdmissionNotBoundDestroyed(arg_command_ki
        /\ ~HigherPriorityReady("meerkat_kernel")
        /\ meerkat_phase = "Destroyed"
        /\ (meerkat_supervisor_binding_kind # "Bound")
-       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None))
+       /\ (IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))))
        /\ meerkat_phase' = "Destroyed"
        /\ UnchangedFrame_accd999e3b40f74f
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -158748,12 +158760,12 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch)))
     \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch)))
     \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
-    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
+    \/ /\ (packet.variant = "RevokeSupervisor") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.epoch)))
     \/ /\ (packet.variant = "SupervisorTrustEdgePublished") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch))) /\ ((meerkat_supervisor_publish_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_publish_pending_epoch = Some(packet.payload.epoch)))
     \/ /\ (packet.variant = "SupervisorTrustEdgePublished") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch))) /\ ((meerkat_supervisor_publish_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_publish_pending_epoch = Some(packet.payload.epoch)))
     \/ /\ (packet.variant = "SupervisorTrustEdgePublished") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.epoch))) /\ ((meerkat_supervisor_publish_pending_peer_id = Some(packet.payload.peer_id))) /\ ((meerkat_supervisor_publish_pending_epoch = Some(packet.payload.epoch)))
@@ -158816,18 +158828,18 @@ EntryPacketAdmissible_meerkat(packet) ==
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_bound_peer_id))
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_bound_peer_id))
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Destroyed") /\ ((IF (packet.payload.command_kind = "Observe") THEN TRUE ELSE (packet.payload.command_kind = "Revoke"))) /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((meerkat_supervisor_bound_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_bound_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_bound_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Destroyed") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
-    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (meerkat_supervisor_revoke_pending_peer_id = None)))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Idle") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Attached") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Running") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Retired") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Stopped") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Destroyed") /\ ((packet.payload.command_kind = "Revoke")) /\ ((meerkat_supervisor_binding_kind = "Unbound")) /\ ((meerkat_supervisor_rotation_phase # Some("PreviousRevokePending"))) /\ ((meerkat_supervisor_revoke_pending_peer_id # None)) /\ ((meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id))) /\ ((meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch))) /\ ((packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Retired") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Stopped") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
+    \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Destroyed") /\ ((meerkat_supervisor_binding_kind # "Bound")) /\ ((IF (packet.payload.command_kind # "Revoke") THEN TRUE ELSE (IF (meerkat_supervisor_revoke_pending_peer_id = None) THEN TRUE ELSE ((meerkat_supervisor_rotation_phase = Some("PreviousRevokePending")) /\ (meerkat_supervisor_revoke_pending_peer_id = Some(packet.payload.supervisor_peer_id)) /\ (meerkat_supervisor_revoke_pending_epoch = Some(packet.payload.supervisor_epoch)) /\ (packet.payload.sender_peer_id = meerkat_supervisor_revoke_pending_peer_id)))))
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Idle") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((IF (meerkat_supervisor_bound_peer_id # Some(packet.payload.supervisor_peer_id)) THEN TRUE ELSE (meerkat_supervisor_bound_epoch # Some(packet.payload.supervisor_epoch))))
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Attached") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((IF (meerkat_supervisor_bound_peer_id # Some(packet.payload.supervisor_peer_id)) THEN TRUE ELSE (meerkat_supervisor_bound_epoch # Some(packet.payload.supervisor_epoch))))
     \/ /\ (packet.variant = "ResolveSupervisorCleanupCommandAdmission") /\ (meerkat_phase = "Running") /\ ((meerkat_supervisor_binding_kind = "Bound")) /\ ((IF (meerkat_supervisor_bound_peer_id # Some(packet.payload.supervisor_peer_id)) THEN TRUE ELSE (meerkat_supervisor_bound_epoch # Some(packet.payload.supervisor_epoch))))

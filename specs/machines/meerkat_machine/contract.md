@@ -29540,6 +29540,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29550,6 +29551,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29560,6 +29562,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29570,6 +29573,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29580,6 +29584,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29590,6 +29595,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -30185,6 +30191,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -30198,6 +30205,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -30211,6 +30219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -30224,6 +30233,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -30237,6 +30247,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -30250,6 +30261,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`

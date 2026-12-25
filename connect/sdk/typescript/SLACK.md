@@ -317,5 +317,8 @@ Local HTTP and controlled Fetch tests exercise pagination fidelity, account
 binding, strict response validation, redirects, rate limits, complete-body
 deadlines and joined cancellation. These are protocol and package tests, not
 live Slack, OAuth, current grants, agent activation or full acquisition proof.
-Connect 0.9.16 provides `@rkat/toolkit` as a [release tarball](https://github.com/lukacf/meerkat/releases/download/connect-v0.9.16/rkat-toolkit-0.9.16.tgz).
-Pass the tarball URL to `npm install` as shown in the [TypeScript SDK install guide](https://docs.rkat.ai/connect/sdks/typescript#install), rather than requesting version 0.9.16 from the npm registry.
+
+For Connect 0.9.16, install `@rkat/toolkit` from the release tarball.
+Set `CONNECT_VERSION=0.9.16` and follow the
+[TypeScript SDK install guide](https://docs.rkat.ai/connect/sdks/typescript#install)
+rather than requesting that version from the npm registry.

@@ -54,6 +54,11 @@ jobs:
           # Keep every tag and commit for post-release ancestry. Fetch blobs
           # for the candidate and any baseline the measurement actually reads.
           filter: blob:none
+        # Allow checkout's existing fetch retry to recover a stalled
+        # connection without consuming the measurement budget.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "300"
 
       - name: Resolve candidate identity
         id: candidate

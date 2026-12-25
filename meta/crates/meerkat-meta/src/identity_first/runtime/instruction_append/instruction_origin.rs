@@ -13,6 +13,7 @@
 
 mod capture;
 
+pub(crate) use capture::GatewayInstructionWriter;
 pub use capture::{InstructionOriginWriter, PendingInstructionEdit, begin_instruction_edit};
 use chrono::{DateTime, Utc};
 use meerkat_core::{
@@ -46,7 +47,7 @@ pub struct InstructionMessageRef {
 }
 
 impl InstructionMessageRef {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.speaker.kind == PrincipalKind::Human
             && self.speaker.validate_qualified().is_ok()
             && [&self.channel, &self.message_id, &self.message_revision]
@@ -58,7 +59,7 @@ impl InstructionMessageRef {
                 })
     }
 
-    fn matches(&self, words: &str) -> bool {
+    pub(crate) fn matches(&self, words: &str) -> bool {
         !words.is_empty()
             && self.body_bytes == words.len() as u64
             && self.content_sha256 == InstructionContentDigest::for_body(words)

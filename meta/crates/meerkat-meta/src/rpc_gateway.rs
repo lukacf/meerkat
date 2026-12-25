@@ -246,7 +246,8 @@ struct GatewayRuntimeOptions {
     /// The files `runtime_options.meerkat_config_path`,
     /// `routing_config_path`, `gating_config_path` and `console_config_path`
     /// name, kept beside what was read from them: the launch declares each
-    /// to the members' file tools.
+    /// to the members' file tools. A stock gateway serving instruction
+    /// originals also declares its private archive directory here.
     named_config_files: Vec<PathBuf>,
     /// `runtime_options.native_realm`: the native realm whose effective
     /// configuration every gateway-built agent starts from, read once at
@@ -7166,6 +7167,92 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         assert_eq!(refusal(json!({ "http_listen": "127.0.0.1:8080" }))?, "");
         assert_eq!(refusal(json!({}))?, "");
         Ok(())
+    }
+
+    #[test]
+    fn instruction_archive_requires_both_process_arguments_once() {
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            InstructionArchiveLaunch::parse(&args)
+        };
+        let dir = "--instruction-archive-dir";
+        let ttl = "--instruction-archive-ttl-seconds";
+        let mode = "--persistent";
+        let path = std::env::temp_dir().join("originals");
+        let root = path.to_str().unwrap();
+        assert!(parse(&[mode]).unwrap().is_none());
+        let config = parse(&[mode, ttl, "7200", dir, root]).unwrap().unwrap();
+        assert_eq!(config.directory, path);
+        assert_eq!(config.ttl_seconds, 7200);
+        for invalid in [
+            &[dir, root, ttl, "42"][..],
+            &[mode, dir, root],
+            &[mode, ttl, "42"],
+            &[mode, dir, root, ttl],
+            &[mode, dir, "relative", ttl, "42"],
+            &[mode, dir, root, ttl, "0"],
+            &[mode, dir, root, ttl, "-1"],
+            &[mode, dir, root, ttl, "18446744073709551616"],
+            &[mode, dir, root, ttl, "42", ttl, "42"],
+            &[mode, dir, root, ttl, "42", dir, root],
+            &[mode, "--instruction-archive"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(
+            parse_gateway_runtime_options(
+                &json!({"runtime_options": {"instruction_archive_dir": root}}),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn instruction_archive_checks_the_served_authentication_and_real_file_roots() {
+        let scratch = tempfile::tempdir().unwrap();
+        let tools = scratch.path().join("workspace");
+        std::fs::create_dir(&tools).unwrap();
+        let state_path = tools.join("state");
+        let state = Some(state_path.as_path());
+        let mut config = InstructionArchiveLaunch {
+            directory: scratch.path().join("private"),
+            ttl_seconds: 60,
+        };
+        let mut args = json!({"runtime_options": {"auth_config": {
+            "provider": "jwt", "shared_secret": "test-shared-secret-with-enough-bytes"
+        }}});
+        let parse = |args: &Value| parse_gateway_runtime_options(args, state).unwrap();
+        // A shared account is the default on this provider.
+        assert!(config.validate(&parse(&args), state, true).is_err());
+        args["runtime_options"]["auth_config"]["accounts"] = json!("personal");
+        let mut valid = parse(&args);
+        assert!(config.validate(&valid, state, true).is_ok());
+        assert!(config.validate(&valid, None, true).is_err());
+        assert!(config.validate(&valid, state, false).is_err());
+        args["runtime_options"]["console_require_app_auth"] = json!(false);
+        assert!(config.validate(&parse(&args), state, true).is_err());
+        let private = config.directory.clone();
+        for root in [
+            scratch.path().to_owned(),
+            tools.clone(),
+            tools.join("archive"),
+        ] {
+            config.directory = root;
+            assert!(config.validate(&valid, state, true).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let alias = scratch.path().join("alias");
+            std::os::unix::fs::symlink(&tools, &alias).unwrap();
+            config.directory = alias.join("archive");
+            assert!(config.validate(&valid, state, true).is_err());
+        }
+        config.directory = private;
+        valid.composition_authority =
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative;
+        assert!(config.validate(&valid, state, true).is_err());
+        assert!(!config.directory.exists());
     }
 
     #[test]
@@ -14769,12 +14856,17 @@ const BARE_INVOCATION_USAGE: &str = r#"rpc_gateway: no mode selected.
 usage:
   rpc_gateway --persistent [--control-listen <tcp://host:port | uds:///path>]
               [--allow-flow-editor-host-deploy]
+              [--instruction-archive-dir <absolute-private-directory>
+               --instruction-archive-ttl-seconds <positive-integer>]
       The long-lived gateway. Reads one `meta/init` request on stdin, then
       serves JSON-RPC over stdin/stdout until the host closes it. Every SDK
       persistent transport and every deployment uses this mode.
       --allow-flow-editor-host-deploy lets the Flow Editor on its listener
       run rkat on this host for callers that no enforced access controller
       governs; without it they get deploy plans and structural validation.
+      Both archive flags together enable private instruction originals on
+      the authenticated Console. Keep the directory outside the members'
+      file root. Ordinary instruction edits are never captured.
 
   META_RPC_REQUEST='<one JSON-RPC request>' rpc_gateway
       Single-shot module-plane probe: answers exactly one request against a
@@ -20243,14 +20335,112 @@ impl std::fmt::Display for DispatchLoopEnd {
     }
 }
 
-fn run_persistent(control_listen: Option<ControlListenAddr>, flow_editor_host_deploy: bool) {
+/// Process arguments of the stock gateway. Neither an init request nor a
+/// native host inherits an opt-in from the process environment.
+#[derive(Default)]
+struct StockLaunch {
+    flow_editor_host_deploy: bool,
+    instruction_archive: Option<InstructionArchiveLaunch>,
+}
+
+struct InstructionArchiveLaunch {
+    directory: PathBuf,
+    ttl_seconds: u64,
+}
+
+impl InstructionArchiveLaunch {
+    fn parse(args: &[String]) -> Result<Option<Self>, &'static str> {
+        let mut directory = None;
+        let mut ttl_seconds = None;
+        let mut args_iter = args.iter();
+        while let Some(arg) = args_iter.next() {
+            match arg.as_str() {
+                "--instruction-archive-dir" if directory.is_none() => {
+                    directory = Some(
+                        args_iter
+                            .next()
+                            .map(PathBuf::from)
+                            .filter(|dir| dir.is_absolute() && dir.file_name().is_some())
+                            .ok_or("--instruction-archive-dir requires an absolute directory")?,
+                    );
+                }
+                "--instruction-archive-ttl-seconds" if ttl_seconds.is_none() => {
+                    ttl_seconds = Some(
+                        args_iter
+                            .next()
+                            .filter(|arg| arg.bytes().all(|byte| byte.is_ascii_digit()))
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                            .filter(|seconds| *seconds > 0)
+                            .ok_or(
+                                "--instruction-archive-ttl-seconds requires a positive lifetime",
+                            )?,
+                    );
+                }
+                key if key.starts_with("--instruction-archive") => {
+                    return Err("unknown or repeated instruction archive argument");
+                }
+                _ => {}
+            }
+        }
+        match (directory, ttl_seconds) {
+            (None, None) => Ok(None),
+            (Some(directory), Some(ttl_seconds))
+                if args.iter().any(|arg| arg == "--persistent") =>
+            {
+                Ok(Some(Self {
+                    directory,
+                    ttl_seconds,
+                }))
+            }
+            _ => Err(
+                "instruction originals require --persistent, --instruction-archive-dir and --instruction-archive-ttl-seconds together",
+            ),
+        }
+    }
+
+    /// Called after the launch applies all its authentication overrides.
+    /// Check the real roots before opening or creating any archive files.
+    fn validate(
+        &self,
+        options: &GatewayRuntimeOptions,
+        state: Option<&std::path::Path>,
+        has_roster: bool,
+    ) -> Result<(), &'static str> {
+        if !options.decisions.as_ref().is_some_and(|decisions| {
+            decisions.console.require_app_auth
+                && !decisions.trusted_oidc.shared_account_tokens
+                && crate::runtime::validate_trusted_oidc_runtime_config(&decisions.trusted_oidc)
+                    .is_ok()
+        }) {
+            return Err(
+                "instruction originals require enforced Console authentication with personal accounts",
+            );
+        }
+        if !has_roster || !options.composition_authority.speaks_for_composition() {
+            return Err("instruction originals require an authoritative launch with a roster");
+        }
+        let tools = state
+            .and_then(std::path::Path::parent)
+            .ok_or("instruction originals require persistent_state")?;
+        let resolve = |path: &std::path::Path| {
+            crate::storage_layout::canonicalize_storage_root(path)
+                .map_err(|_| "cannot resolve the instruction archive and member file roots")
+        };
+        let tools = resolve(tools)?;
+        let archive = resolve(&self.directory)?;
+        if archive.starts_with(&tools) || tools.starts_with(&archive) {
+            return Err(
+                "the instruction archive and the members' file root (the parent of persistent_state) must be separate trees",
+            );
+        }
+        Ok(())
+    }
+}
+
+fn run_persistent(control_listen: Option<ControlListenAddr>, launch: StockLaunch) {
     match crate::gateway_composition::gateway_tokio_runtime() {
         Ok(runtime) => {
-            let result = runtime.block_on(run_persistent_owned(
-                control_listen,
-                None,
-                flow_editor_host_deploy,
-            ));
+            let result = runtime.block_on(run_persistent_owned(control_listen, None, launch));
             // Tokio's stdin adapter retains an uncancellable blocking read when
             // a signal or private control closes admission before stdin EOF.
             // All domain cleanup has settled before this return. Do not let
@@ -21505,7 +21695,7 @@ pub async fn run_persistent_with_host(
 ) -> Result<(), GatewayRunError> {
     // A native host decides the Flow Editor host-deploy opt-in itself, in
     // `bind_runtime`; the launch flag belongs to the stock binary.
-    run_persistent_owned(control_listen, Some(host), false).await
+    run_persistent_owned(control_listen, Some(host), StockLaunch::default()).await
 }
 
 /// The caller guard's synchronous `begin_close` outcome, retained for the
@@ -21561,7 +21751,7 @@ impl Drop for GatewayCallerGuard {
 async fn run_persistent_owned(
     control_listen: Option<ControlListenAddr>,
     host: Option<Arc<dyn GatewayHostComposition>>,
-    flow_editor_host_deploy: bool,
+    launch: StockLaunch,
 ) -> Result<(), GatewayRunError> {
     let (cancel, mut cancelled) = oneshot::channel();
     let caller_close = GatewayCallerClose::default();
@@ -21579,7 +21769,7 @@ async fn run_persistent_owned(
             run_persistent_inner(
                 control_listen,
                 host.as_ref(),
-                flow_editor_host_deploy,
+                launch,
                 &mut resources,
                 &mut cancelled,
             )
@@ -22240,7 +22430,7 @@ async fn bootstrap_identity_roster_held(
 async fn run_persistent_inner(
     control_listen: Option<ControlListenAddr>,
     host: Option<&Arc<dyn GatewayHostComposition>>,
-    flow_editor_host_deploy: bool,
+    launch: StockLaunch,
     resources: &mut GatewayRunResources,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<(), GatewayRunError> {
@@ -22514,6 +22704,15 @@ external_addressable = true
         .map_err(|e| fail_init(&request_id, -32602, e))?;
     gateway_options.native_realm = member_route.native_realm;
     gateway_options.member_auth_binding = member_route.member_auth_binding;
+    if let Some(config) = &launch.instruction_archive {
+        config
+            .validate(
+                &gateway_options,
+                persistent_state.as_deref(),
+                has_roster_provider,
+            )
+            .map_err(|error| fail_init(&request_id, -32602, error.to_string()))?;
+    }
     // Under a native host the host names the launch's provider credential
     // store, so the init key is refused, before the durable phase.
     if host.is_some() && gateway_options.provider_credentials_root.is_some() {
@@ -22805,6 +23004,27 @@ external_addressable = true
             .await
             .map_err(|error| fail_init(&request_id, STORAGE_RESOLUTION_CODE, error.to_string()))?;
     }
+    let instruction_archive = match launch.instruction_archive {
+        None => None,
+        Some(config) => {
+            let archive = crate::instruction_archive::Archive::open(
+                config.directory.clone(),
+                config.ttl_seconds,
+            )
+            .await
+            .ok_or_else(|| {
+                fail_init(
+                    &request_id,
+                    STORAGE_RESOLUTION_CODE,
+                    "cannot open the private instruction archive".to_string(),
+                )
+            })?;
+            // Declare the archive alongside the other host paths, even
+            // though its root is outside the members' file workspace.
+            gateway_options.named_config_files.push(config.directory);
+            Some(archive)
+        }
+    };
     let callback_job_store: Option<Arc<dyn meerkat::DetachedJobStore>> = persistent_state
         .as_ref()
         .map(|state_path| {
@@ -24633,7 +24853,7 @@ external_addressable = true
     }
     // Without an enforced access controller the Flow Editor refuses host
     // deploys unless the launch opted in.
-    if flow_editor_host_deploy {
+    if launch.flow_editor_host_deploy {
         tracing::warn!(
             "--allow-flow-editor-host-deploy: the Flow Editor on this gateway's listener lets \
              every caller that no enforced access controller governs run rkat on this host"
@@ -25911,6 +26131,12 @@ external_addressable = true
             format!("host app routes refused: {error}"),
         )
     })?;
+    // Only the stock embedded Console receives this capability. It is
+    // absent for native hosts and never installed on the stdio dispatcher.
+    let app = match instruction_archive {
+        Some(archive) => app.layer(axum::Extension(archive)),
+        None => app,
+    };
     // Before anything is served: console sends a previous process accepted
     // and did not see settle are settled from the runtime's evidence. The
     // router built above created the console projection this reads.
@@ -26851,8 +27077,21 @@ pub fn main() {
         .iter()
         .skip(1)
         .any(|a| a == "--allow-flow-editor-host-deploy");
+    let instruction_archive = match InstructionArchiveLaunch::parse(&args[1..]) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     if args.iter().any(|a| a == "--persistent") {
-        run_persistent(control_listen, flow_editor_host_deploy);
+        run_persistent(
+            control_listen,
+            StockLaunch {
+                flow_editor_host_deploy,
+                instruction_archive,
+            },
+        );
     } else {
         if control_listen.is_some() {
             eprintln!(
@@ -36194,7 +36433,7 @@ mod identity_creation_launch_tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            let result = runtime.block_on(run_persistent_owned(None, None, false));
+            let result = runtime.block_on(run_persistent_owned(None, None, StockLaunch::default()));
             // Tokio's stdin read can outlive the gateway; do not wait for it.
             runtime.shutdown_background();
             assert!(

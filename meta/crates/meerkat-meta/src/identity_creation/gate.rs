@@ -91,6 +91,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use async_trait::async_trait;
+use meerkat_core::approval::decision::DecisionPrincipalKey;
 use meerkat_mob::{
     CreatedIdentityObservation, CreatedIdentitySpec, EntryStanding, IdentityChangeConsent,
     IdentityChangeKind, IdentityChangeReceipt, IdentityChangeRefusal, IdentityChangeRequester,
@@ -99,6 +100,9 @@ use meerkat_mob::{
 };
 
 use crate::durable_decisions::DecisionExecutorDriver;
+use crate::identity_first::runtime::instruction_origin::{
+    GatewayInstructionWriter, InstructionMessageRef, begin_instruction_edit,
+};
 use crate::identity_first::{AgentIdentity, DurableAgentSpec, IdentityRuntime};
 
 use super::approval::{
@@ -111,13 +115,13 @@ use super::decided::{
     HeldChangeHost, HeldIdentityChange, HeldTarget, IdentityDecisionNotices, IdentityDecisions,
 };
 use super::digest::Sha256Digest;
-use super::executor::PreparationSettle;
 use super::executor::{
     AgentSpecs, ChangeCommit, ChangeCommitted, ChangeRequester, CoreChangeExecutor, ExecutorError,
     IdentityChangeExecutor, InstructionStep, OwnedMobs, committed_outcome, consent_of_outcome,
     move_into_prepared_profile, owned_mobs_unread, refusal_of_error, refused_while_owning_mobs,
     row_spec, whole_change_grant_refusal,
 };
+use super::executor::{InstructionCapture, PreparationSettle, capture_unavailable};
 use super::family::SettlePreparationCall;
 use super::family::{
     AgentEntered, AgentPage, AgentProvenance, AgentReadiness, AgentRecord, AgentSummary,
@@ -191,6 +195,41 @@ pub(crate) struct ServedFamily {
     /// Whether it is the launch's own, which alone is handed the caller's
     /// view.
     pub(crate) launchs_own: bool,
+}
+
+/// Keep the runtime and original on the request side of the executor
+/// seam. A shared executor has no dependency on a gateway or its state.
+struct GatewayCapture {
+    runtime: crate::MobRuntime,
+    source: InstructionMessageRef,
+    writer: Arc<dyn GatewayInstructionWriter>,
+}
+
+#[async_trait]
+impl InstructionCapture for GatewayCapture {
+    fn admits(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        call: &IdentityChangeCall,
+    ) -> bool {
+        self.runtime.handle().actor_task_watch().observes(mob)
+            && authors_instruction(&self.source.speaker, requester, call)
+    }
+
+    async fn reserve(&self, update: &meerkat_mob::StoreOwnedIdentityUpdate) -> bool {
+        begin_instruction_edit(&self.runtime, update, &self.source, self.writer.as_ref())
+            .await
+            .is_some()
+    }
+
+    async fn refused(&self) {
+        self.writer.refused().await;
+    }
+
+    async fn committed(&self, receipt: &IdentityChangeReceipt) -> bool {
+        self.writer.committed(receipt).await
+    }
 }
 
 /// Which of the mob's agents the caller of a call may see, and whose tools
@@ -343,6 +382,37 @@ impl IdentityFamilySlot {
         })
     }
 
+    /// The gateway binds a selection only to a private copy of this
+    /// request's gate and executor. The shared gate, other callers and
+    /// driver of held changes can never see or inherit the writer.
+    pub(crate) fn for_instruction_edit(
+        &self,
+        seen: Option<Arc<dyn PeerVisibility>>,
+        runtime: crate::MobRuntime,
+        source: InstructionMessageRef,
+        writer: Arc<dyn GatewayInstructionWriter>,
+    ) -> Option<ServedFamily> {
+        let mut gate = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|attached| attached.changes_enabled)?
+            .gate
+            .clone()?;
+        let view = Arc::make_mut(&mut gate);
+        view.seen = seen;
+        Arc::make_mut(&mut view.executor).core.capture = Some(Arc::new(GatewayCapture {
+            runtime,
+            source,
+            writer,
+        }));
+        Some(ServedFamily {
+            family: gate,
+            launchs_own: true,
+        })
+    }
+
     /// Whether the launch serves changes of its agents: true exactly when a
     /// family is attached and the launch's identity policy is present and
     /// enabled.
@@ -480,7 +550,7 @@ pub(crate) struct IdentityGate {
     /// The identity runtime, as a back-edge: the runtime holds the slot
     /// that holds this family, so the family never keeps it alive.
     identities: Weak<IdentityRuntime>,
-    executor: Arc<dyn IdentityChangeExecutor>,
+    executor: Arc<LaunchExecutor>,
     hooks: Option<Arc<dyn IdentityHostHooks>>,
     private_members: Option<Arc<dyn PrivateMembers>>,
     /// The launch's explicit answers on agent memory, per profile: what
@@ -957,11 +1027,38 @@ fn class_of(change: &IdentityChangeSpec) -> ChangeClass {
 /// change of an agent's tools alone, which no change class names.
 fn names_tools_alone(update: &UpdateAgent) -> bool {
     let set = &update.set;
-    set.tool_overrides.is_some()
-        && set.display_name.is_none()
+    set.tool_overrides.is_some() && set.instructions.is_none() && names_no_other_fields(update)
+}
+
+/// The archived speaker and the authenticated editor must be the same
+/// qualified human. Only an instruction-only request can use this route.
+/// The native reservation then checks the exact section and target.
+fn authors_instruction(
+    speaker: &meerkat_core::PrincipalRef,
+    requester: &ChangeRequester,
+    call: &IdentityChangeCall,
+) -> bool {
+    let (ChangeRequester::Human { principal }, IdentityChangeSpec::Update(update)) =
+        (requester, &call.change)
+    else {
+        return false;
+    };
+    speaker.kind == meerkat_core::PrincipalKind::Human
+        && DecisionPrincipalKey::of(speaker).is_ok_and(|key| key.as_str() == principal)
+        && call.operation_id.is_of(&requester.recorded())
+        && update.proposer.is_none()
+        && update.source_evidence.is_none()
+        && matches!(update.set.instructions.as_deref(), Some([_]))
+        && update.set.tool_overrides.is_none()
+        && names_no_other_fields(update)
+}
+
+/// No changes besides instructions or tools, checked by the caller.
+fn names_no_other_fields(update: &UpdateAgent) -> bool {
+    let set = &update.set;
+    set.display_name.is_none()
         && set.presentation_group.is_none()
         && !set.clear_presentation_group
-        && set.instructions.is_none()
         && set.context.is_none()
         && set.labels.is_none()
         && set.labels_remove.is_empty()
@@ -1048,10 +1145,10 @@ impl IdentityGate {
     /// The family over `policy`, for the agents `identities` serves,
     /// committing through `executor`. Without a policy it serves the reads
     /// and refuses every change.
-    pub(crate) fn new(
+    fn new(
         policy: Option<Arc<IdentityCreationPolicy>>,
         identities: &Arc<IdentityRuntime>,
-        executor: Arc<dyn IdentityChangeExecutor>,
+        executor: Arc<LaunchExecutor>,
     ) -> Self {
         Self {
             policy,
@@ -2835,6 +2932,12 @@ impl IdentityGate {
         let Some(policy) = self.policy.as_deref() else {
             return Err(no_policy_for(&call.change));
         };
+        let capture = self.executor.core.capture.as_deref();
+        if let Some(capture) = capture
+            && !capture.admits(mob, requester, call)
+        {
+            return Err(capture_unavailable());
+        }
         // Where the change is judged by the mob's record of private members
         // (an agent's by its asker and its targets, anyone's by its peers),
         // the reads that record owes come first.
@@ -2851,6 +2954,9 @@ impl IdentityGate {
         }
         self.drive_owed_seats(mob);
         if let Some(receipt) = Self::receipt(mob, &call.operation_id).await? {
+            if capture.is_some() {
+                return Err(IdentityRefusal::new(IdentityRefusalKind::OperationReused));
+            }
             return self.replayed(mob, policy, requester, call, &receipt).await;
         }
         // An operation a decision holds, or held, answers that decision as
@@ -2888,6 +2994,9 @@ impl IdentityGate {
             Some(decisions) => decisions.held(mob, &call.operation_id).await?,
             None => None,
         };
+        if capture.is_some() && held.is_some() {
+            return Err(IdentityRefusal::new(IdentityRefusalKind::OperationReused));
+        }
         let judged = match self.judge(mob, policy, requester, call).await {
             Ok(judged) => judged,
             Err(refusal) => {
@@ -2928,6 +3037,13 @@ impl IdentityGate {
         self.refuse_while_owning_mobs(mob, requester, &call.operation_id, request)
             .await?;
         let Some(consent) = consent_of_outcome(judged.normalized.outcome()) else {
+            // A hold would outlive the authenticated selection. Never
+            // queue the edit as an ordinary unattributed change instead.
+            if capture.is_some() {
+                return Err(IdentityRefusal::new(IdentityRefusalKind::Unsupported {
+                    feature: "retaining an instruction source through approval".to_owned(),
+                }));
+            }
             // A change of tools asked under a person's right is not held.
             if let Some(refusal) = not_held_under_a_right(call.tools_by_surface, &judged.normalized)
             {
@@ -4190,6 +4306,7 @@ impl AgentSpecs for GateSpecs {
 /// ([`IdentityRuntime::forget_unseated_record`]): however the attempt ends
 /// (an outcome, an error that may have committed, a caller that stopped
 /// waiting), so a record read before a change is never decided on after it.
+#[derive(Clone)]
 struct LaunchExecutor {
     core: CoreChangeExecutor,
     /// The launch's identity policy, whose `preparation` says how the host
@@ -4382,7 +4499,7 @@ impl OwnedMobs for HostedOwnedMobs {
 /// The executor a launch's family commits through, and every holder of a
 /// decision's permit commits through too: Core's change path, with what the
 /// seam asks of the launch wired once, here.
-pub(crate) fn change_executor(
+fn change_executor(
     policy: Option<&Arc<IdentityCreationPolicy>>,
     identities: &Arc<IdentityRuntime>,
     instruction_step: Option<Arc<dyn InstructionStep>>,
@@ -4390,7 +4507,7 @@ pub(crate) fn change_executor(
     owned_mobs: Option<Arc<dyn OwnedMobs>>,
     agent_memory_profiles: &Arc<std::collections::BTreeMap<meerkat_mob::ProfileName, bool>>,
     tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
-) -> Arc<dyn IdentityChangeExecutor> {
+) -> Arc<LaunchExecutor> {
     let core = CoreChangeExecutor::new()
         .with_agent_specs(Arc::new(GateSpecs {
             policy: policy.cloned(),
@@ -4803,6 +4920,54 @@ mod tests {
     use super::*;
     use crate::identity_creation::{ArchiveIdentitySpec, RequestEnvelope};
     use crate::identity_first::AgentAddressability;
+
+    #[test]
+    fn instruction_selection_is_only_for_the_qualified_author_and_one_section() {
+        use meerkat_core::{PrincipalKind, PrincipalRef, TrustDomainId};
+
+        let person = |domain: &str| {
+            PrincipalRef::in_domain(
+                PrincipalKind::Human,
+                "author",
+                TrustDomainId::new(domain).expect("domain"),
+            )
+            .expect("qualified human")
+        };
+        let speaker = person("writers.example");
+        let other = person("other.example");
+        let author =
+            ChangeRequester::human(DecisionPrincipalKey::of(&speaker).expect("key").as_str());
+        let mut update = UpdateAgent::new("scout", Sha256Digest::of(b"before"));
+        update.request_id = Some("save".into());
+        update.set.instructions = Some(vec!["One message".into()]);
+        let call = |requester: &ChangeRequester, update: UpdateAgent| {
+            IdentityChangeCall::from_surface(
+                OperationId::for_request(&requester.recorded(), "save").expect("operation"),
+                IdentityChangeSpec::Update(update),
+                ToolsBySurface::Left,
+            )
+        };
+        let save = call(&author, update.clone());
+        assert!(authors_instruction(&speaker, &author, &save));
+        assert!(!authors_instruction(&other, &author, &save));
+        let host = ChangeRequester::host_operator("console");
+        let wrong = call(&host, update.clone());
+        assert!(!authors_instruction(&speaker, &host, &wrong));
+        assert!(!authors_instruction(&speaker, &author, &wrong));
+        let mut mixed = update.clone();
+        mixed.set.display_name = Some("New".into());
+        assert!(!authors_instruction(
+            &speaker,
+            &author,
+            &call(&author, mixed)
+        ));
+        update.set.instructions = Some(vec!["One".into(), "message".into()]);
+        assert!(!authors_instruction(
+            &speaker,
+            &author,
+            &call(&author, update)
+        ));
+    }
 
     /// A member spawn log whose read does not return until the row opens
     /// it, and then holds the spawns it was given.

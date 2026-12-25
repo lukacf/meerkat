@@ -1334,6 +1334,7 @@ impl ConsoleSendDoor {
                 operator_notice: super::ConsoleSendNotice::Unmarked,
                 fire: fire.clone(),
                 file_admission: None,
+                instruction_original: None,
             };
             let request = ConsoleSendRequest {
                 identity: send.identity.clone(),

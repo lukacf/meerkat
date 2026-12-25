@@ -139,6 +139,14 @@ impl Gateway {
     }
 
     fn start_with(scratch: &Path, placeholder_key: Option<&str>) -> Self {
+        Self::start_with_archive(scratch, placeholder_key, None)
+    }
+
+    fn start_with_archive(
+        scratch: &Path,
+        placeholder_key: Option<&str>,
+        archive: Option<&Path>,
+    ) -> Self {
         let stderr = File::create(scratch.join(format!(
             "gateway-{}.stderr",
             SystemTime::now()
@@ -149,6 +157,12 @@ impl Gateway {
         .expect("gateway stderr file");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"));
         command.arg("--persistent");
+        if let Some(directory) = archive {
+            command
+                .arg("--instruction-archive-dir")
+                .arg(directory)
+                .args(["--instruction-archive-ttl-seconds", "3600"]);
+        }
         match placeholder_key {
             Some(key) => {
                 command.env("OPENAI_API_KEY", key);
@@ -1025,6 +1039,115 @@ impl Gateway {
     /// The spec digest `name` reads now.
     fn digest(&mut self, name: &str) -> Value {
         self.get(name)["spec_digest"].clone()
+    }
+}
+
+/// The stock process must install this capability only on its embedded
+/// Console, and only with both arguments. Exercise the real HTTP listener
+/// with the same token for both launches. No custom host or model is used.
+#[test]
+fn instruction_archive_is_only_on_the_opted_in_stock_console() {
+    const SECRET: &str = "instruction-archive-test-key-for-local-fixture";
+    const PERSON: &str = "author@example.com";
+    const SAVE: &str = "meta/identity/instruction_original/save";
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({
+            "iss": "http://127.0.0.1/meta-gateway", "aud": "persistent-gateway",
+            "sub": "fixture-author", "email": PERSON, "exp": chrono::Utc::now().timestamp() + 300,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    for enabled in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let private = scratch.path().join("private");
+        let access = scratch.path().join("access.toml");
+        std::fs::write(
+            &access,
+            format!("enabled = true\nadmins = [\"{PERSON}\"]\n"),
+        )
+        .unwrap();
+        let mut gateway = Gateway::start_with_archive(
+            scratch.path(),
+            Some("sk-regression-test"),
+            enabled.then_some(private.as_path()),
+        );
+        let mut policy = worker_policy();
+        policy["approval"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "change": ["descriptive", "capability"], "requester": {"kind": "human"},
+                "target": {"profile": ["worker"]}, "outcome": {"kind": "allow"},
+            }));
+        let state = scratch.path().join("workspace/state");
+        let init = gateway.init_with(
+            &state,
+            MOB_CONFIG,
+            json!({
+                "demo_llm": true, "identity_creation": policy, "access_config_path": access,
+                "auth_config": {
+                    "provider":"jwt", "shared_secret": SECRET, "accounts":"personal",
+                    "email_allowlist": [PERSON]
+                }
+            }),
+        );
+        assert!(init["error"].is_null(), "{init}");
+        let base = init["result"]["http_base_url"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/');
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let call = |method: &str, params: &Value| -> Value {
+            client
+                .post(format!("{base}/console/rpc"))
+                .bearer_auth(&token)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap()
+        };
+        gateway.create("create", json!([{"name": KEEPER, "profile":"worker"}]));
+        gateway.turn(KEEPER, "First turn");
+        let digest = gateway.digest(KEEPER);
+        let edit = json!({
+            "name":KEEPER, "expected_spec_digest":digest, "words":"Keep the draft private.",
+            "request_id":"save", "include_forks":true,
+        });
+        let stdio = gateway.rpc(SAVE, edit.clone());
+        assert!(stdio["error"].is_object(), "{stdio}");
+        assert_eq!(gateway.digest(KEEPER), digest);
+        let saved = call(SAVE, &edit);
+        if !enabled {
+            assert_eq!(
+                saved["error"]["data"]["kind"], "instruction_original_unavailable",
+                "{saved}"
+            );
+            assert_eq!(gateway.digest(KEEPER), digest);
+            assert!(!private.exists());
+            continue;
+        }
+        assert_eq!(saved["result"]["change"]["outcome"], "done", "{saved}");
+        assert_eq!(saved["result"]["original"]["retained"], true, "{saved}");
+        let id = saved["result"]["original"]["message_id"].as_str().unwrap();
+        gateway.turn(KEEPER, "Apply the instruction");
+        let read = call(
+            "meta/identity/instruction_original/read",
+            &json!({
+                "name":KEEPER, "message_id":id
+            }),
+        );
+        assert_eq!(read["result"]["words"], edit["words"], "{read}");
+        assert_eq!(read["result"]["source"]["message_id"], id);
     }
 }
 

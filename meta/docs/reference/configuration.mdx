@@ -3348,6 +3348,43 @@ resume fingerprint. Without it every launch binds and starts, or is refused;
 see [Deployment](/guides/deployment) and Breaking under 0.9.17 in Meta's
 changelog. `rpc_gateway` has no runtime registry.
 
+### Private instruction originals on the SDK gateway
+
+An operator can let an authenticated author save a new whole message as
+a standing instruction for one member and its forks. The archive is off
+by default. Supply both arguments on the stock gateway process to enable it.
+
+```bash
+rpc_gateway --persistent \
+  --instruction-archive-dir /srv/private/instruction-originals \
+  --instruction-archive-ttl-seconds 86400
+```
+
+Choose a positive lifetime in seconds. In this example, access expires
+one day after the author saves the message. The gateway checks the
+deadline on each read and removes expired records during maintenance
+and at startup.
+
+Use an authoritative launch with a roster, `persistent_state` and enforced
+Console sign-in. Configure `runtime_options.auth_config.accounts` as
+`"personal"` only when the issuer gives each person an individual account.
+A shared account cannot identify the author. Existing identity policy and
+Console permissions still govern instruction changes.
+
+Choose an absolute directory dedicated to this gateway. Keep it in a
+separate tree from the parent of `persistent_state`, which holds the
+members' workspace. For example, the command above can use
+`/srv/project/state` for `persistent_state`. Restrict the directory to the
+gateway's OS account (mode `0700` on Unix, a private ACL on Windows).
+Keep it outside any shell or external tool sandbox the members control.
+
+An SDK host can pass both arguments through its local transport's
+`extra_args` or start the process itself. The archive settings stay out
+of `meta/init`. Ordinary edits do not record originals. See
+[Keep an original message with a Console instruction](/concepts/roster#keep-an-original-message-with-a-console-instruction)
+for the save, read and withdrawal operations on the embedded Console's
+`POST /console/rpc` route.
+
 ### Console auth by surface
 
 `ConsolePolicy::default().require_app_auth` is `true`, and the SDK gateway's

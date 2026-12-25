@@ -81,6 +81,7 @@ async fn console_status(
         HeaderMap::new(),
         "/console/rpc".parse().expect("uri"),
         json!({"jsonrpc": "2.0", "id": 1, "method": "meta/status", "params": {}}),
+        None,
     )
     .await
     .into_response();

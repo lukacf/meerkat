@@ -103,6 +103,7 @@ pub mod http_auth;
 pub mod http_console;
 pub mod http_flow_editor;
 pub mod http_sse;
+mod instruction_archive;
 pub mod live_contracts;
 pub mod live_wiring;
 pub mod mcp_apps_sandbox;

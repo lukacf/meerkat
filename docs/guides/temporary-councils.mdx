@@ -57,6 +57,16 @@ that branch. Consequences worth stating plainly:
   policy, expiry, and a non-secret correlation hint. There is no wire field
   that could hold a capability id, bearer token, revocation id, or cleanup id.
 
+### Participant memory in Meta
+
+Do not use a seat name such as `council-p0` to pass notes to the next
+council. The name can recur, but it does not identify a shared memory
+store. A participant may have no `memory` recorder at all. Return the
+information the caller needs through the council's merge policy. See
+[Meta agent memory](/meta/concepts/memory)
+for the differences between source profiles, registered agents and private
+members.
+
 ## Real Temporary Mobs
 
 The council creates a **real** mob whose id is derived deterministically from

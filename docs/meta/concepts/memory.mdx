@@ -4,7 +4,7 @@ description: "Operational memory assertions plus optional identity-first agent m
 icon: "brain"
 ---
 
-*Mirrored from Meerkat Meta main at [64d8a98f0973](https://github.com/lukacf/meerkat/commit/64d8a98f09736cd0ce7bd693fd0fa64b59b03c23) on 2026-12-24; Meta version 0.9.32 at that commit.*
+*Mirrored from Meerkat Meta main at [ca08b3cfbe54](https://github.com/lukacf/meerkat/commit/ca08b3cfbe543b57af1d820b4002fbf7122f0653) on 2026-12-25; Meta version 0.9.32 at that commit.*
 
 Meta has two memory-adjacent surfaces, and they serve different latency
 classes:
@@ -148,7 +148,9 @@ The current Meta runtime filters stored assertions and conflict signals by `enti
 
 ## Agent memory injection
 
-Gateway users can enable identity-first injection with:
+For `rpc_gateway`, configure persistent state and a roster provider.
+[Steward settings and Rust hosts without a roster](/meta/reference/configuration#memory-steward)
+are separate from this identity-first injection setup:
 
 ```typescript
 Meta.builder()
@@ -409,9 +411,31 @@ With the SQLite store (the default), identity-first members whose profile enable
 
 A member private to a person (its roster labels carry `console.private_to`: a Console side chat a signed-in person opened, and the members it creates; see [Private side chats](/meta/concepts/access-control#private-side-chats)) keeps its memory to itself. Its `memory` tool writes to its own identity scope, and its `propose_to_mob` is refused: it runs inside no mob, so nothing of its memory reaches a scope its mob shares. The distiller never reads its conversation, and the steward's dreams never cover its identity scope, its proposals or its exit interview, after it retired too. A dream runs only once the record of who the members are private to has been read (it runs in the background from the start), and the store's own record of the private members it retired counts too.
 
-A member that is not a registered agent and is not private to a person keeps its agent memory under its member name: a member created later under the same name continues that memory. Give such members names you do not reuse for unrelated work.
+An ordinary unregistered member that is not private to a person can keep
+records under its member name. Reusing that name can carry those records
+into later work. Do not reuse names for unrelated tasks. This is different
+from a registered agent's identity scope and a private member's owner-bound
+scope.
 
 Where the memory steward is enabled, the tool has two more actions, `verdicts` and `keep`, with which a member reads and answers the open verdicts of the steward's usage audit on its own records: see [Usage-audit verdicts](#usage-audit-verdicts). Without a steward the tool is exactly as described above.
+
+### Temporary council participants
+
+A council seat such as `council-p0` is a position, not a durable agent ID.
+Do not assume that matching positions in different councils share a
+recorder, or that a new seat gives you isolated storage. Check the source
+member's tools. A nonprivate fork can carry a recorder supplied by the
+source profile; a recorder granted only to the source agent is withheld.
+For a participant forked from a private member, Meta's private-member
+recorder rejects memory actions rather than keeping notes under the seat
+name. This is not permission to convene from a private side chat.
+
+In two local councils on `rpc_gateway` 0.9.32 using a roster-backed
+convener and an ordinary nested source mob, neither source worker nor
+its participants had the `memory` recorder, even with `memory = true`
+in the worker profile. Both participants could see `memory_search` and
+`memory_handover`; those are different tools. This check used a local
+model fixture, not a private member or a remote host.
 
 ## Content trust and session taint
 

@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [64d8a98f0973](https://github.com/lukacf/meerkat/commit/64d8a98f09736cd0ce7bd693fd0fa64b59b03c23) on 2026-12-24; Meta version 0.9.32 at that commit.*
+*Mirrored from Meerkat Meta main at [ca08b3cfbe54](https://github.com/lukacf/meerkat/commit/ca08b3cfbe543b57af1d820b4002fbf7122f0653) on 2026-12-25; Meta version 0.9.32 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -655,6 +655,71 @@ update's result:
     the council's own mob), a session forked outside the mob and seated
     later as a member, and a fork seated by a release before 0.9.15 (it has
     no fork family on record).
+
+### Verify the original message from a Rust host
+
+<Note>
+This Rust API is available in the [source tree](https://github.com/lukacf/meerkat/commit/8c8c30d16b2fa0af0eb82c35ffebd5de904b0c9e)
+after 0.9.32. The published 0.9.32 `meerkat-meta` crate does not include
+`instruction_origin`.
+</Note>
+
+A writing host can privately verify which message supplied a store-owned
+agent's standing instructions. This requires a local, persistent member
+and a host that retained the original and its link to the edit. The
+Console does not capture this evidence automatically.
+
+1. Authenticate the human speaker in their trust domain. Archive the whole
+   message with its qualified channel, message ID, immutable revision,
+   author time, UTF-8 length and digest. Keep the receipt time separate.
+2. Implement `InstructionOriginWriter` on the writing host. Check permission
+   to share the message with the target and its forks. Before submitting
+   a `StoreOwnedIdentityUpdate`, call `begin_instruction_edit` with the
+   authenticated source reference and that update. Only a change to the
+   instructions alone, containing exactly one complete message, qualifies.
+   This step checks the prior spec revision, digest and instructions.
+   Persist the reservation once per operation in your private archive.
+3. Submit the same update through your normal authorization and delivery
+   path. Retain the native `IdentityChangeOutcome::Committed` receipt.
+   After application, call `PendingInstructionEdit::complete`. The verifier
+   checks the durable receipt for the saved spec, the member seat, the
+   session and the exact rendered slot. Recheck permission and atomically
+   attach the `InstructionOriginLink` to the matching reservation. Retain
+   that reservation independently as evidence of the prior spec, which
+   the receipt omits. If capture was interrupted, leave the edit
+   unattributed. Replaying the write cannot create a link.
+4. Implement `InstructionOriginArchive` on a private read guard. Authenticate
+   the human reader and hold the edit, session and disclosure policy current
+   for the operation. On every `disclose` call, retrieve the reservation and
+   the completed link. Check that this reader may open this original revision
+   for this exact saved edit. Return `None` if any evidence or access is missing.
+
+```rust
+use meerkat_meta::identity_first::runtime::instruction_origin::{
+    begin_instruction_edit, verified_instruction_origin,
+};
+
+// At the edit, before the host submits the authorized change.
+let mob = runtime.mob_runtime();
+let pending = begin_instruction_edit(mob, &update, &source, &writer).await?;
+
+// After the host obtains the native outcome and the slot takes effect.
+let link = pending.complete(mob, &outcome, &writer).await?;
+
+// On a private read with a freshly authenticated reader.
+let original = verified_instruction_origin(mob, &reader, &link, &archive_guard).await;
+```
+
+The verifier compares the saved sections before attributing the message.
+One section containing a blank line can render exactly like two sections.
+Only the single section qualifies. A pending change, a replacement seat,
+a changed spec or target generation, or an unavailable archive returns
+`None`. Even an unrelated edit can advance a generation. Delivery to a
+fork grants no access to the original.
+
+The result is private to that read. The API leaves the model context,
+Console responses, register proposals and approvals unchanged. Publishing
+the words or acting on them requires separate authorization.
 
 ## Changing a configured agent's labels
 

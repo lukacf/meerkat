@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [3935ae16f468](https://github.com/lukacf/meerkat/commit/3935ae16f468ac88f8f8a1295e7b9326598d5b57) on 2026-12-25; Meta version 0.9.32 at that commit.*
+*Mirrored from Meerkat Meta main at [8d95707ca3b8](https://github.com/lukacf/meerkat/commit/8d95707ca3b8c7f790b23b806b54970686c5fdc1) on 2026-12-25; Meta version 0.9.33 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -659,9 +659,9 @@ update's result:
 ### Verify the original message from a Rust host
 
 <Note>
-This Rust API is available in the [source tree](https://github.com/lukacf/meerkat/commit/8c8c30d16b2fa0af0eb82c35ffebd5de904b0c9e)
-after 0.9.32. The published 0.9.32 `meerkat-meta` crate does not include
-`instruction_origin`.
+`instruction_origin` is available in `meerkat-meta` from 0.9.33.
+The 0.9.32 crate does not include this API. See the
+[upgrade guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-33).
 </Note>
 
 A writing host can privately verify which message supplied a store-owned
@@ -720,6 +720,61 @@ fork grants no access to the original.
 The result is private to that read. The API leaves the model context,
 Console responses, register proposals and approvals unchanged. Publishing
 the words or acting on them requires separate authorization.
+
+### Keep an original message with a Console instruction
+
+<Note>
+This Console option is in development and is not in Meta 0.9.33. It is
+off by default. Ordinary edits and existing instructions stay unattributed.
+</Note>
+
+Suppose you want the Finance member and its forks to follow your exact
+instruction, “Keep draft invoices private until I approve sending them.”
+You can save that message as the member's standing instruction and keep
+a private record of the words you supplied. A successful lookup verifies
+who supplied that revision and that it took effect. It does not approve an
+invoice or turn a later interpretation into your instruction.
+
+The host must enable the archive with both `--instruction-archive-dir`
+and `--instruction-archive-ttl-seconds` on `rpc_gateway --persistent`.
+Use a dedicated private directory outside the member file root and an
+authenticated Console with personal accounts. Shared logins, service
+identities and MCP clients cannot supply an author. The member must be
+local, seated and store-owned, with a durable session. The normal change
+policy must allow this edit directly. A change requiring separate approval
+cannot take this path.
+
+Use the authenticated Console's `/console/rpc` route. The following methods
+are private to that route.
+
+1. Read the current `spec_digest` from `meta/identity/get`. Call
+   `meta/identity/instruction_original/save` with the member's `name`, a new
+   `request_id`, the `expected_spec_digest`, your complete message in
+   `words`, and `include_forks: true`. This replaces the instruction with
+   one section and explicitly includes the member's forks. Supply no
+   speaker, timestamp or source ID. The gateway takes the author from
+   the verified issuer and subject and assigns the message ID.
+2. Check `change` for the native result. Keep the `original.message_id`
+   when `original.retained` is true. A saved change can still be pending
+   until the member's next run. If retention failed, check the member's
+   current record before doing anything else. Replaying a request cannot
+   create attribution for an earlier edit.
+3. Call `meta/identity/instruction_original/read` with the same `name` and
+   `message_id`. Only the author with current access can retrieve the
+   `source` and exact `words`. The gateway checks the native receipt and
+   the effective instruction in the original session on every read.
+   A pending change, superseded revision, replaced seat, expired grant
+   or missing evidence makes the original unavailable.
+4. To stop future reads, call `meta/identity/instruction_original/withdraw`
+   with the same two fields. Withdrawal and expiry affect the private
+   archive. The standing instruction, its ordinary visibility, native
+   history and copies already delivered remain. Edit the standing
+   instruction separately to change what the member follows.
+
+The archive accepts up to 4,096 reservations and messages of up to 64 KiB,
+subject to any smaller native limit. Withdrawn entries retain uniqueness
+markers until expiry. Access ends at the host's deadline. Cleanup runs
+at startup and periodically while the gateway is running.
 
 ## Changing a configured agent's labels
 

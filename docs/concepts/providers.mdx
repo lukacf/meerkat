@@ -1024,6 +1024,13 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
       "Analyze this data"
     ```
 
+    **Choose one thinking control.** On the native Gemini API (`google_genai`),
+    if you set both `thinking_level` and `thinking_budget` in the Gemini
+    `provider_tag`, Meerkat sends only `thinkingLevel` and silently omits
+    `thinkingBudget`. If you set the provider-neutral `reasoning_effort`
+    instead of `thinking_level` and keep the budget, Meerkat rejects the
+    request before sending it (`conflicting_thinking_budget`).
+
     Consult `rkat models` for the selected model's effective parameter schema.
     Neon catalog and thinking-level support below is in Meerkat from 0.9.18.
     The catalog records the thinking levels each model accepts. A level the

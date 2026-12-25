@@ -35,6 +35,14 @@ them.
 
 ## [Unreleased]
 
+### Verification
+
+- The standalone test job for `meerkat-mob` now saves the build result
+  with declared features before running the tests. If a runner stops,
+  the last uploaded logs can show whether compilation finished. The
+  test suite and comparison of standalone and workspace test names
+  remain unchanged.
+
 ## [0.9.32] - 2026-12-24
 
 ### Breaking

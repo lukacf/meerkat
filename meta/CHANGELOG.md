@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Rust hosts can now verify the original message behind a standing
+  instruction for a local, persistent mob member. Before submitting
+  the edit, the host reserves a link to one authenticated message.
+  Once the instruction takes effect, the host can check the saved
+  revision, change receipt and applied instruction together.
+- Private reads require the writing host to authorize the reader for
+  that exact message and revision. Existing edits stay unattributed.
+  The Console and agent prompts receive no additional message content.
+
 ## [0.9.32] - 2026-12-24
 
 ### Breaking

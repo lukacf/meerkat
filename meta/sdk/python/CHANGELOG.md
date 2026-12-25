@@ -4,6 +4,12 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.33 gateway. Existing 0.9.32 Python
+  clients need no source changes. The optional instruction source
+  checks run in the Rust host and require a host-managed archive.
+
 ## 0.9.32
 
 ### Upgrade

@@ -29732,6 +29732,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Idle`
@@ -29741,6 +29742,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Attached`
@@ -29750,6 +29752,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Running`
@@ -29759,6 +29762,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Retired`
@@ -29768,6 +29772,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Stopped`
@@ -29777,6 +29782,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Destroyed`

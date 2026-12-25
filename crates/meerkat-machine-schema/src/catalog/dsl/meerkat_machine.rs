@@ -44469,6 +44469,23 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.supervisor_rotation_phase == Some(SupervisorRotationPhase::Rejected)
             }
             update {
+                // The higher epoch supersedes the current terminal operation.
+                // Its original descriptors stay in the operation-keyed history.
+                if self.supervisor_rotation_phase != None {
+                    self.supervisor_rotation_operation_id = None;
+                    self.supervisor_rotation_phase = None;
+                    self.supervisor_rotation_rejection = None;
+                    self.supervisor_rotation_previous_name = None;
+                    self.supervisor_rotation_previous_peer_id = None;
+                    self.supervisor_rotation_previous_address = None;
+                    self.supervisor_rotation_previous_signing_public_key = None;
+                    self.supervisor_rotation_previous_epoch = None;
+                    self.supervisor_rotation_next_name = None;
+                    self.supervisor_rotation_next_peer_id = None;
+                    self.supervisor_rotation_next_address = None;
+                    self.supervisor_rotation_next_signing_public_key = None;
+                    self.supervisor_rotation_next_epoch = None;
+                }
                 self.supervisor_bound_name = Some(name);
                 self.supervisor_bound_peer_id = Some(peer_id);
                 self.supervisor_bound_address = Some(address);
@@ -44509,6 +44526,25 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "epoch_matches_current" { self.supervisor_bound_epoch == Some(epoch) }
             guard "sender_matches_current" { sender_peer_id == self.supervisor_bound_peer_id }
             update {
+                // Only a changed route supersedes the current terminal operation.
+                // Preserve the exact receipt in history and keep no-op refreshes intact.
+                if self.supervisor_rotation_phase != None
+                    && (self.supervisor_bound_name != Some(name)
+                        || self.supervisor_bound_address != Some(address)) {
+                    self.supervisor_rotation_operation_id = None;
+                    self.supervisor_rotation_phase = None;
+                    self.supervisor_rotation_rejection = None;
+                    self.supervisor_rotation_previous_name = None;
+                    self.supervisor_rotation_previous_peer_id = None;
+                    self.supervisor_rotation_previous_address = None;
+                    self.supervisor_rotation_previous_signing_public_key = None;
+                    self.supervisor_rotation_previous_epoch = None;
+                    self.supervisor_rotation_next_name = None;
+                    self.supervisor_rotation_next_peer_id = None;
+                    self.supervisor_rotation_next_address = None;
+                    self.supervisor_rotation_next_signing_public_key = None;
+                    self.supervisor_rotation_next_epoch = None;
+                }
                 self.supervisor_bound_name = Some(name);
                 self.supervisor_bound_address = Some(address);
                 self.supervisor_publish_pending_name = Some(self.supervisor_bound_name.get("value"));
@@ -44926,12 +44962,23 @@ macro_rules! meerkat_catalog_machine_dsl {
                 next_signing_public_key, next_epoch, preflight_rejection,
                 sender_peer_id, sender_signing_public_key
             }
-            guard "receipt_present" { self.supervisor_rotation_phase != None }
+            // After an ordinary binding update only the retained map may
+            // identify a reused operation ID. For that case only the current
+            // sender reaches Conflict. Other senders still use Unavailable
+            // unless one of the exact terminal replay arms applies.
+            guard "receipt_present" {
+                self.supervisor_rotation_phase != None
+                || (self.supervisor_rotation_terminal_phases.contains_key(operation_id)
+                    && self.supervisor_binding_kind == SupervisorBindingKind::Bound
+                    && sender_peer_id == self.supervisor_bound_peer_id
+                    && sender_signing_public_key == self.supervisor_bound_signing_public_key)
+            }
             guard "not_valid_new_operation" {
                 self.supervisor_binding_kind != SupervisorBindingKind::Bound
                 || self.supervisor_rotation_phase == Some(SupervisorRotationPhase::PreviousRevokePending)
                 || self.supervisor_rotation_phase == Some(SupervisorRotationPhase::NextPublishPending)
                 || self.supervisor_rotation_operation_id == Some(operation_id)
+                || self.supervisor_rotation_terminal_phases.contains_key(operation_id)
                 || sender_peer_id != self.supervisor_bound_peer_id
                 || sender_signing_public_key != self.supervisor_bound_signing_public_key
             }
@@ -45541,6 +45588,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input SupervisorTrustEdgeRevoked { peer_id, epoch }
             guard "supervisor_unbound" {
                 self.supervisor_binding_kind == SupervisorBindingKind::Unbound
+            }
+            // Only SupervisorRotationPreviousRevoked checks the operation ID
+            // and advances the rotation when clearing the previous edge.
+            guard "revoke_not_owned_by_rotation" {
+                self.supervisor_rotation_phase != Some(SupervisorRotationPhase::PreviousRevokePending)
             }
             guard "peer_id_matches_pending_revoke" {
                 self.supervisor_revoke_pending_peer_id == Some(peer_id)

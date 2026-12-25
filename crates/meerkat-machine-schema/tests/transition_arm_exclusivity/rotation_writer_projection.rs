@@ -18,6 +18,7 @@ enum Value {
 struct Projection {
     id: Option<String>,
     phase: Option<String>,
+    route: Option<(&'static str, &'static str)>,
     history: BTreeMap<String, String>,
 }
 fn protected(field: &str) -> bool {
@@ -46,6 +47,8 @@ fn evaluate(expr: &Expr, state: &Projection, input_id: &str, input_phase: &str) 
             match name.as_str() {
                 "operation_id" => input_id,
                 "phase" => input_phase,
+                "name" if state.route.is_some() => "new-name",
+                "address" if state.route.is_some() => "new-address",
                 _ => return None,
             }
             .into(),
@@ -54,6 +57,8 @@ fn evaluate(expr: &Expr, state: &Projection, input_id: &str, input_phase: &str) 
             ID => Value::Optional(state.id.clone()),
             PHASE => Value::Optional(state.phase.clone()),
             HISTORY => Value::Map(state.history.clone()),
+            "supervisor_bound_name" => Value::Optional(Some(state.route?.0.into())),
+            "supervisor_bound_address" => Value::Optional(Some(state.route?.1.into())),
             _ => return None,
         },
         Expr::None => Value::Optional(None),
@@ -193,6 +198,22 @@ fn witnesses(schema: &MachineSchema, transition: &TransitionSchema) -> usize {
         .find(|i| i.name == INVARIANT)
         .expect("declared invariant")
         .expr;
+    // The route update reads each old field only for equality to its input.
+    // Keep all four outcomes independent of operation ID, phase and history.
+    let routes: &[_] = if transition
+        .name
+        .as_str()
+        .starts_with("RefreshSupervisorBindingRoute")
+    {
+        &[
+            Some(("old-name", "old-address")),
+            Some(("new-name", "old-address")),
+            Some(("old-name", "new-address")),
+            Some(("new-name", "new-address")),
+        ]
+    } else {
+        &[None]
+    };
     let mut failures = 0;
     for id in [None, Some("a"), Some("b"), Some("c")] {
         for phase in [
@@ -206,6 +227,7 @@ fn witnesses(schema: &MachineSchema, transition: &TransitionSchema) -> usize {
                 let state = Projection {
                     id: id.map(str::to_owned),
                     phase: phase.map(str::to_owned),
+                    route: None,
                     history: ["a", "b", "c"]
                         .into_iter()
                         .enumerate()
@@ -231,12 +253,15 @@ fn witnesses(schema: &MachineSchema, transition: &TransitionSchema) -> usize {
                         }) {
                             continue;
                         }
-                        let mut after = state.clone();
-                        project(&transition.updates, &mut after, input_id, input_phase);
-                        if !truth(evaluate(invariant, &after, input_id, input_phase))
-                            .expect("entire post-state invariant is interpreted")
-                        {
-                            failures += 1;
+                        for &route in routes {
+                            let mut after = state.clone();
+                            after.route = route;
+                            project(&transition.updates, &mut after, input_id, input_phase);
+                            if !truth(evaluate(invariant, &after, input_id, input_phase))
+                                .expect("entire post-state invariant is interpreted")
+                            {
+                                failures += 1;
+                            }
                         }
                     }
                 }
@@ -270,6 +295,8 @@ fn all_rotation_writers_preserve_the_declared_relation_and_both_recovery_guards_
     let expected = [
         ("RecoverSupervisorRotationOperation", 7),
         ("RecoverSupervisorRotationTerminalReceipt", 7),
+        ("AuthorizeSupervisor", 5),
+        ("RefreshSupervisorBindingRoute", 6),
         ("SubmitSupervisorRotationNew", 3),
         ("SubmitSupervisorRotationAdoptCurrent", 3),
         ("SubmitSupervisorRotationPersistPreflightRejected", 3),
@@ -280,7 +307,7 @@ fn all_rotation_writers_preserve_the_declared_relation_and_both_recovery_guards_
     ];
     assert_eq!(
         writers.len(),
-        44,
+        55,
         "every real writer, including phase copies, is reviewed"
     );
     for (family, count) in expected {

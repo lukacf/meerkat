@@ -15,7 +15,7 @@ use super::{instruction_slot, record_body};
 
 /// A life changes at an end, a generation at a respawn. Neither the
 /// session id alone nor the slot revision detects both.
-fn binding(mob: &MobHandle, id: &AgentIdentity) -> Option<(IdentityLife, SeatedMember)> {
+pub(super) fn binding(mob: &MobHandle, id: &AgentIdentity) -> Option<(IdentityLife, SeatedMember)> {
     let lifecycle = mob.lifecycle_observation();
     if !crate::mob_handle_runtime::mob_observed_running(&lifecycle)
         || lifecycle.owed_intent.is_some()

@@ -26404,6 +26404,10 @@ comms = true
         assert!(in_memory.supports_persistent_sessions());
         assert!(!in_memory.keeps_durable_member_sessions());
         assert!(layer(false).keeps_durable_member_sessions());
+
+        use crate::identity_first::runtime::instruction_origin::durable_source_store;
+        assert!(!durable_source_store(&in_memory));
+        assert!(durable_source_store(&layer(false)));
     }
 
     #[tokio::test]

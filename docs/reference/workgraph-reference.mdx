@@ -3852,8 +3852,7 @@ let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone
     });
 ```
 
-Install either this selector or the exact selection above. Only the last
-one installed applies. For a direct read, use
+Only the last selector installed applies. For a direct read, use
 `register.current_operator_instruction_context_for_action(&session_id, &slot, &work, &topic).await`.
 
 The register looks for exactly one operative ruling for the work and
@@ -3866,6 +3865,42 @@ second decision rejects the same action, the agent gets no automatic
 reference. Even two approvals with identical wording make the choice
 ambiguous. A host can still verify a particular ruling by ID. An absent
 reference gives the agent no permission to proceed.
+
+### Find decisions after replacing a session
+
+Suppose the same reviewer returns in a new session. The old session’s
+instruction cannot serve as a current citation there. The reviewer may
+still have a seat on the same review and need to find both the chair’s
+ruling and any objections that still apply.
+
+With `session-store`, the host can select a decision digest for a fresh
+input. First authorize the new session and the model to see the ruling
+metadata for that work and topic. Supply the reviewer’s bound register.
+This works without giving the reviewer register tools.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkDecisionDigestSelection};
+
+let review = WorkDecisionDigestSelection { register, work, topic };
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_decision_digest_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| review.clone())
+    });
+```
+
+The executor checks the participant’s current access and reads the
+register at dispatch. A failed read, a lost seat or no matching ruling
+leaves the digest out. This selector replaces any instruction selector.
+It never runs as a fallback for a failed citation.
+
+The request-only digest stays available through compaction during the
+turn. A later input needs its own selection and fresh read. The digest
+identifies the decider and counts rejections, exceptions and omitted
+rulings within the 2,048-byte limit. The original speaker remains unknown
+and the source words stay private. Recheck the full rulings and current
+authority before acting. The digest gives no permission to proceed.
 
 ### Check the original message as an operator
 

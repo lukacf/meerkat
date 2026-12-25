@@ -1686,9 +1686,23 @@ pub struct WorkInstructionAction {
     pub topic: crate::WorkDecisionTopic,
 }
 
+/// An action whose ruling metadata the host may disclose to this model.
+/// The bound reader is checked again on every selected input. A digest
+/// cannot attest to an instruction in the destination session.
+#[derive(Clone)]
+pub struct WorkDecisionDigestSelection {
+    /// Register bound to the participant for this session.
+    pub register: crate::WorkRegisterService,
+    /// Work item affected by this action.
+    pub work: crate::WorkItemId,
+    /// Exact topic for the lookup.
+    pub topic: crate::WorkDecisionTopic,
+}
+
 enum InstructionLookup {
     Exact(WorkInstructionSelection),
     Action(WorkInstructionAction),
+    Digest(WorkDecisionDigestSelection),
 }
 
 type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<InstructionLookup>
@@ -1721,35 +1735,52 @@ fn fresh_instruction_input(
 impl InstructionLookup {
     async fn attach_current(&self, session: &SessionId, request: &mut StartTurnRequest) {
         let reference = match self {
-            Self::Exact(selection) => {
-                selection
+            Self::Exact(selection) => selection
+                .register
+                .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+                    session,
+                    slot: &selection.slot,
+                    responsibility: &selection.responsibility,
+                    proposal: &selection.proposal,
+                    ruling: &selection.ruling,
+                    work: &selection.work,
+                    topic: &selection.topic,
+                })
+                .await
+                .ok(),
+            Self::Action(action) => action
+                .register
+                .current_operator_instruction_context_for_action(
+                    session,
+                    &action.slot,
+                    &action.work,
+                    &action.topic,
+                )
+                .await
+                .ok(),
+            Self::Digest(selection) => {
+                let Ok(snapshot) = selection
                     .register
-                    .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
-                        session,
-                        slot: &selection.slot,
-                        responsibility: &selection.responsibility,
-                        proposal: &selection.proposal,
-                        ruling: &selection.ruling,
-                        work: &selection.work,
-                        topic: &selection.topic,
-                    })
+                    .readback_for_work_in_seat(&selection.work)
                     .await
-            }
-            Self::Action(action) => {
-                action
-                    .register
-                    .current_operator_instruction_context_for_action(
-                        session,
-                        &action.slot,
-                        &action.work,
-                        &action.topic,
-                    )
-                    .await
+                else {
+                    return;
+                };
+                if snapshot
+                    .operative_for_action(&selection.work, &selection.topic)
+                    .next()
+                    .is_none()
+                {
+                    return;
+                }
+                snapshot
+                    .decision_digest_for_action(&selection.work, &selection.topic)
+                    .ok()
             }
         };
         // This optional reference is informational. An unavailable or
         // unrelated citation gives the model nothing and grants nothing.
-        let Ok(reference) = reference else {
+        let Some(reference) = reference else {
             return;
         };
         let contexts = &mut request
@@ -2412,7 +2443,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
     /// [`Self::with_instruction_selector`]. Only supply an action if the
     /// model may see a verified reference for the specified work, topic
     /// and slot. If more than one ruling applies, the executor delivers
-    /// none. Installing either selector replaces the previous one.
+    /// none. Installing a selector replaces the previous one.
     #[must_use]
     pub fn with_instruction_action_selector(
         mut self,
@@ -2423,6 +2454,34 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
     ) -> Self {
         self.instruction_selector = Some(Box::new(move |session, input| {
             select(session, input).map(InstructionLookup::Action)
+        }));
+        self
+    }
+
+    /// Attach a bounded digest of operative rulings for one action.
+    ///
+    /// Use the fresh-input and model disclosure rules of
+    /// [Self::with_instruction_selector]. Select only for an authorized
+    /// destination and input, including after a session replacement. The
+    /// host supplies a current participant binding each time. Missing access,
+    /// a failed read or no applicable ruling yields no context.
+    ///
+    /// This replaces any installed instruction selector. It never falls
+    /// back from a failed source citation. The digest is request-only,
+    /// contains no source words and grants no permission.
+    #[must_use]
+    pub fn with_decision_digest_selector(
+        mut self,
+        select: impl Fn(
+            &SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<WorkDecisionDigestSelection>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Digest)
         }));
         self
     }

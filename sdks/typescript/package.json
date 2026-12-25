@@ -1,6 +1,6 @@
 {
   "name": "@rkat/sdk",
-  "version": "0.9.32",
+  "version": "0.9.33",
   "description": "TypeScript SDK for Meerkat agent runtime",
   "homepage": "https://docs.rkat.ai/sdks/typescript/overview",
   "repository": {

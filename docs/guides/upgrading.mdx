@@ -55,6 +55,21 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.33
+
+Upgrade Core and Meta together. Keep Rust crates pinned to the same
+version and pair each Meta SDK with its 0.9.33 gateway.
+
+Rust hosts that need to verify the source of a standing instruction
+can opt into `meerkat_meta::identity_first::runtime::instruction_origin`.
+Reserve the source link before submitting the edit and complete it
+after the new instruction takes effect. The writing host keeps its
+own archive and checks permission on each private read.
+
+An existing saved instruction continues to work without a source link.
+A matching transcript cannot establish authorship. A verified source
+does not by itself authorize a ruling, a disclosure or an action.
+
 ## Upgrading to 0.9.32
 
 From 0.9.31, follow the [usual steps](#steps). Upgrade the gateway and

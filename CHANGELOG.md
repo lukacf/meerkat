@@ -35,6 +35,16 @@ them.
 
 ## [Unreleased]
 
+## [0.9.33] - 2026-12-25
+
+### Verification
+
+- The standalone test job for `meerkat-mob` now saves the build result
+  with declared features before running the tests. If a runner stops,
+  the last uploaded logs can show whether compilation finished. The
+  test suite and comparison of standalone and workspace test names
+  remain unchanged.
+
 ## [0.9.32] - 2026-12-24
 
 ### Breaking
@@ -64531,7 +64541,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.32...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.33...HEAD
+[0.9.33]: https://github.com/lukacf/meerkat/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/lukacf/meerkat/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/lukacf/meerkat/compare/v0.9.30...v0.9.31
 [0.9.30]: https://github.com/lukacf/meerkat/compare/v0.9.29...v0.9.30

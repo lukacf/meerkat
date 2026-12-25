@@ -5283,6 +5283,28 @@ fn output_frames(
         .collect()
 }
 
+/// Exclude audio already consumed by an earlier burst, including when
+/// both bursts belong to a single response. The peer reports an end after
+/// its silence hysteresis, so use the last active window. A response close
+/// only separates bursts if it precedes the new burst's start.
+fn prior_audio_boundary(
+    timeline: &[TimelineEntry],
+    started_ms: u64,
+) -> Option<(&'static str, u64)> {
+    timeline
+        .iter()
+        .filter(|entry| entry.t_ms < started_ms)
+        .filter_map(|entry| match entry.kind {
+            TimelineKind::ResponseEnd => Some(("previous_response_end_ms", entry.t_ms)),
+            TimelineKind::AssistantAudioEnd => Some((
+                "previous_last_active_ms",
+                entry.detail_u64("last_active_ms").unwrap_or(entry.t_ms),
+            )),
+            _ => None,
+        })
+        .max_by_key(|(_, cutoff)| *cutoff)
+}
+
 /// When the provider emitted the burst that became audible at
 /// `audible_start_ms`: the sideband arrival of the first voiced frame of the
 /// voiced run holding the last voiced frame that arrived by then. A run
@@ -5291,8 +5313,19 @@ fn output_frames(
 /// Playout delays the audible start (p50 455 ms), so only the emission
 /// compares with when the provider heard the user. A burst with no voiced
 /// frame by its audible start emitted at that start.
-fn burst_emission_ms(frames: &[OutputFrame], audible_start_ms: u64, hysteresis_ms: u64) -> i64 {
-    let voiced: Vec<&OutputFrame> = frames.iter().filter(|frame| frame.voiced).collect();
+fn burst_emission_ms(
+    timeline: &[TimelineEntry],
+    frames: &[OutputFrame],
+    audible_start_ms: u64,
+    hysteresis_ms: u64,
+) -> i64 {
+    let boundary = prior_audio_boundary(timeline, audible_start_ms);
+    let voiced: Vec<&OutputFrame> = frames
+        .iter()
+        .filter(|frame| {
+            frame.voiced && boundary.is_none_or(|(_, cutoff)| frame.arrival_ms > cutoff as i64)
+        })
+        .collect();
     let Some(last) = voiced
         .iter()
         .rposition(|frame| frame.arrival_ms <= audible_start_ms as i64)
@@ -5339,19 +5372,6 @@ fn yield_segments(
         .detail_u64("last_active_ms")
         .ok_or("assistant_audio_end without last_active_ms")?;
     let frames = output_frames(lines, channel, offset)?;
-    if started_ms > onset_ms
-        && burst_emission_ms(&frames, started_ms, hysteresis_ms) > heard_ms + PROVIDER_FRAME_MS
-    {
-        return Ok(YieldObservation::NotSpeakingAtOnset { onset_ms, heard_ms });
-    }
-    // The user transcript closes the browser's preceding response. Audio
-    // from before that close cannot establish playout for a new burst.
-    // Compare with the start of the burst, not its end. A new input may
-    // close the interrupted response while its audio is still playing.
-    let previous_end = timeline
-        .iter()
-        .rev()
-        .find(|entry| entry.kind == TimelineKind::ResponseEnd && entry.t_ms < started_ms);
     let mut voiced = frames.iter().filter(|frame| frame.voiced).peekable();
     let mut last_voiced_output = None;
     while let Some(frame) = voiced.next_if(|frame| frame.arrival_ms <= last_audible_ms as i64) {
@@ -5359,24 +5379,30 @@ fn yield_segments(
     }
     let last_voiced_output = last_voiced_output
         .ok_or("no voiced provider output frame arrived before the last audible window")?;
-    if let Some(previous) = previous_end
-        && last_voiced_output <= previous.t_ms as i64
+    if let Some((boundary, cutoff)) = prior_audio_boundary(timeline, started_ms)
+        && last_voiced_output <= cutoff as i64
     {
-        let previous_response_end_ms = previous.t_ms;
         let next_voiced_ms = voiced.peek().map(|frame| frame.arrival_ms);
         let output_frames_in_window = frames
             .iter()
             .filter(|frame| {
-                frame.arrival_ms > previous_response_end_ms as i64
-                    && frame.arrival_ms <= last_audible_ms as i64
+                frame.arrival_ms > cutoff as i64 && frame.arrival_ms <= last_audible_ms as i64
             })
             .count();
         return Err(format!(
             "no voiced provider frame for the interrupted response: onset_ms={onset_ms} \
              started_ms={started_ms} last_audible_ms={last_audible_ms} \
-             previous_response_end_ms={previous_response_end_ms} last_voiced_ms={last_voiced_output} \
+             {boundary}={cutoff} last_voiced_ms={last_voiced_output} \
              next_voiced_ms={next_voiced_ms:?} output_frames_in_window={output_frames_in_window}"
         ));
+    }
+    // Classify an apparent late start only after establishing a fresh
+    // frame. The audible-start fallback cannot prove a missing yield.
+    if started_ms > onset_ms
+        && burst_emission_ms(timeline, &frames, started_ms, hysteresis_ms)
+            > heard_ms + PROVIDER_FRAME_MS
+    {
+        return Ok(YieldObservation::NotSpeakingAtOnset { onset_ms, heard_ms });
     }
     Ok(YieldObservation::Yield(YieldSegments {
         onset_ms,
@@ -5576,7 +5602,7 @@ fn talk_over_violations(
             }
         };
         let emitted = |audible_start_ms: u64, hysteresis_ms: u64| {
-            burst_emission_ms(&frames, audible_start_ms, hysteresis_ms)
+            burst_emission_ms(timeline, &frames, audible_start_ms, hysteresis_ms)
         };
         match talk_over_starts(timeline, fixture, heard_ms, &emitted) {
             Ok(starts) => {
@@ -7516,7 +7542,7 @@ async fn run_s100_morning_standup(evidence: Journal) -> Result<(), Box<dyn std::
         // before the user finishes (soak d98607e1 R5: "Done." while the user
         // was still saying "... just say done"); talking over the user is
         // judged by the talk-over check below, not by event order.
-        let timeline = s100_wait_barge_in_reply(&mut live, barge_in_start_ms).await?;
+        let (timeline, reissued) = s100_wait_barge_in_reply(&mut live, barge_in_start_ms).await?;
         let barge_in_timing = SpokenTurn::from_timeline(&timeline, barge_in).ok_or("barge-in timing")?;
         let assistant_quiet_after_barge_in_ms = timeline
             .iter()
@@ -7558,7 +7584,6 @@ async fn run_s100_morning_standup(evidence: Journal) -> Result<(), Box<dyn std::
             overlap_bound_ms: S100_BARGE_IN_OVERLAP_BOUND_MS,
             provider_events: provider_events_in_barge_in.clone(),
         })?;
-        let reissued = answer_transcript_text(&events, request2.events_before);
         println!(
             "GPT_LIVE_S100_BARGE_IN barge_in_at_ms={barge_in_start_ms} commentary_audio_at_ms={} overlap_ms={overlap_ms} bound_ms={S100_BARGE_IN_OVERLAP_BOUND_MS} onset_to_assistant_quiet_ms={assistant_quiet_after_barge_in_ms:?} provider_events={provider_events_in_barge_in:?} input_final_to_audio_ms={:?} heard={:?} reissued={:?}",
             request2.commentary_audio_ms,
@@ -8696,11 +8721,13 @@ fn quiet_lane_timeout(
 /// Waits until the assistant has said "done" in output that started (provider
 /// audio clock) at or after the start of the user's first transcribed
 /// barge-in speech, and its audio has ended (the last assistant audio event
-/// since the barge-in onset is an end). Returns the timeline.
+/// since the barge-in onset is an end). Keep the exact delta that satisfied
+/// the wait. The ordinary answer window follows the last input delta and
+/// can exclude this reply when the user finishes speaking after "done".
 async fn s100_wait_barge_in_reply(
     live: &mut PublicLiveHarness,
     barge_in_start_ms: u64,
-) -> Result<Vec<TimelineEntry>, Box<dyn std::error::Error>> {
+) -> Result<(Vec<TimelineEntry>, String), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let timeline = live.peer.timeline().await?;
@@ -8716,8 +8743,10 @@ async fn s100_wait_barge_in_reply(
                     )
             })
             .is_some_and(|e| e.kind == TimelineKind::AssistantAudioEnd);
-        if audio_ended && s100_barge_in_answered(&timeline, &events, barge_in_start_ms) {
-            return Ok(timeline);
+        if audio_ended
+            && let Some(reply) = s100_barge_in_reply(&timeline, &events, barge_in_start_ms)
+        {
+            return Ok((timeline, reply.to_owned()));
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -8730,17 +8759,17 @@ async fn s100_wait_barge_in_reply(
     }
 }
 
-/// Whether an assistant output delta saying "done" started (provider audio
+/// The assistant output delta saying "done" that started (provider audio
 /// clock) at or after the user's first barge-in input delta. The barge-in's
 /// first input delta is the first user input event after the last provider
 /// event the peer logged at or before the barge-in onset (the timeline's
 /// `first_input_delta` is recorded once per session, not per utterance: soak
 /// 93b6aaec S100 R1).
-fn s100_barge_in_answered(
+fn s100_barge_in_reply<'a>(
     timeline: &[TimelineEntry],
-    events: &[Value],
+    events: &'a [Value],
     barge_in_start_ms: u64,
-) -> bool {
+) -> Option<&'a str> {
     let onset_index = timeline
         .iter()
         .filter(|e| e.kind == TimelineKind::ProviderEvent && e.t_ms <= barge_in_start_ms)
@@ -8748,26 +8777,23 @@ fn s100_barge_in_answered(
         .max()
         .and_then(|index| usize::try_from(index).ok());
     let first_after = onset_index.map_or(0, |index| index + 1);
-    let Some((heard_index, heard)) = events
+    let (heard_index, heard) = events
         .iter()
         .enumerate()
         .skip(first_after)
-        .find(|(_, e)| is_user_input(e))
-    else {
-        return false;
-    };
-    let Some(heard_start) = heard["start_ms"].as_f64() else {
-        return false;
-    };
-    events.iter().skip(heard_index).any(|e| {
-        e["type"] == "session.output_transcript.delta"
-            && e["start_ms"]
-                .as_f64()
-                .is_some_and(|start| start >= heard_start)
-            && normalize_words(e["delta"].as_str().unwrap_or_default())
-                .split(' ')
-                .any(|word| word == "done")
-    })
+        .find(|(_, e)| is_user_input(e))?;
+    let heard_start = heard["start_ms"].as_f64()?;
+    events
+        .iter()
+        .skip(heard_index)
+        .filter(|e| {
+            e["type"] == "session.output_transcript.delta"
+                && e["start_ms"]
+                    .as_f64()
+                    .is_some_and(|start| start >= heard_start)
+        })
+        .filter_map(|e| e["delta"].as_str())
+        .find(|delta| normalize_words(delta).split(' ').any(|word| word == "done"))
 }
 
 /// The text blocks of one `block_assistant` history row, joined.
@@ -14918,11 +14944,11 @@ mod config_tests {
             output_frame(10_550, 39_600, true),
             output_frame(10_750, 39_800, true),
         ];
-        assert_eq!(super::burst_emission_ms(&frames, 10_602, 600), 10_150);
+        assert_eq!(super::burst_emission_ms(&[], &frames, 10_602, 600), 10_150);
         // A gap as long as the hysteresis separates bursts.
-        assert_eq!(super::burst_emission_ms(&frames, 9100, 600), 9000);
+        assert_eq!(super::burst_emission_ms(&[], &frames, 9100, 600), 9000);
         // Nothing voiced had arrived by the audible start.
-        assert_eq!(super::burst_emission_ms(&frames, 8000, 600), 8000);
+        assert_eq!(super::burst_emission_ms(&[], &frames, 8000, 600), 8000);
     }
 
     /// The soak b52680b4 S103 run 5 shape: a reply to the earlier barge-in
@@ -16643,14 +16669,37 @@ mod config_tests {
             output(" Done.", 49000.0),
             input(" just say done", 49400.0),
         ];
-        assert!(super::s100_barge_in_answered(&timeline, &answered, 400));
+        assert_eq!(
+            super::s100_barge_in_reply(&timeline, &answered, 400),
+            Some(" Done.")
+        );
+        // The provider can split the input across the interruption. Its
+        // last fragment may start well after the short reply has finished.
+        let split = [
+            input(" Now open that file", 37000.0),
+            output(" Done! I added the section.", 39200.0),
+            input(" Hold on, skip the", 40800.0),
+            output(" Done.", 42100.0),
+            input(" details, just say", 42200.0),
+            input(" done", 43600.0),
+        ];
+        assert!(super::answer_transcript_text(&split, 0).is_empty());
+        assert_eq!(
+            super::s100_barge_in_reply(&timeline, &split, 400),
+            Some(" Done.")
+        );
+        let mut stale = split;
+        stale[3] = output(" Done.", 40799.0);
+        assert_eq!(super::s100_barge_in_reply(&timeline, &stale, 400), None);
+        stale[3] = output(" Undone.", 42100.0);
+        assert_eq!(super::s100_barge_in_reply(&timeline, &stale, 400), None);
         let unanswered: Vec<_> = answered
             .iter()
             .filter(|e| e["delta"] != " Done.")
             .cloned()
             .collect();
         assert!(
-            !super::s100_barge_in_answered(&timeline, &unanswered, 400),
+            super::s100_barge_in_reply(&timeline, &unanswered, 400).is_none(),
             "the readout's \"Done!\" before the barge-in is not its reply"
         );
     }
@@ -16916,6 +16965,116 @@ mod config_tests {
             ),
         ];
         (entries, lines)
+    }
+
+    // Two bursts in response zero, with no intervening response_end.
+    // Reproduce the browser timings from S103 with synthetic sideband audio.
+    #[test]
+    fn a_yield_cannot_borrow_output_from_an_earlier_burst_of_the_same_response() {
+        use serde_json::json;
+        let bursts = |prior_last: u64| {
+            timeline(&[
+                (1000, "commentary_appended", json!({})),
+                (
+                    prior_last + 603,
+                    "assistant_audio_end",
+                    json!({"response": 0, "started_ms": 43_459, "last_active_ms": prior_last}),
+                ),
+                (50_558, "assistant_audio_start", json!({"response": 0})),
+                (50_563, "fixture_start", json!({"id": 7, "speech_ms": 2870})),
+                (
+                    51_358,
+                    "assistant_audio_end",
+                    json!({"response": 0, "started_ms": 50_558, "last_active_ms": 50_659}),
+                ),
+            ])
+        };
+        let output = |seq, at: u64, level| {
+            server_frame(
+                seq,
+                at + 500,
+                json!({"type": "session.output_audio.delta", "delta": pcm(level),
+                    "start_ms": at - 2000, "end_ms": at - 1800}),
+            )
+        };
+        let mut lines = vec![
+            server_frame(1, 1500, json!({"type": "session.commentary.appended"})),
+            output(2, 44_852, 1500),
+            output(3, 50_300, 4),
+            output(4, 50_660, 1500),
+            server_frame(
+                5,
+                51_339,
+                json!({"type": "session.input_audio.append", "audio": pcm(2000)}),
+            ),
+        ];
+        let reason = super::yield_segments(&bursts(45_155), &lines, 1, 7, 600).unwrap_err();
+        for detail in [
+            "previous_last_active_ms=45155",
+            "last_voiced_ms=44852",
+            "last_audible_ms=50659",
+            "next_voiced_ms=Some(50660)",
+            "output_frames_in_window=1",
+        ] {
+            assert!(reason.contains(detail), "{reason}");
+        }
+
+        // Estimating the start of an in-flight answer must use the
+        // same boundary, even for contiguous provider timestamps.
+        let frames = [
+            output_frame(44_852, 42_000, true),
+            output_frame(50_300, 42_200, true),
+        ];
+        assert_eq!(
+            super::burst_emission_ms(&bursts(45_155), &frames, 50_558, 600),
+            50_300
+        );
+
+        // A delayed audible start must not turn missing evidence into
+        // "not speaking". With a fresh frame, distinguish a new reply
+        // from speech already in flight when the provider heard the user.
+        let mut late = bursts(45_155);
+        late[3].t_ms = 50_000;
+        let mut delayed = vec![
+            server_frame(1, 1500, json!({"type": "session.commentary.appended"})),
+            output(2, 44_852, 1500),
+            server_frame(
+                3,
+                50_750,
+                json!({"type": "session.input_audio.append", "audio": pcm(2000)}),
+            ),
+            output(4, 50_300, 4),
+            output(5, 50_660, 1500),
+        ];
+        assert!(super::yield_segments(&late, &delayed, 1, 7, 600).is_err());
+        delayed[3] = output(4, 50_500, 1500);
+        assert!(matches!(
+            super::yield_segments(&late, &delayed, 1, 7, 600),
+            Ok(super::YieldObservation::NotSpeakingAtOnset { .. })
+        ));
+        delayed[3] = output(4, 50_300, 1500);
+        assert!(matches!(
+            super::yield_segments(&late, &delayed, 1, 7, 600),
+            Ok(super::YieldObservation::Yield(_))
+        ));
+
+        // Even within 900 ms, a frame at the prior boundary is not fresh.
+        lines[1] = output(2, 49_850, 1500);
+        assert!(super::yield_segments(&bursts(49_850), &lines, 1, 7, 600).is_err());
+
+        // A fresh frame may arrive while the prior end is still pending.
+        // The unchanged playout bound applies on either side of 900 ms.
+        for delay in [900, 901] {
+            lines[1] = output(2, 50_659 - delay, 1500);
+            let super::YieldObservation::Yield(segments) =
+                super::yield_segments(&bursts(49_400), &lines, 1, 7, 600).unwrap()
+            else {
+                panic!("expected a yield");
+            };
+            assert_eq!(segments.total_ms(), 96);
+            assert_eq!(segments.playout_ms, delay as i64);
+            assert_eq!(segments.violations().len(), usize::from(delay > 900));
+        }
     }
 
     // S103 on 49775846475. The correction interrupted response 3. The last

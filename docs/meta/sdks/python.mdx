@@ -4,7 +4,7 @@ description: "Meta Python SDK — typed builder API, async runtime, and streamin
 icon: "python"
 ---
 
-*Mirrored from Meerkat Meta main at [8d95707ca3b8](https://github.com/lukacf/meerkat/commit/8d95707ca3b8c7f790b23b806b54970686c5fdc1) on 2026-12-25; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [03cfe66a6521](https://github.com/lukacf/meerkat/commit/03cfe66a65214db4e2c72547e5b78549d4856d81) on 2026-12-25; Meta version 0.9.33 at that commit.*
 
 The Meta Python SDK provides a typed host API for launching and operating
 Meerkat mobs through the SDK-facing gateway. Apps own policy. Meerkat and
@@ -2432,6 +2432,12 @@ gateway refuses an earlier request at once with `InitInProgressError`
 (`-32018`, exported as `INIT_IN_PROGRESS_CODE`).
 
 ### Schedule callbacks that arrive during startup
+
+Use `occurrence["occurrence_id"]` to deduplicate effects across restarts.
+The callback has no `delivery_idempotency_key`. If the gateway stops before it saves the
+completion record, the same occurrence can reach the handler again. A
+recorded exception ends it as `delivery_failed`; raising does not request
+another attempt. See [Host runnable callbacks](/meta/concepts/scheduling#host-runnable-callbacks).
 
 A host runnable is application code that a durable schedule fires. The builder
 declares its name with `.host_runnables([...])`, and

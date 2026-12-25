@@ -4,7 +4,7 @@ description: "Announce a development to a mob and deliver it, in bounded batches
 icon: "bullhorn"
 ---
 
-*Mirrored from Meerkat Meta main at [8d95707ca3b8](https://github.com/lukacf/meerkat/commit/8d95707ca3b8c7f790b23b806b54970686c5fdc1) on 2026-12-25; Meta version 0.9.33 at that commit.*
+*Mirrored from Meerkat Meta main at [03cfe66a6521](https://github.com/lukacf/meerkat/commit/03cfe66a65214db4e2c72547e5b78549d4856d81) on 2026-12-25; Meta version 0.9.33 at that commit.*
 
 Mob announcements carry developments to the members that asked for them. The
 host, or a member through its tools, announces a development to a mob. Every
@@ -81,6 +81,13 @@ A subscriber can be:
   [keyed inject](/meta/concepts/access-control#keyed-inject) when this gateway's
   contact directory files that mob with a pinned key and this gateway holds a
   signing key.
+
+**Private members and side chats.** An owner with the required Console
+access can subscribe a private member that the announcement service
+serves. Ownership alone does not make a member eligible. In the gateway's
+own mob, `meta/fork_member` creates a side chat, not a registered identity.
+Using that unregistered alias in `meta/mob_announcements/subscriptions/put`
+can return `unknown_member` even to the person who opened the chat.
 
 Members announce and subscribe for themselves through the `mob_announcements`
 tool bundle (`mob_announce` and `mob_subscription`) when their profile lists

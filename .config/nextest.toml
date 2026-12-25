@@ -58,6 +58,13 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'test(=machines::tests::machine_workflow_red_ok_detects_missing_and_stale_generated_artifacts)'
 threads-required = "num-cpus"
 
+[[profile.default.overrides]]
+# Rendering both canonical manifests and verifying CI and Deep took 94 s
+# alone, but hit 240 s in the hosted xtask suite (job 160117716709).
+# Keep the four-minute limit and run this case without competing tests.
+filter = 'package(xtask) and test(=machines::guard_prefix_artifacts::tests::both_canonical_profiles_have_deterministic_checked_output)'
+threads-required = "num-cpus"
+
 [[profile.ci-unit.overrides]]
 # The SQLite rows of meerkat-runtime's terminal-completion batch-bound tests
 # each drive a 300-input backlog through the SQLite store. They measured about

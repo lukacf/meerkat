@@ -1757,6 +1757,17 @@ function isBazelGraphPath(path) {
   );
 }
 
+// emit-schemas reads contracts and the crates its `schema` feature enables.
+// Their Rust types can change generated JSON without changing a public
+// surface path. Keep this narrower than the surface/alignment ratchets.
+function isSchemaInputPath(path) {
+  if (path === "Cargo.toml" || path === "Cargo.lock") return true;
+  return ["core", "workgraph", "schedule", "capabilities", "contracts"].some((name) => {
+    const crate = `crates/meerkat-${name}/`;
+    return path.startsWith(`${crate}src/`) || path === `${crate}Cargo.toml`;
+  });
+}
+
 // Node-only example suites: examples/037-live-webrtc-web (Playwright
 // Chromium) and the examples SDK suite, which links sdks/typescript and runs
 // the Python SDK examples against a fake host. Markdown is not an input.
@@ -3114,6 +3125,7 @@ function plan(args) {
     unmapped_rust_paths: [],
     lock_scope: null,
     generated_contract: false,
+    schema_inputs: false,
     machine_authority: false,
     machine_posters: false,
     governance_gates: false,
@@ -3224,6 +3236,7 @@ function plan(args) {
     // graph (BUILD files and the module lock). It cannot change machine
     // authority, the web runtime, the SDK suites or the examples.
     result.generated_contract = true;
+    result.schema_inputs = true;
     result.machine_authority = false;
     result.machine_posters = false;
     result.governance_gates = false;
@@ -3235,6 +3248,7 @@ function plan(args) {
     result.example_web = false;
   } else if (changed !== null) {
     result.generated_contract = runClassifier("scripts/generated-contract-ratchet-changed", changed);
+    result.schema_inputs = changed.some(isSchemaInputPath);
     result.machine_authority = runClassifier("scripts/machine-authority-changed", changed);
     result.machine_posters = runClassifier("scripts/machine-posters-changed", changed);
     result.governance_gates = result.machine_authority || changed.some(isGovernanceDocPath);
@@ -3260,6 +3274,7 @@ function plan(args) {
     result.example_web = changed.some(isExampleWebPath);
   } else {
     result.generated_contract = true;
+    result.schema_inputs = true;
     result.machine_authority = true;
     result.machine_posters = true;
     result.governance_gates = true;
@@ -4339,6 +4354,7 @@ function githubOutput(result) {
   scalar("mode", result.mode);
   scalar("reason", result.reason.replaceAll("\n", " "));
   scalar("generated_contract", String(result.generated_contract));
+  scalar("schema_inputs", String(result.schema_inputs));
   scalar("machine_authority", String(result.machine_authority));
   scalar("machine_posters", String(result.machine_posters));
   scalar("governance_gates", String(result.governance_gates));

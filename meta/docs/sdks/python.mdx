@@ -2431,6 +2431,12 @@ gateway refuses an earlier request at once with `InitInProgressError`
 
 ### Schedule callbacks that arrive during startup
 
+Use `occurrence["occurrence_id"]` to deduplicate effects across restarts.
+The callback has no `delivery_idempotency_key`. If the gateway stops before it saves the
+completion record, the same occurrence can reach the handler again. A
+recorded exception ends it as `delivery_failed`; raising does not request
+another attempt. See [Host runnable callbacks](/concepts/scheduling#host-runnable-callbacks).
+
 A host runnable is application code that a durable schedule fires. The builder
 declares its name with `.host_runnables([...])`, and
 `on_schedule_fire(name, handler)` registers the handler that takes each fire

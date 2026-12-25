@@ -1974,6 +1974,10 @@ fork needs them) or its composition did not record whether they do (the fork
 then refuses typed where they do not). The agent's session, transcript and
 queued work are not touched.
 
+The fork does not register its alias as a local identity for
+[mob announcements](/concepts/mob-announcements). Even the owner cannot
+subscribe an unregistered side chat by its alias on the stock gateway.
+
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|

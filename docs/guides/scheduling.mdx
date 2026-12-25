@@ -615,6 +615,15 @@ What happens when an occurrence is materially late:
 - `{"type":"skip"}`: skip overdue work after the grace window
 - `{"type":"catch_up_within","window_seconds":300}`: catch up if still within the lateness window
 
+The create tool requires an explicit `misfire_policy`. The Rust default,
+`skip`, allows 30 seconds of lateness. A crash after a claim but before
+recorded dispatch can outlast that grace period: the default claim lease
+is 60 seconds. If late work is useful, choose a `catch_up_within` window
+long enough for the expected outage, lease expiry and restart delays.
+Check `meerkat_schedule_occurrences` for the due time and phase. A
+`misfired` occurrence stays in the history; it is not waiting for a retry.
+Work already admitted follows the [recovery rules](#executor-lease-and-crash-recovery).
+
 After downtime several occurrences of one schedule can be overdue at once and
 all still inside the catch-up window. By default each one fires. Give
 `"overdue": "latest_only"` beside the catch-up policy, as a member of
@@ -1247,9 +1256,11 @@ ends `misfired`. When an earlier attempt did record its dispatch:
   resolves to a session ends it the same way. A target that answers that it
   never admitted a delivery whose admission is recorded breaks the
   redelivery contract: the occurrence ends `delivery_failed` with
-  `internal_error`. A host runnable keeps no admission record and runs
-  again: for host runnables the guarantee is at-least-once, and the
-  runnable must deduplicate on its `delivery_idempotency_key`. A custom
+  `internal_error`. A host runnable keeps no admission record of its own
+  and can run again. Delivery is at least once: a native Rust runnable
+  must deduplicate effects with `HostRunnableInvocation.delivery_idempotency_key`.
+  Meta's Python and TypeScript handlers receive `occurrence_id` instead
+  (see [Meta scheduling](/meta/concepts/scheduling)). A custom
   target delivery that keeps the default redelivery relies on its own
   durable deduplication of the delivery identity.
 - With only a recorded dispatch start, a reclaim past the deadline asks the

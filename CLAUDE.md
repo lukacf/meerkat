@@ -712,6 +712,9 @@ workflow file that fails the lint cannot merge) and checks formatting
 a push to `main` it also compiles the library and binary targets of each
 product (`cargo check`, one job per product: Core, Meta, Connect), so a
 change that breaks the build shows as a failed run on `main` after its merge.
+A push that only edits Meta pages or their mirror can reuse the last
+successful full Builder compile if every intervening change was also such
+an edit. Missing evidence keeps the full build.
 Two rulesets apply to `main`. `Protect MAIN` requires a pull request (no
 approving review) and the status check `Builder check`, and refuses the
 deletion of `main` and force pushes to it. `Governance paths: owner review,

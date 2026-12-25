@@ -444,7 +444,11 @@ compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
 minutes on the hosted runners, which is why a pull request does not wait for
-it. The `Builder check` job succeeds when the jobs of its event did. It runs
+it. For changes confined to existing `.mdx` pages and `_source.json` under
+`docs/meta/` or existing MDX pages under `meta/docs/`, each job can reuse a
+successful main push where all three products actually compiled. It checks
+every intervening change, including pushes that never ran. Missing history or evidence keeps the full build.
+The `Builder check` job succeeds when the jobs of its event did. It runs
 no test and no CI self-test.
 
 `Builder check` is the one status check the rulesets on `main` require of a

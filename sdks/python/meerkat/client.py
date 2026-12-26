@@ -7298,24 +7298,17 @@ class MeerkatClient:
         if candidate is not None:
             return str(candidate), False
 
-        try:
-            return await self._download_rkat_rpc_binary(), False
-        except BinaryIntegrityError:
-            # A digest mismatch is a tamper signal: surface it instead of
-            # quietly running another binary in its place.
-            raise
-        except MeerkatError:
-            if shutil.which("rkat"):
-                return "rkat", True
-            raise
+        # Current rkat treats "rpc" as a prompt. Only an explicit legacy
+        # selection above may use that subcommand.
+        return await self._download_rkat_rpc_binary(), False
 
     @staticmethod
     def _resolve_candidate_path(command_or_path: str) -> str | None:
         if "/" in command_or_path or "\\" in command_or_path:
-            candidate = Path(command_or_path).expanduser()
-            if candidate.is_file():
-                return str(candidate)
-            return None
+            # Keep a leading "./" so exec uses the file we checked instead
+            # of searching PATH. Preserve the caller's symlink name too.
+            candidate = os.path.expanduser(command_or_path)
+            return candidate if os.path.isfile(candidate) else None
         return shutil.which(command_or_path)
 
     @staticmethod

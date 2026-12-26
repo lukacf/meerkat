@@ -6684,9 +6684,15 @@ def generate_typescript_version_compat(schemas: dict, output_dir: Path) -> None:
         "//",
         f"// {_version_compat_doc()}",
         "",
-        "function coreParts(version: string): number[] {",
-        '  const core = version.split("-", 1)[0].split("+", 1)[0];',
-        '  return core.split(".").map(Number);',
+        "// ContractVersion::from_str strips the first '-' and its suffix, then parses three u32s.",
+        "function coreParts(version: string): number[] | null {",
+        '  if (typeof version !== "string") return null;',
+        '  const fields = version.split("-", 1)[0].split(".");',
+        r"  if (fields.length !== 3 || !fields.every((field) => /^\+?[0-9]+$/.test(field))) {",
+        "    return null;",
+        "  }",
+        "  const parts = fields.map(Number);",
+        "  return parts.every((part) => part <= 0xffffffff) ? parts : null;",
         "}",
         "",
         "/**",
@@ -6696,7 +6702,7 @@ def generate_typescript_version_compat(schemas: dict, output_dir: Path) -> None:
         "export function isCompatibleWith(server: string, client: string): boolean {",
         "  const s = coreParts(server);",
         "  const c = coreParts(client);",
-        "  if (s.some(Number.isNaN) || c.some(Number.isNaN) || s.length < 2 || c.length < 2) {",
+        "  if (s === null || c === null) {",
         "    return false;",
         "  }",
         "  if (s[0] === 0 && c[0] === 0) {",
@@ -6718,19 +6724,30 @@ def generate_python_version_compat(schemas: dict, output_dir: Path) -> None:
         f"{_version_compat_doc()}\n"
         '"""\n\n'
         "from __future__ import annotations\n\n\n"
-        "def _core_parts(version: str) -> list[int]:\n"
-        '    core = version.split("-", 1)[0].split("+", 1)[0]\n'
-        '    return [int(part) for part in core.split(".")]\n\n\n'
+        "def _core_parts(version: str) -> list[int] | None:\n"
+        "    # ContractVersion::from_str strips the first '-' and its suffix, then parses three u32s.\n"
+        "    if not isinstance(version, str):\n"
+        "        return None\n"
+        '    fields = version.partition("-")[0].split(".")\n'
+        "    if len(fields) != 3:\n"
+        "        return None\n"
+        "    parts = []\n"
+        "    for field in fields:\n"
+        '        digits = field.removeprefix("+")\n'
+        "        if not digits.isascii() or not digits.isdecimal():\n"
+        "            return None\n"
+        '        digits = digits.lstrip("0") or "0"\n'
+        "        if len(digits) > 10 or int(digits) > 0xFFFFFFFF:\n"
+        "            return None\n"
+        "        parts.append(int(digits))\n"
+        "    return parts\n\n\n"
         "def is_compatible_with(server: str, client: str) -> bool:\n"
         '    """True iff a server contract version is compatible with a client version.\n\n'
         "    Canonical rule: 0.x requires same major+minor; >=1.0 requires same major.\n"
         '    """\n'
-        "    try:\n"
-        "        s_parts = _core_parts(server)\n"
-        "        c_parts = _core_parts(client)\n"
-        "    except (ValueError, IndexError):\n"
-        "        return False\n"
-        "    if len(s_parts) < 2 or len(c_parts) < 2:\n"
+        "    s_parts = _core_parts(server)\n"
+        "    c_parts = _core_parts(client)\n"
+        "    if s_parts is None or c_parts is None:\n"
         "        return False\n"
         "    if s_parts[0] == 0 and c_parts[0] == 0:\n"
         "        return s_parts[1] == c_parts[1]\n"

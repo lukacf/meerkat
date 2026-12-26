@@ -29,8 +29,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -39,6 +41,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -10653,7 +10656,18 @@ export class MeerkatClient {
             ? `${command}${ext}`
             : command;
         const fullPath = path.join(dir, candidate);
-        if (existsSync(fullPath)) return fullPath;
+        if (process.platform === "win32") {
+          if (existsSync(fullPath)) return fullPath;
+          continue;
+        }
+        try {
+          // Directories can pass X_OK too. Follow symlinks to the target file.
+          if (!statSync(fullPath, { throwIfNoEntry: false })?.isFile()) continue;
+          accessSync(fullPath, constants.X_OK);
+          return fullPath;
+        } catch {
+          // An inaccessible entry must not hide a later executable on PATH.
+        }
       }
     }
     return null;
@@ -11130,18 +11144,10 @@ export class MeerkatClient {
     const defaultBinary = MeerkatClient.commandPath("rkat-rpc");
     if (defaultBinary) return { command: defaultBinary, useLegacySubcommand: false };
 
-    try {
-      const downloaded = await MeerkatClient.ensureDownloadedBinary();
-      return { command: downloaded, useLegacySubcommand: false };
-    } catch (error) {
-      // A digest mismatch is a tamper signal: surface it instead of quietly
-      // running another binary in its place.
-      if (error instanceof BinaryIntegrityError) throw error;
-      const legacy = MeerkatClient.commandPath("rkat");
-      if (legacy) return { command: legacy, useLegacySubcommand: true };
-      if (error instanceof MeerkatError) throw error;
-      throw new MeerkatError("BINARY_NOT_FOUND", `Could not find '${MEERKAT_RELEASE_BINARY}' and auto-download failed.`);
-    }
+    // Only an explicit choice can opt into legacy `rkat rpc`. Current rkat
+    // treats "rpc" as a prompt, so surface the installation error instead.
+    const downloaded = await MeerkatClient.ensureDownloadedBinary();
+    return { command: downloaded, useLegacySubcommand: false };
   }
 
   private static buildArgs(legacy: boolean, options?: ConnectOptions): string[] {

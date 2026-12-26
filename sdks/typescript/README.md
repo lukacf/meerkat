@@ -22,7 +22,8 @@ npm install @rkat/sdk
 
 1. `MEERKAT_BIN_PATH`, when set.
 2. An explicit `new MeerkatClient(rkatPath)` other than the default `"rkat-rpc"`.
-3. `rkat-rpc` on `PATH`.
+3. `rkat-rpc` on `PATH`. On Unix the search skips directories and files
+   without execute permission.
 4. The release binary of this SDK's own version, downloaded once from the
    project's GitHub release and cached under
    `~/.cache/meerkat/bin/rkat-rpc/v<version>/<target>/`.
@@ -72,9 +73,11 @@ binary on `PATH`, pass its path to `new MeerkatClient(path)` or set
 A source or git install of the SDK pins no digests, so instead of downloading
 it throws `MeerkatError` with code `BINARY_DIGEST_UNAVAILABLE`. Install
 `rkat-rpc` yourself and put it on `PATH`, or pass its path to
-`new MeerkatClient(path)` or set `MEERKAT_BIN_PATH` to a binary you trust. In
-that case, and when the download fails, an `rkat` binary on `PATH` is still
-used through its `rpc` subcommand.
+`new MeerkatClient(path)` or set `MEERKAT_BIN_PATH` to a binary you trust.
+
+If installation fails, `connect()` rejects with the installation error. The SDK
+never selects `rkat` automatically. The current CLI treats `rpc` as a prompt.
+Only select a legacy `rkat` explicitly if it supports the `rpc` subcommand.
 
 ## tsconfig Requirements
 

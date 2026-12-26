@@ -302,16 +302,28 @@ describe("rkat-rpc binary resolution around the download", () => {
     await assert.rejects(MeerkatClient.resolveBinaryPath("rkat-rpc"), BinaryIntegrityError);
   });
 
-  it("keeps the legacy rkat fallback when no digest is pinned", async () => {
+  it("reports how to install rkat-rpc when no digest is pinned and rkat is on PATH", async () => {
     MeerkatClient.commandPath = (command) => (command === "rkat" ? "/usr/local/bin/rkat" : null);
-    MeerkatClient.ensureDownloadedBinary = async () => {
-      throw new MeerkatError("BINARY_DIGEST_UNAVAILABLE", "no pinned digest");
-    };
+    release.table = UNSTAMPED;
 
-    assert.deepEqual(await MeerkatClient.resolveBinaryPath("rkat-rpc"), {
-      command: "/usr/local/bin/rkat",
-      useLegacySubcommand: true,
+    await assert.rejects(MeerkatClient.resolveBinaryPath("rkat-rpc"), (error) => {
+      assert.equal(error.code, "BINARY_DIGEST_UNAVAILABLE");
+      assert.ok(error.message.includes(`Install rkat-rpc ${CONTRACT_VERSION}`));
+      assert.match(error.message, /MEERKAT_BIN_PATH/);
+      return true;
     });
+    assert.deepEqual(release.requests, []);
+  });
+
+  it("keeps the rpc subcommand for an explicitly selected legacy rkat", async () => {
+    const legacy = path.join(root, "rkat");
+    writeFileSync(legacy, "#!/bin/sh\n", { mode: 0o755 });
+    const resolved = await MeerkatClient.resolveBinaryPath(legacy);
+    assert.deepEqual(resolved, { command: legacy, useLegacySubcommand: true });
+    assert.deepEqual(MeerkatClient.buildArgs(resolved.useLegacySubcommand), ["rpc"]);
+    process.env.MEERKAT_BIN_PATH = legacy;
+    assert.deepEqual(await MeerkatClient.resolveBinaryPath("rkat-rpc"), resolved);
+    assert.deepEqual(release.requests, []);
   });
 
   it("exports BinaryIntegrityError as a MeerkatError", () => {

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python and TypeScript hosts can link a new standing instruction to
+  one authenticated message on the stock stdio gateway (#4156). The
+  host keeps the original and authorizes each reader. Reserve submits
+  the edit, completion checks the applied instruction, and verification
+  rechecks both the current member and the reader's access.
+- The embedded Console has a separate, optional private archive for an
+  authenticated author's own instruction messages. Set both the archive
+  directory and lifetime to enable it. Withdrawal stops private reads
+  and leaves the ordinary instruction in place.
+
+### Upgrade
+
+- Use matching SDK and gateway versions for stdio verification. Existing
+  edits stay unattributed. Multiple sections are preserved and reported
+  as unsupported. A save can commit without a usable link. Check the
+  native operation and the host archive before considering another edit.
+
 ## [0.9.33] - 2026-12-25
 
 ### Added

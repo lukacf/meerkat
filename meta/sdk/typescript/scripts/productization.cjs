@@ -67,6 +67,7 @@ function runGatewayCases() {
       "tests/host-tool-call-cut-real-gateway.test.ts",
       "tests/init-protocol.test.ts",
       "tests/identities-real-gateway.test.ts",
+      "tests/instruction-origin-real-gateway.test.ts",
       "tests/mob-announcements.test.ts",
       "tests/schedule-fire-real-gateway.test.ts",
       // Three rows that each wait out the minute between two occurrences of
@@ -177,6 +178,7 @@ function runGatewayCases() {
     "a policy without a matching rule denies the change",
     "params the gateway cannot read are the family's refusal",
     "announcement_sources_round_trip",
+    "verifies an applied instruction after gateway restart and rechecks each private read",
     "records a declared runnable with no handler as delivery_failed/runtime_rejected",
     "records an undeclared runnable as misfired/target_missing without an SDK callback",
     "handles an existing schedule due while down after a fresh-process build with registered handlers",

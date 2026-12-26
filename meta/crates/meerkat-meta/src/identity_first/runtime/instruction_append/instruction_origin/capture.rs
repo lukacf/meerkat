@@ -241,7 +241,7 @@ impl PendingInstructionEdit {
 }
 
 impl InstructionOriginLink {
-    pub(super) async fn check_receipt(&self, mob: &MobHandle) -> Option<()> {
+    pub(crate) async fn check_receipt(&self, mob: &MobHandle) -> Option<()> {
         let edit = &self.edit;
         let receipt = mob.identity_operation(&edit.operation_id).await.ok()??;
         receipt.validate().ok()?;

@@ -197,9 +197,18 @@ pub(crate) struct ServedFamily {
     pub(crate) launchs_own: bool,
 }
 
+/// How this one request binds its authenticated editor to the source.
+/// The operator remains the editor on stdio. The archive attests the speaker.
+#[derive(Clone, Copy)]
+pub(crate) enum InstructionEditor {
+    ConsoleAuthor,
+    StdioOperator,
+}
+
 /// Keep the runtime and original on the request side of the executor
 /// seam. A shared executor has no dependency on a gateway or its state.
 struct GatewayCapture {
+    editor: InstructionEditor,
     runtime: crate::MobRuntime,
     source: InstructionMessageRef,
     writer: Arc<dyn GatewayInstructionWriter>,
@@ -214,7 +223,7 @@ impl InstructionCapture for GatewayCapture {
         call: &IdentityChangeCall,
     ) -> bool {
         self.runtime.handle().actor_task_watch().observes(mob)
-            && authors_instruction(&self.source.speaker, requester, call)
+            && self.editor.permits(&self.source.speaker, requester, call)
     }
 
     async fn reserve(&self, update: &meerkat_mob::StoreOwnedIdentityUpdate) -> bool {
@@ -387,6 +396,7 @@ impl IdentityFamilySlot {
     /// driver of held changes can never see or inherit the writer.
     pub(crate) fn for_instruction_edit(
         &self,
+        editor: InstructionEditor,
         seen: Option<Arc<dyn PeerVisibility>>,
         runtime: crate::MobRuntime,
         source: InstructionMessageRef,
@@ -403,6 +413,7 @@ impl IdentityFamilySlot {
         let view = Arc::make_mut(&mut gate);
         view.seen = seen;
         Arc::make_mut(&mut view.executor).core.capture = Some(Arc::new(GatewayCapture {
+            editor,
             runtime,
             source,
             writer,
@@ -1030,27 +1041,44 @@ fn names_tools_alone(update: &UpdateAgent) -> bool {
     set.tool_overrides.is_some() && set.instructions.is_none() && names_no_other_fields(update)
 }
 
-/// The archived speaker and the authenticated editor must be the same
-/// qualified human. Only an instruction-only request can use this route.
-/// The native reservation then checks the exact section and target.
-fn authors_instruction(
-    speaker: &meerkat_core::PrincipalRef,
-    requester: &ChangeRequester,
-    call: &IdentityChangeCall,
-) -> bool {
-    let (ChangeRequester::Human { principal }, IdentityChangeSpec::Update(update)) =
-        (requester, &call.change)
-    else {
-        return false;
-    };
-    speaker.kind == meerkat_core::PrincipalKind::Human
-        && DecisionPrincipalKey::of(speaker).is_ok_and(|key| key.as_str() == principal)
-        && call.operation_id.is_of(&requester.recorded())
-        && update.proposer.is_none()
-        && update.source_evidence.is_none()
-        && matches!(update.set.instructions.as_deref(), Some([_]))
-        && update.set.tool_overrides.is_none()
-        && names_no_other_fields(update)
+impl InstructionEditor {
+    /// Only the selected transport may capture this one instruction update.
+    /// The native reservation then checks the exact section and target.
+    fn permits(
+        self,
+        speaker: &meerkat_core::PrincipalRef,
+        requester: &ChangeRequester,
+        call: &IdentityChangeCall,
+    ) -> bool {
+        let IdentityChangeSpec::Update(update) = &call.change else {
+            return false;
+        };
+        if speaker.kind != meerkat_core::PrincipalKind::Human
+            || speaker.validate_qualified().is_err()
+        {
+            return false;
+        }
+        let authorized = match (self, requester) {
+            (Self::ConsoleAuthor, ChangeRequester::Human { principal }) => {
+                DecisionPrincipalKey::of(speaker).is_ok_and(|key| key.as_str() == principal)
+            }
+            (
+                Self::StdioOperator,
+                ChangeRequester::Host {
+                    surface,
+                    operator: true,
+                },
+            ) => surface == crate::rpc::HOST_RPC_SURFACE,
+            _ => false,
+        };
+        authorized
+            && call.operation_id.is_of(&requester.recorded())
+            && update.proposer.is_none()
+            && update.source_evidence.is_none()
+            && matches!(update.set.instructions.as_deref(), Some([_]))
+            && update.set.tool_overrides.is_none()
+            && names_no_other_fields(update)
+    }
 }
 
 /// No changes besides instructions or tools, checked by the caller.
@@ -4948,25 +4976,29 @@ mod tests {
             )
         };
         let save = call(&author, update.clone());
-        assert!(authors_instruction(&speaker, &author, &save));
-        assert!(!authors_instruction(&other, &author, &save));
+        let console = InstructionEditor::ConsoleAuthor;
+        let operator = crate::rpc::identity_methods::stdio_requester();
+        let host_save = call(&operator, update.clone());
+        let stdio = InstructionEditor::StdioOperator;
+        assert!(stdio.permits(&speaker, &operator, &host_save));
+        assert!(!stdio.permits(&speaker, &author, &save));
+        assert!(!stdio.permits(&speaker, &operator, &save));
+        assert!(!stdio.permits(&speaker, &ChangeRequester::host("rpc"), &host_save));
+        assert!(!console.permits(&speaker, &operator, &host_save));
+        assert!(console.permits(&speaker, &author, &save));
+        assert!(!console.permits(&other, &author, &save));
         let host = ChangeRequester::host_operator("console");
         let wrong = call(&host, update.clone());
-        assert!(!authors_instruction(&speaker, &host, &wrong));
-        assert!(!authors_instruction(&speaker, &author, &wrong));
+        assert!(!stdio.permits(&speaker, &host, &wrong));
+        assert!(!console.permits(&speaker, &host, &wrong));
+        assert!(!console.permits(&speaker, &author, &wrong));
         let mut mixed = update.clone();
         mixed.set.display_name = Some("New".into());
-        assert!(!authors_instruction(
-            &speaker,
-            &author,
-            &call(&author, mixed)
-        ));
+        assert!(!stdio.permits(&speaker, &operator, &call(&operator, mixed.clone())));
+        assert!(!console.permits(&speaker, &author, &call(&author, mixed)));
         update.set.instructions = Some(vec!["One".into(), "message".into()]);
-        assert!(!authors_instruction(
-            &speaker,
-            &author,
-            &call(&author, update)
-        ));
+        assert!(!stdio.permits(&speaker, &operator, &call(&operator, update.clone())));
+        assert!(!console.permits(&speaker, &author, &call(&author, update)));
     }
 
     /// A member spawn log whose read does not return until the row opens

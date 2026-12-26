@@ -18,6 +18,8 @@
 //! Reusable JSON-RPC gateway bridging SDK clients to the unified runtime.
 //! The stock binary delegates here; native application hosts share this driver.
 
+mod instruction_origin;
+
 /// This binary's own tracing target. Feeds
 /// `gateway_composition::default_tracing_filter`, which builds the same
 /// filter string this binary used to carry as its own constant: this crate's
@@ -16386,12 +16388,30 @@ impl StdioCallbackBridge {
     /// [`Self::call`], telling the host's own error answer apart from a
     /// callback that never completed.
     async fn call_typed(&self, method: &str, params: Value) -> Result<Value, CallbackFailure> {
-        // Admission and response share the existing provider callback window.
-        let deadline = tokio::time::Instant::now() + PROVIDER_CALLBACK_TIMEOUT;
+        self.call_scoped(method, params, None).await
+    }
+
+    // The archive callback belongs to exactly one stdio request. Keep its
+    // shorter bound inside the bridge so timeout also removes the waiter.
+    async fn call_scoped(
+        &self,
+        method: &str,
+        params: Value,
+        archive_request: Option<&str>,
+    ) -> Result<Value, CallbackFailure> {
+        let window = if archive_request.is_some() {
+            instruction_origin::CALLBACK_TIMEOUT
+        } else {
+            PROVIDER_CALLBACK_TIMEOUT
+        };
+        let deadline = tokio::time::Instant::now() + window;
         let id = self
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id_str = format!("cb-{id}");
+        let id_str = match archive_request {
+            Some(scope) => format!("{}{id}-{scope}", instruction_origin::CALLBACK_PREFIX),
+            None => format!("cb-{id}"),
+        };
 
         let (tx, mut rx) = oneshot::channel();
         {
@@ -16425,8 +16445,17 @@ impl StdioCallbackBridge {
             return Err(CallbackFailure::Transport(error));
         }
 
-        // Wait for Python to respond (routed by the stdin multiplexer)
+        // Wait for the host to respond (routed by the stdin multiplexer).
         match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(value)) if archive_request.is_some() => {
+                if tokio::time::Instant::now() < deadline
+                    && value == json!({"jsonrpc":"2.0","id":id_str,"result":{"accepted":true}})
+                {
+                    Ok(value["result"].clone())
+                } else {
+                    Err(CallbackFailure::HostAnswered("archive unavailable".into()))
+                }
+            }
             Ok(Ok(value)) => {
                 if let Some(error) = value.get("error") {
                     Err(CallbackFailure::HostAnswered(
@@ -16447,7 +16476,7 @@ impl StdioCallbackBridge {
                 self.state.lock().await.pending.remove(&id_str);
                 Err(CallbackFailure::Transport(format!(
                     "callback timed out after {}s; execution outcome unknown",
-                    PROVIDER_CALLBACK_TIMEOUT.as_secs()
+                    window.as_secs()
                 )))
             }
         }
@@ -22329,14 +22358,16 @@ async fn read_gateway_stdin<R: tokio::io::AsyncBufRead + Unpin>(
                 continue;
             }
         };
-        // Callback responses: "id" starts with "cb-" and no "method"
-        let is_callback_response = msg
-            .get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| id.starts_with("cb-"))
-            && msg.get("method").is_none();
-
-        if is_callback_response {
+        // A Value has already collapsed duplicate fields. Check the original
+        // frame before trusting an archive decision. A malformed reply on a
+        // reserved callback id cannot dispatch a request of its own.
+        let id = msg.get("id").and_then(Value::as_str);
+        if let Some(id) = id
+            && id.starts_with(instruction_origin::CALLBACK_PREFIX)
+            && !instruction_origin::accepted_frame(trimmed, id)
+        {
+            bridge.fail_malformed_callback_response(id).await;
+        } else if id.is_some_and(|id| id.starts_with("cb-")) && msg.get("method").is_none() {
             bridge.route_callback_response(msg).await;
         } else if let Some(request) = gateway_shutdown_request(&msg) {
             // Stop new RPC admission as soon as the handshake enters
@@ -26866,6 +26897,14 @@ external_addressable = true
                     .await
                 {
                     let _ = stdout_tx.send(GatewayStdoutLine::plain(answer)).await;
+                    return;
+                }
+                if let Some(answer) =
+                    instruction_origin::handle_line(&runtime, &request_line, &callback_bridge).await
+                {
+                    if !answer.is_empty() {
+                        let _ = stdout_tx.send(GatewayStdoutLine::plain(answer)).await;
+                    }
                     return;
                 }
                 let response = match handle_callback_job_rpc(

@@ -54,6 +54,8 @@ export interface JsonRpcErrorResponse {
 
 export type JsonRpcResponse = JsonRpcSuccess | JsonRpcErrorResponse;
 
+type OriginDecision = (request: unknown) => Promise<boolean>;
+
 export type JsonRpcTransport = (
   request: JsonRpcRequest,
 ) => Promise<unknown>;
@@ -636,7 +638,12 @@ export class PersistentTransport {
   private readonly _hostToolCalls = new Map<string, (cut: HostToolCallCut) => void>();
   private readonly _pending = new Map<
     string,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      origin?: OriginDecision;
+      originCallbackId?: string;
+    }
   >();
   // Set once the reader for the current gateway process has stopped; every
   // waiter and every later request fails with it.
@@ -914,6 +921,28 @@ export class PersistentTransport {
     const respond = (response: Record<string, unknown>): void => this._writeLine(response, child);
     const handler = this._callbackHandler;
     const method = String(msg.method ?? "");
+    // Archive authority belongs to one pending request. Never hand an expired,
+    // malformed or unsolicited archive request to the generic callback handler.
+    if (method === "meta/instruction_origin/archive") {
+      const id = msg.id;
+      if (typeof id !== "string") return;
+      const requestId = /^cb-origin-[0-9]+-(.+)$/.exec(id)?.[1];
+      const pending = requestId ? this._pending.get(requestId) : undefined;
+      const reply = (accepted: boolean) => respond({ jsonrpc: "2.0", id, result: { accepted } });
+      if (!requestId || !pending?.origin || pending.originCallbackId === id ||
+          msg.jsonrpc !== "2.0" || msg.method !== method ||
+          !("params" in msg) || Object.keys(msg).length !== 4) {
+        reply(false);
+        return;
+      }
+      // A reservation is the only call with a second step. It needs a fresh callback ID.
+      pending.originCallbackId = id;
+      void pending.origin(msg.params).then(
+        (accepted) => reply(accepted === true && this._pending.get(requestId) === pending),
+        () => reply(false),
+      );
+      return;
+    }
     if (method === HOST_TOOL_CALL_CUT_METHOD && msg.id === undefined) {
       // The gateway stopped waiting for one host tool call. This is the
       // transport's to act on, whatever handler is registered.
@@ -1072,11 +1101,13 @@ export class PersistentTransport {
    */
   async sendAsync(
     request: Record<string, unknown>,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; origin?: OriginDecision } = {},
   ): Promise<unknown> {
     const response = await this._sendAsyncWithTimeout(
       request,
       options.timeoutMs ?? this._timeout,
+      undefined,
+      options.origin,
     );
     if (request.method === "meta/init") {
       const result =
@@ -1115,6 +1146,7 @@ export class PersistentTransport {
     request: Record<string, unknown>,
     timeoutMs: number,
     expectedChild?: ChildProcess,
+    origin?: OriginDecision,
   ): Promise<unknown> {
     if (expectedChild === undefined) {
       this._ensureRunning();
@@ -1131,6 +1163,7 @@ export class PersistentTransport {
       }, timeoutMs);
 
       this._pending.set(msgId, {
+        origin,
         resolve: (value) => {
           clearTimeout(timer);
           resolve(value);

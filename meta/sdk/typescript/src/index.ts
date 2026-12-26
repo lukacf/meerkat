@@ -296,6 +296,14 @@ export type {
 } from "./agent-builder.js";
 export { CallbackDispatcher } from "./agent-builder.js";
 
+// -- Private instruction origins ------------------------------------------
+
+export type {
+  InstructionArchiveRequest, InstructionEdit, InstructionMessageRef, InstructionOriginArchive,
+  InstructionOriginLink, InstructionOriginReader, InstructionOriginReservation,
+  ReserveInstructionOriginOptions,
+} from "./instruction-origin.js";
+
 // -- Durable decisions ------------------------------------------------------
 
 export type {

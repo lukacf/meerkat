@@ -18,6 +18,7 @@ from typing import Any, Callable, Literal
 from uuid import uuid4
 import weakref
 
+from . import _instruction_origin
 from .errors import GatewayChildEndedError, TransportError, TransportReaderFailedError
 from .host_tool_call import _CURRENT_HOST_TOOL_CALL, HostToolCall, HostToolCallCut
 
@@ -862,6 +863,13 @@ class PersistentTransport:
             _log.error("transport: reader stopped: %s", reason, exc_info=True)
         finally:
             self._fail_pending_after_reader_exit(reason, process=process)
+            # Only the reader can close this pipe without racing readline.
+            # Adopted gateways release their own stream in their reader.
+            if isinstance(process, _Popen):
+                try:
+                    process.stdout.close()
+                except (OSError, ValueError):
+                    pass
 
     def _read_line(self, line: bytes, *, process=_CURRENT_TRANSPORT) -> None:
         """Handle one stdout line. A bad line is skipped, never fatal."""
@@ -1089,6 +1097,8 @@ class PersistentTransport:
         method = msg.get("method", "")
         params = msg.get("params", {})
         callback_id = msg.get("id")
+        if method == _instruction_origin.ARCHIVE_METHOD:
+            deadline = time.monotonic() + _instruction_origin.CALLBACK_SECONDS
         # A host tool call: its handler may ask for the call, and a cut by
         # the gateway names it by this request's id.
         call = (
@@ -1104,6 +1114,14 @@ class PersistentTransport:
                 return None
             if call is not None:
                 _CURRENT_HOST_TOOL_CALL.set(call)
+            if method == _instruction_origin.ARCHIVE_METHOD:
+                if (
+                    type(callback_id) is not str
+                    or msg.get("jsonrpc") != "2.0"
+                    or msg.keys() != {"jsonrpc", "id", "method", "params"}
+                ):
+                    return {"accepted": False}
+                _instruction_origin.CALLBACK.set((callback_id, deadline))
             return await handler(method, params)
 
         invocation = invoke_current_handler()

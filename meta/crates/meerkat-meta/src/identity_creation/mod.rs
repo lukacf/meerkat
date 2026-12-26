@@ -162,7 +162,7 @@ pub(crate) use gate::IdentityGate;
 pub(crate) use gate::agent_holds_tool_overrides;
 // For a surface: the attached family as its caller calls it, with whether
 // it is the launch's own, from one read of what is attached.
-pub(crate) use gate::ServedFamily;
+pub(crate) use gate::{InstructionEditor, ServedFamily};
 // For the composition of a mob a host serves beside its launch mob.
 pub(crate) use gate::{LaunchIdentityPolicy, attach_host_mob_family};
 // For the rows that ask the gate's own reader about a mob of a mob set.

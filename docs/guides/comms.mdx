@@ -142,9 +142,14 @@ A backup or a move of a state root or a realm therefore does not hold the
 session keys of in-process comms: copy the `session_comms_identity` directory
 with it, to the place the command on the new host reads. A copy of a mob
 host's realm directory alone does not hold its host identity directory either.
-Without its session keys a session that is not a mob member is still resumed:
-it gets a new key pair, and so a new `PeerId`, without a word on stderr, and
-peers that trusted the old key do not know the new one. A mob member restored
+A plain session can still resume without its session keys. A new key pair
+gives it a new `PeerId`. Peers that trusted the previous identity may need
+to trust the new one. When you resume a session that already used comms,
+the CLI warns once on stderr if this session’s in-process runtime installed
+a new identity. Enabling comms for the first time or reusing an existing
+identity produces no warning.
+
+A mob member restored
 without its keys is marked broken, with the reason
 `restored member '<id>' cannot publish its comms endpoint: ...; respawn the member to mint a new endpoint`.
 

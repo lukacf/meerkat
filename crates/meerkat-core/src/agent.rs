@@ -5177,6 +5177,14 @@ pub trait CommsRuntime: Send + Sync {
     /// A runtime without file support declines file-bearing marked sends.
     fn set_peer_file_access(&self, _access: Arc<dyn crate::comms::PeerFileAccess>) {}
 
+    /// Whether this runtime installed a new session-scoped identity when
+    /// it was built. Reusing an identity, including one installed by a
+    /// concurrent builder, returns false. This says nothing about whether
+    /// the session itself is new or resumed.
+    fn installed_session_identity(&self) -> bool {
+        false
+    }
+
     /// Canonical runtime routing identity for this peer, if available.
     ///
     /// `PeerId` is the UUID-shaped routing key used by peer directories and

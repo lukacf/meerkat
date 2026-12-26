@@ -87,11 +87,24 @@ browser/WASM surfaces use those same contracts.
 
 ### Quick start
 
+For a first CLI run with Bash, Homebrew and an OpenAI API key, use a fresh
+directory. Your provider may charge for the prompt. For Linux without
+Homebrew, other providers or SDKs, use the [quickstart](https://docs.rkat.ai/quickstart).
+If you already use Meerkat, [check the upgrade steps](https://docs.rkat.ai/guides/upgrading) first.
+
 ```bash
 brew install lukacf/meerkat/rkat
-export RKAT_OPENAI_API_KEY="sk-..."
-rkat run "What is the capital of France? Answer in one sentence."
+{
+  read -rsp 'OpenAI API key: ' RKAT_OPENAI_API_KEY
+  echo
+  export RKAT_OPENAI_API_KEY
+  rkat run "What is the capital of France? Answer in one sentence."
+}
 ```
+
+Look for a reply naming Paris. If the command fails, check the
+[first-run troubleshooting steps](https://docs.rkat.ai/quickstart#if-the-first-run-fails)
+or [report a bug](#reporting-a-bug) without sharing your key.
 
 The Homebrew tap supports macOS and Linux and installs `rkat`, `rkat-rpc`,
 `rkat-rest` and `rkat-mcp`. Other installation paths:

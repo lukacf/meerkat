@@ -682,7 +682,7 @@ core then trailing) and the native Connect and Forge downloads
 (`connect-forge-downloads.yml`) at the same commit, without waiting for Core.
 Set `RELEASE_WORKFLOW_DRY_RUN=1` to preview all four dispatches. If one
 fails, check which runs already exist for the commit and retry only missing
-dispatches. Follow the [Connect and Forge release guide](../../meta/installer/release/COLONY-RELEASE.md)
+dispatches. Follow the [Connect and Forge release guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/COLONY-RELEASE.md)
 to verify the Linux and macOS candidates and promote the tested files.
 
 Meta's promotion refuses a candidate whose `crates/` tree differs from

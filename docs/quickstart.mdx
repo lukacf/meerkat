@@ -173,6 +173,13 @@ when needed.
 
 ## Run A First Session
 
+<Warning>
+**Python and TypeScript SDKs 0.9.33:** If you have `rkat` but not `rkat-rpc`
+on `PATH`, install the matching `rkat-rpc` before connecting. Otherwise,
+a download failure can cause the SDK to try `rkat rpc`, which the current
+CLI treats as a model prompt. [Check the RPC version](#check-the-rpc-version).
+</Warning>
+
 <Tabs>
   <Tab title="CLI">
     With the OpenAI variable above:

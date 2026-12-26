@@ -27,6 +27,19 @@ pip install -e "sdks/python[dev]"
 
 ## The rkat-rpc binary
 
+<Warning>
+**Use `rkat-rpc`, not `rkat`.** In SDK 0.9.33, if the RPC download fails
+and `rkat` is on `PATH`, the SDK can try `rkat rpc` instead of reporting
+the installation error. The current CLI treats `rpc` as a prompt, which
+can trigger a billable model request. A digest mismatch stops the SDK
+without this fallback.
+
+To avoid the fallback, install a matching `rkat-rpc` and set
+`MEERKAT_BIN_PATH` to its absolute path before connecting. The unreleased
+SDK after 0.9.33 reports the installation error instead of automatically
+selecting `rkat`.
+</Warning>
+
 A successful connection does not prove that the SDK and `rkat-rpc` have
 identical versions. [Check which binary starts](/quickstart#check-the-rpc-version)
 if an upgrade seems to have had no effect.

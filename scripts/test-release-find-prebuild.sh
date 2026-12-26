@@ -589,3 +589,53 @@ for case in "core-change ${CORE_SHA} ${BASE_SHA} ${FIX_SHA}" "manifest-change ${
 done
 
 echo "release-find-prebuild contract holds"
+
+# 14. A normal release prebuild queues all products at the fetched main,
+# even if the operator's checkout is behind. Only the calls are stubbed.
+(
+  git_history switch -q main
+  git clone -q --local "${HISTORY}" "${TEST_ROOT}/operator"
+  printf '[workspace.package]\nversion = "1.2.3"\n' >"${HISTORY}/Cargo.toml"
+  git_history add Cargo.toml
+  git_history commit -qm release
+  selected="$(git_history rev-parse HEAD)"
+  cd "${TEST_ROOT}/operator"
+  cp "${REPO_ROOT}/scripts/build-backend-env" scripts/
+  export PATH="${TEST_ROOT}/bin:${PATH}" RELEASE_BACKEND=github-hosted RELEASE_WORKFLOW_DRY_RUN=false
+  unset ASSETS_RUN_ID WEB_SDK_ARTIFACT_RUN_ID SEMVER_EVIDENCE_RUN_ID SEMVER_EVIDENCE_JOB_ID RELEASE_REF
+  cat >"${TEST_ROOT}/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >>calls
+if [[ "$3" == connect-forge-downloads.yml ]]; then exit "${DOWNLOAD_STATUS:-0}"; fi
+STUB
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "make $*" >>calls' >"${TEST_ROOT}/bin/make"
+  chmod +x "${TEST_ROOT}/bin/"{make,gh}
+  dispatch="${REPO_ROOT}/scripts/release-workflow-dispatch"
+  cat >expected <<END
+gh workflow run release.yml --ref main -f prebuild_release_artifacts=true -f release_backend=github-hosted
+make --no-print-directory -C meta release-candidate SOURCE_SHA=${selected} TIER=core RELEASE_TAG=
+make --no-print-directory -C meta release-candidate SOURCE_SHA=${selected} TIER=trailing RELEASE_TAG=
+gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected}
+END
+  "${dispatch}" --mode prebuild --version v1.2.3 --dry-run >preview
+  [[ "$(grep -c '^DRY-RUN ' preview)" == 4 ]] && grep -q 'connect-forge-downloads.yml' preview ||
+    fail "dry run should preview the four dispatches"
+  if "${dispatch}" --mode prebuild --version v1.2.4 >log 2>&1; then
+    fail "wrong version accepted"
+  fi
+  [[ ! -e calls ]] || fail "dry run or mismatched version dispatched"
+  VERSION= RELEASE_TAG=v1.2.3 "${dispatch}" --mode prebuild >log
+  diff -u expected calls || fail "prebuild dispatch order or commit"
+  : >calls
+  status=0
+  DOWNLOAD_STATUS=42 "${dispatch}" --mode prebuild --version v1.2.3 >log 2>&1 || status=$?
+  [[ "${status}" == 42 ]] || fail "lost the download dispatch failure"
+  diff -u expected calls || fail "a failed dispatch must not repeat earlier calls"
+  : >calls
+  for mode in full assets packages web-sdk web-sdk-publish; do
+    WEB_SDK_ARTIFACT_RUN_ID=123 "${dispatch}" --mode "${mode}" --version v1.2.3 >log
+  done
+  [[ "$(grep -c '^gh workflow run release.yml ' calls)" == 5 && "$(grep -c . calls)" == 5 ]] ||
+    fail "tag or recovery mode dispatched other products"
+)
+echo "ok: release prebuild dispatch"

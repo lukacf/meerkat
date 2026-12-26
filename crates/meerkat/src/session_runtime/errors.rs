@@ -75,7 +75,7 @@ pub enum LiveOpenPrecheckError {
 pub enum RecoveryError {
     /// `build_recovered_session` rejected the recovery context.
     #[error(transparent)]
-    Recovery(#[from] SurfaceSessionRecoveryError),
+    Recovery(SurfaceSessionRecoveryError),
     /// Runtime binding preparation failed for the recovered session.
     #[error("failed to prepare runtime bindings for session {session_id}: {message}")]
     BindingPreparation {
@@ -89,6 +89,15 @@ pub enum RecoveryError {
     Session(#[from] SessionError),
 }
 
+impl From<SurfaceSessionRecoveryError> for RecoveryError {
+    fn from(error: SurfaceSessionRecoveryError) -> Self {
+        match error {
+            SurfaceSessionRecoveryError::RestoreRejected(error) => Self::Session(*error),
+            other => Self::Recovery(other),
+        }
+    }
+}
+
 impl RecoveryError {
     /// Stable error code slug for surface→wire mapping.
     #[must_use]
@@ -100,6 +109,9 @@ impl RecoveryError {
             }
             Self::Recovery(SurfaceSessionRecoveryError::MissingSessionBuildState(_)) => {
                 "MISSING_SESSION_BUILD_STATE"
+            }
+            Self::Recovery(SurfaceSessionRecoveryError::RestoreRejected(_)) => {
+                "SESSION_RESTORE_REJECTED"
             }
             Self::BindingPreparation { .. } => "BINDING_PREPARATION",
             Self::Session(_) => "SESSION",
@@ -408,4 +420,23 @@ pub enum LiveContextSummaryError {
     Serialization(#[from] serde_json::Error),
     #[error("live summary source read failed: {0}")]
     Session(#[from] SessionError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_rejected_preserves_session_details_during_recovery() {
+        let error =
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata);
+        let expected = error.structured_data();
+        let recovered = RecoveryError::from(SurfaceSessionRecoveryError::RestoreRejected(
+            Box::new(error),
+        ));
+        assert!(matches!(
+            recovered,
+            RecoveryError::Session(error) if error.is_restore_rejected() && error.structured_data() == expected
+        ));
+    }
 }

@@ -1206,6 +1206,36 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot_over(
         .await
 }
 
+/// Cold attach selects a fresh snapshot after tail settlement, even when
+/// reservation checked an earlier copy. A runtime driver error would lose
+/// the restore rejection's structured data on this second check.
+#[derive(Debug, thiserror::Error)]
+enum RestAttachError {
+    #[error(transparent)]
+    Runtime(#[from] meerkat_runtime::RuntimeDriverError),
+    #[error(transparent)]
+    Restore(Box<SessionError>),
+}
+
+impl From<SessionError> for RestAttachError {
+    fn from(error: SessionError) -> Self {
+        if error.is_restore_rejected() {
+            Self::Restore(Box::new(error))
+        } else {
+            Self::Runtime(runtime_driver_error_from_session_error(error))
+        }
+    }
+}
+
+impl RestAttachError {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::Restore(error) => create_session_error_to_api(*error),
+            Self::Runtime(error) => runtime_executor_attach_error_to_api(error),
+        }
+    }
+}
+
 /// Prepare a REST runtime under the caller-held per-session registration lock.
 /// A persisted-only session is materialized with the exact admission reserved
 /// for this input before the executor is attached, so startup reconciliation
@@ -1214,7 +1244,7 @@ async fn prepare_rest_session_runtime_executor_locked(
     state: &AppState,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
-) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+) -> Result<(), RestAttachError> {
     prepare_rest_session_runtime_executor_over_locked(
         &state.runtime_executor_context(),
         session_id,
@@ -1230,14 +1260,9 @@ async fn prepare_rest_session_runtime_executor_over_locked(
     state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
-) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+) -> Result<(), RestAttachError> {
     let mut actor_witness_slot = None;
-    if !state
-        .session_service
-        .has_live_session(session_id)
-        .await
-        .map_err(runtime_driver_error_from_session_error)?
-    {
+    if !state.session_service.has_live_session(session_id).await? {
         let admission = take_rest_runtime_pre_admission(
             &state.runtime_pre_admissions,
             session_id,
@@ -1251,15 +1276,11 @@ async fn prepare_rest_session_runtime_executor_over_locked(
         })?;
         // Attaching a persisted-only session: resolve a crash-window
         // provisional tail before the committed read.
-        let claim = state
-            .session_service
-            .grant_session_hosting(session_id)
-            .map_err(runtime_driver_error_from_session_error)?;
+        let claim = state.session_service.grant_session_hosting(session_id)?;
         state
             .session_service
             .prepare_cold_attach(session_id, claim)
-            .await
-            .map_err(runtime_driver_error_from_session_error)?;
+            .await?;
         // A crash-window tail is settled above. A durable run's open tail at
         // a committed round is continued without a write, so it still stands
         // ahead of the committed boundary and the committed read refuses it.
@@ -1287,21 +1308,21 @@ async fn prepare_rest_session_runtime_executor_over_locked(
                 .session_service
                 .load_authoritative_session(session_id)
                 .await
-        }
-        .map_err(runtime_driver_error_from_session_error)?
+        }?
         .ok_or(meerkat_runtime::RuntimeDriverError::NotReady {
             state: meerkat_runtime::RuntimeState::Destroyed,
         })?;
         if state
             .session_service
             .session_archived_by_authority(session_id, &session)
-            .await
-            .map_err(runtime_driver_error_from_session_error)?
+            .await?
         {
             return Err(meerkat_runtime::RuntimeDriverError::NotReady {
                 state: meerkat_runtime::RuntimeState::Retired,
-            });
+            }
+            .into());
         }
+        session.validate_for_resume()?;
         let bindings = state
             .runtime_adapter
             .prepare_bindings(session_id.clone())
@@ -1336,8 +1357,7 @@ async fn prepare_rest_session_runtime_executor_over_locked(
                 admission,
                 &exact_actor_witness_slot,
             )
-            .await
-            .map_err(runtime_driver_error_from_session_error)?;
+            .await?;
         actor_witness_slot = Some(exact_actor_witness_slot);
     }
     match actor_witness_slot {
@@ -1351,6 +1371,7 @@ async fn prepare_rest_session_runtime_executor_over_locked(
         }
         None => ensure_rest_session_runtime_executor_over(state, session_id).await,
     }
+    .map_err(Into::into)
 }
 
 fn runtime_driver_error_from_session_error(
@@ -2036,6 +2057,9 @@ async fn require_rest_session_exists_for_read(
         .await
         .map(|_| ())
         .map_err(|err| {
+            if let Some(error) = session_restore_rejected_api_error(&err) {
+                return error.into_response();
+            }
             (
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": err.to_string()})),
@@ -2288,6 +2312,19 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         });
     }
 
+    // The session's identity is the committed snapshot's: a run resumed over
+    // its open provisional tail is applied while that tail stands, and a run's
+    // rounds never change the identity. A read failure is the apply's error,
+    // never a skipped validation.
+    let session_identity = context
+        .session_service
+        .load_committed_session_tolerating_tail(session_id)
+        .await?
+        .map(|session| session.restored_metadata())
+        .transpose()?
+        .flatten()
+        .map(|metadata| metadata.llm_identity());
+
     let (event_tx, event_rx) = mpsc::channel::<EventEnvelope<AgentEvent>>(100);
     let forwarder = spawn_event_forwarder(
         event_rx,
@@ -2326,19 +2363,6 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         SessionError::Agent(meerkat_core::AgentError::InternalError(error.to_string()))
     })?;
 
-    // The session's identity is the committed snapshot's: a run resumed over
-    // its open provisional tail is applied while that tail stands, and a run's
-    // rounds never change the identity. A read failure is the apply's error,
-    // never a skipped validation.
-    let session_identity = context
-        .session_service
-        .load_committed_session_tolerating_tail(session_id)
-        .await?
-        .and_then(|session| {
-            session
-                .session_metadata()
-                .map(|metadata| metadata.llm_identity())
-        });
     if let Some(identity) = session_identity {
         let effective = context.effective_config().await.map_err(|err| {
             SessionError::Agent(meerkat_core::AgentError::ConfigError(err.to_string()))
@@ -3307,11 +3331,11 @@ async fn authoritative_session_archived_response(
         })
 }
 
-fn session_metadata_marks_mob_member(session: &Session) -> bool {
-    session
-        .session_metadata()
+fn session_metadata_marks_mob_member(session: &Session) -> Result<bool, SessionError> {
+    Ok(session
+        .restored_metadata()?
         .and_then(|metadata| metadata.peer_meta)
-        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id"))
+        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id")))
 }
 
 fn runtime_state_to_wire(
@@ -4770,6 +4794,9 @@ async fn admit_runtime_input_via_webhook(
                         )
                             .into_response());
                     }
+                    if let Some(rejected) = session_restore_rejected_api_error(&err) {
+                        return Err(rejected.into_response());
+                    }
                     return Err((
                         StatusCode::CONFLICT,
                         Json(json!({"error": err.to_string()})),
@@ -4839,7 +4866,7 @@ async fn admit_runtime_input_via_webhook(
                     state,
                     session_id,
                     runtime_was_registered,
-                    runtime_executor_attach_error_to_api(error),
+                    error.into_api_error(),
                 )
                 .await;
                 drop(runtime_registration_guard);
@@ -6077,7 +6104,7 @@ async fn interrupt_noop_target(
             {
                 return Ok(InterruptNoopTarget::Missing);
             }
-            if session_metadata_marks_mob_member(&session) {
+            if session_metadata_marks_mob_member(&session).map_err(create_session_error_to_api)? {
                 #[cfg(feature = "mob")]
                 {
                     let owns_mob_session =
@@ -6095,6 +6122,7 @@ async fn interrupt_noop_target(
         }
         Ok(_) => {}
         Err(SessionError::NotFound { .. }) => {}
+        Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
         Err(err) => {
             return Err(ApiError::Internal(format!(
                 "Failed to load session before interrupt no-op: {err}"
@@ -6114,6 +6142,7 @@ async fn interrupt_noop_target(
                 return Ok(interrupt_noop_target_for_presence(true));
             }
             Err(SessionError::NotFound { .. }) => {}
+            Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
             Err(err) => {
                 return Err(ApiError::Internal(format!(
                     "Failed to inspect mob session before interrupt no-op: {err}"
@@ -6127,6 +6156,7 @@ async fn interrupt_noop_target(
             return Ok(interrupt_noop_target_for_presence(true));
         }
         Err(SessionError::NotFound { .. }) => {}
+        Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
         Err(err) => {
             return Err(ApiError::Internal(format!(
                 "Failed to inspect session before interrupt no-op: {err}"
@@ -6501,6 +6531,9 @@ fn help_request_to_create_session(
 }
 
 fn create_session_error_to_api(err: SessionError) -> ApiError {
+    if let Some(rejected) = session_restore_rejected_api_error(&err) {
+        return rejected;
+    }
     if let Some(unavailable) = session_runtime_unavailable_api_error(&err) {
         return unavailable;
     }
@@ -7440,10 +7473,7 @@ async fn get_session(
         .session_service
         .read(&session_id)
         .await
-        .map_err(|e| match e {
-            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
-            _ => ApiError::Internal(format!("{e}")),
-        })?;
+        .map_err(|error| read_session_error_to_api(&id, error))?;
 
     let created_at: DateTime<Utc> = view.state.created_at.into();
     let updated_at: DateTime<Utc> = view.state.updated_at.into();
@@ -7847,6 +7877,18 @@ async fn continue_session(
     with_request_lifecycle(&executor, req_ctx, outcome).await
 }
 
+/// Both continue paths use the defaults of the snapshot selected under
+/// the registration lock. Check it before reserving an admission.
+fn rest_session_defaults(
+    session: &Session,
+) -> Result<meerkat_core::session_recovery::SessionDefaults, ApiError> {
+    session
+        .validate_for_resume()
+        .map_err(create_session_error_to_api)?;
+    meerkat_core::session_recovery::SessionDefaults::from_session(session)
+        .map_err(|error| ApiError::Internal(error.to_string()))
+}
+
 /// Continue an existing session (typed-terminal inner body).
 async fn continue_session_inner(
     state: &AppState,
@@ -8050,22 +8092,21 @@ async fn continue_session_inner(
                 return RequestTerminal::RespondWithoutPublish(Err(error));
             }
         };
-        let session_defaults =
-            match meerkat_core::session_recovery::SessionDefaults::from_session(&session) {
-                Ok(defaults) => defaults,
-                Err(error) => {
-                    let error = unregister_rest_runtime_after_api_error_locked(
-                        state,
-                        &session_id,
-                        runtime_was_registered,
-                        ApiError::Internal(error.to_string()),
-                    )
-                    .await;
-                    drop(caller_event_tx);
-                    drain_event_forwarder(&session_id, forward_task).await;
-                    return RequestTerminal::RespondWithoutPublish(Err(error));
-                }
-            };
+        let session_defaults = match rest_session_defaults(&session) {
+            Ok(defaults) => defaults,
+            Err(error) => {
+                let error = unregister_rest_runtime_after_api_error_locked(
+                    state,
+                    &session_id,
+                    runtime_was_registered,
+                    error,
+                )
+                .await;
+                drop(caller_event_tx);
+                drain_event_forwarder(&session_id, forward_task).await;
+                return RequestTerminal::RespondWithoutPublish(Err(error));
+            }
+        };
         let stored_metadata = session_defaults.metadata.clone();
         let keep_alive = match keep_alive_override {
             Some(val) => val,
@@ -8112,8 +8153,8 @@ async fn continue_session_inner(
             Err(err) => {
                 drop(caller_event_tx);
                 drain_event_forwarder(&session_id, forward_task).await;
-                return RequestTerminal::RespondWithoutPublish(Err(ApiError::Conflict(
-                    err.to_string(),
+                return RequestTerminal::RespondWithoutPublish(Err(turn_admission_error_to_api(
+                    err,
                 )));
             }
         };
@@ -8365,7 +8406,8 @@ async fn continue_session_inner(
                 // rebuild that provider authentication prevented keeps the
                 // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
                 // typed failure as details.
-                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                let rebuild_error = session_restore_rejected_api_error(&e)
+                    .or_else(|| reasoning_effort_refused_api_error(&e))
                     .or_else(|| account_model_refused_api_error(&e))
                     .unwrap_or_else(|| {
                         let message = format!("Failed to rebuild session: {e}");
@@ -8630,22 +8672,21 @@ async fn continue_session_inner(
                 ))));
             }
         };
-        let session_defaults =
-            match meerkat_core::session_recovery::SessionDefaults::from_session(&session) {
-                Ok(defaults) => defaults,
-                Err(error) => {
-                    let error = unregister_rest_runtime_after_api_error_locked(
-                        state,
-                        &session_id,
-                        runtime_was_registered,
-                        ApiError::Internal(error.to_string()),
-                    )
-                    .await;
-                    drop(caller_event_tx);
-                    drain_event_forwarder(&session_id, forward_task).await;
-                    return RequestTerminal::RespondWithoutPublish(Err(error));
-                }
-            };
+        let session_defaults = match rest_session_defaults(&session) {
+            Ok(defaults) => defaults,
+            Err(error) => {
+                let error = unregister_rest_runtime_after_api_error_locked(
+                    state,
+                    &session_id,
+                    runtime_was_registered,
+                    error,
+                )
+                .await;
+                drop(caller_event_tx);
+                drain_event_forwarder(&session_id, forward_task).await;
+                return RequestTerminal::RespondWithoutPublish(Err(error));
+            }
+        };
         let stored_metadata = session_defaults.metadata;
         let keep_alive = match keep_alive_override {
             Some(val) => val,
@@ -8748,7 +8789,7 @@ async fn continue_session_inner(
                         state,
                         &session_id,
                         runtime_was_registered,
-                        ApiError::Conflict(err.to_string()),
+                        turn_admission_error_to_api(err),
                     )
                     .await;
                     drop(caller_event_tx);
@@ -8884,7 +8925,7 @@ async fn continue_session_inner(
                 state,
                 &session_id,
                 runtime_was_registered,
-                runtime_executor_attach_error_to_api(error),
+                error.into_api_error(),
             )
             .await;
             drop(caller_event_tx);
@@ -10132,6 +10173,33 @@ fn reasoning_effort_refused_turn_api_error(
     })
 }
 
+/// Only the Core restore record is public. Settlement diagnostics that
+/// might wrap it are outside this response.
+fn session_restore_rejected_api_error(error: &SessionError) -> Option<ApiError> {
+    let error = error.primary_error();
+    if !error.is_restore_rejected() {
+        return None;
+    }
+    Some(ApiError::InternalWithData {
+        message: error.to_string(),
+        code: "INTERNAL_ERROR".to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
+    })
+}
+
+fn turn_admission_error_to_api(error: SessionError) -> ApiError {
+    session_restore_rejected_api_error(&error)
+        .unwrap_or_else(|| ApiError::Conflict(error.to_string()))
+}
+
+fn read_session_error_to_api(id: &str, error: SessionError) -> ApiError {
+    match error {
+        SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+        other => session_restore_rejected_api_error(&other)
+            .unwrap_or_else(|| ApiError::Internal(other.to_string())),
+    }
+}
+
 fn session_busy_api_error(error: &SessionError) -> Option<ApiError> {
     match error.primary_error() {
         SessionError::FailedWithData { message, data }
@@ -10448,6 +10516,52 @@ mod tests {
                 "audited_endpoint_divergence",
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn restore_rejected_read_create_and_attach_return_only_the_core_details() {
+        let rejection = || {
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata)
+        };
+        for error in [
+            read_session_error_to_api("private session id", rejection()),
+            create_session_error_to_api(rejection()),
+            turn_admission_error_to_api(rejection()),
+            RestAttachError::from(rejection()).into_api_error(),
+        ] {
+            let (status, payload) = api_error_status_and_payload(error).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                payload,
+                json!({
+                    "code": "INTERNAL_ERROR",
+                    "error": "Stored session settings could not be restored.",
+                    "details": {
+                        "kind": "session_restore_rejected",
+                        "record": "metadata",
+                        "retryable": false,
+                    },
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn restore_rejected_mapping_preserves_absence_and_other_read_failures() {
+        let session = Session::new();
+        assert!(!session_metadata_marks_mob_member(&session).unwrap());
+        assert!(matches!(
+            read_session_error_to_api("missing", SessionError::NotFound { id: session.id().clone() }),
+            ApiError::NotFound(message) if message == "Session not found: missing"
+        ));
+        let unrelated = SessionError::FailedWithData {
+            message: "other failure".into(),
+            data: json!({"kind": "other"}),
+        };
+        assert!(matches!(
+            read_session_error_to_api("example", unrelated),
+            ApiError::Internal(message) if message == "other failure"
+        ));
     }
 
     /// REST's answer for a session withheld from resume by a durable hold:

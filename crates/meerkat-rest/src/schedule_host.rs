@@ -6,10 +6,9 @@ use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
     ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use meerkat::{
     AgentBuildConfig, DeliveryDispatch, IdentityTargetBinding, Occurrence,
@@ -384,9 +383,14 @@ impl RestScheduleContext {
             ))
             .into());
         }
-        Err(ScheduledSessionUnready::from_attach_error(
-            session_id, error,
-        ))
+        Err(match error {
+            crate::RestAttachError::Runtime(error) => {
+                ScheduledSessionUnready::from_attach_error(session_id, error)
+            }
+            crate::RestAttachError::Restore(error) => {
+                ScheduledSessionUnready::from_session_error(session_id, &error)
+            }
+        })
     }
 
     async fn session_target_probe(
@@ -659,10 +663,7 @@ impl SurfaceScheduleSessionHost for RestScheduleTargetAdapter {
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(
@@ -1006,7 +1007,8 @@ async fn update_peer_ingress_context(
             ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
         })?;
     let keep_alive = session
-        .session_metadata()
+        .restored_metadata()
+        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
         .ok_or_else(|| {
             ScheduleDomainError::Internal(format!(
                 "session {session_id} is missing session metadata"

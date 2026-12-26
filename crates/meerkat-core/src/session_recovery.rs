@@ -152,17 +152,40 @@ pub struct SessionDefaults {
 
 impl SessionDefaults {
     pub fn from_session(session: &Session) -> Result<Self, SurfaceSessionRecoveryError> {
-        let metadata = session.session_metadata().ok_or_else(|| {
-            SurfaceSessionRecoveryError::MissingSessionMetadata(session.id().to_string())
-        })?;
-        let build_state = session.build_state().ok_or_else(|| {
-            SurfaceSessionRecoveryError::MissingSessionBuildState(session.id().to_string())
-        })?;
-        Ok(Self {
-            metadata,
-            build_state,
-            allows_first_turn_build_overrides: session_allows_first_turn_build_overrides(session),
-        })
+        Self::restore(session).map(|(defaults, _)| defaults)
+    }
+
+    fn restore(
+        session: &Session,
+    ) -> Result<(Self, Option<SessionDeferredTurnState>), SurfaceSessionRecoveryError> {
+        let metadata = session
+            .restored_metadata()
+            .map_err(rejected_record)?
+            .ok_or_else(|| {
+                SurfaceSessionRecoveryError::MissingSessionMetadata(session.id().to_string())
+            })?;
+        let build_state = session
+            .restored_build_state()
+            .map_err(rejected_record)?
+            .ok_or_else(|| {
+                SurfaceSessionRecoveryError::MissingSessionBuildState(session.id().to_string())
+            })?;
+        let deferred = session
+            .restored_deferred_turn_state()
+            .map_err(rejected_record)?;
+        session
+            .restored_lifecycle_terminal()
+            .map_err(rejected_record)?;
+        Ok((
+            Self {
+                metadata,
+                build_state,
+                allows_first_turn_build_overrides: deferred
+                    .as_ref()
+                    .is_some_and(SessionDeferredTurnState::allows_initial_turn_overrides),
+            },
+            deferred,
+        ))
     }
 }
 
@@ -272,12 +295,19 @@ impl From<EffectiveTurnConfig> for RecoveredSessionBuild {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SurfaceSessionRecoveryError {
+    /// The stored record is present but its restore authority rejected it.
+    #[error(transparent)]
+    RestoreRejected(Box<crate::SessionError>),
     #[error("persisted session {0} is missing session metadata")]
     MissingSessionMetadata(String),
     #[error("persisted session {0} is missing session build state")]
     MissingSessionBuildState(String),
     #[error("{0}")]
     InvalidOverride(String),
+}
+
+fn rejected_record(error: crate::SessionError) -> SurfaceSessionRecoveryError {
+    SurfaceSessionRecoveryError::RestoreRejected(Box::new(error))
 }
 
 pub fn has_build_only_turn_overrides(overrides: &SurfaceSessionRecoveryOverrides) -> bool {
@@ -456,11 +486,14 @@ pub fn resolve_effective_turn_config(
     overrides: &SurfaceSessionRecoveryOverrides,
     context: SurfaceSessionRecoveryContext,
 ) -> Result<EffectiveTurnConfig, SurfaceSessionRecoveryError> {
-    let SessionDefaults {
-        metadata,
-        build_state,
-        allows_first_turn_build_overrides: _,
-    } = SessionDefaults::from_session(&session)?;
+    let (
+        SessionDefaults {
+            metadata,
+            build_state,
+            ..
+        },
+        deferred,
+    ) = SessionDefaults::restore(&session)?;
 
     // The resume-override admission verdict (provider-requires-model,
     // clear+set conflicts, build-only-after-first-turn) AND the effective
@@ -468,8 +501,7 @@ pub fn resolve_effective_turn_config(
     // The shell feeds the RAW first-turn phase (not the already-reduced
     // overrides-allowed bool) and mirrors the verdict. A rejection surfaces as
     // a typed `InvalidOverride` here.
-    let first_turn_phase: crate::generated::session_document::SessionFirstTurnPhase = session
-        .deferred_turn_state()
+    let first_turn_phase: crate::generated::session_document::SessionFirstTurnPhase = deferred
         .map(|state| state.first_turn_phase())
         .unwrap_or_default()
         .into();

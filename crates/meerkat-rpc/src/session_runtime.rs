@@ -259,6 +259,9 @@ struct RuntimePreAdmissionEntry {
 /// data only; nothing of it is read back from a sentence.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TurnFirstApplyFailure {
+    /// The exact snapshot selected at apply can differ from the one
+    /// checked before admission. Keep only the rejected record category.
+    RestoreRejected(meerkat_core::service::SessionRestoreRecord),
     /// Provider authentication prevented the build, or the client build of
     /// the reconfiguration before the turn (with what the provider runtime
     /// added to the failure's kind).
@@ -278,6 +281,9 @@ impl TurnFirstApplyFailure {
     /// members. `None` for an apply that failed any other way.
     pub(crate) fn from_apply_error(error: &RpcError) -> Option<Self> {
         let data = error.data.as_ref()?;
+        if let Some(record) = SessionError::restore_rejection_record_from_data(data) {
+            return Some(Self::RestoreRejected(record));
+        }
         if let Some(failure) = SessionError::detailed_provider_auth_failure_from_data(data) {
             return Some(Self::ProviderAuth(failure));
         }
@@ -295,6 +301,7 @@ impl TurnFirstApplyFailure {
     /// The session error a session build answers this failure with.
     fn into_session_error(self) -> SessionError {
         match self {
+            Self::RestoreRejected(record) => SessionError::restore_rejected(record),
             Self::ProviderAuth(failure) => {
                 SessionError::provider_auth_failure_with_detail(failure.failure, failure.detail)
             }
@@ -4239,11 +4246,12 @@ impl meerkat::JobDeliverySink for SessionRuntimeJobDeliverySink {
     }
 }
 
-fn session_metadata_marks_mob_member(session: &Session) -> bool {
-    session
-        .session_metadata()
+fn session_metadata_marks_mob_member(session: &Session) -> Result<bool, RpcError> {
+    Ok(session
+        .restored_metadata()
+        .map_err(session_error_to_rpc)?
         .and_then(|metadata| metadata.peer_meta)
-        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id"))
+        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id")))
 }
 
 /// Construct the wire replay envelope from the durable stored-event identity.
@@ -4500,11 +4508,14 @@ impl SessionRuntime {
             .load_persisted_session_tolerating_tail(session_id)
             .await?
             .ok_or_else(|| Self::session_not_found_rpc(session_id))?;
-        let metadata = session.session_metadata().ok_or_else(|| RpcError {
-            code: error::INTERNAL_ERROR,
-            message: format!("session {session_id} is missing session metadata"),
-            data: None,
-        })?;
+        let metadata = session
+            .restored_metadata()
+            .map_err(session_error_to_rpc)?
+            .ok_or_else(|| RpcError {
+                code: error::INTERNAL_ERROR,
+                message: format!("session {session_id} is missing session metadata"),
+                data: None,
+            })?;
         Ok(metadata.keep_alive)
     }
 
@@ -4722,9 +4733,9 @@ impl SessionRuntime {
         } else {
             None
         };
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
         Ok(rematerialization_hosting)
     }
 
@@ -5956,7 +5967,8 @@ impl SessionRuntime {
     ) -> Option<meerkat_core::service::DetailedProviderAuthFailure> {
         match self.take_turn_first_apply_failure(session_id, input_id)? {
             TurnFirstApplyFailure::ProviderAuth(failure) => Some(failure),
-            TurnFirstApplyFailure::AccountModel { .. } => None,
+            TurnFirstApplyFailure::AccountModel { .. }
+            | TurnFirstApplyFailure::RestoreRejected(_) => None,
         }
     }
 
@@ -5970,8 +5982,8 @@ impl SessionRuntime {
 
     /// The answer of a turn request whose runtime completion is `outcome`.
     ///
-    /// A turn whose session build was refused for provider authentication,
-    /// or because the account behind its route does not serve its model,
+    /// A turn whose session build failed to restore settings, authenticate
+    /// with its provider, or select a model served by its account
     /// answers what a session build answers, from the typed failure its
     /// executor recorded, when three typed facts hold. The request ADMITTED
     /// the input: `admitted_input_id` is the input this request's own accept
@@ -7771,14 +7783,16 @@ impl SessionRuntime {
         })
     }
 
-    /// Refuse an input that would rebuild a help session from storage, before
-    /// the input is admitted: a session that is neither live nor staged is
-    /// rebuilt from its stored state.
-    async fn refuse_cold_help_session(&self, session_id: &SessionId) -> Result<(), RpcError> {
-        match self.stored_session_not_live_here(session_id).await? {
-            Some(session) => Self::refuse_help_session_rebuild(&session),
-            None => Ok(()),
+    /// A cold input will rebuild the stored session. Check it before
+    /// admitting the input, then check the exact snapshot again at rebuild.
+    async fn validate_cold_resume(&self, session_id: &SessionId) -> Result<(), RpcError> {
+        if let Some(session) = self.stored_session_not_live_here(session_id).await? {
+            Self::refuse_help_session_rebuild(&session)?;
+            session
+                .validate_for_resume()
+                .map_err(session_error_to_rpc)?;
         }
+        Ok(())
     }
 
     /// The stored record of a session this runtime would rebuild from
@@ -8532,13 +8546,16 @@ impl SessionRuntime {
                         message: format!("session not found: {session_id}"),
                         data: None,
                     })?;
-                let metadata = session.session_metadata().ok_or_else(|| RpcError {
-                    code: error::INTERNAL_ERROR,
-                    message: format!(
-                        "session {session_id} is missing durable llm identity metadata"
-                    ),
-                    data: None,
-                })?;
+                let metadata = session
+                    .restored_metadata()
+                    .map_err(session_error_to_rpc)?
+                    .ok_or_else(|| RpcError {
+                        code: error::INTERNAL_ERROR,
+                        message: format!(
+                            "session {session_id} is missing durable llm identity metadata"
+                        ),
+                        data: None,
+                    })?;
                 Ok(metadata.llm_identity())
             }
             Err(err) => Err(session_error_to_rpc(err)),
@@ -8665,7 +8682,7 @@ impl SessionRuntime {
         }
         // A session whose task ended with the host's runtime it ran on is
         // not live, and the live read asks the lost actor and fails: that is
-        // asked first, without the actor, as `refuse_cold_help_session`
+        // asked first, without the actor, as `validate_cold_resume`
         // asks it. Any other failure of the live read is the caller's
         // answer: a session whose liveness cannot be read is not judged as
         // one that is not live.
@@ -11018,9 +11035,9 @@ impl SessionRuntime {
         };
         // A help session continues only on its live session: refuse to
         // rebuild it from storage before the turn is admitted.
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
 
         let runtime_registration_lock = self.runtime_registration_lock(session_id);
         // A turn start reserves the session's capacity under this lock. While
@@ -11637,9 +11654,9 @@ impl SessionRuntime {
         } else {
             None
         };
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
         if let Err(primary) = self.ensure_runtime_executor(session_id).await {
             return Err(self
                 .unregister_new_runtime_registration_after_rpc_error(
@@ -12571,6 +12588,9 @@ impl SessionRuntime {
         // A help session continues only on its live session: refuse the
         // rebuild before the turn is admitted or any tool is composed.
         Self::refuse_help_session_rebuild(&stored_session)?;
+        stored_session
+            .validate_for_resume()
+            .map_err(session_error_to_rpc)?;
         let recovery_overrides =
             self.recovery_overrides_from_turn(overrides.as_ref(), keep_alive)?;
         let active_turn = match pre_admission.as_mut() {
@@ -12581,7 +12601,8 @@ impl SessionRuntime {
         };
         #[cfg(feature = "mcp")]
         let mcp_attachment_intents = stored_session
-            .build_state()
+            .restored_build_state()
+            .map_err(session_error_to_rpc)?
             .map(|state| state.mcp_attachment_intents)
             .unwrap_or_default();
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
@@ -12874,10 +12895,12 @@ impl SessionRuntime {
                     runtime
                         .reject_archived_persisted_session_without_live(&id)
                         .await?;
-                    runtime
+                    let stored = runtime
                         .load_persisted_session(&id)
                         .await?
-                        .ok_or_else(|| Self::session_not_found_rpc(&id))?
+                        .ok_or_else(|| Self::session_not_found_rpc(&id))?;
+                    stored.validate_for_resume().map_err(session_error_to_rpc)?;
+                    stored
                 } else {
                     seed
                 };
@@ -13068,7 +13091,8 @@ impl SessionRuntime {
             let (event_tx, _) = mpsc::channel(1);
             let build = AgentBuildConfig::from_create_session_request(&request, event_tx);
             let intents = session
-                .build_state()
+                .restored_build_state()
+                .map_err(session_error_to_rpc)?
                 .map(|state| state.mcp_attachment_intents)
                 .unwrap_or_default();
             let build = self
@@ -14409,7 +14433,7 @@ impl SessionRuntime {
         }
 
         if let Some(session) = self.load_persisted_session(session_id).await? {
-            if session_metadata_marks_mob_member(&session) {
+            if session_metadata_marks_mob_member(&session)? {
                 #[cfg(feature = "mob")]
                 if let Some(mob_state) = self.mob_state() {
                     let owns_mob_session = mob_state.owns_live_bridge_session(session_id).await
@@ -17569,13 +17593,11 @@ impl SessionRuntime {
         match service
             .load_committed_session_tolerating_tail(session_id)
             .await
-        {
-            Ok(Some(session)) => Some(
-                session
-                    .build_state()
-                    .map(|state| state.mcp_attachment_intents)
-                    .unwrap_or_default(),
-            ),
+            .and_then(|session| match session {
+                Some(session) => session.restored_build_state(),
+                None => Ok(None),
+            }) {
+            Ok(Some(state)) => Some(state.mcp_attachment_intents),
             Ok(None) => Some(Vec::new()),
             Err(error) => {
                 tracing::warn!(%session_id, %error, "could not read the session's MCP attachment intents");
@@ -18283,6 +18305,13 @@ pub(crate) fn session_error_to_rpc(err: SessionError) -> RpcError {
 }
 
 fn rpc_error_to_session_error(err: RpcError, session_id: &SessionId) -> SessionError {
+    if let Some(record) = err
+        .data
+        .as_ref()
+        .and_then(SessionError::restore_rejection_record_from_data)
+    {
+        return SessionError::restore_rejected(record);
+    }
     // A resume hold survives the wire round-trip as its typed variant: the
     // structured payload, not the prose, is the authority for "intact but
     // withheld", so a caller across the transport classifies identically to a
@@ -53504,6 +53533,56 @@ mod tests {
                 "code": "SESSION_RUNTIME_UNAVAILABLE", "reason": { "kind": "busy" },
             }))
         );
+    }
+
+    #[test]
+    fn restore_rejected_preserves_request_id_and_bare_error_data() {
+        use crate::protocol::{RpcId, RpcResponse};
+        use meerkat_core::service::SessionRestoreRecord;
+
+        let rejection = SessionError::restore_rejected(SessionRestoreRecord::Metadata);
+        let response = RpcResponse::from_error(
+            Some(RpcId::Str("read-request".into())),
+            session_error_to_rpc(rejection),
+        );
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "read-request",
+                "error": {
+                    "code": error::INTERNAL_ERROR,
+                    "message": "Stored session settings could not be restored.",
+                    "data": {
+                        "kind": "session_restore_rejected",
+                        "record": "metadata",
+                        "retryable": false
+                    }
+                }
+            })
+        );
+        let round_trip = rpc_error_to_session_error(response.error.unwrap(), &SessionId::new());
+        assert!(round_trip.is_restore_rejected());
+    }
+
+    #[test]
+    fn restore_rejected_first_apply_keeps_only_the_typed_record() {
+        use meerkat_core::service::SessionRestoreRecord;
+
+        let mut error = session_error_to_rpc(SessionError::restore_rejected(
+            SessionRestoreRecord::BuildState,
+        ));
+        error.message = "untrusted display text".into();
+        let failure = TurnFirstApplyFailure::from_apply_error(&error).unwrap();
+        let answer = session_error_to_rpc(failure.into_session_error());
+        assert_eq!(
+            answer.message,
+            "Stored session settings could not be restored."
+        );
+        assert_eq!(answer.data, error.data);
+        error.data = None;
+        error.message = answer.message;
+        assert_eq!(TurnFirstApplyFailure::from_apply_error(&error), None);
     }
 
     #[test]

@@ -2275,10 +2275,13 @@ mod orchestrator {
                 .ok_or_else(|| SessionError::NotFound {
                     id: session_id.clone(),
                 })?;
+            let metadata = session.restored_metadata()?.ok_or_else(|| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "session {session_id} is missing session metadata"
+                )))
+            })?;
             if self.session_addressing == LiveSessionAddressing::SessionScoped
-                && let Some(binding) = session
-                    .session_metadata()
-                    .and_then(|metadata| metadata.mob_member_binding)
+                && let Some(binding) = metadata.mob_member_binding
             {
                 return Err(SessionError::mob_member_session_addressed_by_id(
                     session_id,
@@ -2286,14 +2289,7 @@ mod orchestrator {
                     &binding.member,
                 ));
             }
-            let keep_alive = session
-                .session_metadata()
-                .ok_or_else(|| {
-                    SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
-                        "session {session_id} is missing session metadata"
-                    )))
-                })?
-                .keep_alive;
+            let keep_alive = metadata.keep_alive;
             let recovery_overrides = SurfaceSessionRecoveryOverrides {
                 keep_alive: Some(keep_alive),
                 ..Default::default()

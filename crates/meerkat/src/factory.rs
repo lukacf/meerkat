@@ -3335,6 +3335,10 @@ pub enum BuildAgentError {
     #[error("Config error: {0}")]
     Config(String),
 
+    /// A durable record was rejected before the resumed agent could be built.
+    #[error("{0}")]
+    SessionRestore(#[source] Box<meerkat_core::SessionError>),
+
     /// The build's declared tool restriction denies a tool the build neither
     /// composed nor finds in any tool vocabulary.
     #[error(transparent)]
@@ -3371,6 +3375,12 @@ pub enum BuildAgentError {
     /// small.
     #[error("{0}")]
     ReasoningEffortRefused(Box<meerkat_core::ReasoningEffortRefusal>),
+}
+
+impl BuildAgentError {
+    fn session_restore(error: meerkat_core::SessionError) -> Self {
+        Self::SessionRestore(Box::new(error))
+    }
 }
 
 /// Authoritative, side-effect-free-with-respect-to-session-state LLM
@@ -7592,7 +7602,14 @@ impl AgentFactory {
         let Some(session) = build_config.resume_session.as_ref() else {
             return Ok(None);
         };
-        let Some(metadata) = session.session_metadata() else {
+        // Later assembly reads the same carrier's build state and mob authority.
+        session
+            .validate_for_resume()
+            .map_err(BuildAgentError::session_restore)?;
+        let Some(metadata) = session
+            .restored_metadata()
+            .map_err(BuildAgentError::session_restore)?
+        else {
             let machine_precreated = matches!(
                 &build_config.runtime_build_mode,
                 meerkat_core::RuntimeBuildMode::SessionOwned(bindings)
@@ -7600,13 +7617,8 @@ impl AgentFactory {
                         && meerkat_runtime::session_runtime_bindings_have_machine_authority(bindings)
             );
             let generated_deferred_precreation = session
-                .try_deferred_turn_state()
-                .map_err(|error| {
-                    BuildAgentError::Config(format!(
-                        "resumed session {} has invalid durable deferred-turn state: {error}",
-                        session.id()
-                    ))
-                })?
+                .restored_deferred_turn_state()
+                .map_err(BuildAgentError::session_restore)?
                 .is_some_and(|state| {
                     state.first_turn_phase() == meerkat_core::DeferredFirstTurnPhase::Pending
                 });
@@ -13685,11 +13697,14 @@ impl AgentFactory {
                 Refusal::Unsupported("session runtime bindings before the session exists").into(),
             );
         }
-        if build_config.resume_session.as_ref().is_some_and(|session| {
-            session.id() != session_id
-                || session.session_metadata().is_some()
-                || !session.messages().is_empty()
-        }) {
+        if let Some(session) = build_config.resume_session.as_ref()
+            && (session.id() != session_id
+                || session
+                    .restored_metadata()
+                    .map_err(BuildAgentError::session_restore)?
+                    .is_some()
+                || !session.messages().is_empty())
+        {
             return Err(Refusal::Unsupported("resuming an existing session").into());
         }
         if matches!(

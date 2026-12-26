@@ -13,8 +13,8 @@ use super::{
     ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
     SurfaceScheduleMobHost, SurfaceScheduleSessionHost, SurfaceSessionRecoveryContext,
     SurfaceSessionRecoveryOverrides, build_recovered_session,
-    materialize_session_with_reserved_admission_and_actor_slot,
-    recover_mob_member_identity_from_session_target, schedule_host_supported, spawn_schedule_host,
+    materialize_session_with_reserved_admission_and_actor_slot, schedule_host_supported,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use crate::{
     Config, CreateSessionRequest, PersistentSessionService, ScheduleDomainError, ScheduleService,
@@ -426,8 +426,10 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             .ok_or_else(|| {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
+        session.validate_for_resume().map_err(schedule_internal)?;
         let mob_member_binding = session
-            .session_metadata()
+            .restored_metadata()
+            .map_err(schedule_internal)?
             .and_then(|metadata| metadata.mob_member_binding);
         let admission = if let Some(binding) = mob_member_binding.as_ref() {
             // A mob member's executor and exact incarnation are owned by the
@@ -736,7 +738,8 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
         session
-            .session_metadata()
+            .restored_metadata()
+            .map_err(schedule_internal)?
             .map(|metadata| metadata.keep_alive)
             .ok_or_else(|| {
                 ScheduleDomainError::Internal(format!(
@@ -751,22 +754,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
     ) -> Result<(), ScheduleDomainError> {
         #[cfg(feature = "comms")]
         {
-            let session = self
-                .service
-                .load_committed_session_tolerating_tail(session_id)
-                .await
-                .map_err(schedule_internal)?
-                .ok_or_else(|| {
-                    ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
-                })?;
-            let keep_alive = session
-                .session_metadata()
-                .ok_or_else(|| {
-                    ScheduleDomainError::Internal(format!(
-                        "session {session_id} is missing session metadata"
-                    ))
-                })?
-                .keep_alive;
+            let keep_alive = self.session_keep_alive(session_id).await?;
             configure_peer_ingress(&self.runtime_adapter, &self.service, session_id, keep_alive)
                 .await
                 .map_err(schedule_internal)?;
@@ -888,10 +876,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             return Ok(None);
         };
         let session = self.session_target_owner_identity(session_id).await?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(

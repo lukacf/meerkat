@@ -4,10 +4,9 @@ use async_trait::async_trait;
 use meerkat::surface::{
     NoopScheduleMobHost, ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use meerkat::{
     AgentBuildConfig, DeliveryDispatch, IdentityTargetBinding, Occurrence,
@@ -153,10 +152,7 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| rpc_to_schedule(super::session_error_to_rpc(error)))?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(
@@ -203,7 +199,7 @@ impl SurfaceScheduleSessionHost for RpcScheduleTargetAdapter {
     /// One committed session is never delivered a wake by this runtime: a
     /// help session it holds only as a stored record. Its help tools exist
     /// only in the live session that ran it, so the runtime does not rebuild
-    /// it from storage (`SessionRuntime::refuse_cold_help_session`), and a
+    /// it from storage (`SessionRuntime::validate_cold_resume`), and a
     /// wake admitted for it would be an input that ends without a turn. The
     /// standing states that from the same read: the session is neither live
     /// nor staged here and its stored record carries the help marker.

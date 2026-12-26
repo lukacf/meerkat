@@ -183,6 +183,7 @@ fn build_agent_error_to_session_error(
     auth_failure_detail: Option<meerkat_core::AuthFailureDetail>,
 ) -> SessionError {
     match error {
+        BuildAgentError::SessionRestore(error) => *error,
         BuildAgentError::RuntimeProfile(refusal) => SessionError::CapabilityUnavailable(refusal),
         #[cfg(feature = "comms")]
         BuildAgentError::SessionIdentityInUse(session_id) => SessionError::Agent(
@@ -2193,7 +2194,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                 return Ok(());
             };
             let Some(realm_id) = session
-                .session_metadata()
+                .restored_metadata()?
                 .and_then(|metadata| metadata.realm_id)
             else {
                 return Ok(());
@@ -2267,7 +2268,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                 return Ok(None);
             };
             let Some(realm_id) = session
-                .session_metadata()
+                .restored_metadata()?
                 .and_then(|metadata| metadata.realm_id)
             else {
                 return Ok(None);
@@ -2357,6 +2358,10 @@ impl FactoryAgentBuilder {
     ) -> Result<FactoryAgent, SessionError> {
         let mut build_config = AgentBuildConfig::from_create_session_request(req, event_tx);
         build_config.external_tools = external_tools;
+        // Validate the carrier before selecting a member's blob store or recovering waits.
+        if let Some(session) = build_config.resume_session.as_ref() {
+            session.validate_for_resume()?;
+        }
         // A session seeded from an open run's provisional tail carries the
         // run's cursor, and its first turn re-dispatches the round's staged
         // tool calls: its tool surface is connected first. Committed bodies
@@ -2759,6 +2764,24 @@ mod tests {
             panic!("factory lost typed profile refusal");
         };
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn restore_rejected_keeps_core_details_through_the_factory() {
+        let refusal =
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata);
+        let expected = refusal.structured_data();
+        let message = refusal.to_string();
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::SessionRestore(Box::new(refusal)),
+            None,
+            None,
+            None,
+        );
+
+        assert!(error.is_restore_rejected());
+        assert_eq!(error.structured_data(), expected);
+        assert_eq!(error.to_string(), message);
     }
 
     #[test]

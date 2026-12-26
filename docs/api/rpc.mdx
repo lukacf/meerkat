@@ -301,6 +301,7 @@ of this full catalog.
 | `workgraph/orders/get` | WorkGraph | `WorkOrderIdParams` | `WorkOrderRead` | Read one work order of the party the host bound (workgraph feature) |
 | `workgraph/orders/list` | WorkGraph | `WorkOrderFilter` | `WorkOrdersResult` | List the work orders of the party the host bound (workgraph feature) |
 | `workgraph/register/cite` | WorkGraph | `WorkRegisterCiteParams` | `WorkRegisterCitation` | Verify the current operator instruction behind a ruling (workgraph feature) |
+| `workgraph/register/input` | WorkGraph | `WorkRegisterInputParams` | `WorkRegisterOutcome` | Submit one keyed register input on a host-authorized connection (workgraph feature) |
 | `workgraph/register/read` | WorkGraph | `WorkRegisterReadParams` | `WorkRegisterReadback` | Read one responsibility of the register as the party the host bound (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
@@ -4708,22 +4709,20 @@ stands decided about it (see the
 It is unstable while it is built. Use `workgraph/register/read` to read
 history and `workgraph/register/cite` to recheck an approved instruction.
 
-- **Read only.** Opening a responsibility, delegating, naming
-  a participant, binding a decider, proposing, answering, ruling and taking
-  over are not RPC methods, and neither is a list of responsibilities or
-  the succession read. Register inputs are made through the agent tools.
-- **Made for one party.** The readback answers a party that takes part in
-  the responsibility (its responsible party, its decider, a consulted or an
-  informed participant) and nobody else. The party is the one the host
-  bound on the server's register service. No request field, header or
-  connection can name or change it. Each method rejects unknown parameters.
-- **The binding is the server's.** A host binds a register service on the
-  server (`SessionRuntime::set_work_register_service` in `meerkat-rpc`,
-  host code only), and every connection of that server then reads as that
-  one party. A host therefore binds one only on a server whose every caller
-  is that party. `rkat-rpc` binds none, and no stock host declares a
-  decision grant: on a plain `rkat-rpc` the method is refused
-  `actor_required` and reads nothing, whatever the request names.
+- **Read access.** The responsible party, decider, consulted and informed
+  participants may read their responsibility. The host binds the party.
+  Each method rejects unknown parameters.
+- **One party per connection.** For authenticated TCP connections, a Rust
+  host can use `meerkat_rpc::serve_tcp_connection_with_register`. That
+  connection serves only the three register methods. Its
+  `WorkRegisterResolver` returns `Some(WorkRegisterAccess::ReadOnly(service))`,
+  `Some(WorkRegisterAccess::Participant(service))` or `None` on each call.
+  Both services must be bound to the authenticated party. A denied call
+  cannot fall back to the shared runtime's binding.
+- **Shared runtime.** A host serving only one party can use
+  `SessionRuntime::set_work_register_service` for shared reads. That
+  binding never enables inputs. Stock `rkat-rpc` binds no register and
+  answers `actor_required`.
 - **A binding does not outlive its seat.** A service bound for a mob member
   is bound for one seat. At each call, before any record is read, that seat
   is judged against the seat the host seats the member in now. Once the
@@ -4932,6 +4931,62 @@ on a responsibility this one was delegated under carries `inherited_from`.
 `superseded` holds every replaced ruling as it was ruled, with
 `superseded_by`. `delegated` lists the work delegated under the
 responsibility. A list with no entry is left out.
+
+### workgraph/register/input
+
+Submit one `WorkRegisterInputParams` on a TCP connection the host has
+authorized for participant input. The host's `WorkRegisterHostFacts`
+must hold the caller's authority through commit, even when there are
+no additional facts to check. A read-only binding, plain TCP connection
+or stdio caller cannot submit inputs.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "method": "workgraph/register/input",
+  "params": {
+    "input_key": "release-plan-1",
+    "input": {
+      "step": "propose",
+      "responsibility_id": "resp_release",
+      "expected_version": 3,
+      "scope": ["release.cut"],
+      "question": "Can we publish on Monday?"
+    }
+  }
+}
+```
+
+Choose a fresh `input_key` for each new input. Every step except `open`
+requires the current `expected_version`. Use `work_id` for `open` and
+`take_over`, and `responsibility_id` for the remaining steps.
+
+| Step | Additional input fields |
+| --- | --- |
+| `open`, `take_over` | None |
+| `delegate` | `child_work_id`, `to` |
+| `name` | `participant`, `role` |
+| `bind_decider` | `decider`, `scope` |
+| `propose` | `scope`, `question`, optional `affects` |
+| `answer` | `proposal_id`, `text`, optional `interpretation` |
+| `rule` | `proposal_id`, `verdict`, `statement`, optional `reason`, `exceptions`, `supersedes` |
+| `revoke`, `delete` | `ruling_id`, `reason` |
+| `spend` | `ruling_id`, `action_id` |
+
+The host supplies all grants and succession records separately. Naming
+a decider requires a current host grant. A participant's answer cannot
+rule. Only the original decider with live authority can revoke, soft-delete
+or record a single use of a ruling.
+
+The result is a `WorkRegisterOutcome`. A new commit returns `committed`
+and a receipt containing the responsibility ID and version. Retry with
+the same key and input to receive `replayed` and the original receipt
+while still authorized. A changed input under that key returns `conflict`
+with the key and original step. A refusal writes nothing. For
+`stale_register_version`, inspect `expected` and `current` in
+`error.data.work_register_refusal`, then read the updated responsibility
+before deciding whether to resubmit.
 
 ### workgraph/register/cite
 

@@ -1,7 +1,7 @@
 //! Storage of the responsibility register: the one commit, its answers,
 //! the reads, and the in-memory store.
 //!
-//! Every register input is ONE call of [`WorkRegisterStore::commit_step`],
+//! The service uses [`WorkRegisterStore::commit_step_held`] once per input,
 //! which writes the responsibility, the records the step made (a delegated
 //! child, a proposal, rulings), the key's receipt and the ledger entry
 //! together or not at all. An input that stands on a host's answer is
@@ -80,14 +80,28 @@ pub struct WorkRegisterStepCommit {
     /// A proposal the step writes: a new one, or one with a new answer or
     /// its ruling.
     pub proposal: Option<WorkProposal>,
-    /// The rulings the step writes: a new one, and the one it replaced as
-    /// it stands after the replacement.
+    /// New or updated rulings, including a replacement's predecessor,
+    /// withdrawals, spends and soft deletions.
     pub rulings: Vec<WorkRuling>,
     /// The ledger entry; the store sets its `seq`.
     pub event: WorkRegisterEvent,
 }
 
 impl WorkRegisterStepCommit {
+    /// An index entry must point at the same responsibility as the event.
+    /// A malformed host step cannot place another scope's payload here.
+    pub(crate) fn check_event_scope(&self) -> Result<(), WorkGraphError> {
+        if self.event.realm_id != self.responsibility.realm_id
+            || self.event.namespace != self.responsibility.namespace
+            || self.event.responsibility_id != self.responsibility.id
+        {
+            return Err(WorkGraphError::InvalidInput(
+                "register event does not match its responsibility".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the caller's item audience before exposing a version, judging
     /// a holder, or writing the register. A proposal or ruling that refers
     /// to several items is not permission to read any of them.
@@ -215,12 +229,71 @@ pub trait WorkRegisterStore: Send + Sync {
     /// responsibility the step creates
     /// ([`WorkRegisterStepOutcome::WorkTaken`]). Then everything is
     /// written. With `hold`, the checks and the write run inside it, and
-    /// only where it invokes them.
+    /// only where it invokes them. Check [`WorkRegisterStepCommit::within_decision_term`]
+    /// with the store clock at commit and refuse expired authority with
+    /// [`WorkRegisterHeldStepOutcome::NotCurrent`].
     async fn commit_step(
         &self,
         step: WorkRegisterStepCommit,
         hold: Option<&dyn WorkRegisterCommitHold>,
     ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError>;
+
+    /// Commit a step with an owned hold. SQLite runs this on a blocking
+    /// thread and keeps the hold alive until the transaction finishes,
+    /// including if the caller is dropped. Existing stores may borrow it.
+    async fn commit_step_held(
+        &self,
+        step: WorkRegisterStepCommit,
+        hold: Option<Arc<dyn WorkRegisterCommitHold>>,
+    ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
+        self.commit_step(step, hold.as_deref()).await
+    }
+
+    /// Host-only index of responsibilities in this realm and namespace.
+    /// Ordered by ID, strictly after `after` (None starts at the beginning).
+    /// Limit is 1..=256. This is storage discovery only. Check the reader's
+    /// access through the service before exposing even an ID or cursor.
+    async fn responsibility_page(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _after: Option<&WorkResponsibilityId>,
+        _limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "register responsibility page".into(),
+        ))
+    }
+
+    /// Host-only ledger page in commit order, strictly after `after_seq`.
+    /// Start at zero. Sequences can have gaps. Limit is 1..=256.
+    /// The caller must separately authorize disclosure of each event.
+    async fn register_events_page(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _after_seq: u64,
+        _limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "register event page".into(),
+        ))
+    }
+
+    /// Page of one responsibility's own events, in commit order. Offset
+    /// counts its preceding events only. Host-only, like register_events_page.
+    async fn responsibility_events(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _id: &WorkResponsibilityId,
+        _offset: u64,
+        _limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "responsibility events".into(),
+        ))
+    }
 
     /// One responsibility by id; `None` when there is none.
     async fn responsibility(
@@ -271,8 +344,8 @@ pub trait WorkRegisterStore: Send + Sync {
         id: &WorkRulingId,
     ) -> Result<Option<WorkRuling>, WorkGraphError>;
 
-    /// The rulings made on `responsibility`, oldest first, the superseded
-    /// ones included.
+    /// All rulings made on `responsibility`, oldest first, including
+    /// their final status and any recorded changes.
     async fn rulings_of(
         &self,
         realm_id: &str,
@@ -307,6 +380,35 @@ pub trait WorkRegisterStore: Send + Sync {
         ))
     }
 
+    /// Insert once per scoped native revision. Hold the participant and
+    /// domain authorization through check_commit, insertion and commit.
+    /// An identical citation returns the original row, a different one fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn record_decision_binding(
+        &self,
+        _binding: crate::WorkDecisionBinding,
+        _audience: crate::WorkGraphAudienceGrant,
+        _hold: Arc<dyn WorkRegisterCommitHold>,
+    ) -> Result<crate::WorkDecisionBinding, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "register decision binding".into(),
+        ))
+    }
+
+    /// Private register index in insertion order. Use the bound service
+    /// for disclosure and current-status checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn decision_bindings(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _lookup: crate::WorkBindingLookup,
+    ) -> Result<Vec<crate::WorkDecisionBinding>, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "register decision binding".into(),
+        ))
+    }
+
     /// The ledger of one realm and namespace, in commit order.
     async fn register_events(
         &self,
@@ -315,11 +417,22 @@ pub trait WorkRegisterStore: Send + Sync {
     ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError>;
 }
 
+pub(crate) fn validate_page_limit(limit: usize) -> Result<(), WorkGraphError> {
+    if !(1..=256).contains(&limit) {
+        return Err(WorkGraphError::InvalidInput(
+            "register page limit must be between 1 and 256".into(),
+        ));
+    }
+    Ok(())
+}
+
 type Scope = (String, WorkNamespace);
 
 #[derive(Default)]
 struct MemoryRegisterState {
-    responsibilities: BTreeMap<(Scope, WorkResponsibilityId), WorkResponsibility>,
+    #[cfg(not(target_arch = "wasm32"))]
+    bindings: BTreeMap<Scope, Vec<crate::WorkDecisionBinding>>,
+    responsibilities: BTreeMap<Scope, BTreeMap<WorkResponsibilityId, WorkResponsibility>>,
     // Insertion order of the responsibilities, for "oldest first".
     responsibility_order: Vec<(Scope, WorkResponsibilityId)>,
     proposals: BTreeMap<(Scope, WorkProposalId), WorkProposal>,
@@ -328,19 +441,20 @@ struct MemoryRegisterState {
     ruling_order: Vec<(Scope, WorkRulingId)>,
     // Keyed by the caller's canonical party key.
     keys: BTreeMap<(Scope, String, WorkAdmissionKey), WorkRegisterReceipt>,
-    events: Vec<WorkRegisterEvent>,
+    // Sequences are global like SQLite's, but a page visits only its scope.
+    last_sequence: u64,
+    events: BTreeMap<Scope, Vec<WorkRegisterEvent>>,
 }
 
 impl MemoryRegisterState {
     fn standing_for(&self, scope: &Scope, work: &WorkItemId) -> Option<&WorkResponsibility> {
         self.responsibilities
-            .iter()
-            .find(|((stored_scope, _), responsibility)| {
-                stored_scope == scope
-                    && &responsibility.work == work
+            .get(scope)?
+            .values()
+            .find(|responsibility| {
+                &responsibility.work == work
                     && responsibility.state == WorkResponsibilityState::Held
             })
-            .map(|(_, responsibility)| responsibility)
     }
 
     /// One step. `holds` reads the WorkGraph's items: whether a piece of
@@ -348,8 +462,10 @@ impl MemoryRegisterState {
     fn commit(
         &mut self,
         step: WorkRegisterStepCommit,
+        ahead: chrono::TimeDelta,
         holds: &dyn Fn(&Scope, &WorkRegisterHeldWork) -> bool,
-    ) -> WorkRegisterStepOutcome {
+    ) -> WorkRegisterHeldStepOutcome {
+        use WorkRegisterHeldStepOutcome::Step;
         let scope: Scope = (
             step.responsibility.realm_id.clone(),
             step.responsibility.namespace.clone(),
@@ -360,42 +476,45 @@ impl MemoryRegisterState {
             step.receipt.identity.key.clone(),
         );
         if let Some(recorded) = self.keys.get(&key) {
-            return WorkRegisterStepOutcome::KeyRecorded(recorded.clone());
+            return Step(WorkRegisterStepOutcome::KeyRecorded(recorded.clone()));
         }
-        let id = (scope.clone(), step.responsibility.id.clone());
-        let stored = self.responsibilities.get(&id);
+        let id = step.responsibility.id.clone();
+        let records = self.responsibilities.get(&scope);
+        let stored = records.and_then(|rows| rows.get(&id));
         match (step.expected_version, stored) {
             (None, None) => {}
             (Some(expected), Some(stored)) if stored.version == expected => {}
-            (_, stored) => return WorkRegisterStepOutcome::VersionMoved(stored.cloned()),
+            (_, stored) => return Step(WorkRegisterStepOutcome::VersionMoved(stored.cloned())),
         }
         if let Some(not_held) = step.held_work.iter().find(|held| !holds(&scope, held)) {
-            return WorkRegisterStepOutcome::WorkNotHeld(not_held.work.clone());
+            return Step(WorkRegisterStepOutcome::WorkNotHeld(not_held.work.clone()));
         }
         if step.expected_version.is_none()
             && self
                 .standing_for(&scope, &step.responsibility.work)
                 .is_some()
         {
-            return WorkRegisterStepOutcome::WorkTaken(step.responsibility.work);
+            return Step(WorkRegisterStepOutcome::WorkTaken(step.responsibility.work));
         }
-        if let Some(child) = &step.child {
-            let child_id = (scope.clone(), child.id.clone());
-            if self.responsibilities.contains_key(&child_id)
+        if let Some(child) = &step.child
+            && (records.is_some_and(|rows| rows.contains_key(&child.id))
                 || self.standing_for(&scope, &child.work).is_some()
-                || child.work == step.responsibility.work
-            {
-                return WorkRegisterStepOutcome::WorkTaken(child.work.clone());
-            }
+                || child.work == step.responsibility.work)
+        {
+            return Step(WorkRegisterStepOutcome::WorkTaken(child.work.clone()));
         }
-        if !self.responsibilities.contains_key(&id) {
-            self.responsibility_order.push(id.clone());
+        if !step.within_decision_term(Utc::now() + ahead) {
+            return WorkRegisterHeldStepOutcome::NotCurrent;
         }
-        self.responsibilities.insert(id, step.responsibility);
+        if stored.is_none() {
+            self.responsibility_order.push((scope.clone(), id.clone()));
+        }
+        let records = self.responsibilities.entry(scope.clone()).or_default();
+        records.insert(id, step.responsibility);
         if let Some(child) = step.child {
-            let child_id = (scope.clone(), child.id.clone());
-            self.responsibility_order.push(child_id.clone());
-            self.responsibilities.insert(child_id, child);
+            self.responsibility_order
+                .push((scope.clone(), child.id.clone()));
+            records.insert(child.id.clone(), child);
         }
         if let Some(proposal) = step.proposal {
             let proposal_id = (scope.clone(), proposal.id.clone());
@@ -413,9 +532,10 @@ impl MemoryRegisterState {
         }
         self.keys.insert(key, step.receipt);
         let mut event = step.event;
-        event.seq = self.events.len() as u64 + 1;
-        self.events.push(event);
-        WorkRegisterStepOutcome::Committed
+        self.last_sequence += 1;
+        event.seq = self.last_sequence;
+        self.events.entry(scope).or_default().push(event);
+        Step(WorkRegisterStepOutcome::Committed)
     }
 }
 
@@ -480,6 +600,7 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
         };
         let mut state = self.state();
         let mut commit = |step: WorkRegisterStepCommit| -> Result<_, WorkGraphError> {
+            step.check_event_scope()?;
             step.check_item_reader(|id, reader| {
                 Ok(graph.gives_item(
                     &step.responsibility.realm_id,
@@ -488,9 +609,7 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
                     reader,
                 ))
             })?;
-            Ok(WorkRegisterHeldStepOutcome::Step(
-                state.commit(step, &holds),
-            ))
+            Ok(state.commit(step, ahead, &holds))
         };
         let Some(hold) = hold else {
             return commit(step);
@@ -522,7 +641,8 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
         Ok(self
             .state()
             .responsibilities
-            .get(&(scope_of(realm_id, namespace), id.clone()))
+            .get(&scope_of(realm_id, namespace))
+            .and_then(|rows| rows.get(id))
             .cloned())
     }
 
@@ -546,11 +666,14 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
     ) -> Result<Vec<WorkResponsibility>, WorkGraphError> {
         let scope = scope_of(realm_id, namespace);
         let state = self.state();
+        let Some(records) = state.responsibilities.get(&scope) else {
+            return Ok(Vec::new());
+        };
         Ok(state
             .responsibility_order
             .iter()
             .filter(|(stored_scope, _)| stored_scope == &scope)
-            .filter_map(|id| state.responsibilities.get(id))
+            .filter_map(|(_, id)| records.get(id))
             .filter(|responsibility| responsibility.parent.as_ref() == Some(parent))
             .cloned()
             .collect())
@@ -661,6 +784,127 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
         Ok(first)
     }
 
+    async fn responsibility_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state();
+        let Some(records) = state.responsibilities.get(&scope_of(realm_id, namespace)) else {
+            return Ok(Vec::new());
+        };
+        let start = after.map_or(Unbounded, Excluded);
+        Ok(records
+            .range((start, Unbounded))
+            .take(limit)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    async fn responsibility_events(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkResponsibilityId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        let state = self.state();
+        Ok(state
+            .events
+            .get(&scope_of(realm_id, namespace))
+            .into_iter()
+            .flatten()
+            .filter(|e| e.responsibility_id == *id)
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn register_events_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        let state = self.state();
+        let Some(events) = state.events.get(&scope_of(realm_id, namespace)) else {
+            return Ok(Vec::new());
+        };
+        let start = events.partition_point(|event| event.seq <= after_seq);
+        Ok(events[start..].iter().take(limit).cloned().collect())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn record_decision_binding(
+        &self,
+        binding: crate::WorkDecisionBinding,
+        audience: crate::WorkGraphAudienceGrant,
+        hold: Arc<dyn WorkRegisterCommitHold>,
+    ) -> Result<crate::WorkDecisionBinding, WorkGraphError> {
+        let ahead = self.graph.get_store_time_utc().await? - Utc::now();
+        let graph = self.graph.inner.read().await;
+        let mut state = self.state();
+        crate::register_service::revision_bindings::held_insert(hold.as_ref(), || {
+            let scope = scope_of(&binding.realm_id, &binding.namespace);
+            let missing = || WorkGraphError::Conflict("decision binding changed".into());
+            let responsibility = state
+                .responsibilities
+                .get(&scope)
+                .and_then(|rows| rows.get(&binding.citation.responsibility))
+                .ok_or_else(missing)?;
+            let ruling = state
+                .rulings
+                .get(&(scope.clone(), binding.citation.ruling.clone()))
+                .ok_or_else(missing)?;
+            binding.check_commit(
+                responsibility,
+                ruling,
+                Utc::now() + ahead,
+                &audience,
+                |id, reader| Ok(graph.gives_item(&scope.0, &scope.1, id, reader)),
+            )?;
+            let rows = state.bindings.entry(scope).or_default();
+            if let Some(first) = rows
+                .iter()
+                .find(|r| r.citation.revision == binding.citation.revision)
+            {
+                return first
+                    .same_citation(&binding)
+                    .then(|| first.clone())
+                    .ok_or_else(missing);
+            }
+            rows.push(binding.clone());
+            Ok(binding)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn decision_bindings(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        lookup: crate::WorkBindingLookup,
+    ) -> Result<Vec<crate::WorkDecisionBinding>, WorkGraphError> {
+        Ok(self
+            .state()
+            .bindings
+            .get(&scope_of(realm_id, namespace))
+            .into_iter()
+            .flatten()
+            .filter(|binding| lookup.matches(&binding.citation))
+            .cloned()
+            .collect())
+    }
+
     async fn register_events(
         &self,
         realm_id: &str,
@@ -669,9 +913,8 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
         Ok(self
             .state()
             .events
-            .iter()
-            .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
+            .get(&scope_of(realm_id, namespace))
             .cloned()
-            .collect())
+            .unwrap_or_default())
     }
 }

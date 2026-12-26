@@ -35,6 +35,14 @@ describe("coordination tool classification", () => {
 });
 
 describe("coordinationTrend", () => {
+  it("counts all register calls and excludes lookalikes", () => {
+    const steps = ["open", "delegate", "name", "bind_decider", "propose", "answer", "rule",
+      "take_over", "succession", "read", "revoke", "spend", "delete", "delete_all"];
+    const { current } = trend(steps.map(step => frame(step, "tool_call_requested", split,
+      { id: step, name: `workgraph_register_${step}` })));
+    expect(current).toMatchObject({ total: 14, coordination: 13, unattributed: 1, share: 13 / 14 });
+  });
+
   it("counts a call once in its start interval across live, history, result and completion edges", () => {
     const call = { id: "x", name: "send_message" };
     const live = { runId: "run", runtimeKey: "runtime", mobId: "mob" };

@@ -24,7 +24,7 @@ import sys
 
 # WorkGraph REST paths are folded into BOTH the catalog and the router from the
 # same typed source (`meerkat_workgraph::workgraph_rest_path_catalog` via
-# `workgraph_observability_router`), so they are structurally drift-proof. On the
+# `workgraph_router`), so they are structurally drift-proof. On the
 # router side they carry no string-literal path (the fold uses
 # `router.route(descriptor.path, ..)`), so they are skipped here, and they are
 # filtered out of the OpenAPI side by prefix.

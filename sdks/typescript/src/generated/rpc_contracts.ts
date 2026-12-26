@@ -343,6 +343,8 @@ import type {
   WorkOrdersResult,
   WorkRegisterCitation,
   WorkRegisterCiteParams,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
   WorkRegisterReadParams,
   WorkRegisterReadback,
   WorkWaitStatusPage,
@@ -1181,6 +1183,10 @@ export interface RpcMethodContracts {
   "workgraph/register/cite": {
     params: WorkRegisterCiteParams;
     result: (WorkRegisterCitation) & Record<string, unknown>;
+  };
+  "workgraph/register/input": {
+    params: WorkRegisterInputParams;
+    result: (WorkRegisterOutcome) & Record<string, unknown>;
   };
 }
 

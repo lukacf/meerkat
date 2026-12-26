@@ -2,7 +2,7 @@ import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../ConsoleApp";
-import { createHttpConsoleTransport, type MetaConsoleTransport } from "./headless";
+import { createHttpConsoleTransport, type ConsoleCapabilities, type MetaConsoleTransport } from "./headless";
 import type { ConsoleAccessConfig, ConsoleFrame, ConsoleTimelineAccepted } from "../types";
 import { createConsoleSendAttempt, beginConsoleSendAttempt } from "../../../packages/console-core/src/send-attempt";
 import { consoleSendStorageKey, saveConsoleSendAttempts } from "./send-attempt-storage";
@@ -660,13 +660,13 @@ describe("stock durable queue integration", () => {
 
   it("cannot dispatch after an in-flight capability check outlives the console", async () => {
     const send = vi.fn(async input => ({ interaction_id: "unexpected", identity: input.identity }));
-    const fake = transport(send); let finish!: (value: never) => void;
-    fake.capabilities = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+    const fake = transport(send); let finish!: (value: ConsoleCapabilities) => void;
+    fake.capabilities = vi.fn(() => new Promise<ConsoleCapabilities>(resolve => { finish = resolve; }));
     const view = render(<ConsoleApp baseUrl="" transport={fake} storageNamespace="scope" />);
     await compose("waiting for capability");
     await waitFor(() => expect(fake.capabilities).toHaveBeenCalled());
     view.unmount();
-    await act(async () => { finish({ version: "test", methods: ["meta/console/send"] } as never); });
+    await act(async () => { finish({ version: "test", methods: ["meta/console/send"] }); });
     expect(send).not.toHaveBeenCalled();
   });
 

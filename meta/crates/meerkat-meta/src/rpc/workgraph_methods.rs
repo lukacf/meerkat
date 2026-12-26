@@ -1075,6 +1075,15 @@ async fn item_withheld(
         Err(WorkGraphError::NotFound { .. }) => return Ok(false),
         Err(error) => return Err(workgraph_error_to_rpc(error)),
     };
+    item_view_withheld(view, admission, &item).await
+}
+
+/// Judge the same item and targets that the caller would disclose.
+pub(crate) async fn item_view_withheld(
+    view: &crate::access::AccessView,
+    admission: &WorkGraphAdmission,
+    item: &meerkat::WorkItemView,
+) -> Result<bool, JsonRpcError> {
     let answer = serde_json::json!({ "item": item });
     let audience = WorkgraphReadAudience {
         view,
@@ -1794,6 +1803,10 @@ async fn workgraph_write_answer(
         }
         "meta/workgraph/claim" => {
             let mut object = object;
+            let decider = requested_decider(surface, &mut object)?;
+            if decider.is_some() {
+                reject_non_default_namespace(service, &object)?;
+            }
             // On the console a claim is owned by its caller: the owner comes
             // from the connection, and an owner that names anyone else is
             // refused.
@@ -1802,7 +1815,10 @@ async fn workgraph_write_answer(
                 ..
             } = surface
             {
-                let owner = console_claim_owner(authenticated_principal, object.get("owner"))?;
+                let owner = match decider {
+                    Some(person) => serde_json::json!({"key": person.decision_owner()?}),
+                    None => console_claim_owner(authenticated_principal, object.get("owner"))?,
+                };
                 object.insert("owner".to_string(), owner);
             }
             // The wire contract writes owner flat ({kind, id, display_name?});
@@ -1833,6 +1849,12 @@ async fn workgraph_write_answer(
                 &request.id,
             )
             .await?;
+            if let Some(person) = decider {
+                person.recheck(method, params)?;
+                if !crate::console_work_grants::can_claim(person, mob_id.as_str(), &request.id) {
+                    return Err(decider_claim_denied());
+                }
+            }
             let item = service
                 .claim(request)
                 .await
@@ -1840,6 +1862,11 @@ async fn workgraph_write_answer(
             Ok(item_answer(service, item).await)
         }
         "meta/workgraph/release" => {
+            let mut object = object;
+            let decider = requested_decider(surface, &mut object)?;
+            if decider.is_some() {
+                reject_non_default_namespace(service, &object)?;
+            }
             let request: ReleaseWorkItemRequest = parse_request(object)?;
             // On the console the claim's owner releases it; an access admin
             // releases anyone's, as a break-glass release the work graph
@@ -1855,6 +1882,7 @@ async fn workgraph_write_answer(
                         service,
                         admission,
                         authenticated_principal,
+                        decider,
                         access,
                         &request,
                         params,
@@ -2573,6 +2601,43 @@ async fn workgraph_write_answer(
     }
 }
 
+/// A decision seat belongs to the signed-in issuer and subject. Only
+/// explicit requests switch owner keys. Audience checks still use the
+/// policy principal on the original connection.
+fn requested_decider<'a>(
+    surface: WorkgraphSurface<'a>,
+    object: &mut Map<String, Value>,
+) -> Result<Option<&'a crate::http_console::ConsoleApprovalDecider>, JsonRpcError> {
+    match object.remove("as_decider") {
+        None | Some(Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err(invalid_params("as_decider must be boolean")),
+    }
+    if object.contains_key("owner") {
+        return Err(invalid_params("omit owner when claiming as a decider"));
+    }
+    match surface {
+        WorkgraphSurface::Console {
+            person: Some(person),
+            ..
+        } => Ok(Some(person)),
+        WorkgraphSurface::Console { .. } => {
+            Err(crate::http_console::person_authentication_required_error())
+        }
+        WorkgraphSurface::HostStdin => Err(invalid_params(
+            "as_decider requires a signed-in Console user",
+        )),
+    }
+}
+
+fn decider_claim_denied() -> JsonRpcError {
+    JsonRpcError {
+        code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+        message: "The signed-in person cannot change this decision claim".into(),
+        data: Some(serde_json::json!({"kind": "access_denied"})),
+    }
+}
+
 /// The owner of a console claim: the caller the connection names. An open
 /// console's caller without a token owns nothing
 /// (`person_authentication_required`), and an `owner` param that names
@@ -2621,6 +2686,7 @@ async fn console_release_admin(
     service: &WorkGraphService,
     admission: &WorkGraphAdmission,
     authenticated_principal: Option<&str>,
+    decider: Option<&crate::http_console::ConsoleApprovalDecider>,
     access: Option<&crate::access::AccessView>,
     request: &ReleaseWorkItemRequest,
     params: &Value,
@@ -2656,6 +2722,17 @@ async fn console_release_admin(
         params,
     ) {
         return Err(error);
+    }
+    // The qualified holder may relinquish the lease even if the work
+    // grant has since ended. Never fall through to an admin release.
+    if let Some(person) = decider {
+        person.recheck("meta/workgraph/release", params)?;
+        let owner = person.decision_owner()?;
+        return if item.claim.as_ref().map(|claim| &claim.owner.key) == Some(&owner) {
+            Ok(None)
+        } else {
+            Err(decider_claim_denied())
+        };
     }
     if item.claim.as_ref().map(|claim| &claim.owner.key) == Some(&caller) {
         return Ok(None);
@@ -2709,6 +2786,33 @@ mod tests {
     use meerkat::WorkAttentionStatus;
 
     use super::*;
+
+    #[test]
+    fn decision_claim_requires_a_person_and_never_uses_a_supplied_owner() {
+        let console = WorkgraphSurface::Console {
+            authenticated_principal: Some("ordinary"),
+            person: None,
+            access: None,
+        };
+        let mut object = Map::new();
+        assert!(matches!(requested_decider(console, &mut object), Ok(None)));
+        object.insert("as_decider".into(), Value::Bool(false));
+        assert!(matches!(requested_decider(console, &mut object), Ok(None)));
+        for value in [
+            Value::Null,
+            Value::from("true"),
+            Value::from(1),
+            Value::Bool(true),
+        ] {
+            object.insert("as_decider".into(), value);
+            assert!(requested_decider(console, &mut object).is_err());
+        }
+        object.insert("as_decider".into(), Value::Bool(true));
+        assert!(requested_decider(WorkgraphSurface::HostStdin, &mut object).is_err());
+        object.insert("as_decider".into(), Value::Bool(true));
+        object.insert("owner".into(), serde_json::json!({"id":"ordinary"}));
+        assert!(matches!(requested_decider(console, &mut object), Err(e) if e.code == -32602));
+    }
 
     /// A member's row that cannot be read while a request's target is judged
     /// is answered to a console caller whose view does not show the member

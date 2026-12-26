@@ -777,6 +777,7 @@ pub use wire::{
     WorkRegisterCitation,
     WorkRegisterCiteParams,
     WorkRegisterErrorData,
+    WorkRegisterInputParams,
     WorkRegisterReadParams,
     WorkRegisterRefusalNotOnWire,
 };

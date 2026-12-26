@@ -601,13 +601,14 @@ import type {
   WorkOrderIdParams,
   WorkOrderRead,
   WorkOrdersResult,
-  WorkRegisterReadParams,
   WorkRegisterCitation,
   WorkRegisterCiteParams,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
   WorkRegisterReadback,
 } from "./types.js";
 import { parseWorkOrder, parseWorkOrdersResult } from "./work-orders.js";
-import { parseWorkRegisterCitation, parseWorkRegisterReadback } from "./work-register.js";
+import { WorkRegisterClient, type WorkRegisterTransport } from "./work-register-client.js";
 import {
   parseAttentionListResult,
   parseGoalStatusResult,
@@ -1330,6 +1331,17 @@ export class MeerkatClient {
   // silent-never-registers failure programmatically distinguishable instead of
   // being swallowed by a best-effort `.catch(() => {})`.
   private toolRegistrationErrors = new Map<string, MeerkatError>();
+
+  readonly #registerClient = new WorkRegisterClient((method, params) => this.request(method, params));
+
+  /**
+   * Use a host-authenticated RPC transport for register calls only. The
+   * caller owns the connection. This factory never starts a subprocess.
+   * Stock stdio connections cannot submit register inputs.
+   */
+  static forWorkRegister(request: WorkRegisterTransport): WorkRegisterClient {
+    return new WorkRegisterClient(request);
+  }
 
   constructor(rkatPath = "rkat-rpc") {
     this.rkatPath = rkatPath;
@@ -3286,10 +3298,10 @@ export class MeerkatClient {
    * is sent. The readback is the whole of what stands: the responsibility
    * with its parties, the role the reader has (`reader_role`), what was
    * delegated, every operative ruling with its exceptions, every superseded
-   * ruling with the one that replaced it, and the proposals.
+   * ruling with the one that replaced it, the lapsed, revoked, spent and
+   * deleted rulings, and the proposals.
    *
-   * The RPC makes both register reads for the party the HOST
-   * bound on the server; no request names the party. It is served where a
+   * The server binds the caller for all register calls. It is served where a
    * host binds one: a plain `rkat-rpc` binds none and refuses
    * `actor_required`. A responsibility the party takes no part in is refused
    * `responsibility_not_found`, exactly as one that does not exist.
@@ -3305,31 +3317,26 @@ export class MeerkatClient {
   async readWorkGraphRegister(
     target: { responsibilityId: string } | { workId: string },
   ): Promise<WorkRegisterReadback> {
-    const named = (target ?? {}) as { responsibilityId?: string | null; workId?: string | null };
-    const responsibilityId = named.responsibilityId ?? undefined;
-    const workId = named.workId ?? undefined;
-    if ((responsibilityId === undefined) === (workId === undefined)) {
-      throw new MeerkatError(
-        "INVALID_ARGS",
-        "readWorkGraphRegister needs exactly one of target.responsibilityId and target.workId",
-      );
-    }
-    const params: WorkRegisterReadParams =
-      responsibilityId !== undefined
-        ? { responsibility_id: responsibilityId }
-        : { work_id: workId as string };
-    const result = await this.request("workgraph/register/read", params);
-    return parseWorkRegisterReadback(result);
+    return this.#registerClient.readWorkGraphRegister(target);
+  }
+
+  /**
+   * Submit one keyed input as the party the host bound. Use
+   * {@link MeerkatClient.forWorkRegister} with a participant connection.
+   * Plain stdio refuses writes with `actor_required`. Use the responsibility
+   * version from a fresh read for every step except opening a responsibility.
+   * Retrying the same input with the same key returns its original receipt
+   * while the caller can still read it. Reusing a key for a different input
+   * returns a conflict and the step that owns the key. No retry is automatic.
+   * {@link workRegisterRefusal} reads a refusal from the thrown MeerkatError.
+   */
+  async submitWorkGraphRegisterInput(params: WorkRegisterInputParams): Promise<WorkRegisterOutcome> {
+    return this.#registerClient.submitWorkGraphRegisterInput(params);
   }
 
   /** Recheck a pinned decision with the host's current source. This grants no permission. */
   async citeWorkGraphInstruction(target: WorkRegisterCiteParams): Promise<WorkRegisterCitation> {
-    const { responsibility_id, proposal_id, ruling_id, work_id, topic, namespace, key } = target;
-    const params: WorkRegisterCiteParams = {
-      responsibility_id, proposal_id, ruling_id, work_id, topic, namespace, key,
-    };
-    const result = await this.request("workgraph/register/cite", params);
-    return parseWorkRegisterCitation(result, params);
+    return this.#registerClient.citeWorkGraphInstruction(target);
   }
 
   async subscribeSessionEvents(sessionId: string): Promise<EventSubscription<AgentEventEnvelope>> {

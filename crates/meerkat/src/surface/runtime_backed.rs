@@ -1,3 +1,4 @@
+use super::fresh_instruction_input;
 use std::sync::{Arc, OnceLock};
 
 use meerkat_core::lifecycle::core_executor::{
@@ -1708,29 +1709,6 @@ enum InstructionLookup {
 type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<InstructionLookup>
     + Send
     + Sync;
-
-fn fresh_instruction_input(
-    first: Option<meerkat_core::lifecycle::RunFirstDispatch>,
-    primitive: &RunPrimitive,
-) -> Option<&meerkat_core::lifecycle::InputId> {
-    use meerkat_core::lifecycle::run_primitive::{RunApplyBoundary, RuntimeExecutionKind};
-    let [input] = primitive.contributing_input_ids() else {
-        return None;
-    };
-    if primitive.apply_boundary() != RunApplyBoundary::RunStart
-        || super::WorkGraphAttentionTurnDispatch::of(first, primitive)
-            != super::WorkGraphAttentionTurnDispatch::First
-        || matches!(
-            primitive
-                .turn_metadata()
-                .and_then(|metadata| metadata.execution_kind),
-            Some(RuntimeExecutionKind::ResumePending)
-        )
-    {
-        return None;
-    }
-    Some(input)
-}
 
 impl InstructionLookup {
     async fn attach_current(&self, session: &SessionId, request: &mut StartTurnRequest) {

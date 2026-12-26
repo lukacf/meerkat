@@ -97,7 +97,7 @@ export {
   writeSidebarStringSet,
 };
 
-export type NavKind = "topology" | "timeline" | "gating" | "roster" | "routing" | "logs" | "health" | "access" | "memory" | "workgraph" | "workorders" | "files" | "schedules";
+export type NavKind = "topology" | "timeline" | "gating" | "decisions" | "roster" | "routing" | "logs" | "health" | "access" | "memory" | "workgraph" | "workorders" | "files" | "schedules";
 
 /** The roster's row density: the Display setting (B21). */
 export type SidebarDensity = "comfortable" | "compact";
@@ -208,12 +208,13 @@ interface SidebarProps {
 ///
 /// Embedders can drop the query string into the iframe URL without
 /// touching the React tree. Reads once on mount; reload to change.
-export const ALL_NAV: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "files", "schedules"];
+export const ALL_NAV: NavKind[] = ["topology", "timeline", "gating", "decisions", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "files", "schedules"];
 /** Each nav kind's label: the nav button's accessible name, and the pane menu's. */
 export const NAV_LABEL: Record<NavKind, string> = {
   topology: "Topology",
   timeline: "Today",
   gating: "Approvals",
+  decisions: "Decision Ledger",
   roster: "Roster",
   routing: "Routing",
   logs: "Logs",
@@ -230,6 +231,7 @@ export const NAV_ICON: Record<NavKind, string> = {
   topology: "i-topology",
   timeline: "i-today",
   gating: "i-approvals",
+  decisions: "i-decisions",
   roster: "i-roster",
   routing: "i-routing",
   logs: "i-logs",

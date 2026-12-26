@@ -1706,15 +1706,19 @@ export type {
   WorkOrdersResult,
 } from "./generated/types.js";
 
-// Generated register wire types for history and citation.
-// The hand-written readers that check them are
-// in `./work-register.ts`.
+// Generated register wire types for keyed inputs, history and citation.
+// Checked by work-register.ts and work-register-input.ts.
 export type {
   WireWorkRegisterRefusal,
   WorkActorRecord,
   WorkActorSource,
+  WorkAdmission,
   WorkDeciderBinding,
+  WorkDecisionAuthority,
   WorkDecisionGrant,
+  WorkDecisionIdentity,
+  WorkDecisionSubject,
+  WorkDecisionTerms,
   WorkDelegationRead,
   WorkGrantSource,
   WorkParticipant,
@@ -1723,6 +1727,11 @@ export type {
   WorkProposalAnswer,
   WorkProposalState,
   WorkRegisterErrorData,
+  WorkRegisterInput,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
+  WorkRegisterReceipt,
+  WorkRegisterStep,
   WorkRegisterReadParams,
   WorkRegisterCitation,
   WorkRegisterCiteParams,
@@ -1735,6 +1744,8 @@ export type {
   WorkRuling,
   WorkRulingException,
   WorkRulingRead,
+  WorkRulingRevocation,
+  WorkRulingSpend,
   WorkRulingState,
   WorkVerdict,
 } from "./generated/types.js";

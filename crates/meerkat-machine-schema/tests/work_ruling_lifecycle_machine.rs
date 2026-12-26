@@ -16,7 +16,7 @@ use meerkat_machine_schema::catalog::dsl::work_ruling_lifecycle::{
     WorkRulingLifecycleEffect, WorkRulingLifecycleInput, WorkRulingLifecycleInvalid,
     WorkRulingLifecycleMachineAuthority, WorkRulingLifecycleMachineMutator,
     WorkRulingLifecycleMachineState, WorkRulingLifecyclePhase, WorkRulingLifecycleRefusal,
-    WorkRulingReplaced,
+    WorkRulingReplaced, WorkRulingWithdrawal as Action,
 };
 
 type Authority = WorkRulingLifecycleMachineAuthority;
@@ -30,11 +30,14 @@ type Relation = WorkRulingActorRelation;
 type Replaced = WorkRulingReplaced;
 type Grant = WorkRulingGrantAnswer;
 
-const PHASES: [Phase; 4] = [
+const PHASES: [Phase; 7] = [
     Phase::Absent,
     Phase::Proposed,
     Phase::Ruled,
     Phase::Superseded,
+    Phase::Revoked,
+    Phase::Spent,
+    Phase::Deleted,
 ];
 const RELATIONS: [Relation; 6] = [
     Relation::Unbound,
@@ -313,7 +316,14 @@ fn a_party_that_takes_part_proposes_and_answers_and_an_answer_decides_nothing() 
             Answer::Refused(Refusal::ProposalNotFound)
         );
         // A proposal creates its record: it is no input of an existing one.
-        for phase in [Phase::Proposed, Phase::Ruled, Phase::Superseded] {
+        for phase in [
+            Phase::Proposed,
+            Phase::Ruled,
+            Phase::Superseded,
+            Phase::Revoked,
+            Phase::Spent,
+            Phase::Deleted,
+        ] {
             let mut record = at(phase);
             assert_eq!(
                 ask(&mut record, propose(actor)),
@@ -322,7 +332,13 @@ fn a_party_that_takes_part_proposes_and_answers_and_an_answer_decides_nothing() 
             assert_eq!(record.state().lifecycle_phase, phase);
         }
         // A proposal that was ruled on takes no answer.
-        for phase in [Phase::Ruled, Phase::Superseded] {
+        for phase in [
+            Phase::Ruled,
+            Phase::Superseded,
+            Phase::Revoked,
+            Phase::Spent,
+            Phase::Deleted,
+        ] {
             let mut record = at(phase);
             assert_eq!(
                 ask(&mut record, answer(actor)),
@@ -384,7 +400,13 @@ fn only_the_decider_rules_within_its_scope_on_the_hosts_grant() {
         ask(&mut Authority::new(), rule(Relation::Decider)),
         Answer::Refused(Refusal::ProposalNotFound)
     );
-    for phase in [Phase::Ruled, Phase::Superseded] {
+    for phase in [
+        Phase::Ruled,
+        Phase::Superseded,
+        Phase::Revoked,
+        Phase::Spent,
+        Phase::Deleted,
+    ] {
         assert_eq!(
             ask(&mut at(phase), rule(Relation::Decider)),
             Answer::Refused(Refusal::ProposalNotOpen)
@@ -628,6 +650,24 @@ fn every_input() -> Vec<Input> {
                     responsibility_version,
                 });
                 for scope_within_binding in BOOLS {
+                    for original_decider in BOOLS {
+                        for action in [Action::Revoke, Action::Spend, Action::Delete] {
+                            for spendable in BOOLS {
+                                for grant in GRANTS {
+                                    inputs.push(Input::Withdraw {
+                                        actor,
+                                        expected_version,
+                                        responsibility_version,
+                                        original_decider,
+                                        scope_within_binding,
+                                        action,
+                                        spendable,
+                                        grant,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     for exceptions_within in BOOLS {
                         for replaces in REPLACED {
                             for replacement_covers in BOOLS {
@@ -709,7 +749,11 @@ fn expected(state: &State, input: &Input) -> Answer {
             match phase {
                 Phase::Absent => Answer::Refused(Refusal::ProposalNotFound),
                 Phase::Proposed => Answer::Answered,
-                Phase::Ruled | Phase::Superseded => Answer::Refused(Refusal::ProposalNotOpen),
+                Phase::Ruled
+                | Phase::Superseded
+                | Phase::Revoked
+                | Phase::Spent
+                | Phase::Deleted => Answer::Refused(Refusal::ProposalNotOpen),
             }
         }
         Input::Rule {
@@ -736,7 +780,11 @@ fn expected(state: &State, input: &Input) -> Answer {
             }
             match phase {
                 Phase::Absent => return Answer::Refused(Refusal::ProposalNotFound),
-                Phase::Ruled | Phase::Superseded => {
+                Phase::Ruled
+                | Phase::Superseded
+                | Phase::Revoked
+                | Phase::Spent
+                | Phase::Deleted => {
                     return Answer::Refused(Refusal::ProposalNotOpen);
                 }
                 Phase::Proposed => {}
@@ -764,6 +812,52 @@ fn expected(state: &State, input: &Input) -> Answer {
                 Grant::Granted => Answer::Moved(Phase::Ruled, replaces == Replaced::Operative),
             }
         }
+        Input::Withdraw {
+            actor,
+            expected_version,
+            responsibility_version,
+            original_decider,
+            scope_within_binding,
+            action,
+            spendable,
+            grant,
+        } => {
+            if NOT_DECIDERS.contains(&actor) {
+                return Answer::Refused(Refusal::NotTheDecider);
+            }
+            if let Some(refused) =
+                party_and_version(actor, expected_version, responsibility_version)
+            {
+                return refused;
+            }
+            if matches!(phase, Phase::Absent | Phase::Proposed | Phase::Deleted) {
+                return Answer::Refused(Refusal::RulingNotOperative);
+            }
+            if !original_decider {
+                return Answer::Refused(Refusal::NotTheDecider);
+            }
+            if !scope_within_binding {
+                return Answer::Refused(Refusal::OutsideDeciderScope);
+            }
+            if (phase != Phase::Ruled && action != Action::Delete)
+                || (action == Action::Spend && !spendable)
+            {
+                return Answer::Refused(Refusal::RulingNotOperative);
+            }
+            match grant {
+                Grant::NotAsked => Answer::Facts(WorkRulingFactsNeeded::DecisionGrant),
+                Grant::NotGranted => Answer::Refused(Refusal::AuthorityNotLive),
+                Grant::NotKnown => Answer::Refused(Refusal::AuthorityNotKnown),
+                Grant::Granted => Answer::Moved(
+                    match action {
+                        Action::Revoke => Phase::Revoked,
+                        Action::Spend => Phase::Spent,
+                        Action::Delete => Phase::Deleted,
+                    },
+                    false,
+                ),
+            }
+        }
         Input::Supersede {
             of_this_responsibility,
         } => {
@@ -779,10 +873,13 @@ fn expected(state: &State, input: &Input) -> Answer {
 #[test]
 fn every_input_in_every_phase_is_total_and_only_moves_where_intended() {
     let states = admitted_states();
-    // Absent and proposed replaced nothing; ruled and superseded may have.
-    assert_eq!(states.len(), 6);
+    // Absent and proposed replaced nothing; any ruled record may have.
+    assert_eq!(states.len(), 12);
     let inputs = every_input();
-    assert_eq!(inputs.len(), 6 * 9 * (2 + 1 + 2 * 2 * 3 * 2 * 2 * 4) + 2);
+    assert_eq!(
+        inputs.len(),
+        6 * 9 * (2 + 1 + 2 * 2 * 3 * 2 * 2 * 4 + 2 * 2 * 3 * 2 * 4) + 2
+    );
     let mut moves = 0_usize;
     for state in &states {
         for input in &inputs {
@@ -803,13 +900,19 @@ fn every_input_in_every_phase_is_total_and_only_moves_where_intended() {
                         state.replaced_another
                     };
                     assert_eq!(after.replaced_another, expected_replaced);
-                    // Forward only: absent, proposed, ruled, superseded.
-                    let order = |phase: Phase| PHASES.iter().position(|p| *p == phase);
-                    assert_eq!(
-                        order(to),
-                        order(state.lifecycle_phase).map(|at| at + 1),
-                        "one step forward"
-                    );
+                    assert!(matches!(
+                        (state.lifecycle_phase, to),
+                        (Phase::Absent, Phase::Proposed)
+                            | (Phase::Proposed, Phase::Ruled)
+                            | (
+                                Phase::Ruled,
+                                Phase::Superseded | Phase::Revoked | Phase::Spent
+                            )
+                            | (
+                                Phase::Ruled | Phase::Superseded | Phase::Revoked | Phase::Spent,
+                                Phase::Deleted
+                            )
+                    ));
                 }
                 Answer::Answered | Answer::Refused(_) | Answer::Invalid(_) | Answer::Facts(_) => {
                     assert_eq!(after, state, "nothing moved: {input:?}");
@@ -822,5 +925,9 @@ fn every_input_in_every_phase_is_total_and_only_moves_where_intended() {
     // Absent: 4 parties x 3 equal versions x work under = 12 proposals.
     // Proposed: 3 equal versions x (first: 2 values of the unused fact,
     // replacing: 1) = 9 rulings. Ruled, twice (it replaced or not): 1.
-    assert_eq!(moves, 12 + 9 + 2);
+    // Each ruled state also admits 3 equal versions x (2 revocations
+    // independent of spendability + 1 eligible spend).
+    // All 8 ruled, undeleted states allow deletion at 3 equal versions
+    // regardless of the spendable flag.
+    assert_eq!(moves, 12 + 9 + 2 + 2 * 3 * 3 + 8 * 3 * 2);
 }

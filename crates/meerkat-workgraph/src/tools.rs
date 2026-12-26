@@ -40,8 +40,9 @@ pub use orders::{
 };
 pub use register::{
     WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,
-    WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs, WorkRegisterProposeArgs,
-    WorkRegisterReadArgs, WorkRegisterRuleArgs, WorkRegisterSuccessionArgs,
+    WorkRegisterDeleteArgs, WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs,
+    WorkRegisterProposeArgs, WorkRegisterReadArgs, WorkRegisterRevokeArgs, WorkRegisterRuleArgs,
+    WorkRegisterSourceProposalArgs, WorkRegisterSpendArgs, WorkRegisterSuccessionArgs,
     WorkRegisterTakeOverArgs, WorkRegisterToolContract, WorkRegisterToolError,
     WorkRegisterWriteAnswer, handle_work_register_tools_call, work_register_tool_names,
     work_register_tools_list,

@@ -121,6 +121,9 @@
           {"name": "workgraph_register_take_over", "title": "workgraph_register_take_over", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_register_succession", "title": "workgraph_register_succession", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_register_read", "title": "workgraph_register_read", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_revoke", "title": "workgraph_register_revoke", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_spend", "title": "workgraph_register_spend", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_delete", "title": "workgraph_register_delete", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_wait", "title": "workgraph_wait", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_wait_status", "title": "workgraph_wait_status", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_unblock", "title": "workgraph_unblock", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}

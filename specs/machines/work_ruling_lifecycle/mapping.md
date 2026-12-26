@@ -8,12 +8,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `WorkRulingLifecycleMachine`
 
 ### Code Anchors
-- `work_ruling_lifecycle` (machine `WorkRulingLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_ruling_lifecycle.rs` — WorkRulingLifecycleMachine owns one proposal of the responsibility register and the ruling on it: who may propose and answer (every party that takes part), who may rule (the decider the host bound, and nobody else), at which version of the responsibility and in which phase; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative and covered, and the host's answer about the decider's grant, asked last and by name; and that a replaced ruling moves to superseded and stays in the register. Every input carries what the shell read as raw facts
+- `work_ruling_lifecycle` (machine `WorkRulingLifecycleMachine`): `crates/meerkat-workgraph/src/machines/work_ruling_lifecycle.rs` — WorkRulingLifecycleMachine owns one proposal of the responsibility register and the ruling on it: who may propose and answer (every party that takes part), who may rule (the decider the host bound, and nobody else), at which version of the responsibility and in which phase; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative and covered, and the host's answer about the decider's grant, asked last and by name; and that a replaced ruling moves to superseded and stays in the register. The original decider, still bound and granted at the version named, may revoke, spend an eligible approval or soft-delete a record while preserving every earlier step. Every input carries what the shell read as raw facts
 
 ### Scenarios
 - `work_ruling_propose_and_answer` — work_ruling_lifecycle_machine.rs::a_party_that_takes_part_proposes_and_answers_and_an_answer_decides_nothing lets the responsible party, the decider, a consulted and an informed participant propose and answer at the responsibility's version; refuses an unbound service, a party that takes no part (as if there were no responsibility) and another version, in that order and in every phase; refuses a proposal about work that is not under the responsibility; answers a proposal on an existing record as no input; refuses an answer where no proposal stands and where it was ruled on; and leaves the proposal as it is at every answer
 - `work_ruling_rule` — work_ruling_lifecycle_machine.rs::only_the_decider_rules_within_its_scope_on_the_hosts_grant refuses the responsible party and a consulted or an informed participant as not the decider in every phase and whatever the other facts are, before the version, the proposal and the host; then refuses another version, a missing proposal and one that was ruled on; then a proposal outside the decider's bound scope, an exception about work the proposal does not affect, a replaced ruling that is not operative and one the proposal does not cover in scope and affected work (replacement_too_narrow), in that order; asks for the host's grant by name only when all of that holds and a host answers; refuses on no host, on a grant not given and on a grant not known; and moves a proposal to ruled only on a grant given, recording whether the ruling replaced another; every_input_in_every_phase_is_total_and_only_moves_where_intended checks the same for every input in every admitted state
 - `work_ruling_supersede` — work_ruling_lifecycle_machine.rs::a_replaced_ruling_moves_to_superseded_and_nowhere_else moves an operative ruling of the same responsibility to superseded, keeping what the record holds; refuses the replacement of a record that is absent, only proposed, already superseded or of another responsibility as a ruling that is not operative; and a superseded record takes no proposal, no answer and no ruling
+- `work_ruling_withdraw` — work_ruling_lifecycle_machine.rs::every_input_in_every_phase_is_total_and_only_moves_where_intended checks original and current decider, version, scope, eligibility and grant in every phase. Revocation and spend require an operative ruling. Soft deletion retains each earlier outcome and cannot be undone
 
 ### Transitions
 - `ProposeUnboundAbsent`
@@ -28,6 +29,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ProposeUnboundSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeUnboundDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
 - `ProposeNoPartAbsent`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
@@ -38,6 +48,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `ProposeNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeNoPartDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `ProposeStaleAbsent`
@@ -52,6 +71,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ProposeStaleSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeStaleDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
 - `ProposeOnExistingProposed`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
@@ -59,6 +87,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `ProposeOnExistingSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `ProposeOnExistingDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `ProposeWorkNotUnder`
@@ -79,6 +116,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AnswerUnboundSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerUnboundDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
 - `AnswerNoPartAbsent`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
@@ -89,6 +135,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `AnswerNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNoPartDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `AnswerStaleAbsent`
@@ -103,6 +158,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AnswerStaleSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerStaleDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
 - `AnswerNoProposal`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
@@ -110,6 +174,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `AnswerNotOpenSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNotOpenRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNotOpenSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_propose_and_answer`
+- `AnswerNotOpenDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `Answer`
@@ -127,6 +200,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RuleUnboundSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
+- `RuleUnboundRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleUnboundSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleUnboundDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
 - `RuleNoPartAbsent`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
@@ -137,6 +219,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
 - `RuleNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNoPartDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
 - `RuleNotDeciderAbsent`
@@ -151,6 +242,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RuleNotDeciderSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
+- `RuleNotDeciderRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotDeciderDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
 - `RuleStaleAbsent`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
@@ -163,6 +263,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RuleStaleSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
+- `RuleStaleRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleStaleDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
 - `RuleNoProposal`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
@@ -170,6 +279,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
 - `RuleNotOpenSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotOpenRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotOpenSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_rule`
+- `RuleNotOpenDeleted`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_rule`
 - `RuleOutsideScope`
@@ -211,17 +329,200 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `SupersedeNotOperativeSuperseded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_supersede`
+- `SupersedeNotOperativeRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `SupersedeNotOperativeSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
+- `SupersedeNotOperativeDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_supersede`
 - `SupersedeOfAnotherResponsibility`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_supersede`
 - `Supersede`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_supersede`
+- `WithdrawUnboundAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawUnboundDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNoPartDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotDeciderDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawStaleDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotOperativeAbsent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotOperativeProposed`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotOperativeDeleted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawAnotherDecidersRulingRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawAnotherDecidersRulingSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawAnotherDecidersRulingRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawAnotherDecidersRulingSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawOutsideScopeRuled`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawOutsideScopeSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawOutsideScopeRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawOutsideScopeSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawHistoricalSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawHistoricalRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawHistoricalSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `SpendUnavailable`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNeedsGrant`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNeedsGrantSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNeedsGrantRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNeedsGrantSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawNotGranted`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNotGrantedSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNotGrantedRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteNotGrantedSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `WithdrawGrantNotKnown`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteGrantNotKnownSuperseded`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteGrantNotKnownRevoked`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `DeleteGrantNotKnownSpent`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `Revoke`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `Spend`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
+- `Delete`
+  - anchors: `work_ruling_lifecycle`
+  - scenarios: `work_ruling_withdraw`
 
 ### Effects
 - `RulingMoved`
   - anchors: `work_ruling_lifecycle`
-  - scenarios: `work_ruling_propose_and_answer`
+  - scenarios: `work_ruling_propose_and_answer`, `work_ruling_withdraw`
 - `AnswerRecorded`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
@@ -230,13 +531,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `work_ruling_rule`
 - `InputRefused`
   - anchors: `work_ruling_lifecycle`
-  - scenarios: `work_ruling_propose_and_answer`
+  - scenarios: `work_ruling_propose_and_answer`, `work_ruling_withdraw`
 - `InputInvalid`
   - anchors: `work_ruling_lifecycle`
   - scenarios: `work_ruling_propose_and_answer`
 - `FactsRequired`
   - anchors: `work_ruling_lifecycle`
-  - scenarios: `work_ruling_rule`
+  - scenarios: `work_ruling_rule`, `work_ruling_withdraw`
 
 ### Invariants
 - `only_a_ruling_replaces`

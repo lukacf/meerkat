@@ -76,6 +76,7 @@ export type MetaDockTarget =
   | IdentityInspectTarget
   | RoutingPanelTarget
   | GatingPanelTarget
+  | DecisionLedgerPanelTarget
   | TopologyPanelTarget
   | HealthPanelTarget
   | TimelinePanelTarget
@@ -185,6 +186,10 @@ export interface WorkOrdersPanelTarget extends ConsoleDockTarget {
   kind: "workorders";
 }
 
+export interface DecisionLedgerPanelTarget extends ConsoleDockTarget {
+  kind: "decisions";
+}
+
 export interface FilesPanelTarget extends ConsoleDockTarget {
   kind: "files";
 }
@@ -265,13 +270,15 @@ export function buildInspectTarget(agent: ConsoleAgent): IdentityInspectTarget {
 }
 
 export type ControlTargetKind =
-  | "routing" | "gating" | "topology" | "health"
+  | "routing" | "gating" | "decisions" | "topology" | "health"
   | "timeline" | "roster" | "gates" | "logs" | "access" | "memory" | "workgraph" | "workorders" | "files" | "schedules";
 
 export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
   switch (kind) {
     case "routing":
       return { id: "routing", kind, title: "Routing", subtitle: "Routes and delivery history", iconName: "i-swap" };
+    case "decisions":
+      return { id: "decisions", kind, title: "Decision Ledger", subtitle: "Rulings and their effects on work", iconName: "i-decisions" };
     case "gating":
       return { id: "gating", kind, title: "Approvals", subtitle: "Pending approvals, audit, and policies", iconName: "i-bolt" };
     case "topology":

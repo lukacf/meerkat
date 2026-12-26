@@ -52,15 +52,14 @@ type ScheduleHostInputs = (
 /// WorkGraph wiring from a durable attach: the realm-scoped service, the
 /// tool-plane admission slot the bootstrap spec must register, the state
 /// dir for the cross-process admission sidecar (the store file is shareable
-/// across processes), the launch pursuit, and the register store of that graph
-/// (the launch hands it on only where its host asked for the register's
-/// member tools).
+/// across processes), the launch pursuit, and the pair of stores from
+/// which an authoritative gateway may take its register.
 type WorkGraphParts = (
     meerkat::WorkGraphService,
     meerkat_meta::workgraph_admission::WorkGraphAdmissionSlot,
     PathBuf,
     meerkat_mob::WorkGraphPursuit,
-    Arc<dyn meerkat::WorkRegisterStore>,
+    meerkat_meta::workgraph_wiring::WorkGraphStores,
 );
 
 /// The launch's pursuit of WorkGraph work over `service`, the launch's
@@ -1260,7 +1259,7 @@ fn build_persistent_session_service(
                         admission_slot,
                         workgraph_state_dir,
                         pursuit,
-                        stores.register(),
+                        stores,
                     )),
                     meerkat_meta::storage_health::StorageSlotSummary::persistent(
                         "workgraph",
@@ -3890,6 +3889,31 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         work_register_tools,
         params.work_order_exchange_toml.as_deref(),
     );
+    // A resumed process retains its grant declarations. Revoking, adding
+    // or replacing a declaration must never select the previous process.
+    // This affects only registry selection, never the mob id or graph.
+    let resume_key = match std::env::var_os("META_CONSOLE_WORK_GRANTS") {
+        Some(rows) => {
+            let mut digest = Sha256::new();
+            digest.update(resume_key.as_bytes());
+            digest.update(b"\nconsole-work-grants\n");
+            digest.update(rows.as_encoded_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        None => resume_key,
+    };
+    // A changed witness location must be checked at startup. Reusing the
+    // old gateway would continue serving under its earlier writer claim.
+    let resume_key = match std::env::var_os("META_WORK_REGISTER_WITNESS_DIR") {
+        Some(directory) if persistent_sessions => {
+            let mut digest = Sha256::new();
+            digest.update(resume_key.as_bytes());
+            digest.update(b"\nwork-register-witness\n");
+            digest.update(directory.as_encoded_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        _ => resume_key,
+    };
     // The origins the console answers cross-origin join the registry's
     // resume key alone, and only where the launch lists one: a launch with
     // `--resume-from-registry` is never answered by a runtime whose console
@@ -4208,17 +4232,14 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
                 .with_workgraph_admission_sidecar(state_dir)
                 .with_workgraph_pursuit(pursuit.clone());
         }
-        // The register's tools on the members' surfaces, only where the host
-        // turned them on. A launch whose WorkGraph store did not open has no
-        // register store to hand on, and says so by the option's name.
-        spec = spec.with_member_work_register_tools(
-            meerkat_meta::workgraph_wiring::member_work_register_store(
+        let register = workgraph.as_ref().and_then(|(.., stores)| {
+            stores.gateway_register(
+                spec.composition_authority,
                 work_register_tools,
-                workgraph
-                    .as_ref()
-                    .map(|(.., register_store)| Arc::clone(register_store)),
-            ),
-        );
+                layout.state_dir(),
+            )
+        });
+        spec = spec.with_gateway_work_register(register, work_register_tools);
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
         spec = spec.with_host_blob_stores(host_blob_stores);
@@ -4386,12 +4407,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .with_workgraph_service(workgraph_service.clone())
         .with_workgraph_pursuit(workgraph_pursuit)
         .with_workgraph_admission_slot(workgraph_admission_slot)
-        .with_member_work_register_tools(
-            meerkat_meta::workgraph_wiring::member_work_register_store(
-                work_register_tools,
-                Some(workgraph_stores.register()),
-            ),
-        )
+        .with_gateway_work_register(Some(workgraph_stores.register()), work_register_tools)
         .with_runtime_delivery(runtime_delivery)
         .with_agent_mob_tools(agent_mob_tools_slot)
         .context("failed to install ephemeral gateway agent mob tools")?;

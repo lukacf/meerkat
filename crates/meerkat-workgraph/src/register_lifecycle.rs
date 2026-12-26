@@ -21,7 +21,7 @@ pub(crate) use kernel::{
     WorkRulingActorRelation as ActorRelation, WorkRulingFactsNeeded as FactsNeeded,
     WorkRulingGrantAnswer as GrantAnswer, WorkRulingLifecycleInput as RulingInput,
     WorkRulingLifecycleMachineState as RulingMachineState, WorkRulingLifecyclePhase as RulingPhase,
-    WorkRulingReplaced as Replaced,
+    WorkRulingReplaced as Replaced, WorkRulingWithdrawal as Withdrawal,
 };
 
 /// A fault of the service against the machine or of a stored record:
@@ -86,6 +86,31 @@ pub(crate) fn absent() -> RulingMachineState {
     }
 }
 
+/// Check the history before projecting a stored ruling, including on
+/// reads. An operative row can never carry a withdrawal or replacement.
+pub(crate) fn ruling_phase(ruling: &WorkRuling) -> Result<RulingPhase, WorkRegisterError> {
+    Ok(
+        match (
+            ruling.state,
+            ruling.superseded_by.is_some(),
+            ruling.revocation.is_some(),
+            ruling.spend.is_some(),
+            ruling.deletion.is_some(),
+        ) {
+            (WorkRulingState::Operative, false, false, false, false) => RulingPhase::Ruled,
+            (WorkRulingState::Superseded, true, false, false, false) => RulingPhase::Superseded,
+            (WorkRulingState::Revoked, false, true, false, false) => RulingPhase::Revoked,
+            (WorkRulingState::Spent, false, false, true, false) => RulingPhase::Spent,
+            (WorkRulingState::Deleted, prior, revoked, spent, true)
+                if u8::from(prior) + u8::from(revoked) + u8::from(spent) <= 1 =>
+            {
+                RulingPhase::Deleted
+            }
+            _ => return Err(fault("the ruling state disagrees with its history")),
+        },
+    )
+}
+
 /// The machine state of a stored proposal and the ruling on it.
 ///
 /// A stored pair that is no state of the machine (a ruled proposal with no
@@ -101,13 +126,14 @@ pub(crate) fn state_of(
             replaced_another: false,
         },
         (WorkProposalState::Ruled, Some(named), Some(ruling))
-            if named == &ruling.id && ruling.proposal == proposal.id =>
+            if named == &ruling.id
+                && ruling.proposal == proposal.id
+                && ruling.responsibility == proposal.responsibility
+                && ruling.scope == proposal.scope
+                && ruling.affects == proposal.affects =>
         {
             RulingMachineState {
-                lifecycle_phase: match ruling.state {
-                    WorkRulingState::Operative => RulingPhase::Ruled,
-                    WorkRulingState::Superseded => RulingPhase::Superseded,
-                },
+                lifecycle_phase: ruling_phase(ruling)?,
                 replaced_another: ruling.supersedes.is_some(),
             }
         }

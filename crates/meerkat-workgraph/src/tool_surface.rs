@@ -344,9 +344,9 @@ impl WorkGraphToolSurface {
     /// A refusal goes out as the service gave it, with its typed form
     /// beside the text.
     ///
-    /// Nothing of the register is built or read here: this adds ten static
-    /// tool definitions and keeps the service, which is reached only when
-    /// a register tool is called. Asked again, the tools stay listed once
+    /// This adds deferred catalog entries and keeps the service, which
+    /// reads the register only when a register tool is called.
+    /// Asked again, the tools stay listed once
     /// and the later service is the one that answers.
     ///
     /// The register tools follow the item tools' family rule and add
@@ -476,7 +476,8 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
                 if matches!(
                     tool.name.as_str(),
                     "workgraph_attention_reassign" | "workgraph_policy_escalate"
-                ) {
+                ) || WorkRegisterToolContract::from_name(tool.name.as_str()).is_some()
+                {
                     ToolCatalogEntry::session_deferred(
                         Arc::clone(tool),
                         true,
@@ -1333,6 +1334,40 @@ mod tests {
                 "Pursue must deny {kind} link"
             );
         }
+    }
+
+    #[test]
+    fn register_tools_are_deferred_with_workgraph_provenance_only_when_offered() {
+        use meerkat_core::ToolCatalogDeferredEligibility::{DeferredEligible, InlineOnly};
+
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        let graph = WorkGraphService::new(store.clone());
+        let register = WorkRegisterService::new(
+            graph.clone(),
+            Arc::new(crate::MemoryWorkRegisterStore::beside(store)),
+        );
+        let surface = WorkGraphToolSurface::new(graph);
+        let names = crate::tools::work_register_tool_names();
+        assert!(
+            surface
+                .tool_catalog()
+                .iter()
+                .all(|entry| { !names.contains(&entry.tool.name.as_str()) })
+        );
+        let catalog = surface.with_register_tools(register).tool_catalog();
+        for name in names {
+            let entry = catalog.iter().find(|e| e.tool.name == name).unwrap();
+            assert!(entry.currently_callable());
+            let DeferredEligible { provenance } = &entry.deferred_eligibility else {
+                panic!("{name} would be offered inline in a deferred catalog");
+            };
+            assert_eq!(provenance.kind, ToolSourceKind::WorkGraph);
+            assert_eq!(provenance.source_id, WORKGRAPH_SOURCE_ID);
+            assert_eq!(entry.tool.provenance.as_ref(), Some(provenance));
+        }
+        assert!(catalog.iter().any(|e| {
+            e.tool.name == "workgraph_get" && matches!(e.deferred_eligibility, InlineOnly)
+        }));
     }
 
     #[tokio::test]

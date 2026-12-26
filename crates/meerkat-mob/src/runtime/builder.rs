@@ -9713,8 +9713,7 @@ impl MobBuilder {
     /// (`work_not_held`), or admitted on an item of the other graph that
     /// happens to carry the same id.
     ///
-    /// Off by default: a mob built without this call builds no register
-    /// service and offers no register tool on any member surface, whatever
+    /// Off by default: a mob built without this call offers no register tool on any member surface, whatever
     /// else the host set. It is the host's own choice and nothing implies
     /// it: supplying the answers
     /// ([`MobBuilder::with_work_register_host_facts`]), bringing the
@@ -9734,7 +9733,40 @@ impl MobBuilder {
         mut self,
         store: Arc<dyn meerkat::WorkRegisterStore>,
     ) -> Self {
-        self.member_residency.member_work_register_tools = Some(store);
+        self.member_residency.member_register_store = Some(store);
+        self.member_residency.member_work_register_tools = true;
+        self
+    }
+
+    /// Select an action whose bounded decision digest the member's model
+    /// may see on this fresh input. This is independent of tool access.
+    ///
+    /// The host authorizes disclosure for the exact member, local session
+    /// and input. Return `None` for any other destination, including forks.
+    /// The selector must be nonblocking and repeatable. It runs again after
+    /// the register read. Missing or changed answers, an expired seat or no
+    /// applicable ruling give the model nothing. No words or source messages
+    /// are copied. The digest is request-only for this turn, including after
+    /// compaction, and confers no permission.
+    ///
+    /// Use this mob's own paired register store, as for
+    /// [Self::with_member_work_register_tools]. Both use the last store
+    /// supplied. Off by default. Install again on a resuming builder.
+    #[cfg(feature = "runtime-adapter")]
+    pub fn with_member_decision_digest_selector(
+        mut self,
+        store: Arc<dyn meerkat::WorkRegisterStore>,
+        select: impl Fn(
+            &meerkat::WorkOwnerKey,
+            &meerkat_core::SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<(meerkat::WorkItemId, meerkat::WorkDecisionTopic)>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.member_residency.member_register_store = Some(store);
+        self.member_residency.member_decision_selector = Some(Arc::new(select));
         self
     }
 
@@ -9743,8 +9775,8 @@ impl MobBuilder {
     ///
     /// Without this the mob installs its own answers
     /// ([`crate::MobWorkRegisterHostFacts`]). With it, `supply` is called
-    /// once with the mob's own answers, where the register tools are
-    /// offered on member surfaces
+    /// once with the mob's own answers, where a decision digest selector
+    /// or register tools are installed
     /// ([`MobBuilder::with_member_work_register_tools`]) and before any
     /// member is built, and what it returns is installed instead. A host
     /// wraps the mob's answers or replaces them; the answers `supply`
@@ -11262,9 +11294,12 @@ impl MobBuilder {
             // the host's register store and this mob's register answers, or
             // the ones the host supplied
             // (`MobBuilder::with_work_register_host_facts`).
-            if let Some(store) = wiring.member_residency.member_work_register_tools.clone() {
+            if let Some(store) = wiring.member_residency.member_register_store.clone() {
                 runtime_provisioner.offer_member_work_register_tools(|| {
                     crate::work_register_host::MemberWorkRegisterTools {
+                        offer_tools: wiring.member_residency.member_work_register_tools,
+                        #[cfg(feature = "runtime-adapter")]
+                        select: wiring.member_residency.member_decision_selector.clone(),
                         store,
                         facts: crate::work_register_host::supplied_host_facts(
                             wiring.member_residency.work_register_host_facts.as_ref(),
@@ -13362,9 +13397,12 @@ impl MobBuilder {
             // own (`MobBuilder::with_member_work_register_tools`). A resume
             // installed them from its preview handle; a create installs
             // them here, before its actor builds a member.
-            if let Some(store) = member_residency.member_work_register_tools.clone() {
+            if let Some(store) = member_residency.member_register_store.clone() {
                 member_wake_provisioner.offer_member_work_register_tools(|| {
                     crate::work_register_host::MemberWorkRegisterTools {
+                        offer_tools: member_residency.member_work_register_tools,
+                        #[cfg(feature = "runtime-adapter")]
+                        select: member_residency.member_decision_selector.clone(),
                         store,
                         facts: crate::work_register_host::supplied_host_facts(
                             member_residency.work_register_host_facts.as_ref(),

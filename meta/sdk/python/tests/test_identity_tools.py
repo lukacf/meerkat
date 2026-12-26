@@ -273,7 +273,8 @@ async def test_the_tools_of_an_agent_are_read_typed():
     assert units["comms"].preset == "on"
     assert [entry.add for entry in units["comms"].entries] == [given] * 5
     # The hosted tools follow the item, order and register catalogs.
-    assert [entry.name for entry in units["workgraph"].entries[-3:]] == [
+    assert [entry.name for entry in units["workgraph"].entries[-6:]] == [
+        "workgraph_register_revoke", "workgraph_register_spend", "workgraph_register_delete",
         "workgraph_wait", "workgraph_wait_status", "workgraph_unblock",
     ]
     for family in ("shell", "memory", "workgraph", "mob", "schedule", "image_generation"):

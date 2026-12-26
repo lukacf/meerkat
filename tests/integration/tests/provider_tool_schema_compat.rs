@@ -107,7 +107,7 @@ fn tool_def_from_listing(entry: &Value) -> Arc<ToolDef> {
 /// `oneOf` argument shapes) and `workgraph_claim`, the nine work order
 /// tools a surface offers where its host asked for them
 /// (`workgraph_order_*`: nested designation, subject and terms objects),
-/// and the ten responsibility register tools a surface offers where its
+/// and the thirteen responsibility register tools a surface offers where its
 /// host asked for them (`workgraph_register_*`: nested designations, a
 /// scope list, exceptions as a list of objects).
 fn workgraph_tools() -> Vec<Arc<ToolDef>> {
@@ -442,6 +442,9 @@ async fn builtin_tool_schemas_lower_into_provider_accepted_shapes() {
         ("workgraph", "workgraph_register_propose"),
         ("workgraph", "workgraph_register_rule"),
         ("workgraph", "workgraph_register_read"),
+        ("workgraph", "workgraph_register_revoke"),
+        ("workgraph", "workgraph_register_spend"),
+        ("workgraph", "workgraph_register_delete"),
         ("schedule", "meerkat_schedule_create"),
         ("schedule", "meerkat_schedule_update"),
         ("mob-agent", "delegate"),

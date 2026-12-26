@@ -2,6 +2,7 @@
 
 mod alerts;
 pub(crate) mod audit;
+pub(crate) mod decisions;
 mod every_mob;
 mod files;
 mod instruction_original;
@@ -4176,6 +4177,12 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/claim",
     "meta/workgraph/close",
     "meta/workgraph/create",
+    "meta/workgraph/decisions/create",
+    "meta/workgraph/decisions/delete",
+    "meta/workgraph/decisions/list",
+    "meta/workgraph/decisions/revoke",
+    "meta/workgraph/decisions/spend",
+    "meta/workgraph/decisions/update",
     "meta/workgraph/dispose",
     "meta/workgraph/events",
     "meta/workgraph/evidence/add",
@@ -10273,7 +10280,9 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
     if crate::rpc::topology_methods::is_topology_mutating_method(method) {
         return true;
     }
-    if crate::rpc::workgraph_methods::is_workgraph_mutating_method(method) {
+    if decisions::is_mutating(method)
+        || crate::rpc::workgraph_methods::is_workgraph_mutating_method(method)
+    {
         return true;
     }
     if crate::mob_announcements::rpc::is_announcement_mutating_method(method) {
@@ -11773,6 +11782,12 @@ fn console_rpc_access_requirements(
         method if crate::rpc::work_order_exchange_methods::is_exchange_method(method) => {
             one(ACTION_RUNTIME_ADMIN, None)
         }
+        // Decisions expose work as well as changing its register.
+        decisions::LIST => one(ACTION_WORKGRAPH_VIEW, None),
+        method if decisions::is_mutating(method) => each(vec![
+            (ACTION_WORKGRAPH_VIEW, None),
+            (ACTION_WORKGRAPH_MANAGE, None),
+        ]),
         // WorkGraph spans the whole mob, so both actions are resource-less:
         // reads need the view grant, every mutation the manage grant. The
         // work order doors are among them.
@@ -20185,7 +20200,7 @@ fn console_aggregator_unavailable(response_id: Value) -> Value {
 /// it to. Every other caller decides nothing (`approver_unauthenticated`),
 /// and no request field names an approver.
 pub(crate) struct ConsoleApprovalDecider {
-    human: crate::runtime::AuthenticatedConsoleHuman,
+    pub(crate) human: crate::runtime::AuthenticatedConsoleHuman,
     principal: String,
     /// The request's access view: its configuration is the one the request
     /// started under, re-read when the decision is handed to its owner.
@@ -20224,6 +20239,18 @@ impl ConsoleApprovalDecider {
             access: access.cloned(),
             absent: absent.clone(),
         })
+    }
+
+    /// The issuer-qualified identity used by the responsibility register.
+    /// The Console's policy principal remains the WorkGraph audience reader.
+    pub(crate) fn decision_owner(&self) -> Result<meerkat::WorkOwnerKey, JsonRpcError> {
+        let person = self
+            .human
+            .principal()
+            .map_err(|_| approver_unauthenticated_error())?;
+        meerkat::WorkDecisionIdentity::from_authenticated(&person)
+            .and_then(|identity| identity.owner_key())
+            .map_err(|_| approver_unauthenticated_error())
     }
 
     /// The access principal the person decides as.
@@ -21070,6 +21097,11 @@ async fn handle_console_runtime_rpc_with_visibility(
             }
             if let Some(workgraph) = workgraph {
                 methods.extend_from_slice(crate::rpc::workgraph_methods::WORKGRAPH_READ_METHODS);
+                if let Some(person) = ConsoleApprovalDecider::of(
+                    governance, authenticated_principal, access_view, absent,
+                ) {
+                    decisions::advertise(runtime, &person, can_mutate, &mut methods);
+                }
                 // The work order doors are served beside the item methods,
                 // and the read of the host's exchange where the launch bound
                 // its host's part. The apply is never listed here: it is
@@ -26462,6 +26494,19 @@ async fn handle_console_runtime_rpc_with_visibility(
                 Err(error) => response_value(response_id, None, Some(error)),
             }
         }
+        method if decisions::METHODS.contains(&method) => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            let person = ConsoleApprovalDecider::of(
+                governance, authenticated_principal, access_view, absent,
+            );
+            match decisions::handle(
+                runtime, governance.served_mob.stored.as_ref(), person, can_mutate,
+                method, &request.params,
+            ).await {
+                Ok(result) => response_value(response_id, Some(result), None),
+                Err(error) => response_value(response_id, None, Some(error)),
+            }
+        })
+        .await,
         // The work order doors, after the read-only gate and the
         // workgraph.view/manage checks above: the caller is the
         // authenticated console principal, the admission is the runtime's
@@ -26498,6 +26543,12 @@ async fn handle_console_runtime_rpc_with_visibility(
         })
         .await,
         method if crate::rpc::workgraph_methods::is_workgraph_method(method) => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+            if matches!(method, "meta/workgraph/claim" | "meta/workgraph/release")
+                && request.params.get("as_decider").and_then(Value::as_bool) == Some(true)
+                && let Err(refusal) = decisions::require_register(runtime)
+            {
+                return response_value(response_id, None, Some(refusal));
+            }
             // The read-only gate and the workgraph.view/manage ABAC checks
             // already ran above; the surface carries the authenticated
             // console principal, which owns the caller's claims and which

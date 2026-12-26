@@ -8,9 +8,7 @@ responsibility the party takes no part in is refused
 proposal and a ruling, a ruling's verdict, a party's ``kind`` and a
 refusal's ``code`` are closed: a value this SDK does not know fails the read
 (``INVALID_RESPONSE``). The source of a decision grant and where an actor's
-party was bound from are kept as the server sent them. The RPC serves no
-register input: the client has no wrapper that opens, delegates, proposes,
-answers, rules or takes over.
+party was bound from are kept as the server sent them.
 """
 
 from __future__ import annotations
@@ -976,19 +974,22 @@ def test_the_closed_vocabularies_are_the_schemas() -> None:
     )
     assert work_register.WORK_RULING_STATES == _consts(defs["WorkRulingState"])
     assert work_register.WORK_VERDICTS == _consts(defs["WorkVerdict"])
-    assert work_register.WORK_RULING_STATES == {"operative", "superseded"}
+    assert work_register.WORK_RULING_STATES == {
+        "operative", "superseded", "revoked", "spent", "deleted"
+    }
     for role in sorted(work_register.WORK_REGISTER_ROLES):
         document = altered(readback(), ("reader_role",), role)
         assert parse_work_register_readback(document).reader_role == role
 
 
-def test_the_client_has_no_register_input_wrapper() -> None:
-    """The public RPC serves register history and fresh citations only."""
+def test_the_client_has_one_keyed_register_input_wrapper() -> None:
     register_methods = sorted(
         name for name in dir(MeerkatClient)
         if "workgraph_register" in name or "workgraph_instruction" in name
     )
-    assert register_methods == ["cite_workgraph_instruction", "read_workgraph_register"]
+    assert register_methods == [
+        "cite_workgraph_instruction", "read_workgraph_register", "submit_workgraph_register_input"
+    ]
 
 
 def citation() -> tuple[dict[str, str], dict[str, Any]]:

@@ -556,6 +556,31 @@ impl WorkGraphAttentionTurnDispatch {
     }
 }
 
+/// The sole fresh input eligible for an authorized instruction or decision
+/// lookup. Replays, continuations and batches carry no new selection.
+pub fn fresh_instruction_input(
+    first: Option<meerkat_core::lifecycle::RunFirstDispatch>,
+    primitive: &meerkat_core::lifecycle::run_primitive::RunPrimitive,
+) -> Option<&meerkat_core::lifecycle::InputId> {
+    use meerkat_core::lifecycle::run_primitive::{RunApplyBoundary, RuntimeExecutionKind};
+    let [input] = primitive.contributing_input_ids() else {
+        return None;
+    };
+    if primitive.apply_boundary() != RunApplyBoundary::RunStart
+        || WorkGraphAttentionTurnDispatch::of(first, primitive)
+            != WorkGraphAttentionTurnDispatch::First
+        || matches!(
+            primitive
+                .turn_metadata()
+                .and_then(|metadata| metadata.execution_kind),
+            Some(RuntimeExecutionKind::ResumePending)
+        )
+    {
+        return None;
+    }
+    Some(input)
+}
+
 /// What the runtime's loop stated of the dispatch of one run, kept by an
 /// executor between `CoreExecutor::state_first_dispatch` and the `apply` of
 /// that run.

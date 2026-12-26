@@ -33,7 +33,7 @@
 //! declares anew.
 //!
 //! A row's `standing` is `in_force`, `not_in_force` with the `reason`
-//! (`seat_ended`, `member_not_seated`, `candidate_launch`, `used`), or
+//! (`seat_ended`, `member_not_seated`, `candidate_launch`, `used`, `expired`), or
 //! `not_known` with the reading that was not made (`seat_not_known`,
 //! `not_declared_in_this_load`): a row that is not known may be in force.
 //!
@@ -181,6 +181,9 @@ fn grant_json(row: &StoredGrant, standing: Option<Standing>) -> Value {
     object.insert("seat".to_string(), seat_json(row.seat));
     object.insert("work_id".to_string(), json!(row.work));
     object.insert("scope".to_string(), json!(row.topics));
+    if let Some(terms) = &row.terms {
+        object.insert("terms".to_string(), json!(terms));
+    }
     object.insert("declared_at".to_string(), json!(row.declared_at));
     standing_into(&mut object, standing);
     Value::Object(object)
@@ -274,23 +277,23 @@ pub(crate) async fn handle_work_register_host_method(
                 .map_err(|refusal| refused(&refusal))?,
         )),
         REGISTER_GRANT_DECLARE_METHOD => {
+            // An older gateway rejects a non-array scope. A sibling field
+            // would be silently ignored and turn this into a bare grant.
+            if params.get("terms").is_some() {
+                return Err(invalid_params(
+                    "place terms inside scope with topics because older gateways ignore top-level terms",
+                ));
+            }
             let scope = params
                 .get("scope")
-                .and_then(Value::as_array)
-                .ok_or_else(|| invalid_params("scope is required: a list of topics"))?
-                .iter()
-                .map(|topic| {
-                    topic
-                        .as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| invalid_params("scope holds a topic that is no string"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                .ok_or_else(|| invalid_params("scope is required"))?;
+            let (topics, terms) = GrantRequest::parse_scope(scope).map_err(invalid_params)?;
             let request = GrantRequest {
                 name: text(params, "name")?.to_string(),
                 member: text(params, "member")?.to_string(),
                 work: text(params, "work_id")?.to_string(),
-                topics: scope,
+                topics,
+                terms,
             };
             let (row, outcome) = declarations
                 .declare_grant(mob, &request)

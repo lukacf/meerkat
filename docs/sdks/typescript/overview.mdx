@@ -114,7 +114,8 @@ service APIs. For agents that run in the browser itself, use the
 | `listWorkGraphEventRecords` | The events `listWorkGraphEvents` reads, each with the `actor` and the `previous_labels` the store recorded beside it (absent where nothing was recorded, and on a server that predates them) |
 | `getWorkGraphOrder/listWorkGraphOrders` | Read the work orders of the party the host bound on the server's WorkGraph service (`WorkOrderRead`); a plain `rkat-rpc` binds none and refuses `actor_required`, and no order input is an RPC method. `state`, `kind`, a party's `kind` and a refusal's `code` (`workOrderRefusal(error)`) are closed; a ledger entry's kind is tolerant (`parseWorkOrderEventKind`), and so is an order's `carried` (whether the other side of an exchange has an offer yet: a value the SDK does not know reads as `not_known`; absent where nothing was asked) |
 | `citeWorkGraphInstruction` | Pass `WorkRegisterCiteParams` with the responsibility, proposal, ruling, work, topic and slot. A host with a bound principal and a source reader can recheck the [current instruction](/api/rpc#workgraph/register/cite). `WorkRegisterCitation.words` preserves the exact operator text separately from the decision's statement. |
-| `readWorkGraphRegister` | Read one responsibility of the [responsibility register](/reference/workgraph-reference#responsibility-register) (`WorkRegisterReadback`), named by exactly one of `{ responsibilityId }` and `{ workId }`, for the party the host bound on the server; a plain `rkat-rpc` binds none and refuses `actor_required`, a responsibility the party takes no part in is refused `responsibility_not_found`, and no register input is an RPC method. The roles, the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` (`workRegisterRefusal(error)`) are closed; the source of a decision grant is kept as sent. The register is unstable |
+| `readWorkGraphRegister` | Read one [responsibility](/reference/workgraph-reference#responsibility-register) by `{ responsibilityId }` or `{ workId }`. A host without a bound caller refuses `actor_required`. An unrelated responsibility returns `responsibility_not_found`. |
+| `submitWorkGraphRegisterInput` | Submit a keyed input on a host-authenticated participant connection. See [register calls](/sdks/typescript/reference#responsibility-register) for the transport, receipt and retry rules. |
 | `jobsGet/jobsList/jobsCancel/jobsProgress/jobsResult/jobsArtifacts/jobsRetry/jobsHealth/jobsSubscribe/jobsUnsubscribe` | Detached job control and observation |
 | `monitorsStart/metaJobHeartbeat/metaJobProgress/metaJobCheckpoint/metaJobComplete/metaJobFail/metaJobCancelAck` | Monitor creation and authority-checked Meta worker updates |
 | `requestApproval/listApprovals/getApproval/decideApproval` | Approval record lifecycle; persists when the RPC bundle exposes a store path |
@@ -143,12 +144,15 @@ or zero-valued results.
 Use the exported `operativeWorkRulings(snapshot, { work_id, topic })`
 on a fresh `readWorkGraphRegister` result. This local filter matches both
 fields exactly and keeps inherited decisions, rejections and exceptions in
-order. An empty result grants no permission.
+order. An empty result grants no permission. The server moves decisions
+past their deadlines to `lapsed` without changing their original state.
+A deleted row keeps its earlier withdrawal, use or replacement for audit.
 
 Use `workRulingById(snapshot, rulingId)` to
 [look up a past decision](/reference/workgraph-reference#look-up-a-past-decision).
-It returns the original row, including inherited and superseded decisions,
-or `undefined` for a missing or repeated ID. Inspect `row.ruling.decider`,
+It looks across operative, superseded, lapsed, revoked, spent and deleted
+decisions, including inherited rows. A missing or repeated ID returns
+`undefined`. Inspect `row.ruling.decider`,
 `row.ruling.grant` and `row.ruling.statement` for the record at decision time.
 The optional `row.ruling.reason` belongs to that decider. A proposal answer's
 optional `interpretation` records the participant's reading of an exact

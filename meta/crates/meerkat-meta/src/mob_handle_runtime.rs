@@ -8786,6 +8786,9 @@ pub struct MobBootstrapSpec {
     /// surfaces ([`Self::with_member_work_register_tools`]). `None`, the
     /// default, offers no register tool on any member surface.
     pub(crate) member_work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>>,
+    /// Paired register for a Console with configured grants even when the
+    /// host has not enabled the member tools. Never reaches a mob builder.
+    console_work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>>,
     /// Empties this spec's builder tool slots once nothing holds the
     /// composition (see [`CompositionRelease`]).
     pub(crate) composition_release: CompositionRelease,
@@ -9142,6 +9145,7 @@ impl MobBootstrapSpec {
             member_workgraph_tools,
             workgraph_pursuit: None,
             member_work_register_store: None,
+            console_work_register_store: None,
             composition_release: CompositionRelease::default(),
             workgraph_admission_sidecar: None,
             persistent_store_dir: None,
@@ -9611,7 +9615,7 @@ impl MobBootstrapSpec {
     /// Off by default, and nothing implies it: a launch without this call
     /// builds no register service and offers no register tool, whatever its
     /// host declared for the register on its door. With it, a member whose
-    /// build carries WorkGraph tools is offered the ten register tools beside
+    /// build carries WorkGraph tools is offered deferred register tools beside
     /// them, acting through that member's own register service: bound to the
     /// member in its seat, and admitted on the answers of its mob, which
     /// hold a decision grant or a succession only where the host declared
@@ -9627,6 +9631,27 @@ impl MobBootstrapSpec {
     ) -> Self {
         self.member_work_register_store = store;
         self
+    }
+
+    /// Install the register paired with this gateway's WorkGraph. The
+    /// member tools remain opt-in. A host that supplied Console decision
+    /// grants may keep those tools off without disabling its Console.
+    #[must_use]
+    pub fn with_gateway_work_register(
+        mut self,
+        store: Option<Arc<dyn meerkat::WorkRegisterStore>>,
+        member_tools: bool,
+    ) -> Self {
+        self.console_work_register_store =
+            if !member_tools && crate::console_work_grants::configured() {
+                store.clone()
+            } else {
+                None
+            };
+        self.with_member_work_register_tools(crate::workgraph_wiring::member_work_register_store(
+            member_tools,
+            store,
+        ))
     }
 
     /// Serialize admissions cross-process through the sidecar lock database
@@ -13077,6 +13102,9 @@ struct MobRuntimeMobPart {
 /// facts of the launch, the same for every mob the process hosts.
 #[derive(Clone)]
 struct MobRuntimeProcessPart {
+    /// The register paired with this launch's graph. Each hosted mob
+    /// uses its own graph realm and its own handle's host facts.
+    work_register_store: Option<Arc<dyn meerkat::WorkRegisterStore>>,
     /// The host's part of work orders, bound once by the launch that owns
     /// this runtime ([`MobRuntime::bind_work_order_host`]) and shared by
     /// every clone and by the runtime of every mob the launch hosts. Empty
@@ -15014,6 +15042,9 @@ impl MobRuntime {
                 run_members: Arc::default(),
             },
             process: MobRuntimeProcessPart {
+                work_register_store: spec
+                    .member_work_register_store
+                    .or(spec.console_work_register_store),
                 work_order_host: spec.work_order_host,
                 runtime_delivery,
                 session_service: Some(session_service),
@@ -15117,6 +15148,7 @@ impl MobRuntime {
                 run_members: Arc::default(),
             },
             process: MobRuntimeProcessPart {
+                work_register_store: None,
                 work_order_host: Arc::default(),
                 runtime_delivery: None,
                 session_service: None,
@@ -15940,6 +15972,11 @@ impl MobRuntime {
     /// The realm-scoped WorkGraph service the runtime was bootstrapped with.
     pub fn workgraph_service(&self) -> Option<meerkat::WorkGraphService> {
         self.mob.workgraph_service.clone()
+    }
+
+    /// The paired register, only on launches that enabled it.
+    pub(crate) fn work_register_store(&self) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+        self.process.work_register_store.clone()
     }
 
     /// Report of the bootstrap-time migration of member-bound attention

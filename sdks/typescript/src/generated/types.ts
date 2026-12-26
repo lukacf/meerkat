@@ -4479,6 +4479,11 @@ export interface WorkRegisterErrorData {
   work_register_refusal: WireWorkRegisterRefusal;
 }
 
+export interface WorkRegisterInputParams {
+  input: WorkRegisterInput;
+  input_key: WorkAdmissionKey;
+}
+
 export interface WorkRegisterReadParams {
   responsibility_id?: WorkResponsibilityId | null;
   work_id?: string | null;
@@ -4486,10 +4491,14 @@ export interface WorkRegisterReadParams {
 
 export interface WorkRegisterReadback {
   delegated?: WorkDelegationRead[];
+  deleted?: WorkRulingRead[];
+  lapsed?: WorkRulingRead[];
   operative?: WorkRulingRead[];
   proposals?: WorkProposal[];
   reader_role: WorkRegisterRole;
   responsibility: WorkResponsibility;
+  revoked?: WorkRulingRead[];
+  spent?: WorkRulingRead[];
   superseded?: WorkRulingRead[];
 }
 
@@ -4544,12 +4553,29 @@ export interface WorkActorRecord {
   source: WorkActorSource;
 }
 
+export interface WorkAdmission {
+  key: WorkAdmissionKey;
+  request_digest: string;
+}
+
 export interface WorkDeciderBinding {
   at: string;
   bound_by: WorkActorRecord;
   grant: WorkDecisionGrant;
   party: WorkOrderParty;
   scope: WorkDecisionScope;
+}
+
+export interface WorkDecisionIdentity {
+  principal: PrincipalRef;
+}
+
+export interface WorkDecisionTerms {
+  authority: WorkDecisionAuthority;
+  duration: WorkDecisionDuration;
+  expires_at?: string | null;
+  review_at?: string | null;
+  subject: WorkDecisionSubject;
 }
 
 export interface WorkDecisionGrant {
@@ -4654,6 +4680,18 @@ export interface WorkProposalAnswer {
   text: string;
 }
 
+export interface WorkRegisterReceipt {
+  at: string;
+  child_id?: WorkResponsibilityId | null;
+  identity: WorkAdmission;
+  proposal_id?: WorkProposalId | null;
+  responsibility_id: WorkResponsibilityId;
+  responsibility_version: number;
+  ruling_id?: WorkRulingId | null;
+  step: WorkRegisterStep;
+  supersedes?: WorkRulingId | null;
+}
+
 export interface WorkResponsibility {
   created_at: string;
   decider?: WorkDeciderBinding | null;
@@ -4680,14 +4718,17 @@ export interface WorkResponsibilityTenure {
 export interface WorkRuling {
   affects: string[];
   decider: WorkActorRecord;
+  deletion?: WorkRulingRevocation | null;
   exceptions?: WorkRulingException[];
   grant: WorkDecisionGrant;
   id: WorkRulingId;
   proposal: WorkProposalId;
   reason?: string | null;
   responsibility: WorkResponsibilityId;
+  revocation?: WorkRulingRevocation | null;
   ruled_at: string;
   scope: WorkDecisionScope;
+  spend?: WorkRulingSpend | null;
   state: WorkRulingState;
   statement: string;
   superseded_by?: WorkRulingId | null;
@@ -4703,6 +4744,22 @@ export interface WorkRulingException {
 export interface WorkRulingRead {
   inherited_from?: WorkResponsibilityId | null;
   ruling: WorkRuling;
+}
+
+export interface WorkRulingRevocation {
+  actor: WorkActorRecord;
+  at: string;
+  grant: WorkDecisionGrant;
+  reason: string;
+  responsibility_version: number;
+}
+
+export interface WorkRulingSpend {
+  action_id: string;
+  actor: WorkActorRecord;
+  at: string;
+  grant: WorkDecisionGrant;
+  responsibility_version: number;
 }
 
 export interface WorkItemClaim {
@@ -6693,7 +6750,19 @@ export interface WorkGrantSourcePrincipal {
   kind: "principal";
 }
 
-export type WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal;
+export interface WorkGrantSourceHostDeclarationWithTerms {
+  kind: "host_declaration_with_terms";
+  reference: string;
+  terms: WorkDecisionTerms;
+}
+
+export interface WorkGrantSourcePrincipalWithTerms {
+  key: WorkOwnerKey;
+  kind: "principal_with_terms";
+  terms: WorkDecisionTerms;
+}
+
+export type WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal | WorkGrantSourceHostDeclarationWithTerms | WorkGrantSourcePrincipalWithTerms;
 
 export type WorkParticipantRole = "consulted" | "informed";
 
@@ -6701,9 +6770,13 @@ export type WorkProposalState = "open" | "ruled";
 
 export type WorkRegisterRole = "responsible" | "decider" | "consulted" | "informed";
 
+export type WorkRegisterStep = "open" | "delegate" | "name" | "bind_decider" | "propose" | "answer" | "rule" | "take_over" | "revoke" | "delete" | "spend";
+
+export type WorkAdmissionKey = string;
+
 export type WorkResponsibilityState = "held";
 
-export type WorkRulingState = "operative" | "superseded";
+export type WorkRulingState = "operative" | "superseded" | "revoked" | "spent" | "deleted";
 
 export type WorkVerdict = "approved" | "rejected";
 
@@ -6724,6 +6797,168 @@ export type WorkProposalId = string;
 export type WorkResponsibilityId = string;
 
 export type WorkRulingId = string;
+
+export type WorkDecisionSubjectId = string;
+
+export interface WorkDecisionSubjectAgent {
+  id: WorkDecisionSubjectId;
+  kind: "agent";
+}
+
+export interface WorkDecisionSubjectProfile {
+  id: WorkDecisionSubjectId;
+  kind: "profile";
+}
+
+export interface WorkDecisionSubjectMob {
+  id: WorkDecisionSubjectId;
+  kind: "mob";
+}
+
+export interface WorkDecisionSubjectHousehold {
+  id: WorkDecisionSubjectId;
+  kind: "household";
+}
+
+export interface WorkDecisionSubjectTopic {
+  id: WorkDecisionTopic;
+  kind: "topic";
+}
+
+export type WorkDecisionSubject = WorkDecisionSubjectAgent | WorkDecisionSubjectProfile | WorkDecisionSubjectMob | WorkDecisionSubjectHousehold | WorkDecisionSubjectTopic;
+
+export interface WorkDecisionAuthorityPerson {
+  identity: WorkDecisionIdentity;
+  kind: "person";
+}
+
+export interface WorkDecisionAuthorityHostDeclaration {
+  kind: "host_declaration";
+}
+
+export interface WorkDecisionAuthorityDelegatedAgent {
+  grant_ends_at: string;
+  kind: "delegated_agent";
+}
+
+export interface WorkDecisionAuthorityAgentConvention {
+  kind: "agent_convention";
+}
+
+export interface WorkDecisionAuthorityNonDecidingSource {
+  kind: "non_deciding_source";
+}
+
+export type WorkDecisionAuthority = WorkDecisionAuthorityPerson | WorkDecisionAuthorityHostDeclaration | WorkDecisionAuthorityDelegatedAgent | WorkDecisionAuthorityAgentConvention | WorkDecisionAuthorityNonDecidingSource;
+
+export interface WorkRegisterInputOpen {
+  step: "open";
+  work_id: string;
+}
+
+export interface WorkRegisterInputDelegate {
+  child_work_id: string;
+  expected_version: number;
+  responsibility_id: WorkResponsibilityId;
+  step: "delegate";
+  to: WorkOrderDesignation;
+}
+
+export interface WorkRegisterInputName {
+  expected_version: number;
+  participant: WorkOrderDesignation;
+  responsibility_id: WorkResponsibilityId;
+  role: WorkParticipantRole;
+  step: "name";
+}
+
+export interface WorkRegisterInputBindDecider {
+  decider: WorkOrderDesignation;
+  expected_version: number;
+  responsibility_id: WorkResponsibilityId;
+  scope: WorkDecisionScope;
+  step: "bind_decider";
+}
+
+export interface WorkRegisterInputPropose {
+  affects?: string[];
+  expected_version: number;
+  question: string;
+  responsibility_id: WorkResponsibilityId;
+  scope: WorkDecisionScope;
+  step: "propose";
+}
+
+export interface WorkRegisterInputAnswer {
+  expected_version: number;
+  interpretation?: WorkDecisionInterpretation | null;
+  proposal_id: WorkProposalId;
+  responsibility_id: WorkResponsibilityId;
+  step: "answer";
+  text: string;
+}
+
+export interface WorkRegisterInputRule {
+  exceptions?: WorkRulingException[];
+  expected_version: number;
+  proposal_id: WorkProposalId;
+  reason?: string | null;
+  responsibility_id: WorkResponsibilityId;
+  statement: string;
+  step: "rule";
+  supersedes?: WorkRulingId | null;
+  verdict: WorkVerdict;
+}
+
+export interface WorkRegisterInputTakeOver {
+  expected_version: number;
+  step: "take_over";
+  work_id: string;
+}
+
+export interface WorkRegisterInputRevoke {
+  expected_version: number;
+  reason: string;
+  responsibility_id: WorkResponsibilityId;
+  ruling_id: WorkRulingId;
+  step: "revoke";
+}
+
+export interface WorkRegisterInputDelete {
+  expected_version: number;
+  reason: string;
+  responsibility_id: WorkResponsibilityId;
+  ruling_id: WorkRulingId;
+  step: "delete";
+}
+
+export interface WorkRegisterInputSpend {
+  action_id: string;
+  expected_version: number;
+  responsibility_id: WorkResponsibilityId;
+  ruling_id: WorkRulingId;
+  step: "spend";
+}
+
+export type WorkRegisterInput = WorkRegisterInputOpen | WorkRegisterInputDelegate | WorkRegisterInputName | WorkRegisterInputBindDecider | WorkRegisterInputPropose | WorkRegisterInputAnswer | WorkRegisterInputRule | WorkRegisterInputTakeOver | WorkRegisterInputRevoke | WorkRegisterInputDelete | WorkRegisterInputSpend;
+
+export interface WorkRegisterOutcomeCommitted {
+  outcome: "committed";
+  receipt: WorkRegisterReceipt;
+}
+
+export interface WorkRegisterOutcomeReplayed {
+  outcome: "replayed";
+  receipt: WorkRegisterReceipt;
+}
+
+export interface WorkRegisterOutcomeConflict {
+  input_key: WorkAdmissionKey;
+  outcome: "conflict";
+  step: WorkRegisterStep;
+}
+
+export type WorkRegisterOutcome = WorkRegisterOutcomeCommitted | WorkRegisterOutcomeReplayed | WorkRegisterOutcomeConflict;
 
 /** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
 export type WorkWaitCondition = "closed" | "evidence" | (string & {});
@@ -6757,6 +6992,8 @@ export const WORK_ORDER_CARRIED = ["carried", "not_yet", "not_known"] as const;
 export const WORK_ORDER_REFUSAL_CODES = ["actor_required", "not_intended_acceptor", "not_offerer", "not_holder", "stale_order_version", "order_state_mismatch", "offer_expired", "item_revision_moved", "old_owner_mismatch", "old_owner_lease_expired", "item_not_transferable", "acceptor_not_seated", "parent_not_held", "order_pending", "order_held", "order_close_required", "evidence_required", "evidence_unknown", "attention_target_occupied", "authority_not_live", "authority_fence_unsupported", "protocol_unsupported", "custody_stays_local", "counterpart_decides", "order_not_found", "operation_not_served", "authority_not_known"] as const;
 export type WorkOrderRefusalCode = typeof WORK_ORDER_REFUSAL_CODES[number];
 
+export const WORK_REGISTER_STEPS = ["open", "delegate", "name", "bind_decider", "propose", "answer", "rule", "take_over", "revoke", "delete", "spend"] as const;
+
 export const WORK_REGISTER_ROLES = ["responsible", "decider", "consulted", "informed"] as const;
 
 export const WORK_PARTICIPANT_ROLES = ["consulted", "informed"] as const;
@@ -6765,7 +7002,7 @@ export const WORK_RESPONSIBILITY_STATES = ["held"] as const;
 
 export const WORK_PROPOSAL_STATES = ["open", "ruled"] as const;
 
-export const WORK_RULING_STATES = ["operative", "superseded"] as const;
+export const WORK_RULING_STATES = ["operative", "superseded", "revoked", "spent", "deleted"] as const;
 
 export const WORK_VERDICTS = ["approved", "rejected"] as const;
 

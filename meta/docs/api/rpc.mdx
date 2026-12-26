@@ -8880,8 +8880,8 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 |--------|--------|--------|
 | `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
 | `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
-| `meta/workgraph/claim` | `{id, expected_revision, owner: {kind, id, display_name?}, lease_seconds?, namespace?}`; the nested `{key: {kind, id}}` owner form is also accepted, and results always use it. On the console (`POST /console/rpc`) the claim is owned by its caller, owner `{kind: "principal", id}` of the caller's access principal: `owner` may be left out, one that names anyone else or carries `display_name` is refused `-32602`, and an open console's caller without a token is refused `-32057` `person_authentication_required` | `{item}` |
-| `meta/workgraph/release` | `{id, expected_revision, namespace?}`; on the console the claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, whose Released event in the work graph's events records the admin and the released claim under `break_glass`. Anyone else is refused `-32030` `access_denied`, an open console's caller without a token `-32057` `person_authentication_required`. The release is bound to `expected_revision`, and the console reads the caller's grants again after its item read. The stdio gateway releases any claim | `{item}` |
+| `meta/workgraph/claim` | `{id, expected_revision, owner?, lease_seconds?, namespace?, as_decider?}`. Stdio requires `owner` as `{kind, id, display_name?}` or `{key: {kind, id}, display_name?}`. Results use the nested form. On the Console the caller's access principal owns an ordinary claim. Omit `owner` or supply the same principal without `display_name` (otherwise `-32602`). For a [decider claim](#claim-work-and-create-a-ruling), use `as_decider: true` and omit `owner`. An open Console without a token returns `-32057` `person_authentication_required` | `{item}` |
+| `meta/workgraph/release` | `{id, expected_revision, namespace?, as_decider?}`. Use `as_decider: true` to [release your decider claim](#release-a-decider-claim). An ordinary Console release requires the owner or an access admin. The Released event records an admin releasing someone else's claim under `break_glass`, including the admin and claim. Others receive `-32030` `access_denied`. An open Console without a token returns `-32057` `person_authentication_required`. The Console checks the caller's grants again after reading the item. The stdio gateway releases any claim at the given revision | `{item}` |
 | `meta/workgraph/dispose` | Signed-in Console only. `{key, action, items, retained?, reason, namespace?}` | Atomic receipt with `realm_id`, `namespace`, `actor`, `at`, `key`, `action`, `reason`, `items` and any `retained` pin |
 | `meta/workgraph/close` | `{id, expected_revision, status?, namespace?}`; `status` is `completed` (default), `cancelled`, or `failed` | `{item}` |
 | `meta/workgraph/block` | `{id, expected_revision, namespace?, wait_note?}` drops the claim and sets `blocked` | `{item}` |
@@ -10448,15 +10448,279 @@ changed.
 
 ---
 
+## Decision Ledger on the Console
+
+Use `POST /console/rpc` on the mob's own Console with the person's bearer
+token. These methods read and change WorkGraph rulings. The
+[durable decision methods](#durable-decision-methods) handle a separate
+set of decisions. The host's stdio RPC and a shared panel's `runtime_key`
+cannot stand in for a signed-in person.
+
+Configure [Console decision grants](/reference/configuration#console-decision-grants)
+on an authoritative launch. A nonempty valid declaration enables the
+register independently of the member tools. Durable stores also need a
+[current writer](/reference/configuration#register-writer-and-recovery).
+For a hosted team, pass its `mob_id` to `meta/capabilities` and use that
+same ID on each call. Omitting it selects the launch mob, which may offer
+different methods. If supplied, `namespace` must match the selected mob's
+default WorkGraph namespace.
+
+- Reading needs a verified person with `workgraph.view`. The register
+  checks participation under the person's verified issuer and subject.
+  WorkGraph checks audiences under the usual access principal. The
+  caller must be able to see the work involved and any agent named as
+  decider. A ruling is listed under its own responsibility, without
+  duplicates from inheritance.
+- Writing also needs `workgraph.manage`, a writable Console and a live
+  grant covering this work and the whole scope. The gateway determines
+  the actor, grant, subject and duration. A client can't supply them.
+  Neither administrator access nor a claim grants authority to rule.
+
+### Check the current grant
+
+Call `meta/workgraph/decisions/list` before a write. When `can_create`
+is true, `grants` lists all the person's live grants for visible work
+in this mob, independent of the decision filters. The response omits
+`grants` when `can_create` is false, including when every grant refers
+to hidden or missing work. Each entry includes the following fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `work`, `title`, `revision` | Work item ID, title and current item revision |
+| `claim` | `available`, `held_by_you` or `unavailable`. Check again before claiming. |
+| `responsibility`, `responsibility_version` | Existing responsibility and its current version, when visible |
+| `scope`, `subject`, `duration` | Covered topics, decision subject and `once` or `standing` |
+| `review_at`, `expires_at` | Optional review date and effective deadline, including an earlier review date |
+| `grant_revision` | Opaque identifier for the reviewed grant |
+
+For create, update, spend, revoke or delete, pass the selected entry's
+`grant_revision` as the optional `expected_grant`. This checks that the
+terms you reviewed still apply. It covers the entire grant even if you
+use only some topics. A changed revision on a covering grant returns
+`-32064` with `error.data.kind` of `grant_changed`. If no live grant
+covers the requested scope, access is denied. Reload the grants and
+review the terms before continuing. A matching revision gives no
+authority on its own. Omit this field on work claims and releases.
+
+### Claim work and create a ruling
+
+For a first ruling, read `meta/workgraph/get` and claim the open item
+with `as_decider: true`. This Console option binds the claim to the
+issuer-qualified person who will open the responsibility. Omit `owner`.
+The ordinary Console claim uses the access principal. Creation never
+claims the item automatically.
+
+Replace `team`, `work_1`, the responsibility and ruling IDs, and the
+versions in these examples with the values from your mob. Replace
+`grant-1` with the selected `grant_revision`. The item must
+be claimable and the gateway must have a grant for this person on it.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1, "method": "meta/workgraph/claim",
+  "params": {
+    "mob_id": "team", "id": "work_1", "expected_revision": 7,
+    "as_decider": true, "lease_seconds": 600
+  }
+}
+```
+
+Check `result.item` for the new revision and claim. While the claim is
+live, send a new `input_key` and the complete decision.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 2, "method": "meta/workgraph/decisions/create",
+  "params": {
+    "mob_id": "team", "work_id": "work_1", "input_key": "pilot-1",
+    "expected_grant": "grant-1",
+    "scope": ["release"], "question": "May we start the pilot?",
+    "verdict": "approved", "statement": "Start with the internal test group.",
+    "reason": "The test group completed onboarding."
+  }
+}
+```
+
+With `work_id`, create opens a responsibility, binds you as decider for
+the requested scope, proposes the question and records the ruling.
+For a new question on an existing responsibility, replace `work_id` with
+`responsibility_id` and the current `expected_version`. Your decider
+binding must cover the scope, or you must be the responsible party on
+an unbound responsibility. **Use as new decision** takes this path with
+a fresh `input_key` and the same scope. It affects the responsibility's
+own work. No grant, replacement link or action transfers from the source.
+
+### Read and search the history
+
+```json
+{
+  "jsonrpc": "2.0", "id": 3, "method": "meta/workgraph/decisions/list",
+  "params": {"mob_id": "team", "query": "work_1", "limit": 50}
+}
+```
+
+The result contains `decisions`, `can_create` and `next_cursor`. The
+page-level `can_create` indicates whether the caller may create decisions
+somewhere in this mob. All filters are optional.
+
+- `query` splits on whitespace. Each word must match a case-insensitive
+  substring of a visible text field, including IDs. Different words can
+  match different fields.
+- `state` selects one of `operative`, `superseded`, `revoked`, `spent`,
+  `expired` or `deleted`. Omit it for the full visible history.
+- `limit` is 1–100, default 50. The order is by responsibility ID then
+  ruling ID. Pass a non-null `next_cursor` back as `cursor` with the same
+  filters.
+
+Match **both** `responsibility` and `id` against the write receipt's
+`responsibility_id` and `ruling_id`. Check the question, verdict, state
+and decider. `origin` describes the source of authority. It does not
+identify an original speaker or provide access to a private message.
+`version` is the current responsibility version shared by its rulings.
+It is independent of the work item's `revision`.
+
+| Row fields | What to check |
+| --- | --- |
+| `work`, `proposal`, `question`, `scope`, `affects` | The source work, the question and which work the answer covers |
+| `verdict`, `statement`, `reason`, `exceptions` | The decision and any limits on it |
+| `decider`, `origin`, `ruled_at` | Who decided, the source of their authority and when they decided |
+| `subject`, `duration`, `review_at`, `expires_at` | The recorded terms where available, including the effective deadline |
+| `supersedes`, `superseded_by` | IDs of the earlier and replacement rulings |
+| `revoked_by`, `revoked_at`, `revocation_reason`, `deleted_by`, `deleted_at`, `deletion_reason` | Who ended or marked the record deleted, when and why |
+| `spent_by`, `spent_at`, `spent_action_id` | The actor, time and action that used a one-time approval |
+| `can_create`, `can_update`, `can_spend`, `can_revoke`, `can_delete` | Actions for this row at read time. Each write checks access and authority again |
+
+**Export decision** uses another list read and checks both IDs, the
+responsibility version and the ruling state before downloading one row.
+The file grants no access and cannot serve as a live authorization.
+
+### Supersede, revoke or soft-delete a ruling
+
+Only the original decider can change a ruling. The current binding and
+grant must still cover the scope. The current grant must match the
+recorded subject, if any. Use the latest `version` from the list.
+For create and update, `verdict` is `approved` or `rejected`. Include a
+`statement` and optionally `reason` and `exceptions`, an array of
+`{text, work?}` objects. An exception's work ID must be among the affected
+items. Update sends the complete new answer. It keeps the original
+question, scope and affected work.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 4, "method": "meta/workgraph/decisions/update",
+  "params": {
+    "mob_id": "team", "responsibility_id": "resp_1", "ruling_id": "ruling_1",
+    "expected_version": 4, "input_key": "pilot-2", "verdict": "rejected",
+    "expected_grant": "grant-1",
+    "statement": "Hold the pilot until onboarding is complete."
+  }
+}
+```
+
+The new ruling's `supersedes` names the original. Refresh the list to
+verify the original now says `superseded` and names the replacement in
+`superseded_by`. To end a ruling without a replacement or mark it deleted,
+send the corresponding method with a nonempty reason.
+
+| Method | Required params | Success |
+| --- | --- | --- |
+| `meta/workgraph/decisions/revoke` | `{responsibility, ruling, expected_version, reason}` | `{"revoked":true}`. The gateway derives the retry key. |
+| `meta/workgraph/decisions/delete` | `{responsibility_id, ruling_id, expected_version, reason, input_key}` | A receipt for `delete`. The record and its earlier history remain visible in `deleted`. |
+
+### Record use of a one-time approval
+
+Call `meta/workgraph/decisions/spend` when the selected row has
+`can_spend: true`. The signed-in person must be the original decider
+with a current binding and grant for the same subject and scope.
+Only an operative, unexpired approval with `duration: "once"` and no
+exceptions can be spent. The method records the use and consumes
+the approval. It does not run the action.
+
+This example uses a separate one-time approval. Take
+`expected_version` from its current responsibility and `expected_grant`
+from its covering grant. Choose a fresh `input_key`. The `action_id`
+identifies the action in your own system. Use 1–256 UTF-8 bytes without
+control characters or leading or trailing whitespace.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 5, "method": "meta/workgraph/decisions/spend",
+  "params": {
+    "mob_id": "team", "responsibility_id": "resp_2", "ruling_id": "ruling_2",
+    "expected_version": 4, "input_key": "pilot-use-1",
+    "expected_grant": "grant-2", "action_id": "pilot-deploy-42"
+  }
+}
+```
+
+Check for `receipt.step` of `spend`. List the decision again and verify
+`state: "spent"`, `spent_action_id`, `spent_by` and `spent_at`. If the
+reply was lost, check the record first. Retry only with the original
+parameters, including the action ID, version and key. An exact retry can
+return `replayed`. A second use of a spent approval with a fresh key
+and the current version returns `ruling_not_operative`.
+
+### Release a decider claim
+
+To release your claim, send the **work item's** latest revision. Only
+the same verified issuer and subject can release with `as_decider: true`.
+The holder still needs WorkGraph write access and an available register.
+When a grant expires, the holder can release the work even if the list
+returns `can_create: false`. If all declarations are removed and member
+tools are disabled, `as_decider: true` on either claim or release returns
+`register_unavailable`. A successful release returns `item` and leaves the
+decision intact.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 6, "method": "meta/workgraph/release",
+  "params": {"mob_id": "team", "id": "work_1", "expected_revision": 8, "as_decider": true}
+}
+```
+
+### Receipts and recovery
+
+Create, update, spend and delete return `outcome` and a `receipt`. A completed
+change is `committed`, or `replayed` with its original receipt on an exact
+retry. Check `receipt.step` (`rule`, `spend` or `delete`), `responsibility_id`,
+`responsibility_version` and `ruling_id`. A replacement also names
+`supersedes`.
+
+Opening, binding, proposing and ruling can commit separately. An
+`outcome` of `partial` includes the last successful receipt, `error` and
+`error_kind` (the refusal kind, or `null` when unavailable). For example,
+a `propose` receipt confirms that the proposal was saved. It does not
+confirm a ruling.
+
+- For a transient failure, repeat the original request with exactly the
+  same parameters, including the original version and `input_key`. After
+  a lost reply, check the history before retrying.
+- For `stale_register_version`, `input_conflict` or `ruling_not_operative`,
+  refresh and review the current record before making a new change with a
+  fresh key. A changed request that reuses an earlier key can return
+  `input_key_conflict` as a JSON-RPC error.
+
+| Code | Next step |
+| --- | --- |
+| `-32010` | Use a writable Console for mutations. |
+| `-32030` | Check the mob, item visibility, register role, scope and live grant. |
+| `-32056`, `-32057` | The login is no longer current or doesn't identify a person. Sign in again with an individual account. |
+| `-32042` | A work revision conflicted. Read the item again before claiming or releasing. |
+| `-32064` | Inspect `error.data.kind`. For `work_not_held` check the decider claim. For `responsibility_exists` use the existing responsibility. For `candidate_launch` or `register_unavailable` check the serving launch, register configuration and [writer witness](/reference/configuration#register-writer-and-recovery). |
+| `-32602` | Correct the fields, cursor, state or namespace. |
+| `-32603` | The gateway could not complete the request. Verify state before retrying. |
+
+---
+
 ## Responsibility register: what the host declares (host door only)
 
 The responsibility register of a mob's WorkGraph (who answers for a piece of
 work, who may decide about it, what was decided; unstable, as in Meerkat) asks
 its host two things it never reads from a request: whether a party holds a
 **decision grant**, and whether a party **succeeds** another on a
-responsibility. On a Meta host an operator declares both through these five
-methods. They exist on the host's stdio door and on no other: the console has
-no such method, and no member's tool reaches one.
+responsibility. For signed-in people see [Console decision grants](/reference/configuration#console-decision-grants).
+For members an operator declares both through the five methods below.
+Only the host's stdio interface provides these methods.
 
 Each method acts on the mob the request names (`mob_id`; the launch mob where
 it names none). A request that names a stored mob the host has not loaded
@@ -10486,7 +10750,7 @@ given them: its load takes them out.
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `meta/workgraph/register/grants/declare` | `{name, member, work_id, scope: [topic, ...]}`: the member of the mob decides about those topics for that one work item. `name` is the operator's name for the grant, one per mob (at most 200 bytes, no `@`) | `{outcome: "applied" \| "unchanged", grant}` |
+| `meta/workgraph/register/grants/declare` | `{name, member, work_id, scope}`. Pass `[topic, ...]` or [topics with terms](#decision-terms-on-a-member-grant) to authorize the member for one work item. `name` is the operator's name for the grant, one per mob (at most 200 bytes, no `@`) | `{outcome: "applied" \| "unchanged", grant}` |
 | `meta/workgraph/register/grants/withdraw` | `{name}` | `{withdrawn}`: whether there was such a grant |
 | `meta/workgraph/register/successions/record` | `{work_id, earlier, later_member, basis: "seat_ended" \| "work_moved"}`: the member `later_member` succeeds the party `earlier` on the responsibility for that work item. `earlier` is the party as a readback of the register shows it (`{kind: "local", key: {kind, id}, seat?: {mob_incarnation, member_generation}}`) | `{outcome: "applied" \| "unchanged", succession}` |
 | `meta/workgraph/register/successions/withdraw` | `{work_id, earlier, later_member}` | `{withdrawn}` |
@@ -10516,8 +10780,9 @@ gets a new generation, so two authorities never share a reference. A name is
 free for another authority only where the seat of the row that stands under
 it is known to have ended; a member the mob merely does not seat at the
 moment keeps its name. Otherwise the declaration is refused `name_in_use`;
-withdraw the standing grant first. Of several grants in force for one
-question, the mob answers the first in the order of their names.
+withdraw the standing grant first. For multiple grants without terms in
+force for one question, the mob selects the first by name. Grants with
+terms have [additional limits](#decision-terms-on-a-member-grant).
 
 A succession recorded with `seat_ended` is admitted only where the mob's own
 record says the earlier party's seat has ended (`earlier_seat_not_ended`
@@ -10552,6 +10817,7 @@ and a `reason` beside every standing but `in_force`:
 | `standing` | `reason` | Meaning |
 |------------|----------|---------|
 | `in_force` | `null` | The mob answers the row |
+| `not_in_force` | `expired` | The grant reached its delegation, expiry or review deadline. |
 | `not_in_force` | `seat_ended` | The row's seat is known to have ended: the member was placed again, or sits in a seat of another incarnation of the mob |
 | `not_in_force` | `member_not_seated` | The mob seats no such member now, and does not know that the row's seat has ended |
 | `not_in_force` | `candidate_launch` | The launch is a candidate, which answers no row |
@@ -10577,10 +10843,67 @@ as not readable: the record is behind what this run of the gateway read or
 wrote of it (an earlier revision, or no document where there was one), or a
 row of it does not fit the document.
 
+### Decision terms on a member grant
+
+For the host-only `meta/workgraph/register/grants/declare`, a plain array
+of topics keeps the original behavior. To limit a member's delegation,
+send an object with `topics` and `terms` as the `scope`. For example, a
+host can let a seated editor issue one-time release approvals.
+
+```json
+{
+  "jsonrpc": "2.0", "id": 7,
+  "method": "meta/workgraph/register/grants/declare",
+  "params": {
+    "mob_id": "alpha", "name": "pilot-release", "member": "editor",
+    "work_id": "work_1",
+    "scope": {
+      "topics": ["release.cut"],
+      "terms": {
+        "authority": {
+          "kind": "delegated_agent",
+          "grant_ends_at": "2031-01-01T00:00:00Z"
+        },
+        "subject": {"kind": "agent", "id": "alpha/editor"},
+        "duration": "once",
+        "expires_at": null,
+        "review_at": null
+      }
+    }
+  }
+}
+```
+
+Use a stable `subject` ID for an `agent`, `profile`, `mob`, `household`
+or `topic`. In this example, the seat of `editor` holds the grant and
+`alpha/editor` identifies the agent the decision concerns. Replacing the
+member ends that seat without changing the subject of earlier decisions.
+
+`delegated_agent` requires a delegation end. For a provisional convention,
+use `{"kind":"agent_convention"}` with a finite `terms.expires_at` or
+`terms.review_at`. Choose `once` or `standing` for duration. The earliest
+deadline ends applicability without removing the declaration or changing
+the member's seat. The result keeps `grant.scope` as an array of topics
+and returns the terms separately in `grant.terms`.
+
+The gateway refuses a declaration whose deadline has passed. For the same
+seat and work, two differently named grants cannot share a topic when
+either has terms. Withdraw the earlier grant before replacing it, even
+if its terms have expired. Check `meta/workgraph/register/declared/get`
+for `standing` and `reason`.
+
+Always nest `terms` under `scope`. The gateway rejects a top-level
+`terms` field. Older gateways could silently ignore it and accept an
+array of topics without the intended limits. They reject the object form
+of `scope` instead. Upgrade every gateway that reads the host declaration
+record before using this form, since older readers can reject the entire
+record once it contains terms. People using the Console receive
+[separate grants](/reference/configuration#console-decision-grants).
+
 ### What a declaration gives a member
 
 A declaration gives a member a right and offers it no tool. Members act on
-the register with Meerkat's ten `workgraph_register_*` tools, and a launch
+the register with Meerkat's thirteen `workgraph_register_*` tools, and a launch
 offers those only where its host asked for them. They are off unless the
 host turns them on:
 
@@ -10604,19 +10927,27 @@ host turns them on:
   injected bare has no register store to give and offers none, until the
   embedder hands the register store of that same graph in.
 
-Nothing else implies the tools: a launch that did not ask builds no register
-service, whatever was declared on its door, and it is each launch's own
-choice, stored nowhere.
+Member tools are a per-launch choice. A gateway can also serve the
+[Console ledger](#decision-ledger-on-the-console) with member tools off.
+Both features rely on the same register. A durable gateway that cannot
+[establish writer ownership](/reference/configuration#register-writer-and-recovery)
+withholds both even if ordinary WorkGraph reads succeed.
 
-Where a launch asked, a member whose profile has the WorkGraph tools is
-offered the register tools beside them, in every mob of the launch. Each
-member's tools act as that member in its seat. The party responsible for a
-piece of work can bind a decider only where the host declared a grant for
-that decider's seat, and the decider's ruling records the reference of that
-declaration. After a restart the decider rules again in the same seat with no
-new request. A decider that was placed again is no longer the bound decider
-and holds no grant: it cannot be bound and its ruling writes nothing until an
-operator declares the grant for its new seat.
+Where the register is available and the launch requested member tools,
+members with WorkGraph tools receive register tools in every mob of the
+launch. These include `workgraph_register_revoke`, `workgraph_register_spend`
+and `workgraph_register_delete`. Each tool acts as the member in its seat.
+These three operations require the original decider's current binding
+and grant. Pass `responsibility_id`, `expected_version`, `ruling_id` and
+`input_key`. For revocation or soft deletion include a `reason`. For a
+spend include an `action_id`. Only an operative, unexpired one-time
+approval without exceptions can be spent. Recording the use does not
+execute the action.
+
+The responsible party can bind a decider only if the host has declared a
+grant for that seat. The ruling records the declaration's reference. After
+a restart, the same seat can still decide while its grant remains in force.
+A new seat needs its own grant and binding.
 
 ### Errors
 

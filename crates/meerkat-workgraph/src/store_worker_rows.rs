@@ -349,7 +349,7 @@ fn an_operation_of_the_store_is_answered_in_one_poll() {
 /// ran on the caller's thread would be answered at its first poll.
 #[test]
 fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
-    use crate::WorkGraphStore as _;
+    use crate::{WorkGraphStore as _, WorkRegisterStore as _};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
@@ -369,6 +369,8 @@ fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
     });
 
     let _in_the_runtime = runtime.enter();
+    let mut responsibilities = pin!(store.responsibility_page("realm", &namespace, None, 1));
+    let mut events = pin!(store.register_events_page("realm", &namespace, 0, 1));
     let mut by_key = pin!(store.get_item("realm", &namespace, &item.id));
     let mut orders = pin!(store.list_orders(crate::WorkOrderQuery::new(
         "realm".to_string(),
@@ -376,6 +378,8 @@ fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
     )));
     let mut items = pin!(store.list_items(crate::WorkItemFilter::default()));
     let mut first_poll = Context::from_waker(Waker::noop());
+    assert!(responsibilities.as_mut().poll(&mut first_poll).is_pending());
+    assert!(events.as_mut().poll(&mut first_poll).is_pending());
     assert!(
         by_key.as_mut().poll(&mut first_poll).is_pending(),
         "a read by key waits for the blocking thread"
@@ -393,6 +397,8 @@ fn the_reads_an_agent_makes_most_are_handed_to_a_blocking_thread() {
     runtime
         .block_on(the_one_thread)
         .expect("the task that had the blocking thread");
+    assert!(runtime.block_on(responsibilities).unwrap().is_empty());
+    assert!(runtime.block_on(events).unwrap().is_empty());
     assert!(
         matches!(runtime.block_on(by_key), Ok(Some(_))),
         "the read by key is answered"

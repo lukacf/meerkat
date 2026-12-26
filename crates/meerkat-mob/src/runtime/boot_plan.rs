@@ -241,10 +241,12 @@ pub(crate) struct MemberResidencyConfig {
     /// service asks (`MobBuilder::with_work_register_host_facts`). Without
     /// one the mob installs its own answers.
     pub(crate) work_register_host_facts: Option<crate::WorkRegisterHostFactsSupply>,
-    /// The store of the register whose tools every member tool surface
-    /// this mob builds offers (`MobBuilder::with_member_work_register_tools`).
-    /// `None` unless the host asked: no member is offered a register tool.
-    pub(crate) member_work_register_tools: Option<std::sync::Arc<dyn meerkat::WorkRegisterStore>>,
+    /// The host's register beside this mob's graph. Tool access and model
+    /// disclosure are independent opt-ins over the same register.
+    pub(crate) member_register_store: Option<std::sync::Arc<dyn meerkat::WorkRegisterStore>>,
+    pub(crate) member_work_register_tools: bool,
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) member_decision_selector: Option<crate::work_register_host::MemberDecisionSelector>,
 }
 
 impl Default for MemberResidencyConfig {
@@ -274,7 +276,10 @@ impl Default for MemberResidencyConfig {
             workgraph_service_present: false,
             work_register_records: std::sync::Arc::default(),
             work_register_host_facts: None,
-            member_work_register_tools: None,
+            member_register_store: None,
+            member_work_register_tools: false,
+            #[cfg(feature = "runtime-adapter")]
+            member_decision_selector: None,
         }
     }
 }
@@ -309,10 +314,15 @@ impl std::fmt::Debug for MemberResidencyConfig {
             )
             .field(
                 "member_work_register_tools",
-                &self.member_work_register_tools.is_some(),
+                &self.member_work_register_tools,
             );
         #[cfg(feature = "runtime-adapter")]
-        debug.field("build_preparer", &self.build_preparer.is_some());
+        debug
+            .field("build_preparer", &self.build_preparer.is_some())
+            .field(
+                "member_decision_selector",
+                &self.member_decision_selector.is_some(),
+            );
         debug.finish()
     }
 }

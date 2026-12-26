@@ -768,6 +768,42 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/workgraph/claim", true, true, UnknownMob::Foreign),
     ("meta/workgraph/close", true, true, UnknownMob::Foreign),
     ("meta/workgraph/create", true, true, UnknownMob::Foreign),
+    (
+        "meta/workgraph/decisions/create",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/decisions/delete",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/decisions/list",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/decisions/revoke",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/decisions/spend",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
+    (
+        "meta/workgraph/decisions/update",
+        false,
+        true,
+        UnknownMob::Foreign,
+    ),
     ("meta/workgraph/dispose", true, true, UnknownMob::Foreign),
     ("meta/workgraph/events", true, true, UnknownMob::Foreign),
     (
@@ -1686,7 +1722,7 @@ fn console_dispatch() -> &'static str {
 /// The family registries a dispatcher serves through: each with the tests
 /// of the family a dispatcher's text calls when it serves it. A dispatcher
 /// that calls one of them serves every name of the registry.
-fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 16] {
+fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 17] {
     [
         (
             crate::rpc::identity_methods::IDENTITY_FAMILY_METHODS,
@@ -1743,6 +1779,10 @@ fn family_registries() -> [(&'static [&'static str], &'static [&'static str]); 1
         (
             crate::rpc::work_register_methods::WORK_REGISTER_HOST_MUTATE_METHODS,
             &["is_work_register_host_method("],
+        ),
+        (
+            crate::http_console::decisions::METHODS,
+            &["decisions::METHODS.contains("],
         ),
         // The work order doors: both dispatchers serve the order doors and
         // the exchange's read through a test of the family. The exchange's
@@ -2069,6 +2109,12 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/claim",
     "meta/workgraph/close",
     "meta/workgraph/create",
+    "meta/workgraph/decisions/create",
+    "meta/workgraph/decisions/delete",
+    "meta/workgraph/decisions/list",
+    "meta/workgraph/decisions/revoke",
+    "meta/workgraph/decisions/spend",
+    "meta/workgraph/decisions/update",
     "meta/workgraph/dispose",
     "meta/workgraph/events",
     "meta/workgraph/evidence/add",

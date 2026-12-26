@@ -80,6 +80,7 @@ export function SpriteSheet() {
       <symbol id="i-k-reference" viewBox="0 0 24 24"><path d="M7 4h10v16l-5-3.5L7 20z" /></symbol>
       <symbol id="i-topology" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2" /><circle cx="5" cy="18" r="2" /><circle cx="19" cy="18" r="2" /><path d="M11 6.8 6 16.2M13 6.8l5 9.4M7 18h10" /></symbol>
       <symbol id="i-today" viewBox="0 0 24 24"><path d="M3 19h18M7 19a5 5 0 0 1 10 0M12 8v2.5M5.6 11.6l1.6 1.6M18.4 11.6l-1.6 1.6" /></symbol>
+      <symbol id="i-decisions" viewBox="0 0 24 24"><path d="M6 3h13v18H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM4 19a2 2 0 0 1 2-2h13M8 3v14m3-7 2 2 3-4" /></symbol>
       <symbol id="i-approvals" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" /><path d="m8.5 12 2.5 2.5 4.5-5" /></symbol>
       <symbol id="i-roster" viewBox="0 0 24 24"><circle cx="8" cy="8.5" r="3" /><path d="M3 19a5 5 0 0 1 10 0M15.5 8h5M15.5 12h5M15.5 16h3.5" /></symbol>
       <symbol id="i-routing" viewBox="0 0 24 24"><path d="M3 12h6l4-5h7M13 17h7M9 12l4 5M17 4l3 3-3 3M17 14l3 3-3 3" /></symbol>

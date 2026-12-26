@@ -193,6 +193,12 @@ export const CONSOLE_COMMAND_NAMES = {
   forgetMemoryInScope: "forgetMemoryInScope",
   purgeMemoryRecord: "purgeMemoryRecord",
   workgraphSnapshot: "workgraphSnapshot",
+  decisionLedgerList: "decisionLedgerList",
+  decisionLedgerCreate: "decisionLedgerCreate",
+  decisionLedgerUpdate: "decisionLedgerUpdate",
+  decisionLedgerDelete: "decisionLedgerDelete",
+  decisionLedgerRevoke: "decisionLedgerRevoke",
+  decisionLedgerSpend: "decisionLedgerSpend",
   workgraphEvents: "workgraphEvents",
   workgraphGet: "workgraphGet",
   workgraphGoalStatus: "workgraphGoalStatus",
@@ -496,6 +502,30 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
     method: CONSOLE_RPC_METHODS.agentMemoryPurge,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/memory"]),
   },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerList]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerList,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerCreate]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerCreate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerUpdate]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerUpdate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerDelete]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerDelete,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerRevoke]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerRevoke,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerSpend]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerSpend,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
   [CONSOLE_COMMAND_NAMES.workgraphSnapshot]: {
     method: CONSOLE_RPC_METHODS.workgraphSnapshot,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
@@ -683,7 +713,8 @@ export interface ConsoleCommandResult {
 export interface MetaConsoleTransport {
   loadExperience(): Promise<ConsoleExperience>;
   loadModules?(): Promise<ConsoleModulesResponse>;
-  capabilities(): Promise<ConsoleCapabilities>;
+  /** With a mob ID, read the methods of that loaded team only. */
+  capabilities(mobId?: string): Promise<ConsoleCapabilities>;
   /// Who the console acts as for this connection. Optional: a transport
   /// without it is never treated as a person, so approvals stay read-only.
   whoami?(): Promise<ConsoleWhoami>;
@@ -829,7 +860,17 @@ export function createHttpConsoleTransport({
       return experience;
     },
     loadModules: () => fetchJson<ConsoleModulesResponse>(baseUrl, CONSOLE_REST_PATHS.modules, timeout()),
-    capabilities: async () => {
+    capabilities: async (mobId) => {
+      if (mobId !== undefined) {
+        // A team's methods do not change what the connection knows about
+        // the launch gateway. Never wake a dormant team to probe a grant.
+        if (!mobs.enabled || mobs.table.doors.get(mobId) !== mobId || mobs.table.notLoaded.has(mobId)) {
+          throw new ConsoleMobNotLoadedError(mobId);
+        }
+        return normalizeCapabilities(await callConsoleRpc<unknown>(
+          baseUrl, CONSOLE_RPC_METHODS.capabilities, mobIdParam(mobId), timeout(),
+        ));
+      }
       let answer: unknown;
       try {
         answer = await callConsoleRpc<unknown>(baseUrl, CONSOLE_RPC_METHODS.capabilities, {}, timeout());
@@ -1162,7 +1203,17 @@ function createConsoleCommandSurface(
       if (!spec.targetKinds.has(input.target.kind)) {
         throw new Error(`target ${input.target.kind} cannot execute command ${input.command}`);
       }
-      await requireFreshCapability(spec.method);
+      // A hosted decision and its explicit claim use the methods offered
+      // to this person by that team, independently of the launch team.
+      const mob = input.params?.mob_id;
+      const decision = spec.method.startsWith("meta/workgraph/decisions/") ||
+        (input.params?.as_decider === true &&
+          (spec.method === CONSOLE_RPC_METHODS.workgraphClaim || spec.method === CONSOLE_RPC_METHODS.workgraphRelease));
+      if (decision && typeof mob === "string") {
+        requireCapability(await transport.capabilities(mob), spec.method);
+      } else {
+        await requireFreshCapability(spec.method);
+      }
       input.signal?.throwIfAborted();
       if (!transport.executeCommand) {
         throw new Error(`transport does not implement command ${input.command}`);

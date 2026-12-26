@@ -6208,6 +6208,14 @@ string."""
 
 
 @dataclass
+class WorkRegisterInputParams:
+    """A keyed input for the authenticated party the host has bound. Retry
+with the same key and input to recover the original receipt."""
+    input: WorkRegisterInput
+    input_key: WorkAdmissionKey
+
+
+@dataclass
 class WorkRegisterReadParams:
     """Parameters of `workgraph/register/read`: the responsibility to read, by
 its id or by the work item it stands for. Exactly one of the two is
@@ -6230,8 +6238,12 @@ and every superseded ruling with the one that replaced it."""
     reader_role: WorkRegisterRole
     responsibility: WorkResponsibility
     delegated: Optional[list[WorkDelegationRead]] = None
+    deleted: Optional[list[WorkRulingRead]] = None
+    lapsed: Optional[list[WorkRulingRead]] = None
     operative: Optional[list[WorkRulingRead]] = None
     proposals: Optional[list[WorkProposal]] = None
+    revoked: Optional[list[WorkRulingRead]] = None
+    spent: Optional[list[WorkRulingRead]] = None
     superseded: Optional[list[WorkRulingRead]] = None
 
 
@@ -6374,6 +6386,19 @@ a [`WorkActor`]."""
 
 
 @dataclass
+class WorkAdmission:
+    """The exact identity of one keyed admission: its key and the canonical digest
+of the complete scope-resolved creation request.
+
+[`crate::WorkGraphService::admission_identity`] computes it without touching
+the store, and a [`crate::WorkGraphAdmissionFence`] receives it so the host
+can bind its current authority to this exact admission. Holding it grants no
+creation, replay or namespace permission."""
+    key: WorkAdmissionKey
+    request_digest: str
+
+
+@dataclass
 class WorkDeciderBinding:
     """The authorized scoped decider of a responsibility."""
     at: str
@@ -6381,6 +6406,24 @@ class WorkDeciderBinding:
     grant: WorkDecisionGrant
     party: WorkOrderParty
     scope: WorkDecisionScope
+
+
+@dataclass
+class WorkDecisionIdentity:
+    """A host's qualified decision maker. An identity identifies a person
+only. It grants neither a role nor access to a private original."""
+    principal: PrincipalRef
+
+
+@dataclass
+class WorkDecisionTerms:
+    """Host-owned, operative terms. The earliest deadline ends applicability.
+Ratification requires a fresh ruling with its own held grant."""
+    authority: WorkDecisionAuthority
+    duration: WorkDecisionDuration
+    subject: WorkDecisionSubject
+    expires_at: Optional[str] = None
+    review_at: Optional[str] = None
 
 
 @dataclass
@@ -6617,6 +6660,20 @@ class WorkProposalAnswer:
 
 
 @dataclass
+class WorkRegisterReceipt:
+    """What a committed register input wrote."""
+    at: str
+    identity: WorkAdmission
+    responsibility_id: WorkResponsibilityId
+    responsibility_version: int
+    step: WorkRegisterStep
+    child_id: Optional[WorkResponsibilityId] = None
+    proposal_id: Optional[WorkProposalId] = None
+    ruling_id: Optional[WorkRulingId] = None
+    supersedes: Optional[WorkRulingId] = None
+
+
+@dataclass
 class WorkResponsibility:
     """Who answers for one piece of work, and who else takes part."""
     created_at: str
@@ -6657,8 +6714,11 @@ class WorkRuling:
     state: WorkRulingState
     statement: str
     verdict: WorkVerdict
+    deletion: Optional[WorkRulingRevocation] = None
     exceptions: Optional[list[WorkRulingException]] = None
     reason: Optional[str] = None
+    revocation: Optional[WorkRulingRevocation] = None
+    spend: Optional[WorkRulingSpend] = None
     superseded_by: Optional[WorkRulingId] = None
     supersedes: Optional[WorkRulingId] = None
 
@@ -6675,6 +6735,26 @@ class WorkRulingRead:
     """A ruling as a reader of one responsibility finds it."""
     ruling: WorkRuling
     inherited_from: Optional[WorkResponsibilityId] = None
+
+
+@dataclass
+class WorkRulingRevocation:
+    """Revocation of a ruling, separate from the original decision."""
+    actor: WorkActorRecord
+    at: str
+    grant: WorkDecisionGrant
+    reason: str
+    responsibility_version: int
+
+
+@dataclass
+class WorkRulingSpend:
+    """The single recorded use of a one-time approval."""
+    action_id: str
+    actor: WorkActorRecord
+    at: str
+    grant: WorkDecisionGrant
+    responsibility_version: int
 
 
 @dataclass
@@ -10573,7 +10653,17 @@ class WorkGrantSourcePrincipal(TypedDict, total=False):
     key: Required[WorkOwnerKey]
     kind: Required[Literal['principal']]
 
-WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal
+class WorkGrantSourceHostDeclarationWithTerms(TypedDict, total=False):
+    kind: Required[Literal['host_declaration_with_terms']]
+    reference: Required[str]
+    terms: Required[WorkDecisionTerms]
+
+class WorkGrantSourcePrincipalWithTerms(TypedDict, total=False):
+    key: Required[WorkOwnerKey]
+    kind: Required[Literal['principal_with_terms']]
+    terms: Required[WorkDecisionTerms]
+
+WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal | WorkGrantSourceHostDeclarationWithTerms | WorkGrantSourcePrincipalWithTerms
 
 # The two roles a responsible party can name a participant in.
 WorkParticipantRole = Literal['consulted', 'informed']
@@ -10584,11 +10674,28 @@ WorkProposalState = Literal['open', 'ruled']
 # How a party takes part in a responsibility.
 WorkRegisterRole = Literal['responsible', 'decider', 'consulted', 'informed']
 
+# The step a register input takes.
+WorkRegisterStep = Literal['open', 'delegate', 'name', 'bind_decider', 'propose', 'answer', 'rule', 'take_over', 'revoke', 'delete', 'spend']
+
+# Caller-owned key that makes one work item admission exact and durable.
+#
+# Within a realm and namespace the key admits at most one item. Repeating a
+# keyed create with the same request returns that item
+# ([`WorkAdmissionOutcome::Replayed`]); the same key with a different request
+# is a typed [`WorkAdmissionOutcome::Conflict`], never a silent duplicate or an
+# overwrite. The key is admission identity only: it grants no authority and is
+# not a display or provenance reference (use [`ExternalWorkRef`] for those).
+#
+# Unlike [`WorkItemId`], the value must already be canonical: surrounding
+# whitespace is rejected rather than trimmed, so two distinct caller strings
+# can never collapse onto one admission.
+WorkAdmissionKey = str
+
 # The state of a responsibility.
 WorkResponsibilityState = Literal['held']
 
 # The state of a ruling.
-WorkRulingState = Literal['operative', 'superseded']
+WorkRulingState = Literal['operative', 'superseded', 'revoked', 'spent', 'deleted']
 
 # What a ruling says to its proposal.
 WorkVerdict = Literal['approved', 'rejected']
@@ -10599,7 +10706,8 @@ WorkDecisionStrength = Literal['preference', 'request', 'requirement', 'prohibit
 # The participant's confidence in this interpretation.
 WorkDecisionCertainty = Literal['high', 'medium', 'low']
 
-# How long the participant understands the quoted words to apply.
+# How long a decision applies. On an interpretation this is the
+# participant's reading only. A host grant must specify once or standing.
 WorkDecisionDuration = Literal['once', 'standing', 'unspecified']
 
 # One topic a decision can be about, as the host names it. Core
@@ -10629,6 +10737,155 @@ WorkResponsibilityId = str
 # Identity of one ruling within its realm and namespace. Minted by the
 # service when the ruling commits.
 WorkRulingId = str
+
+# A lasting host identity within the register's realm and namespace.
+WorkDecisionSubjectId = str
+
+# An additional, stable subject within this responsibility's namespace.
+# Host IDs identify the enduring subject, never a session or seat token.
+class WorkDecisionSubjectAgent(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['agent']]
+
+class WorkDecisionSubjectProfile(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['profile']]
+
+class WorkDecisionSubjectMob(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['mob']]
+
+class WorkDecisionSubjectHousehold(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['household']]
+
+class WorkDecisionSubjectTopic(TypedDict, total=False):
+    id: Required[WorkDecisionTopic]
+    kind: Required[Literal['topic']]
+
+WorkDecisionSubject = WorkDecisionSubjectAgent | WorkDecisionSubjectProfile | WorkDecisionSubjectMob | WorkDecisionSubjectHousehold | WorkDecisionSubjectTopic
+
+# How the host establishes the decision maker's authority. A grant
+# issuer and a quoted speaker can both differ from the decision maker.
+class WorkDecisionAuthorityPerson(TypedDict, total=False):
+    identity: Required[WorkDecisionIdentity]
+    kind: Required[Literal['person']]
+
+class WorkDecisionAuthorityHostDeclaration(TypedDict, total=False):
+    kind: Required[Literal['host_declaration']]
+
+class WorkDecisionAuthorityDelegatedAgent(TypedDict, total=False):
+    grant_ends_at: Required[str]
+    kind: Required[Literal['delegated_agent']]
+
+class WorkDecisionAuthorityAgentConvention(TypedDict, total=False):
+    kind: Required[Literal['agent_convention']]
+
+class WorkDecisionAuthorityNonDecidingSource(TypedDict, total=False):
+    kind: Required[Literal['non_deciding_source']]
+
+WorkDecisionAuthority = WorkDecisionAuthorityPerson | WorkDecisionAuthorityHostDeclaration | WorkDecisionAuthorityDelegatedAgent | WorkDecisionAuthorityAgentConvention | WorkDecisionAuthorityNonDecidingSource
+
+# One input to the register.
+#
+# Every input but `open` names the responsibility or its work and the version
+# it was made on. A request names parties by designation; the commit pins
+# them from the host's answers.
+class WorkRegisterInputOpen(TypedDict, total=False):
+    step: Required[Literal['open']]
+    work_id: Required[str]
+
+class WorkRegisterInputDelegate(TypedDict, total=False):
+    child_work_id: Required[str]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    step: Required[Literal['delegate']]
+    to: Required[WorkOrderDesignation]
+
+class WorkRegisterInputName(TypedDict, total=False):
+    expected_version: Required[int]
+    participant: Required[WorkOrderDesignation]
+    responsibility_id: Required[WorkResponsibilityId]
+    role: Required[WorkParticipantRole]
+    step: Required[Literal['name']]
+
+class WorkRegisterInputBindDecider(TypedDict, total=False):
+    decider: Required[WorkOrderDesignation]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    scope: Required[WorkDecisionScope]
+    step: Required[Literal['bind_decider']]
+
+class WorkRegisterInputPropose(TypedDict, total=False):
+    affects: NotRequired[list[str]]
+    expected_version: Required[int]
+    question: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    scope: Required[WorkDecisionScope]
+    step: Required[Literal['propose']]
+
+class WorkRegisterInputAnswer(TypedDict, total=False):
+    expected_version: Required[int]
+    interpretation: NotRequired[Optional[WorkDecisionInterpretation]]
+    proposal_id: Required[WorkProposalId]
+    responsibility_id: Required[WorkResponsibilityId]
+    step: Required[Literal['answer']]
+    text: Required[str]
+
+class WorkRegisterInputRule(TypedDict, total=False):
+    exceptions: NotRequired[list[WorkRulingException]]
+    expected_version: Required[int]
+    proposal_id: Required[WorkProposalId]
+    reason: NotRequired[Optional[str]]
+    responsibility_id: Required[WorkResponsibilityId]
+    statement: Required[str]
+    step: Required[Literal['rule']]
+    supersedes: NotRequired[Optional[WorkRulingId]]
+    verdict: Required[WorkVerdict]
+
+class WorkRegisterInputTakeOver(TypedDict, total=False):
+    expected_version: Required[int]
+    step: Required[Literal['take_over']]
+    work_id: Required[str]
+
+class WorkRegisterInputRevoke(TypedDict, total=False):
+    expected_version: Required[int]
+    reason: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['revoke']]
+
+class WorkRegisterInputDelete(TypedDict, total=False):
+    expected_version: Required[int]
+    reason: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['delete']]
+
+class WorkRegisterInputSpend(TypedDict, total=False):
+    action_id: Required[str]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['spend']]
+
+WorkRegisterInput = WorkRegisterInputOpen | WorkRegisterInputDelegate | WorkRegisterInputName | WorkRegisterInputBindDecider | WorkRegisterInputPropose | WorkRegisterInputAnswer | WorkRegisterInputRule | WorkRegisterInputTakeOver | WorkRegisterInputRevoke | WorkRegisterInputDelete | WorkRegisterInputSpend
+
+# Result of a keyed register input that was not refused.
+class WorkRegisterOutcomeCommitted(TypedDict, total=False):
+    outcome: Required[Literal['committed']]
+    receipt: Required[WorkRegisterReceipt]
+
+class WorkRegisterOutcomeReplayed(TypedDict, total=False):
+    outcome: Required[Literal['replayed']]
+    receipt: Required[WorkRegisterReceipt]
+
+class WorkRegisterOutcomeConflict(TypedDict, total=False):
+    input_key: Required[WorkAdmissionKey]
+    outcome: Required[Literal['conflict']]
+    step: Required[WorkRegisterStep]
+
+WorkRegisterOutcome = WorkRegisterOutcomeCommitted | WorkRegisterOutcomeReplayed | WorkRegisterOutcomeConflict
 
 # What a wait is waiting for.
 # A status word: the values listed are the ones this version knows, and a

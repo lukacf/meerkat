@@ -2102,6 +2102,11 @@ impl AccessDecisionFence<'_> {
         self.view.allows(action)
     }
 
+    /// A resource-less action of the request mob, under this same fence.
+    pub(crate) fn allows_in(&self, stored: Option<&MobId>, action: &str) -> bool {
+        self.view.in_stored_mob(stored).allows(action)
+    }
+
     pub(crate) fn held_approver_ids(&self) -> BTreeSet<String> {
         self.view.held_approver_ids()
     }

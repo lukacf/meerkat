@@ -69,9 +69,12 @@ pub(crate) mod console_replies;
 pub(crate) mod console_schedules;
 pub(crate) mod console_spawn;
 pub mod console_voice;
+pub(crate) mod console_work_grants;
 pub mod contact_directory;
 pub mod council_wiring;
 pub(crate) mod cross_mob_source;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod decision_revisions;
 pub mod decisions;
 pub mod detached_completion;
 #[cfg(test)]

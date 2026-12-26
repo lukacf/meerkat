@@ -374,6 +374,10 @@ pub const KNOWN_LEDGER_DOMAINS: &[&str] = &[
     // realms where no register step ever reached the store, so it is not
     // in any expected-domain list either.
     "workgraph-register",
+    // Independent lazy domains for revision citations and host enrollment.
+    // An enrolled gateway can have a writer before its first register step.
+    "workgraph-register-bindings",
+    "workgraph-register-writer",
     "jobs",
     "memory",
     "mob",
@@ -5384,7 +5388,8 @@ mod tests {
             conn.execute(
                 "INSERT INTO meerkat_schema (domain, version) \
                  VALUES ('workgraph', 9999), ('from-mars', 3), \
-                        ('workgraph-orders', 1), ('workgraph-dispositions', 1), ('workgraph-register', 1)",
+                        ('workgraph-orders', 1), ('workgraph-dispositions', 1), ('workgraph-register', 1), \
+                        ('workgraph-register-bindings', 1), ('workgraph-register-writer', 1)",
                 [],
             )
             .unwrap();
@@ -5455,6 +5460,8 @@ mod tests {
             "workgraph-orders",
             "workgraph-dispositions",
             "workgraph-register",
+            "workgraph-register-bindings",
+            "workgraph-register-writer",
         ] {
             assert!(
                 workgraph_db

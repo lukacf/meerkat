@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The Console's Decision Ledger lets signed-in participants search
+  WorkGraph rulings and follow their history. With an explicit grant
+  in `META_CONSOLE_WORK_GRANTS`, a decider can claim and release work,
+  record a ruling, supersede it, revoke it or mark it deleted. A decider
+  can record the action that used a one-time approval. The ledger retains
+  earlier decisions and the reasons for withdrawal and deletion.
 - Python and TypeScript hosts can link a new standing instruction to
   one authenticated message on the stock stdio gateway (#4156). The
   host keeps the original and authorizes each reader. Reserve submits

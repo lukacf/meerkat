@@ -86,17 +86,25 @@ fn register_error(error: WorkRegisterError) -> WorkGraphError {
     }
 }
 
+pub(super) fn original_sha256(ruling: &crate::WorkRuling) -> Result<String, WorkGraphError> {
+    // Rebuild the originally cited bytes. Terminal steps preserve all
+    // verdict fields and append only their own history.
+    let mut original = ruling.clone();
+    original.state = WorkRulingState::Operative;
+    original.superseded_by = None;
+    original.revocation = None;
+    original.spend = None;
+    original.deletion = None;
+    let bytes = serde_json::to_vec(&original).map_err(|_| mismatch())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 impl DecisionReference {
     fn new(topic: &WorkDecisionTopic, row: &WorkRulingRead) -> Result<Self, WorkGraphError> {
-        // Supersession changes only these two fields on the original row.
-        let mut original = row.ruling.clone();
-        original.state = WorkRulingState::Operative;
-        original.superseded_by = None;
-        let bytes = serde_json::to_vec(&original).map_err(|_| mismatch())?;
         Ok(Self {
             topic: topic.clone(),
-            ruling: original.id,
-            original_sha256: format!("{:x}", Sha256::digest(bytes)),
+            ruling: row.ruling.id.clone(),
+            original_sha256: original_sha256(&row.ruling)?,
         })
     }
 }

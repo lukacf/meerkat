@@ -10,9 +10,8 @@
  * proposal and a ruling, a ruling's verdict, a party's `kind` and a
  * refusal's `code` are closed: a value this SDK does not know fails the read
  * (`INVALID_RESPONSE`). The source of a decision grant and where an actor's
- * party was bound from are kept as the server sent them. The RPC serves no
- * register input: the client has no method that opens, delegates, proposes,
- * answers, rules or takes over.
+ * party was bound from are kept as the server sent them. A keyed write
+ * returns a receipt for the exact request or the conflicting key's step.
  */
 
 import { describe, it } from "node:test";
@@ -30,6 +29,7 @@ import {
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
   WORK_REGISTER_ROLES,
+  WORK_REGISTER_STEPS,
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
@@ -751,7 +751,8 @@ describe("register refusals", () => {
     assert.deepEqual([...WORK_DECISION_STRENGTHS], consts(defs.WorkDecisionStrength));
     assert.deepEqual([...WORK_DECISION_CERTAINTIES], consts(defs.WorkDecisionCertainty));
     assert.deepEqual([...WORK_DECISION_DURATIONS], consts(defs.WorkDecisionDuration));
-    assert.deepEqual([...WORK_RULING_STATES], ["operative", "superseded"]);
+    assert.deepEqual([...WORK_RULING_STATES], ["operative", "superseded", "revoked", "spent", "deleted"]);
+    assert.deepEqual([...WORK_REGISTER_STEPS], consts(WIRE_TYPES.WorkRegisterOutcome.$defs.WorkRegisterStep));
     for (const role of WORK_REGISTER_ROLES) {
       const document = altered(readback(), ["reader_role"], role);
       assert.equal(parseWorkRegisterReadback(document).reader_role, role);
@@ -759,12 +760,14 @@ describe("register refusals", () => {
   });
 });
 
-describe("the public RPC serves the register's readback and no register input", () => {
-  it("the client names the two reads and nothing else of the register", () => {
+describe("the public register RPC", () => {
+  it("has two reads and one keyed input", () => {
     const registerMethods = Object.getOwnPropertyNames(MeerkatClient.prototype)
       .filter((name) => name.includes("WorkGraphRegister") || name.includes("WorkGraphInstruction"))
       .sort();
-    assert.deepEqual(registerMethods, ["citeWorkGraphInstruction", "readWorkGraphRegister"]);
+    assert.deepEqual(registerMethods, [
+      "citeWorkGraphInstruction", "readWorkGraphRegister", "submitWorkGraphRegisterInput",
+    ]);
   });
 });
 
@@ -831,4 +834,159 @@ describe("fresh operator citation", () => {
       await assert.rejects(client.citeWorkGraphInstruction(request), invalidResponse);
     });
   }
+});
+
+describe("keyed register inputs", () => {
+  const method = "workgraph/register/input";
+  const base = { responsibility_id: RESPONSIBILITY_ID, expected_version: 7 };
+  const party = { kind: "local", key: { kind: "agent", id: "mob/alpha/agent/chair" } };
+  const scope = ["release.cut"];
+  const proposal = { proposal_id: SECOND_PROPOSAL_ID };
+  const ruling = { ruling_id: SECOND_RULING_ID };
+  const inputs = [
+    [{ step: "open", work_id: WORK_ID }, {}],
+    [{ step: "delegate", ...base, child_work_id: CHILD_WORK_ID, to: party }, { child_id: CHILD_RESPONSIBILITY_ID }],
+    [{ step: "name", ...base, participant: party, role: "consulted" }, {}],
+    [{ step: "bind_decider", ...base, decider: party, scope }, {}],
+    [{ step: "propose", ...base, scope, affects: [WORK_ID], question: "Cut on Monday?" }, proposal],
+    [{
+      step: "answer", ...base, ...proposal, text: "  Yes.\n",
+      interpretation: { quote: "Monday", strength: "request", certainty: "medium", duration: "once", context: "Cut date" },
+    }, proposal],
+    [{
+      step: "rule", ...base, ...proposal, verdict: "approved", statement: "Cut Monday.", reason: "Ready.",
+      exceptions: [{ work: WORK_ID, text: "Exclude documentation." }], supersedes: FIRST_RULING_ID,
+    }, { ...proposal, ...ruling, supersedes: FIRST_RULING_ID }],
+    [{ step: "revoke", ...base, ...ruling, reason: "Need more time." }, { ...proposal, ...ruling }],
+    [{ step: "delete", ...base, ...ruling, reason: "Archive." }, { ...proposal, ...ruling }],
+    [{ step: "spend", ...base, ...ruling, action_id: "release-7" }, { ...proposal, ...ruling }],
+    [{ step: "take_over", expected_version: 7, work_id: WORK_ID }, {}],
+  ];
+  function receipt(step, ids) {
+    return {
+      step, ...ids, responsibility_id: RESPONSIBILITY_ID, responsibility_version: step === "open" ? 1 : 8,
+      identity: { key: "release-1", request_digest: "v1:sha256:" + "a".repeat(64) },
+      at: "2026-12-01T01:09:10.196887837Z",
+    };
+  }
+
+  it("covers each generated step", () => {
+    assert.deepEqual(new Set(inputs.map(([input]) => input.step)), new Set(WORK_REGISTER_STEPS));
+  });
+
+  for (const [input, ids] of inputs) {
+    it("sends the exact " + input.step + " input and returns committed and replayed receipts", async () => {
+      const request = { input_key: "release-1", input };
+      for (const outcome of ["committed", "replayed"]) {
+        const result = { outcome, receipt: receipt(input.step, ids) };
+        const { client, calls } = fakeClient({ [method]: result });
+        assert.deepEqual(await client.submitWorkGraphRegisterInput(request), result);
+        assert.deepEqual(calls, [[method, request]]);
+      }
+    });
+  }
+
+  const spend = { input_key: "release-1", input: { ...base, ...ruling, step: "spend", action_id: "release-7" } };
+
+  it("returns the conflicting step without retrying and preserves the typed refusal", async () => {
+    const conflict = { input_key: spend.input_key, outcome: "conflict", step: "propose" };
+    const { client, calls } = fakeClient({ [method]: conflict });
+    assert.deepEqual(await client.submitWorkGraphRegisterInput(spend), conflict);
+    assert.equal(calls.length, 1);
+    const refusal = { code: "stale_register_version", expected: 7, current: 8 };
+    const error = new MeerkatError("-32602", "refused", { work_register_refusal: refusal });
+    const refused = fakeClient({ [method]: error });
+    await assert.rejects(refused.client.submitWorkGraphRegisterInput(spend), (err) => {
+      assert.deepEqual(workRegisterRefusal(err), refusal);
+      return true;
+    });
+    assert.equal(refused.calls.length, 1);
+  });
+
+  it("rejects unknown steps, malformed fields, imprecise versions and host-only facts before sending", async () => {
+    const { client, calls } = fakeClient({});
+    for (const request of [
+      null, { ...spend, input_key: " " }, { ...spend, actor: party },
+      ...[
+        { ...spend.input, step: "other" }, { ...spend.input, action_id: "" },
+        { ...spend.input, expected_version: 2 ** 53 }, { ...spend.input, expected_version: 7.5 },
+        { ...spend.input, grant: grant() }, { ...spend.input, authority: "principal" },
+        { step: "name", ...base, participant: member("chair", 5), role: "informed" },
+        { step: "revoke", ...base, ...ruling }, { step: "delete", ...base, ...ruling, reason: " " },
+        { step: "rule", ...base, ...proposal, verdict: "approved", statement: "Go.", exceptions: [{ actor: party }] },
+      ].map((input) => ({ ...spend, input })),
+    ]) {
+      await assert.rejects(client.submitWorkGraphRegisterInput(request), { code: "INVALID_ARGS" });
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  it("fails closed on a mismatched receipt or conflict", async () => {
+    const ok = receipt("spend", { ...proposal, ...ruling });
+    for (const result of [
+      null, { outcome: "later", receipt: ok },
+      { outcome: "conflict", input_key: "unrelated", step: "open" },
+      { outcome: "conflict", input_key: spend.input_key, step: "other" },
+      { outcome: "conflict", input_key: spend.input_key, step: "rule", receipt: ok },
+      ...[
+        { step: "delete" }, { identity: { ...ok.identity, key: "other" } }, { identity: { key: spend.input_key } },
+        { identity: { ...ok.identity, request_digest: "other" } },
+        { responsibility_version: 7 }, { responsibility_version: 2 ** 53 }, { responsibility_id: CHILD_RESPONSIBILITY_ID },
+        { ruling_id: FIRST_RULING_ID }, { proposal_id: null }, { child_id: CHILD_RESPONSIBILITY_ID },
+        { supersedes: FIRST_RULING_ID }, { at: 1 },
+      ].map((change) => ({ outcome: "committed", receipt: { ...ok, ...change } })),
+    ]) {
+      const { client } = fakeClient({ [method]: result });
+      await assert.rejects(client.submitWorkGraphRegisterInput(spend), invalidResponse);
+    }
+  });
+});
+
+describe("historical rulings", () => {
+  const fact = { actor: actor("chair", 5), grant: grant(), at: "2026-12-02T01:00:00Z", responsibility_version: 8 };
+  const revocation = { ...fact, reason: "Withdrawn." };
+  const spend = { ...fact, action_id: "release-7" };
+  const deletion = { ...fact, responsibility_version: 9, reason: "Retain for audit." };
+
+  function history(list, audit) {
+    const data = readback();
+    const row = data.operative.pop();
+    delete row.ruling.exceptions;
+    row.ruling.grant.source = {
+      kind: "host_declaration_with_terms", reference: "mob-definition/alpha",
+      terms: {
+        authority: { kind: "delegated_agent", grant_ends_at: "2026-12-03T00:00:00Z" },
+        subject: { kind: "mob", id: "alpha" }, duration: "once", expires_at: null, review_at: null,
+      },
+    };
+    Object.assign(row.ruling, { state: list === "lapsed" ? "operative" : list, ...audit });
+    data[list] = [row];
+    return data;
+  }
+
+  for (const [list, facts] of [
+    ["lapsed", {}], ["revoked", { revocation }], ["spent", { spend }],
+    ["deleted", { deletion }], ["deleted", { revocation, deletion }], ["deleted", { spend, deletion }],
+    ["deleted", { superseded_by: "replacement", deletion }],
+  ]) {
+    it("retains " + list + " history with " + Object.keys(facts).join(", "), () => {
+      const data = history(list, facts);
+      const snapshot = parseWorkRegisterReadback(structuredClone(data));
+      assert.deepEqual(snapshot, data);
+      assert.deepEqual(operativeWorkRulings(snapshot, { work_id: WORK_ID, topic: "release.cut" }), []);
+      assert.equal(workRulingById(snapshot, SECOND_RULING_ID), snapshot[list][0]);
+      assert.equal(decisionTraceById(snapshot, SECOND_RULING_ID).proposal, snapshot.proposals[1]);
+    });
+  }
+
+  it("checks the state, audit and grant terms without reclassifying expired rows", () => {
+    for (const bad of [
+      history("spent", {}), history("revoked", { spend }), history("deleted", { revocation }),
+      history("deleted", { deletion, revocation, spend }), history("lapsed", { deletion }),
+      history("revoked", { revocation: { ...revocation, reason: "" } }),
+      history("spent", { spend: { ...spend, actor: {} } }),
+      history("deleted", { deletion: { ...deletion, responsibility_version: 2 ** 53 } }),
+      altered(history("lapsed", {}), ["lapsed", 0, "ruling", "grant", "source", "terms", "duration"], "unspecified"),
+    ]) assert.throws(() => parseWorkRegisterReadback(bad), invalidResponse);
+  });
 });

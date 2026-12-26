@@ -1,11 +1,11 @@
 //! The agent-facing tools of the responsibility register.
 //!
-//! Ten tools beside the item tools and the work order tools: a party opens
-//! the responsibility for work it holds, delegates child work, names
-//! consulted and informed participants, records the decider the host
-//! grants, proposes, answers, rules, takes a responsibility over, and
-//! reads what stands. Each is one call of the register service a surface
-//! holds ([`WorkRegisterService`]); nothing is decided here.
+//! The thirteen register tools run beside the item and work order tools.
+//! A party opens the responsibility for work it holds, delegates child
+//! work, names consulted and informed participants, records the decider the host
+//! grants, proposes, answers, rules, takes a responsibility over, reads
+//! what stands, and can revoke, spend or delete its own rulings. Each
+//! tool calls the [`WorkRegisterService`] the host supplied.
 //!
 //! - **The acting party is never an argument.** Every call acts as the
 //!   [`WorkActor`](crate::WorkActor) the host bound on that service
@@ -68,6 +68,9 @@ pub enum WorkRegisterToolContract {
     TakeOver,
     Succession,
     Read,
+    Revoke,
+    Spend,
+    Delete,
 }
 
 impl WorkRegisterToolContract {
@@ -83,6 +86,9 @@ impl WorkRegisterToolContract {
             Self::TakeOver => "workgraph_register_take_over",
             Self::Succession => "workgraph_register_succession",
             Self::Read => "workgraph_register_read",
+            Self::Revoke => "workgraph_register_revoke",
+            Self::Spend => "workgraph_register_spend",
+            Self::Delete => "workgraph_register_delete",
         }
     }
 
@@ -101,7 +107,7 @@ impl WorkRegisterToolContract {
                 "Record the decider of a responsibility you answer for, with the `scope` (topics) it decides. It is recorded only where the host says that this party holds a decision grant for that scope and work; naming a party gives it no right. `authority_not_live` means the host gives no such grant. Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
             }
             Self::Propose => {
-                "Put a question to the decider of a responsibility you take part in. `scope` names the topics the decision is about; `affects` names the work a ruling on it affects (the responsibility's own work when left out; otherwise that work or work delegated under it). Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
+                "Put a question to the decider of a responsibility you take part in. Supply `question` or, only if your host offered an exact source for publication, `source_handle` alone without `question` or `affects`. Your host must authorize the original for all register readers. You remain the filer. `scope` names the topics the decision is about; `affects` names the work a ruling on it affects (the responsibility's own work when left out; otherwise that work or work delegated under it). Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
             }
             Self::Answer => {
                 "Answer an open proposal as a participant. Put your reading in `text`. To interpret a passage, supply `interpretation` with an exact quote from the proposal and your judgment of its force, certainty and duration in context. The register checks the quote and leaves meaning to you. An answer grants no authority and makes no decision. Pass the responsibility's version as `expected_version`. Reuse `input_key` only to retry the same input. Set `answer` to \"full\" for your readback alongside the receipt."
@@ -114,6 +120,15 @@ impl WorkRegisterToolContract {
             }
             Self::Succession => {
                 "Read what a take-over must name: the id and the version of the responsibility that stands for a work item. It is answered to a party that takes part and to the member the host seated on the responsibility; everybody else is answered `responsibility_not_found`, exactly as if none stood. While the host cannot read its own record, a caller that takes no part is answered `authority_not_known` where a responsibility stands: make the same call again."
+            }
+            Self::Revoke => {
+                "Revoke your operative ruling with a nonblank reason. This stops future reliance without a replacement or any revival of earlier rulings. Only its original decider with current authority can revoke. Pass the responsibility's version as expected_version and reuse input_key only for a retry. Set answer to full to include your readback."
+            }
+            Self::Spend => {
+                "Consume your current one-time approval for the single action identified by action_id. Only the original decider with current authority can spend. This records the use and does not run the action. Pass the responsibility's version as expected_version and reuse input_key only for a retry. Set answer to full to include your readback."
+            }
+            Self::Delete => {
+                "Soft-delete your ruling with a nonblank reason. The ruling leaves use permanently and remains in audit history, including any earlier withdrawal. Only its original decider with current authority can delete. Pass the responsibility's version as expected_version and reuse input_key only for a retry. Set answer to full to include your readback."
             }
             Self::Read => {
                 "Read a responsibility you take part in by exactly one of responsibility_id or work_id. Omit filters for full history. Pass ruling_id to trace one exact decision, its decider, grant, reason if recorded and visible local proposal. A participant's interpretation is separate from the ruling. Pass topic instead for all operative rulings affecting this work on that exact topic, including rejections. Check exceptions. Neither a past decision nor an empty result grants permission. An inaccessible responsibility answers responsibility_not_found."
@@ -164,10 +179,14 @@ impl WorkRegisterToolContract {
                     ),
                     (
                         "question",
-                        json!({ "type": "string", "description": "The question, for a reader." }),
+                        json!({ "type": "string", "description": "Your question. Omit only with source_handle." }),
+                    ),
+                    (
+                        "source_handle",
+                        json!({ "type": "string", "description": "Opaque host selector for verbatim publication on this responsibility's own work. Excludes question and affects. Disabled by default." }),
                     ),
                 ],
-                &["scope", "question"],
+                &["scope"],
             ),
             Self::Answer => on_responsibility_schema(
                 &[
@@ -223,6 +242,14 @@ impl WorkRegisterToolContract {
                     ),
                 ],
                 &["proposal_id", "verdict", "statement"],
+            ),
+            Self::Revoke | Self::Delete => withdrawal_schema(
+                "reason",
+                "Why you are withdrawing this ruling. Give a nonblank reason for the audit history.",
+            ),
+            Self::Spend => withdrawal_schema(
+                "action_id",
+                "Exact identifier of the action using this one-time approval. No surrounding whitespace.",
             ),
             Self::TakeOver => object(
                 serde_json::Map::from_iter([
@@ -486,6 +513,28 @@ pub struct WorkRegisterProposeArgs {
     pub answer: WorkRegisterWriteAnswer,
 }
 
+/// Alternative arguments of `workgraph_register_propose` for a member
+/// nominating a host-selected source. No text or additional work is accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WorkRegisterSourceProposalArgs {
+    /// The responsibility whose own work the proposal concerns.
+    pub responsibility_id: WorkResponsibilityId,
+    /// The version the member read.
+    pub expected_version: u64,
+    /// Topics for the decision.
+    pub scope: WorkDecisionScope,
+    /// The host's opaque selector, never a disclosure or publication grant.
+    pub source_handle: crate::WorkInstructionSourceHandle,
+    /// The caller's key for this one input.
+    pub input_key: WorkAdmissionKey,
+    /// The receipt unless a full readback was requested.
+    #[serde(default, skip_serializing_if = "WorkRegisterWriteAnswer::is_receipt")]
+    pub answer: WorkRegisterWriteAnswer,
+}
+
 /// Arguments of `workgraph_register_answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -596,6 +645,52 @@ impl From<WorkRegisterExceptionArg> for WorkRulingException {
     }
 }
 
+/// Arguments of `workgraph_register_revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WorkRegisterRevokeArgs {
+    /// The responsibility the ruling was made on.
+    pub responsibility_id: WorkResponsibilityId,
+    /// The responsibility version the caller read.
+    pub expected_version: u64,
+    /// The ruling to withdraw.
+    pub ruling_id: WorkRulingId,
+    /// The original decider's reason for withdrawing the ruling.
+    pub reason: String,
+    /// The caller's key for this one input.
+    pub input_key: WorkAdmissionKey,
+    /// What the call answers with, by default the receipt.
+    #[serde(default, skip_serializing_if = "WorkRegisterWriteAnswer::is_receipt")]
+    pub answer: WorkRegisterWriteAnswer,
+}
+
+/// Arguments of `workgraph_register_delete`. The tool name selects the
+/// transition. Both steps require the same fields and a nonblank reason.
+pub type WorkRegisterDeleteArgs = WorkRegisterRevokeArgs;
+
+/// Arguments of `workgraph_register_spend`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WorkRegisterSpendArgs {
+    /// The responsibility the ruling was made on.
+    pub responsibility_id: WorkResponsibilityId,
+    /// The responsibility version the caller read.
+    pub expected_version: u64,
+    /// The one-time approval being consumed.
+    pub ruling_id: WorkRulingId,
+    /// Stable identifier of the action using the approval.
+    pub action_id: String,
+    /// The caller's key for this one input.
+    pub input_key: WorkAdmissionKey,
+    /// What the call answers with, by default the receipt.
+    #[serde(default, skip_serializing_if = "WorkRegisterWriteAnswer::is_receipt")]
+    pub answer: WorkRegisterWriteAnswer,
+}
+
 /// Arguments of `workgraph_register_take_over`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -675,7 +770,7 @@ impl WorkRegisterWriteAnswer {
 
 /// Run one register tool on `service`, as the actor the host bound on it.
 ///
-/// The eight tools that make an input answer the service's
+/// The eleven tools that make an input answer the service's
 /// [`WorkRegisterOutcome`](crate::WorkRegisterOutcome) (`committed` or
 /// `replayed` with the receipt, `conflict` for a key already used for
 /// another input), and with `answer: "full"` the caller's own readback of
@@ -737,6 +832,19 @@ pub async fn handle_work_register_tools_call(
                 args.answer,
             )
         }
+        WorkRegisterToolContract::Propose if arguments.get("source_handle").is_some() => {
+            let args: WorkRegisterSourceProposalArgs = parse(arguments)?;
+            let outcome = service
+                .propose_member_instruction(
+                    args.input_key,
+                    args.responsibility_id,
+                    args.expected_version,
+                    args.scope,
+                    args.source_handle,
+                )
+                .await?;
+            return write_answer(service, outcome, args.answer).await;
+        }
         WorkRegisterToolContract::Propose => {
             let args: WorkRegisterProposeArgs = parse(arguments)?;
             (
@@ -784,6 +892,45 @@ pub async fn handle_work_register_tools_call(
             }
             (rule, args.input_key, args.answer)
         }
+        WorkRegisterToolContract::Revoke => {
+            let args: WorkRegisterRevokeArgs = withdrawal_args(arguments)?;
+            (
+                WorkRegisterInput::revoke(
+                    args.responsibility_id,
+                    args.expected_version,
+                    args.ruling_id,
+                    args.reason,
+                ),
+                args.input_key,
+                args.answer,
+            )
+        }
+        WorkRegisterToolContract::Spend => {
+            let args: WorkRegisterSpendArgs = withdrawal_args(arguments)?;
+            (
+                WorkRegisterInput::spend(
+                    args.responsibility_id,
+                    args.expected_version,
+                    args.ruling_id,
+                    args.action_id,
+                ),
+                args.input_key,
+                args.answer,
+            )
+        }
+        WorkRegisterToolContract::Delete => {
+            let args: WorkRegisterDeleteArgs = withdrawal_args(arguments)?;
+            (
+                WorkRegisterInput::delete(
+                    args.responsibility_id,
+                    args.expected_version,
+                    args.ruling_id,
+                    args.reason,
+                ),
+                args.input_key,
+                args.answer,
+            )
+        }
         WorkRegisterToolContract::TakeOver => {
             let args: WorkRegisterTakeOverArgs = parse(arguments)?;
             (
@@ -828,6 +975,26 @@ pub async fn handle_work_register_tools_call(
         }
     };
     let outcome = service.input(WorkRegisterRequest::new(key, input)).await?;
+    write_answer(service, outcome, answer).await
+}
+
+// A positional struct could silently swap the ruling, reason and key.
+// Require the same named object advertised to the member.
+fn withdrawal_args<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, WorkGraphToolError> {
+    if !args.is_object() {
+        return Err(WorkGraphToolError::new(
+            WorkGraphToolErrorCode::InvalidArguments,
+            "expected named arguments for the ruling",
+        ));
+    }
+    parse(args)
+}
+
+async fn write_answer(
+    service: &WorkRegisterService,
+    outcome: crate::WorkRegisterOutcome,
+    answer: WorkRegisterWriteAnswer,
+) -> Result<Value, WorkRegisterToolError> {
     let mut value = encode(&outcome)?;
     if answer == WorkRegisterWriteAnswer::Receipt {
         return Ok(value);
@@ -954,6 +1121,22 @@ fn proposal_id_schema() -> Value {
 
 fn work_id_schema(description: &str) -> Value {
     json!({ "type": "string", "description": description })
+}
+
+fn withdrawal_schema(field: &str, description: &str) -> Value {
+    on_responsibility_schema(
+        &[
+            (
+                "ruling_id",
+                json!({ "type": "string", "description": "The exact ruling ID on this responsibility." }),
+            ),
+            (
+                field,
+                json!({ "type": "string", "description": description }),
+            ),
+        ],
+        &["ruling_id", field],
+    )
 }
 
 fn open_schema() -> Value {

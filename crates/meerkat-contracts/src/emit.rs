@@ -504,9 +504,9 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         // The responsibility register: what a party reads of a
         // responsibility (`workgraph/register/read`, the document the tool
         // `workgraph_register_read` answers), and the refusal a caller may
-        // see with the error data that carries it. A register input, its
-        // receipt and the ledger entry have no schema here: the RPC makes
-        // no register input.
+        // see with the error data that carries it. Input returns a keyed
+        // outcome. Internal ledger entries stay private.
+        "WorkRegisterOutcome": schema_for!(meerkat_workgraph::WorkRegisterOutcome),
         "WorkRegisterCitation": schema_for!(crate::wire::WorkRegisterCitation),
         "WorkRegisterReadback": schema_for!(meerkat_workgraph::WorkRegisterReadback),
         "WireWorkRegisterRefusal": schema_for!(crate::wire::WireWorkRegisterRefusal),
@@ -1000,6 +1000,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkOrderIdParams": schema_for!(crate::wire::WorkOrderIdParams),
         "WorkOrderFilter": schema_for!(meerkat_workgraph::WorkOrderFilter),
         "WorkRegisterCiteParams": schema_for!(crate::wire::WorkRegisterCiteParams),
+        "WorkRegisterInputParams": schema_for!(crate::wire::WorkRegisterInputParams),
         "WorkRegisterReadParams": schema_for!(crate::wire::WorkRegisterReadParams),
     });
     write_pretty_json(output_dir.join("params.json"), &params)?;
@@ -1467,6 +1468,10 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
     }
 
     fn rest_responses(operation: &crate::RestOperationDescriptor) -> Value {
+        let error_schema = match operation.request_schema {
+            Some("WorkRegisterInputParams") => "RestWorkRegisterError",
+            _ => "WireError",
+        };
         serde_json::json!({
             "200": {
                 "description": "Successful response",
@@ -1474,7 +1479,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
             },
             "default": {
                 "description": "Error response",
-                "content": media_content("application/json", "WireError"),
+                "content": media_content("application/json", error_schema),
             }
         })
     }
@@ -1484,6 +1489,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
     // a projection of the type the surface deserializes (no hand-rolled
     // shadow components; see `wire/rest.rs`).
     let rest_contract_types = serde_json::json!({
+        "RestWorkRegisterError": schema_for!(crate::wire::RestWorkRegisterError),
         "RestCreateSessionRequest": schema_for!(crate::wire::RestCreateSessionRequest),
         "RestContinueSessionRequest": schema_for!(crate::wire::RestContinueSessionRequest),
         "RestAppendSystemContextRequest": schema_for!(crate::wire::RestAppendSystemContextRequest),
@@ -3048,6 +3054,21 @@ mod tests {
             );
         }
 
+        let input = &rest_openapi["paths"]["/workgraph/register/input"]["post"];
+        assert_eq!(
+            input["responses"]["default"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/RestWorkRegisterError"
+        );
+        let schemas = &rest_openapi["components"]["schemas"];
+        assert_eq!(
+            schemas["RestWorkRegisterError"]["required"],
+            serde_json::json!(["error", "code"])
+        );
+        assert_eq!(
+            schemas["RestWorkRegisterErrorDetails"]["anyOf"][0]["$ref"],
+            "#/components/schemas/WorkRegisterErrorData"
+        );
+
         for descriptor in meerkat_workgraph::workgraph_rest_path_catalog() {
             for catalog_operation in descriptor.operations {
                 let operation = &rest_openapi["paths"][descriptor.path][catalog_operation.method];
@@ -3462,8 +3483,7 @@ mod tests {
     /// The contracts the register's readback names are exported; the
     /// refusal union is tagged by exactly the register's refusal codes, in
     /// their order; the request takes the two ways to name a responsibility
-    /// and nothing else, so no request field names a party; and nothing of
-    /// a register input has a schema, because the RPC makes none.
+    /// and nothing else. The input has a closed set of steps and names no actor.
     #[test]
     fn emitted_work_register_read_contracts_are_exported_with_their_closed_codes() {
         let output_dir = temp_output_dir("work-register-read-contracts");
@@ -3538,10 +3558,37 @@ mod tests {
             "the error data carries the refusal"
         );
 
-        // The RPC reads and makes no input: an input, its request, its
-        // receipt and outcome, the ledger entry, the service's own refusal
-        // type and the succession read are no emitted contract and no
-        // definition of one.
+        let input = &params["WorkRegisterInputParams"];
+        assert_eq!(input["additionalProperties"], false);
+        assert_eq!(input["required"].as_array().unwrap().len(), 2);
+        let steps = input["$defs"]["WorkRegisterInput"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let names: Vec<_> = steps
+            .iter()
+            .map(|step| {
+                assert_eq!(step["additionalProperties"], false);
+                assert!(step["properties"].get("actor").is_none());
+                let name = &step["properties"]["step"]["const"];
+                assert_eq!(
+                    step["required"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|key| key == "expected_version"),
+                    name != "open"
+                );
+                name
+            })
+            .collect();
+        let receipt_steps = wire_types["WorkRegisterOutcome"]["$defs"]["WorkRegisterStep"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| &step["const"])
+            .collect::<Vec<_>>();
+        assert_eq!(names, receipt_steps);
+        // Only the public request, receipt and outcome are on the wire.
         let named = |document: &serde_json::Value, name: &str| {
             document.get(name).is_some()
                 || document
@@ -3551,10 +3598,7 @@ mod tests {
                     .any(|schema| schema.pointer(&format!("/$defs/{name}")).is_some())
         };
         for unserved in [
-            "WorkRegisterInput",
             "WorkRegisterRequest",
-            "WorkRegisterReceipt",
-            "WorkRegisterOutcome",
             "WorkRegisterEvent",
             "WorkRegisterRefusal",
             "WorkSuccessionRead",

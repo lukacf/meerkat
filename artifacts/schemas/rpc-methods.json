@@ -1234,6 +1234,12 @@
       "name": "workgraph/register/cite",
       "params_type": "WorkRegisterCiteParams",
       "result_type": "WorkRegisterCitation"
+    },
+    {
+      "description": "Submit one keyed input as the participant the host authorized on this connection",
+      "name": "workgraph/register/input",
+      "params_type": "WorkRegisterInputParams",
+      "result_type": "WorkRegisterOutcome"
     }
   ],
   "notifications": [

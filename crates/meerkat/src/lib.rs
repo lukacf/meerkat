@@ -613,7 +613,6 @@ pub use meerkat_workgraph::{
 // `WorkRegisterStore` beside its WorkGraph store. These are the answers a
 // host gives, the input and its receipt, the typed refusal, and what a
 // party reads back.
-pub use meerkat_workgraph::WorkInstructionHistory;
 pub use meerkat_workgraph::{
     MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding,
     WorkDecisionCertainty, WorkDecisionDuration, WorkDecisionGrant, WorkDecisionGrantAnswer,
@@ -624,13 +623,28 @@ pub use meerkat_workgraph::{
     WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
     WorkInstructionSpeaker, WorkInstructionValidity, WorkParticipant, WorkParticipantRole,
     WorkProposal, WorkProposalAnswer, WorkProposalCommitment, WorkProposalId, WorkProposalState,
-    WorkRegisterError, WorkRegisterEvent, WorkRegisterHostAnswer, WorkRegisterHostFacts,
-    WorkRegisterInput, WorkRegisterOutcome, WorkRegisterReadback, WorkRegisterReceipt,
-    WorkRegisterRefusal, WorkRegisterRequest, WorkRegisterRole, WorkRegisterSeatAnswer,
-    WorkRegisterStep, WorkRegisterStore, WorkResponsibility, WorkResponsibilityId,
-    WorkResponsibilityState, WorkResponsibilityTenure, WorkRuling, WorkRulingException,
-    WorkRulingId, WorkRulingRead, WorkRulingState, WorkSuccessionAnswer, WorkSuccessionRead,
-    WorkSuccessionUseAnswer, WorkSuccessionUseRefusal, WorkVerdict,
+    WorkRegisterAuditEntry, WorkRegisterAuditPage, WorkRegisterError, WorkRegisterEvent,
+    WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome,
+    WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal, WorkRegisterRequest,
+    WorkRegisterRole, WorkRegisterSeatAnswer, WorkRegisterStep, WorkRegisterStore,
+    WorkResponsibility, WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure,
+    WorkRuling, WorkRulingDeletion, WorkRulingException, WorkRulingId, WorkRulingRead,
+    WorkRulingRevocation, WorkRulingSpend, WorkRulingState, WorkSuccessionAnswer,
+    WorkSuccessionRead, WorkSuccessionUseAnswer, WorkSuccessionUseRefusal, WorkVerdict,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_workgraph::{
+    WorkBindingLookup, WorkDecisionBinding, WorkDecisionRevision, WorkDecisionRevisionReader,
+    WorkRevisionCitation, WorkRevisionObservation, WorkRevisionPurpose, WorkRevisionRequest,
+    WorkRevisionReview,
+};
+pub use meerkat_workgraph::{
+    WorkDecisionAuthority, WorkDecisionIdentity, WorkDecisionIdentityMap, WorkDecisionIngress,
+    WorkDecisionSubject, WorkDecisionSubjectId, WorkDecisionTerms,
+};
+pub use meerkat_workgraph::{
+    WorkInstructionHistory, WorkInstructionSourceHandle, WorkMemberInstructionPublisher,
+    WorkMemberInstructionRequest, WorkRegisterCommitHold, WorkRegisterSourceProposalArgs,
 };
 // A host's record of the decision grants it declared and the successions it
 // recorded, UNSTABLE as the register is: `WorkDeclaredRows` holds the

@@ -74,7 +74,7 @@ const COORDINATION = new Set([
   "workgraph_register_open", "workgraph_register_delegate", "workgraph_register_name",
   "workgraph_register_bind_decider", "workgraph_register_propose", "workgraph_register_answer",
   "workgraph_register_rule", "workgraph_register_take_over", "workgraph_register_succession",
-  "workgraph_register_read",
+  "workgraph_register_read", "workgraph_register_revoke", "workgraph_register_spend", "workgraph_register_delete",
 ]);
 const OTHER = new Set([
   "shell", "shell_job_status", "shell_jobs", "shell_job_cancel", "monitor_start",

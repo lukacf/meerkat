@@ -166,6 +166,61 @@ host resolves that binding only inside its authorized realm.
 
 ---
 
+## Responsibility register
+
+`MeerkatClient.forWorkRegister(request)` returns a `WorkRegisterClient` for
+an existing host-authenticated connection. A Rust host can serve this
+connection with `serve_tcp_connection_with_register`. The host binds the
+caller and resolves access on each call. A read-only binding or the stock
+stdio connection refuses register inputs with `actor_required`.
+
+Supply a `WorkRegisterTransport` that sends the given JSON-RPC method and
+parameters over that connection and returns the result. The transport
+handles authentication, request IDs, framing and connection lifetime.
+On an RPC error, throw `new MeerkatError(String(error.code), error.message, error.data)`.
+Use `workRegisterRefusal(error)` for a typed refusal.
+
+```typescript
+import { MeerkatClient, type WorkRegisterTransport } from "@rkat/sdk";
+
+async function propose(request: WorkRegisterTransport, workId: string, key: string) {
+  const register = MeerkatClient.forWorkRegister(request);
+  const { responsibility } = await register.readWorkGraphRegister({ workId });
+  return register.submitWorkGraphRegisterInput({
+    input_key: key,
+    input: {
+      step: "propose",
+      responsibility_id: responsibility.id,
+      expected_version: responsibility.version,
+      scope: ["release.cut"],
+      question: "Release on Friday?",
+    },
+  });
+}
+```
+
+The three methods use the same checks as the main client. The register API
+is unstable. Unknown roles, states, verdicts, party kinds and refusal codes
+raise `INVALID_RESPONSE`. The SDK preserves unfamiliar grant sources.
+
+- `readWorkGraphRegister({ workId })` or `readWorkGraphRegister({ responsibilityId })`
+  reads one responsibility and its visible decisions.
+- `submitWorkGraphRegisterInput({ input_key, input })` accepts a
+  `WorkRegisterInput`. Its `step` selects the required fields. The available
+  steps are `open`, `delegate`, `name`, `bind_decider`, `propose`, `answer`,
+  `rule`, `take_over`, `revoke`, `delete` and `spend`. Every step except `open`
+  takes `expected_version`. The SDK requires that version and the incremented
+  version to be safe JavaScript integers.
+- `citeWorkGraphInstruction(target)` asks the host to verify the original
+  instruction behind a decision. This requires a source reader.
+
+Keep the key and input together for an exact retry. A `WorkRegisterOutcome`
+of `committed` or `replayed` carries the original receipt while the caller
+can still read it. A different input under the same key returns `conflict`
+with the step that owns the key. After a `stale_register_version` refusal,
+read the responsibility again before deciding on a new input. The SDK
+never retries a register write automatically.
+
 ## Core types
 
 ### RunResult

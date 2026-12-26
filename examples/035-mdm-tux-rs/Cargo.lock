@@ -2953,6 +2953,7 @@ dependencies = [
  "meerkat-schedule",
  "meerkat-sqlite",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
